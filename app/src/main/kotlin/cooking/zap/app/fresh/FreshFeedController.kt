@@ -234,7 +234,12 @@ class FreshFeedController(
     /** The app is in the foreground. */
     private var appActive = true
 
-    /** Bumped on every deactivation; work in flight captures it and stops when it changes. */
+    /**
+     * Bumped on every deactivation; work in flight captures it and stops
+     * when it changes. A second guard: deactivation also cancels every job
+     * it started, and that alone stops them in every case the tests drive
+     * (removing the bump fails none of them).
+     */
     private var epoch = 0
 
     /** The close started by the last deactivation; new connections wait for it. */

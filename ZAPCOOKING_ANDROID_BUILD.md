@@ -175,6 +175,12 @@ before relying on a number. Rules that hold on Android (Seth, 2026-11-25):
 6. Default-on for new sign-ins.
 7. Specials (recipe box, topic spotlights).
 
+**Open items:**
+
+- Fresh as the cold-start landing marks initial load done without subscribing
+  a pool feed. Before Fresh becomes a default landing, verify on a device
+  that a new account's profile, notifications and messages still load.
+
 **Android differences from iOS:**
 
 - `FreshRelayClient.foregrounded()` is called by the controller

@@ -4,6 +4,8 @@ import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.toHex
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -26,6 +28,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.util.UUID
+import kotlin.coroutines.CoroutineContext
 
 /**
  * [FreshFeedController] driven end to end through the real
@@ -95,9 +98,30 @@ class FreshFeedControllerTest {
         val isRecipes: Boolean get() = kinds == listOf(30023)
     }
 
+    /**
+     * The client's dispatcher with a gate: while [held], nothing the client
+     * is asked to do runs, so a call into it stays in flight until [release].
+     */
+    private class GatedDispatcher(private val under: CoroutineDispatcher) : CoroutineDispatcher() {
+        var held = false
+        private val waiting = ArrayList<Pair<CoroutineContext, Runnable>>()
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            if (held) waiting.add(context to block) else under.dispatch(context, block)
+        }
+
+        fun release() {
+            held = false
+            val blocks = waiting.toList()
+            waiting.clear()
+            for ((context, block) in blocks) under.dispatch(context, block)
+        }
+    }
+
     /** One controller on its own scripted relay, with every seam a test can turn. */
     private class Rig(scope: TestScope, val pubkey: String, val store: Store, retryMs: Long) {
         val transport = FakeFreshTransport()
+        val clientGate = GatedDispatcher(StandardTestDispatcher(scope.testScheduler))
         var rules: FreshReaderRules? = null
         val privateIds = HashSet<String>()
         val deletedIds = HashSet<String>()
@@ -113,7 +137,7 @@ class FreshFeedControllerTest {
             pubkey = pubkey,
             client = FreshRelayClient(
                 transport = transport, now = { NOW }, silenceTimeoutMs = 5_000,
-                dispatcher = StandardTestDispatcher(scope.testScheduler),
+                dispatcher = clientGate,
                 monotonicMs = { scope.testScheduler.currentTime },
             ),
             now = { NOW },
@@ -820,6 +844,49 @@ class FreshFeedControllerTest {
         runCurrent()
         assertEquals(2, rig.transport.opened.size)
         assertTrue(rig.reqs().single().isTail)
+    }
+
+    /**
+     * A foreground call still inside the client when Fresh is left and
+     * picked again must not start a tail of its own: the reactivation's is
+     * the only one.
+     *
+     * This passes with and without the epoch bump in `deactivate()`. When
+     * the held call returns, Fresh is selected again and its tail is already
+     * marked live (set when it is started, before it reaches the client), so
+     * the stale call has nothing to do either way. The bump is a second
+     * guard behind job cancellation, not the thing this case rests on.
+     */
+    @Test
+    fun foregroundInFlightAcrossLeavingAndReturning() = runTest {
+        val a = Author()
+        val rig = makeRig()
+        start(rig, listOf(a.event(NOW - 100)))
+        val first = rig.socket!!
+
+        rig.clientGate.held = true
+        rig.controller.foregrounded()
+        runCurrent() // now inside client.foregrounded(), held
+        rig.controller.deactivate()
+        rig.controller.activate()
+        runCurrent()
+        assertEquals("nothing reaches the relay while the client is held", 1, rig.transport.opened.size)
+        assertFalse(first.cancelled)
+
+        rig.clientGate.release()
+        runCurrent()
+        assertTrue(first.cancelled)
+        assertEquals(2, rig.transport.opened.size)
+        val tails = rig.transport.opened.drop(1).flatMap { rig.reqs(it) }.filter { it.isTail }
+        assertEquals("exactly one tail after reactivation", 1, tails.size)
+        assertEquals(NOW - 100 - OVERLAP, tails.single().since)
+        assertFalse("no tail was closed and started again", rig.socket!!.sent.any { it.startsWith("[\"CLOSE\",\"${tails.single().subId}\"") })
+        assertEquals(FreshTailStatus.LIVE, rig.state.tailStatus)
+
+        // It is one live tail: a post arrives once.
+        rig.answer(tails.single(), listOf(a.event(NOW - 5)), eose = false)
+        runCurrent()
+        assertEquals(1, rig.state.pendingNewCount)
     }
 
     /** coming to the foreground while page 1 is pending starts no tail before the page */
