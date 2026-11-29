@@ -43,6 +43,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.collectAsState
 import cooking.zap.app.nostr.Nip10
 import cooking.zap.app.nostr.Nip19
+import cooking.zap.app.nostr.Nip71
 import cooking.zap.app.nostr.NostrUriData
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.ProfileData
@@ -92,6 +93,7 @@ import cooking.zap.app.ui.screen.SearchScreen
 import cooking.zap.app.ui.screen.SocialGraphScreen
 import cooking.zap.app.ui.screen.BookmarkSetScreen
 import cooking.zap.app.ui.screen.ArticleScreen
+import cooking.zap.app.ui.screen.VideoScreen
 import cooking.zap.app.ui.screen.RecipeDetailScreen
 import cooking.zap.app.ui.screen.RecipeComposeScreen
 import cooking.zap.app.ui.screen.GroceryListDetailScreen
@@ -133,6 +135,7 @@ import cooking.zap.app.ui.screen.RelayDetailScreen
 import cooking.zap.app.ui.screen.WalletScreen
 import cooking.zap.app.viewmodel.BlossomServersViewModel
 import cooking.zap.app.viewmodel.ArticleViewModel
+import cooking.zap.app.viewmodel.VideoViewModel
 import cooking.zap.app.viewmodel.RecipeDetailViewModel
 import cooking.zap.app.viewmodel.NourishExploreViewModel
 import cooking.zap.app.viewmodel.RecipeComposeViewModel
@@ -241,6 +244,7 @@ object Routes {
     const val INTERFACE_SETTINGS = "interface_settings"
     const val RELAY_HEALTH = "relay_health"
     const val ARTICLE = "article/{kind}/{author}/{dTag}"
+    const val VIDEO = "video/{kind}/{author}/{dTag}?relayHint={relayHint}"
     const val LIVE_STREAM = "live_stream/{hostPubkey}/{dTag}?relayHint={relayHint}"
     const val RECIPE_DETAIL = "recipe/{author}/{dTag}"
     const val RECIPE_PACK_DETAIL = "recipe_pack/{author}/{dTag}"
@@ -303,6 +307,21 @@ object Routes {
         "article/$kind/$author/${java.net.URLEncoder.encode(dTag, "UTF-8")}"
 
     /**
+     * Build the video reader route (NIP-71, kinds 21/22/34235/34236), URL-encoding
+     * the d-tag — diVine video d-tags are content hashes, but the encoding keeps
+     * any shape of d-tag from breaking the NavController path (same reason as
+     * [article]). `relayHint` carries the naddr's hinted relay (optional query
+     * argument, like [LIVE_STREAM]) so a cold cache can find the video where
+     * only the hint has it.
+     */
+    fun video(kind: Int, author: String, dTag: String, relayHint: String? = null): String {
+        val route = "video/$kind/$author/${java.net.URLEncoder.encode(dTag, "UTF-8")}"
+        return if (relayHint != null) {
+            "$route?relayHint=${java.net.URLEncoder.encode(relayHint, "UTF-8")}"
+        } else route
+    }
+
+    /**
      * Build the key-backup route. `reprompt=false` (creation flow) advances to
      * onboarding on dismiss; `reprompt=true` (banner / cold-launch nudge) sits on
      * top of the feed and pops back to it.
@@ -347,7 +366,12 @@ fun NostrUriData.toRoute(): String? = when (this) {
     is NostrUriData.ProfileRef -> "profile/$pubkey"
     is NostrUriData.NoteRef -> "thread/$eventId"
     is NostrUriData.AddressRef ->
-        if (kind == 30023 && author != null) "article/$kind/$author/$dTag" else null
+        when {
+            kind == 30023 && author != null -> "article/$kind/$author/$dTag"
+            kind != null && Nip71.isVideoKind(kind) && author != null ->
+                Routes.video(kind, author, dTag, relays.firstOrNull())
+            else -> null
+        }
 }
 
 /**
@@ -1477,6 +1501,9 @@ fun WispNavHost(
                 onArticleClick = { kind, author, dTag ->
                     navController.openArticleOrRecipe(feedViewModel.eventRepo, kind, author, dTag)
                 },
+                onVideoClick = { kind, author, dTag ->
+                    navController.navigate(Routes.video(kind, author, dTag))
+                },
                 onGroupRoom = { relayUrl, groupId ->
                     val encoded = android.util.Base64.encodeToString(
                         relayUrl.toByteArray(Charsets.UTF_8),
@@ -1785,6 +1812,9 @@ fun WispNavHost(
                 autoTranslate = feedViewModel.interfacePrefs.isAutoTranslate(),
                 onArticleClick = { kind, articleAuthor, articleDTag ->
                     navController.openArticleOrRecipe(feedViewModel.eventRepo, kind, articleAuthor, articleDTag)
+                },
+                onVideoClick = { kind, author, dTag ->
+                    navController.navigate(Routes.video(kind, author, dTag))
                 },
                 onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
                 resolvedEmojis = profileResolvedEmojis,
@@ -2714,6 +2744,9 @@ fun WispNavHost(
                 onArticleClick = { kind, author, dTag ->
                     navController.openArticleOrRecipe(feedViewModel.eventRepo, kind, author, dTag)
                 },
+                onVideoClick = { kind, author, dTag ->
+                    navController.navigate(Routes.video(kind, author, dTag))
+                },
                 translationRepo = feedViewModel.translationRepo,
                 autoTranslate = feedViewModel.interfacePrefs.isAutoTranslate(),
                 resolvedEmojis = threadResolvedEmojis,
@@ -2870,6 +2903,9 @@ fun WispNavHost(
                     },
                     onArticleClick = { kind, author, dTag ->
                         navController.openArticleOrRecipe(feedViewModel.eventRepo, kind, author, dTag)
+                    },
+                    onVideoClick = { kind, author, dTag ->
+                        navController.navigate(Routes.video(kind, author, dTag))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
@@ -3036,6 +3072,9 @@ fun WispNavHost(
                     },
                     onArticleClick = { kind, author, dTag ->
                         navController.openArticleOrRecipe(feedViewModel.eventRepo, kind, author, dTag)
+                    },
+                    onVideoClick = { kind, author, dTag ->
+                        navController.navigate(Routes.video(kind, author, dTag))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
@@ -3211,6 +3250,9 @@ fun WispNavHost(
                     onArticleClick = { k, a, d ->
                         navController.openArticleOrRecipe(feedViewModel.eventRepo, k, a, d)
                     },
+                    onVideoClick = { kind, author, dTag ->
+                        navController.navigate(Routes.video(kind, author, dTag))
+                    },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
                     onGroupRoom = { relayUrl, groupId ->
@@ -3293,6 +3335,220 @@ fun WispNavHost(
                         showArticleEmojiLibrary = false
                     },
                     onDismiss = { showArticleEmojiLibrary = false; pendingEmojiReactCallback = null }
+                )
+            }
+        }
+
+        composable(
+            Routes.VIDEO,
+            arguments = listOf(
+                navArgument("kind") { type = NavType.IntType },
+                navArgument("author") { type = NavType.StringType },
+                navArgument("dTag") { type = NavType.StringType },
+                navArgument("relayHint") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                }
+            )
+        ) { backStackEntry ->
+            val kind = backStackEntry.arguments?.getInt("kind") ?: return@composable
+            val author = backStackEntry.arguments?.getString("author") ?: return@composable
+            val dTag = java.net.URLDecoder.decode(
+                backStackEntry.arguments?.getString("dTag") ?: return@composable, "UTF-8"
+            )
+            val relayHint = backStackEntry.arguments?.getString("relayHint")
+                ?.let { java.net.URLDecoder.decode(it, "UTF-8") }
+            val videoViewModel: VideoViewModel = viewModel()
+            LaunchedEffect(kind, author, dTag) {
+                videoViewModel.loadVideo(
+                    kind = kind,
+                    author = author,
+                    dTag = dTag,
+                    relayHints = listOfNotNull(relayHint),
+                    eventRepo = feedViewModel.eventRepo,
+                    relayPool = feedViewModel.relayPool,
+                    subManager = feedViewModel.subManager,
+                    relayListRepo = feedViewModel.relayListRepo,
+                    relayHintStore = feedViewModel.relayHintStore
+                )
+                val videoEvent = videoViewModel.video.value
+                videoViewModel.loadComments(
+                    kind = kind,
+                    author = author,
+                    dTag = dTag,
+                    videoEventId = videoEvent?.id,
+                    eventRepo = feedViewModel.eventRepo,
+                    relayPool = feedViewModel.relayPool,
+                    outboxRouter = feedViewModel.outboxRouter,
+                    subManager = feedViewModel.subManager,
+                    metadataFetcher = feedViewModel.metadataFetcher,
+                    topRelayUrls = feedViewModel.getScoredRelays().take(5).map { it.url },
+                    relayListRepo = feedViewModel.relayListRepo,
+                    relayHintStore = feedViewModel.relayHintStore
+                )
+            }
+            var videoZapTarget by remember { mutableStateOf<cooking.zap.app.nostr.NostrEvent?>(null) }
+            val videoZapInProgress by feedViewModel.zapInProgress.collectAsState()
+            var videoZapAnimatingIds by remember { mutableStateOf(emptySet<String>()) }
+            val videoSetListedIds by feedViewModel.bookmarkSetRepo.allListedEventIds.collectAsState()
+            val videoBookmarkedIds by feedViewModel.bookmarkRepo.bookmarkedIds.collectAsState()
+            val videoListedIds = remember(videoSetListedIds, videoBookmarkedIds) { videoSetListedIds + videoBookmarkedIds }
+            val videoResolvedEmojis by feedViewModel.customEmojiRepo.resolvedEmojis.collectAsState()
+            val videoUnicodeEmojis by feedViewModel.customEmojiRepo.sortedUnicodeEmojis.collectAsState()
+            var showVideoEmojiLibrary by remember { mutableStateOf(false) }
+
+            LaunchedEffect(Unit) {
+                feedViewModel.zapSuccess.collect { eventId ->
+                    videoZapAnimatingIds = videoZapAnimatingIds + eventId
+                    kotlinx.coroutines.delay(1500)
+                    videoZapAnimatingIds = videoZapAnimatingIds - eventId
+                }
+            }
+
+            if (videoZapTarget != null) {
+                ZapDialog(
+                    isWalletConnected = feedViewModel.activeWalletProvider.hasConnection(),
+                    onDismiss = { videoZapTarget = null },
+                    onZap = { amountMsats, message, isAnonymous, isPrivate ->
+                        val event = videoZapTarget ?: return@ZapDialog
+                        videoZapTarget = null
+                        feedViewModel.sendZap(event, amountMsats, message, isAnonymous, isPrivate)
+                    },
+                    onGoToWallet = { navController.navigate(Routes.WALLET) },
+                    zapPrefsRepo = feedViewModel.zapPrefs,
+                    recipientPubkey = videoZapTarget?.pubkey,
+                    recipientHasLud16 = videoZapTarget?.pubkey?.let { zapRecipientHasLud16(feedViewModel, it) } ?: true,
+                    profileLookup = { feedViewModel.profileRepo.get(it) }
+                )
+            }
+
+            val videoNoteActions = remember {
+                cooking.zap.app.ui.component.NoteActions(
+                    onReply = { event ->
+                        replyTarget = event
+                        quoteTarget = null
+                        composeViewModel.clear()
+                        navController.navigate(Routes.COMPOSE)
+                    },
+                    onReact = { event, emoji -> feedViewModel.toggleReaction(event, emoji) },
+                    onRepost = { event -> feedViewModel.sendRepost(event) },
+                    onBroadcast = { event -> feedViewModel.broadcastEvent(event) },
+                    onQuote = { event ->
+                        quoteTarget = event
+                        replyTarget = null
+                        composeViewModel.clear()
+                        navController.navigate(Routes.COMPOSE)
+                    },
+                    onZap = { event -> videoZapTarget = event },
+                    onZapInstant = { event ->
+                        if (feedViewModel.interfacePrefs.isQuickZapEnabled()) {
+                            val sats = feedViewModel.interfacePrefs.getQuickZapAmountSats()
+                            val msg = feedViewModel.interfacePrefs.getQuickZapMessage()
+                            feedViewModel.sendZap(event, sats * 1000L, msg, false, false)
+                        } else {
+                            videoZapTarget = event
+                        }
+                    },
+                    onProfileClick = { pubkey -> navController.navigate("profile/$pubkey") },
+                    onNoteClick = { eventId -> navController.navigate("thread/$eventId") },
+                    onAddToList = { eventId -> addToListEventId = eventId },
+                    onFollowAuthor = { pubkey -> feedViewModel.toggleFollow(pubkey) },
+                    onBlockAuthor = { pubkey -> feedViewModel.blockUser(pubkey) },
+                    onPin = { eventId -> feedViewModel.togglePin(eventId) },
+                    isFollowing = { pubkey -> feedViewModel.contactRepo.isFollowing(pubkey) },
+                    userPubkey = feedViewModel.getUserPubkey(),
+                    nip05Repo = feedViewModel.nip05Repo,
+                    onHashtagClick = { tag ->
+                        navController.navigate("hashtag/${java.net.URLEncoder.encode(tag, "UTF-8")}")
+                    },
+                    onArticleClick = { k, a, d ->
+                        navController.openArticleOrRecipe(feedViewModel.eventRepo, k, a, d)
+                    },
+                    onVideoClick = { k, a, d ->
+                        navController.navigate(Routes.video(k, a, d))
+                    },
+                    onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                    onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
+                    onGroupRoom = { relayUrl, groupId ->
+                        val encoded = android.util.Base64.encodeToString(
+                            relayUrl.toByteArray(Charsets.UTF_8),
+                            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
+                        )
+                        navController.navigate("group_room/$encoded/${android.net.Uri.encode(groupId)}")
+                    },
+                    groupMetadataProvider = { relayUrl, groupId -> feedViewModel.groupRepo.getRoom(relayUrl, groupId)?.metadata },
+                    fetchGroupPreview = { relayUrl, groupId -> groupListViewModel.fetchGroupPreview(relayUrl, groupId) },
+                    onAddEmojiSet = { pubkey, dTag -> feedViewModel.addSetToEmojiList(pubkey, dTag) },
+                    onRemoveEmojiSet = { pubkey, dTag -> feedViewModel.removeSetFromEmojiList(pubkey, dTag) },
+                    isEmojiSetAdded = { pubkey, dTag ->
+                        val ref = cooking.zap.app.nostr.Nip30.buildSetReference(pubkey, dTag)
+                        feedViewModel.customEmojiRepo.userEmojiList.value?.setReferences?.contains(ref) ?: false
+                    },
+                    resolvedEmojisProvider = { feedViewModel.customEmojiRepo.resolvedEmojis.value },
+                    unicodeEmojisProvider = { feedViewModel.customEmojiRepo.sortedUnicodeEmojis.value },
+                    onOpenEmojiLibrary = { showVideoEmojiLibrary = true }
+                )
+            }
+
+            VideoScreen(
+                viewModel = videoViewModel,
+                eventRepo = feedViewModel.eventRepo,
+                onBack = { navController.popBackStack() },
+                onProfileClick = { pubkey -> navController.navigate("profile/$pubkey") },
+                onHashtagClick = { tag ->
+                    navController.navigate("hashtag/${java.net.URLEncoder.encode(tag, "UTF-8")}")
+                },
+                onReply = { event ->
+                    replyTarget = event
+                    quoteTarget = null
+                    composeViewModel.clear()
+                    navController.navigate(Routes.COMPOSE)
+                },
+                onReact = { event, emoji -> feedViewModel.toggleReaction(event, emoji) },
+                onRepost = { event -> feedViewModel.sendRepost(event) },
+                onQuote = { event ->
+                    quoteTarget = event
+                    replyTarget = null
+                    composeViewModel.clear()
+                    navController.navigate(Routes.COMPOSE)
+                },
+                onZap = { event -> videoZapTarget = event },
+                onZapInstant = { event ->
+                    if (feedViewModel.interfacePrefs.isQuickZapEnabled()) {
+                        val sats = feedViewModel.interfacePrefs.getQuickZapAmountSats()
+                        val msg = feedViewModel.interfacePrefs.getQuickZapMessage()
+                        feedViewModel.sendZap(event, sats * 1000L, msg, false, false)
+                    } else {
+                        videoZapTarget = event
+                    }
+                },
+                onAddToList = { eventId -> addToListEventId = eventId },
+                noteActions = videoNoteActions,
+                zapAnimatingIds = videoZapAnimatingIds,
+                zapInProgressIds = videoZapInProgress,
+                listedIds = videoListedIds,
+                userPubkey = feedViewModel.getUserPubkey(),
+                resolvedEmojis = videoResolvedEmojis,
+                unicodeEmojis = videoUnicodeEmojis,
+                onOpenEmojiLibrary = { showVideoEmojiLibrary = true }
+            )
+
+            if (showVideoEmojiLibrary) {
+                cooking.zap.app.ui.component.EmojiLibrarySheet(
+                    currentEmojis = videoUnicodeEmojis,
+                    customEmojiMap = videoResolvedEmojis,
+                    onAddEmojis = { emojis ->
+                        emojis.forEach { feedViewModel.customEmojiRepo.addUnicodeEmoji(it) }
+                        if (emojis.isNotEmpty()) pendingEmojiReactCallback?.invoke(emojis.first())
+                        pendingEmojiReactCallback = null
+                    },
+                    onCustomEmojiPick = { shortcode ->
+                        pendingEmojiReactCallback?.invoke(":$shortcode:")
+                        pendingEmojiReactCallback = null
+                        showVideoEmojiLibrary = false
+                    },
+                    onDismiss = { showVideoEmojiLibrary = false; pendingEmojiReactCallback = null }
                 )
             }
         }
@@ -4074,6 +4330,9 @@ fun WispNavHost(
                     onArticleClick = { kind, author, dTag ->
                         navController.openArticleOrRecipe(feedViewModel.eventRepo, kind, author, dTag)
                     },
+                    onVideoClick = { kind, author, dTag ->
+                        navController.navigate(Routes.video(kind, author, dTag))
+                    },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
                     onAskCheffy = { noteReviewTarget = it }
@@ -4182,6 +4441,9 @@ fun WispNavHost(
                     },
                     onArticleClick = { kind, author, dTag ->
                         navController.openArticleOrRecipe(feedViewModel.eventRepo, kind, author, dTag)
+                    },
+                    onVideoClick = { kind, author, dTag ->
+                        navController.navigate(Routes.video(kind, author, dTag))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) }
@@ -5090,6 +5352,9 @@ fun WispNavHost(
                     }
                 },
                 onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                onVideoClick = { kind, author, dTag ->
+                    navController.navigate(Routes.video(kind, author, dTag))
+                },
                 onGroupRoom = { relayUrl, groupId ->
                     val encodedRelay = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(relayUrl.toByteArray())
                     navController.navigate("group_room/$encodedRelay/${android.net.Uri.encode(groupId)}")

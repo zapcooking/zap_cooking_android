@@ -118,6 +118,7 @@ import cooking.zap.app.nostr.Noffer
 import cooking.zap.app.nostr.NofferData
 import cooking.zap.app.nostr.toNpub
 import cooking.zap.app.nostr.Nip19
+import cooking.zap.app.nostr.Nip71
 import cooking.zap.app.nostr.Nip57
 import cooking.zap.app.nostr.Nip30
 import cooking.zap.app.nostr.toHex
@@ -183,6 +184,8 @@ data class NoteActions(
     val onHashtagClick: ((String) -> Unit)? = null,
     val onRelayClick: ((String) -> Unit)? = null,
     val onArticleClick: ((Int, String, String) -> Unit)? = null,
+    /** Addressable NIP-71 video (kinds 21/22/34235/34236 with a d tag) tapped in a card. */
+    val onVideoClick: ((Int, String, String) -> Unit)? = null,
     val onPayInvoice: (suspend (String) -> Boolean)? = null,
     val onGroupRoom: ((String, String) -> Unit)? = null,
     val onLiveStreamClick: ((hostPubkey: String, dTag: String, relayHint: String?) -> Unit)? = null,
@@ -1377,6 +1380,21 @@ fun RichContent(
                                             UnsupportedKindBadge(kind = kind, style = style)
                                         }
                                     }
+                                    kind != null && Nip71.isVideoKind(kind) -> {
+                                        if (eventRepo != null && segment.author != null) {
+                                            VideoEmbedCard(
+                                                kind = kind,
+                                                dTag = segment.dTag,
+                                                author = segment.author,
+                                                relayHints = segment.relays,
+                                                eventRepo = eventRepo,
+                                                onVideoClick = noteActions?.onVideoClick,
+                                                onProfileClick = onProfileClick
+                                            )
+                                        } else {
+                                            UnsupportedKindBadge(kind = kind, style = style)
+                                        }
+                                    }
                                     kind == 30030 -> {
                                         if (eventRepo != null && segment.author != null) {
                                             EmojiPackCard(
@@ -1563,6 +1581,21 @@ fun QuotedNote(
         if (event != null && event.kind == cooking.zap.app.nostr.Nip69.KIND_ZAP_POLL) {
             eventRepo.requestZapPollVotes(event.id)
         }
+    }
+
+    // Addressable video quote (NIP-71, kinds 34235/34236): content is empty by
+    // design, so the note preview would render a blank card. Show the video
+    // card instead; its tap routes to the video reader, not the thread.
+    if (event != null && Nip71.isAddressableVideoKind(event.kind)) {
+        Column(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+            VideoCardContent(
+                event = event,
+                profile = profile,
+                onVideoClick = noteActions?.onVideoClick,
+                onProfileClick = noteActions?.onProfileClick
+            )
+        }
+        return
     }
 
     if (event != null && effectiveActions != null) {

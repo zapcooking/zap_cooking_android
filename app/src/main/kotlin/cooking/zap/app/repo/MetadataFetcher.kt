@@ -4,6 +4,7 @@ import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Nip19
 import cooking.zap.app.nostr.Nip22
+import cooking.zap.app.nostr.Nip71
 import cooking.zap.app.nostr.NostrUriData
 import cooking.zap.app.relay.OutboxRouter
 import cooking.zap.app.relay.RelayPool
@@ -285,11 +286,21 @@ class MetadataFetcher(
             inFlightAddressables.add(coordKey)
         }
         val subId = "addr-${addressableBatchCounter++}"
-        val filter = Filter(kinds = listOf(kind), authors = listOf(author), dTags = listOf(dTag), limit = 1)
+        // Addressable video (NIP-71 34235/34236): query both kinds of the
+        // family — some clients mislabel the kind when they build naddrs
+        // (same defense as iOS VideoCache).
+        val kinds = if (Nip71.isAddressableVideoKind(kind)) {
+            listOf(Nip71.KIND_ADDRESSABLE_VIDEO, Nip71.KIND_ADDRESSABLE_SHORT_VIDEO)
+        } else {
+            listOf(kind)
+        }
+        val filter = Filter(kinds = kinds, authors = listOf(author), dTags = listOf(dTag), limit = 1)
         val msg = ClientMessage.req(subId, filter)
 
         val topRelays = quoteRelayProvider?.invoke() ?: emptyList()
-        val targetUrls = (topRelays + relayHints).distinct()
+        // Hints first: the naddr/q-tag relay is the one place the event is
+        // known to live (the cross-client plan's fetch ladder starts there).
+        val targetUrls = (relayHints + topRelays).distinct()
         if (targetUrls.isNotEmpty()) {
             for (url in targetUrls) {
                 relayPool.sendToRelayOrEphemeral(url, msg)
@@ -310,11 +321,19 @@ class MetadataFetcher(
     fun fetchQuotedEvents(event: cooking.zap.app.nostr.NostrEvent) {
         event.tags.filter { it.size >= 2 && it[0] == "q" }
             .forEach { tag ->
-                val id = tag[1].lowercase()
-                if (validHexId.matches(id)) {
-                    val hints = mutableListOf<String>()
-                    if (tag.size >= 3 && tag[2].startsWith("wss://")) hints.add(tag[2])
-                    requestQuotedEvent(id, hints)
+                val value = tag[1].lowercase()
+                val hints = mutableListOf<String>()
+                if (tag.size >= 3 && tag[2].startsWith("wss://")) hints.add(tag[2])
+                // NIP-18 lets a `q` name an addressable event by coordinate
+                // ("34236:pubkey:d"), not just an event id — route those to
+                // the addressable fetch path (benchmark 2's quote).
+                val coordinate = Nip71.parseCoordinate(value)
+                if (coordinate != null) {
+                    requestAddressableEvent(
+                        coordinate.kind, coordinate.pubkey, coordinate.dTag, hints
+                    )
+                } else if (validHexId.matches(value)) {
+                    requestQuotedEvent(value, hints)
                 }
             }
         for (match in nostrNoteUriRegex.findAll(event.content)) {
