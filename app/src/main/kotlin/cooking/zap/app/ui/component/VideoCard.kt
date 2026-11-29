@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -26,7 +27,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -40,6 +43,7 @@ import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.ProfileData
 import cooking.zap.app.nostr.toNpub
 import cooking.zap.app.repo.EventRepository
+import kotlinx.coroutines.delay
 
 /**
  * The loaded body of a NIP-71 video card: poster (imeta `image`, blurhash
@@ -151,14 +155,56 @@ fun VideoEmbedCard(
     }
     val profile = remember(author, version) { eventRepo.getProfileData(author) }
 
+    // Fetch ladder (cross-client plan): hints + defaults first, then — if the
+    // coordinate came back empty — one broader retry that adds
+    // relay.divine.video (addressable kinds only). diVine videos are usually
+    // absent from general relays, so without this the card would spin forever
+    // on a cold cache. Conclude "not found" (tap to retry) after both passes.
+    var loadTimedOut by remember(kind, author, dTag) { mutableStateOf(false) }
     LaunchedEffect(kind, author, dTag) {
         if (eventRepo.findAddressableEvent(kind, author, dTag) == null) {
             eventRepo.requestAddressableEvent(kind, author, dTag, relayHints)
+            delay(6_000)
+            if (eventRepo.findAddressableEvent(kind, author, dTag) == null) {
+                eventRepo.retryAddressableEvent(kind, author, dTag, relayHints)
+                delay(12_000)
+            }
+            if (eventRepo.findAddressableEvent(kind, author, dTag) == null) loadTimedOut = true
         }
     }
 
     Column(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-        if (event == null) {
+        if (event == null && loadTimedOut) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        loadTimedOut = false
+                        eventRepo.requestAddressableEvent(kind, author, dTag, relayHints)
+                    }
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(14.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Videocam,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Video not found — tap to retry",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else if (event == null) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),

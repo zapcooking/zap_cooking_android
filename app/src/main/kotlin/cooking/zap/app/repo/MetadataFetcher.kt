@@ -59,6 +59,9 @@ class MetadataFetcher(
     companion object {
         private const val MAX_PROFILE_ATTEMPTS = 2
         private const val QUOTE_RETRY_MS = 30_000L // retry failed quotes after 30s
+
+        /** diVine's own relay — holds its addressable videos (NIP-71 3423x). */
+        private const val DIVINE_RELAY = "wss://relay.divine.video"
     }
 
     // Batched quote fetching (unified queue for inline + on-demand)
@@ -311,6 +314,51 @@ class MetadataFetcher(
 
         scope.launch(processingContext) {
             subManager.awaitEoseWithTimeout(subId)
+            subManager.closeSubscription(subId)
+            synchronized(pendingOnDemandQuotes) {
+                inFlightAddressables.remove(coordKey)
+            }
+        }
+    }
+
+    /**
+     * Second-pass addressable fetch after [requestAddressableEvent] came back
+     * empty: adds `wss://relay.divine.video` for NIP-71 addressable video
+     * (diVine's own relay — the one place a cold-cache video is guaranteed to
+     * live; its coordinate is usually absent from general relays). Never damus,
+     * never nostr.band. Distinct in-flight key so an empty first pass doesn't
+     * block this retry.
+     */
+    fun retryAddressableEvent(kind: Int, author: String, dTag: String, relayHints: List<String> = emptyList()) {
+        val coordKey = "retry-$kind:$author:$dTag"
+        synchronized(pendingOnDemandQuotes) {
+            if (coordKey in inFlightAddressables) return
+            inFlightAddressables.add(coordKey)
+        }
+        val subId = "addr-retry-${addressableBatchCounter++}"
+        val kinds = if (Nip71.isAddressableVideoKind(kind)) {
+            listOf(Nip71.KIND_ADDRESSABLE_VIDEO, Nip71.KIND_ADDRESSABLE_SHORT_VIDEO)
+        } else {
+            listOf(kind)
+        }
+        val filter = Filter(kinds = kinds, authors = listOf(author), dTags = listOf(dTag), limit = 1)
+        val msg = ClientMessage.req(subId, filter)
+
+        val targetUrls = LinkedHashSet<String>()
+        relayHints.forEach { targetUrls.add(it) }
+        quoteRelayProvider?.invoke()?.forEach { targetUrls.add(it) }
+        if (Nip71.isAddressableVideoKind(kind)) targetUrls.add(DIVINE_RELAY)
+
+        if (targetUrls.isEmpty()) {
+            relayPool.sendToTopRelays(msg, maxRelays = 10)
+        } else {
+            for (url in targetUrls) {
+                relayPool.sendToRelayOrEphemeral(url, msg)
+            }
+        }
+
+        scope.launch(processingContext) {
+            subManager.awaitEoseWithTimeout(subId, 10_000)
             subManager.closeSubscription(subId)
             synchronized(pendingOnDemandQuotes) {
                 inFlightAddressables.remove(coordKey)
