@@ -167,11 +167,13 @@ before relying on a number. Rules that hold on Android (Seth, 2026-11-25):
    `FreshFeedViewModel` without the special cards), bound to the app in
    `fresh/FreshFeedWiring` and `FeedViewModel`; `FeedType.FRESH` and its
    picker entry behind `FeatureFlags.FRESH_FEED_ENABLED` (**off**). Own posts
-   arrive through `EventRepository.publishedEvents` (#315). With the flag on,
-   the existing feed list renders Fresh's posts; the pending count, the
-   divider, the finish line and the recipe row are loaded and exposed
-   (`FeedViewModel.freshState`) and rendered by step 5.
-5. UI.
+   arrive through `EventRepository.publishedEvents` (#315) — done (#319).
+5. UI — `ui/screen/FreshFeed.kt` draws what `fresh/FreshFeedLayout` (pure)
+   decides from `FeedViewModel.freshState`: the first-load spinner, the empty
+   and failure messages, and the list (memories teaser, posts with the
+   "new since your last visit" divider, paging spinner, caught-up card,
+   recipe row) under the new-posts pill. Port of iOS #206 and #218. The words
+   are the iOS app's (`FreshCopyTest`). Flag still **off** — done (#PRNUM).
 6. Default-on for new sign-ins.
 7. Specials (recipe box, topic spotlights).
 
@@ -183,6 +185,16 @@ before relying on a number. Rules that hold on Android (Seth, 2026-11-25):
 
 **Android differences from iOS:**
 
+- The Fresh screen: the failure message has a Retry button under the iOS
+  words (iOS has the pull only). The pill is the other feeds' new-notes
+  button with a visible Close button; unlike that button it shows at the top
+  of the list too and ignores "Hide forever", since Fresh's posts wait for
+  the tap. The list is full width on tablets (iOS caps it at 680pt). Recipe
+  tiles have no Report / Block menu (`RecipeCard` has none anywhere). The
+  content filter (All / Notes / Gallery / Polls, Android only) does not apply
+  to Fresh: its button is hidden and a stored filter is ignored
+  (`FreshFeedSwitch.appliesContentFilter`). No live-now row, as on iOS.
+- Fresh's strings are English only for now (#329).
 - `FreshRelayClient.foregrounded()` is called by the controller
   (`FreshFeedController.foregrounded()`, from `FeedViewModel.onAppResume`).
   The client has no lifecycle dependency and does not observe the app's state

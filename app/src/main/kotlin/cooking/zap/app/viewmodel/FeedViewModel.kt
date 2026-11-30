@@ -560,20 +560,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     val feed: StateFlow<List<NostrEvent>> = combine(
         feedSub.feedType, eventRepo.feed, eventRepo.relayFeed, feedSub.feedContentFilter, freshState
     ) { type, main, relay, contentFilter, fresh ->
-        if (type == FeedType.FRESH) {
-            val kinds = contentFilter.kinds()
-            return@combine if (kinds == null) fresh.posts else fresh.posts.filter { it.kind in kinds }
-        }
-        // ONLY_FOOD is relay-backed (a dedicated #t query), like RELAY/TRENDING.
-        // eventRepo.feed already has the content filter baked in (setKindFilter),
-        // but relayFeed doesn't go through that path, so the type/notes/gallery/
-        // polls toggle silently did nothing on relay-backed feed types — apply
-        // filter.kinds() here only for those, leaving the already-filtered main
-        // path untouched (no redundant per-emission pass).
-        val relayBacked = type == FeedType.RELAY || type == FeedType.TRENDING || type == FeedType.ONLY_FOOD
-        if (!relayBacked) return@combine main
-        val kinds = contentFilter.kinds()
-        if (kinds == null) relay else relay.filter { it.kind in kinds }
+        FreshFeedSwitch.shownFeed(type, main, relay, contentFilter, fresh.posts)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     /** OnlyFood posts hidden by the WoT filter since the last (re)load — for the empty-state notice. */
