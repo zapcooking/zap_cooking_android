@@ -29,6 +29,43 @@ interface FreshFeedHooks {
 internal object FreshFeedSwitch {
 
     /**
+     * Whether the content filter (All / Notes / Gallery / Polls) applies to
+     * [type]. Not to Fresh: its rows, the divider's count and the paging and
+     * engagement indexes are all built from the unfiltered posts, so a filter
+     * would make them disagree. The button is hidden there and a filter
+     * stored from another feed is ignored.
+     */
+    fun appliesContentFilter(type: FeedType): Boolean = type != FeedType.FRESH
+
+    /**
+     * The list `FeedViewModel.feed` exposes for [type] (the body of its
+     * combine, moved here unchanged for the other feeds so it can be tested).
+     *
+     * Fresh: [freshPosts] as they are, whatever [contentFilter] is stored.
+     *
+     * ONLY_FOOD is relay-backed (a dedicated #t query), like RELAY/TRENDING.
+     * [main] (`eventRepo.feed`) already has the content filter baked in
+     * (`setKindFilter`), but [relay] (`relayFeed`) doesn't go through that
+     * path, so the notes/gallery/polls toggle silently did nothing on
+     * relay-backed feed types: `kinds()` is applied here only for those,
+     * leaving the already-filtered main path untouched (no redundant
+     * per-emission pass).
+     */
+    fun shownFeed(
+        type: FeedType,
+        main: List<NostrEvent>,
+        relay: List<NostrEvent>,
+        contentFilter: FeedContentFilter,
+        freshPosts: List<NostrEvent>,
+    ): List<NostrEvent> {
+        if (!appliesContentFilter(type)) return freshPosts
+        val relayBacked = type == FeedType.RELAY || type == FeedType.TRENDING || type == FeedType.ONLY_FOOD
+        if (!relayBacked) return main
+        val kinds = contentFilter.kinds()
+        return if (kinds == null) relay else relay.filter { it.kind in kinds }
+    }
+
+    /**
      * Subscription ids whose events `EventRouter` puts into a feed list
      * whatever the current generation is, plus the list feed's prefetches.
      */

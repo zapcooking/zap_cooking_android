@@ -121,6 +121,7 @@ import cooking.zap.app.relay.BroadcastState
 import cooking.zap.app.viewmodel.FeedContentFilter
 import cooking.zap.app.viewmodel.FeedType
 import cooking.zap.app.viewmodel.FeedViewModel
+import cooking.zap.app.viewmodel.FreshFeedSwitch
 import cooking.zap.app.viewmodel.InitLoadingState
 import cooking.zap.app.viewmodel.PowStatus
 import cooking.zap.app.viewmodel.RelayFeedStatus
@@ -225,6 +226,11 @@ fun FeedScreen(
     )
     val liveNowStreams by viewModel.liveNowStreams.collectAsState()
     val listState = rememberLazyListState()
+    // Fresh has a list of its own, so its scroll position survives a switch
+    // to another feed and back (the shared list jumps to the top on a switch).
+    // The bars, the FAB's fade and "scroll to top" follow whichever is shown.
+    val freshListState = rememberLazyListState()
+    val activeListState = if (feedType == FeedType.FRESH) freshListState else listState
 
     // Stick-to-top landing: while the user is following the head of the feed we re-pin
     // to index 0 as newer events stream in (they otherwise insert above the anchored
@@ -251,7 +257,7 @@ fun FeedScreen(
         if (scrollToTopTrigger != handledScrollTrigger) {
             handledScrollTrigger = scrollToTopTrigger
             autoFollowTop = true
-            listState.scrollToItem(0)
+            activeListState.scrollToItem(0)
         }
     }
     val userPubkey = viewModel.getUserPubkey()
@@ -409,9 +415,9 @@ fun FeedScreen(
     }
 
 
-    val isAtTop by remember {
+    val isAtTop by remember(activeListState) {
         derivedStateOf {
-            listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+            activeListState.firstVisibleItemIndex == 0 && activeListState.firstVisibleItemScrollOffset == 0
         }
     }
 
@@ -428,17 +434,17 @@ fun FeedScreen(
         // Switched off while collapsed: bring the bars back now.
         if (!autoHideBars) viewModel.setBarsVisible(true)
     }
-    LaunchedEffect(listState) {
+    LaunchedEffect(activeListState) {
         viewModel.setBarsVisible(true)
         snapshotFlow {
-            listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+            activeListState.firstVisibleItemIndex to activeListState.firstVisibleItemScrollOffset
         }.collect { (index, offset) ->
-            barsGate.onScroll(index, offset, isAtTop, listState.isScrollInProgress)
+            barsGate.onScroll(index, offset, isAtTop, activeListState.isScrollInProgress)
                 ?.let { viewModel.setBarsVisible(it) }
         }
     }
-    LaunchedEffect(listState) {
-        listState.interactionSource.interactions.collect {
+    LaunchedEffect(activeListState) {
+        activeListState.interactionSource.interactions.collect {
             if (it is DragInteraction.Start) barsGate.newTouch()
         }
     }
@@ -459,11 +465,11 @@ fun FeedScreen(
     // The compose FAB's scroll fade, shared by the restore circle — the
     // same three steps as iOS: 35% under the finger, 75% while a fling
     // coasts, full at rest, 200ms each way.
-    val chromeDragged by listState.interactionSource.collectIsDraggedAsState()
+    val chromeDragged by activeListState.interactionSource.collectIsDraggedAsState()
     val chromeAlpha by animateFloatAsState(
         targetValue = when {
             chromeDragged -> 0.35f
-            listState.isScrollInProgress -> 0.75f
+            activeListState.isScrollInProgress -> 0.75f
             else -> 1f
         },
         animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
@@ -873,6 +879,8 @@ fun FeedScreen(
                             IconButton(onClick = onOpenDrawer) {
                                 ProfilePicture(url = userProfile?.picture, size = 32)
                             }
+                            // Not on Fresh, which ignores the filter (FreshFeedSwitch.appliesContentFilter).
+                            if (FreshFeedSwitch.appliesContentFilter(feedType)) {
                             // Content type filter toggle — rotates through All → Notes → Gallery → Polls
                             IconButton(
                                 onClick = {
@@ -898,6 +906,7 @@ fun FeedScreen(
                                     FeedContentFilter.POLLS_ONLY -> Icons.Outlined.CheckCircle to MaterialTheme.colorScheme.primary
                                 }
                                 Icon(icon, contentDescription = "Filter: ${contentFilter.name}", tint = tint, modifier = Modifier.size(22.dp))
+                            }
                             }
                         }
                     },
@@ -1004,6 +1013,62 @@ fun FeedScreen(
                     onModeChange = { viewModel.setTrendingMode(it) }
                 )
             }
+            // One feed row: an article card for long-form, the note card for the
+            // rest (notes, polls). Shared by the feed list and the Fresh list.
+            val feedRow: @Composable (NostrEvent) -> Unit = { event ->
+                if (event.kind == 30023) {
+                    FeedArticleItem(
+                        event = event,
+                        viewModel = viewModel,
+                        userPubkey = userPubkey,
+                        isZapAnimating = event.id in zapAnimatingIds,
+                        isZapInProgress = event.id in zapInProgress,
+                        isInList = event.id in listedIds,
+                        onArticleClick = onArticleClick,
+                        onProfileClick = onProfileClick,
+                        onReply = { onReply(event) },
+                        onReact = { emoji -> onReact(event, emoji) },
+                        onRepost = { onRepost(event) },
+                        onQuote = { onQuote(event) },
+                        onZap = { zapTargetEvent = event },
+                        onAddToList = { onAddToList(event.id) },
+                        onOpenEmojiLibrary = { showEmojiLibrary = true },
+                        versions = engagementVersions
+                    )
+                } else {
+                FeedItem(
+                    event = event,
+                    viewModel = viewModel,
+                    userPubkey = userPubkey,
+                    followList = followList,
+                    isZapAnimating = event.id in zapAnimatingIds,
+                    isZapInProgress = event.id in zapInProgress,
+                    isInList = event.id in listedIds,
+                    isPinned = event.id in pinnedIds,
+                    onReply = { onReply(event) },
+                    onProfileClick = { onProfileClick(event.pubkey) },
+                    onNavigateToProfile = onProfileClick,
+                    onNoteClick = { onNoteClick(event) },
+                    onQuotedNoteClick = onQuotedNoteClick,
+                    onReact = { emoji -> onReact(event, emoji) },
+                    onRepost = { onRepost(event) },
+                    onQuote = { onQuote(event) },
+                    onZap = { zapTargetEvent = event },
+                    onAddToList = { onAddToList(event.id) },
+                    onPin = { viewModel.togglePin(event.id) },
+                    onDelete = { viewModel.deleteEvent(event.id, event.kind) },
+                    onRelayClick = { url ->
+                        viewModel.setSelectedRelay(url)
+                        viewModel.setFeedType(FeedType.RELAY)
+                    },
+                    noteActions = noteActions,
+                    onOpenEmojiLibrary = { showEmojiLibrary = true },
+                    versions = engagementVersions,
+                    onPollVote = { optionIds -> viewModel.publishPollVote(event.id, optionIds) },
+                    onZapPollVote = { optionIndex -> zapPollTarget = Pair(event, optionIndex) }
+                )
+                }
+            }
             Box(
                 modifier = Modifier.fillMaxSize()
             ) {
@@ -1017,6 +1082,34 @@ fun FeedScreen(
                         onToggleFollow = { viewModel.toggleFollow(it) },
                         onFollowAll = { viewModel.followAll(it) },
                         onRetry = { viewModel.setTrendingMode(TrendingMode.USERS) }
+                    )
+                } else if (feedType == FeedType.FRESH) {
+                    // Fresh draws its own states and list (FreshFeed.kt). Its state
+                    // is collected only here, so no other feed observes it.
+                    val freshState by viewModel.freshState.collectAsState()
+                    FreshFeedBody(
+                        state = freshState,
+                        listState = freshListState,
+                        topPadding = padding.calculateTopPadding(),
+                        onRefresh = { viewModel.refreshFeed() },
+                        onShowPending = { viewModel.freshShowPending() },
+                        onDismissPill = { viewModel.freshDismissPendingPill() },
+                        onRowAppeared = { viewModel.freshRowAppeared(it) },
+                        onVisiblePosts = { first, last -> viewModel.onVisibleRangeChanged(first, last) },
+                        onRecipeClick = { recipe ->
+                            onArticleClick?.invoke(recipe.kind, recipe.pubkey, RecipeParser.dTag(recipe))
+                        },
+                        // The memories teaser as on the other feeds; no live-now row (as on iOS).
+                        teaser = if (onMemories != null) {
+                            {
+                                cooking.zap.app.ui.component.MemoriesCard(
+                                    repo = viewModel.memoriesRepo,
+                                    userPubkey = userPubkey,
+                                    onOpen = onMemories,
+                                )
+                            }
+                        } else null,
+                        post = feedRow,
                     )
                 } else if (feed.isEmpty()) {
                     Box(
@@ -1161,58 +1254,7 @@ fun FeedScreen(
                                 }
                             }
                             items(items = feed, key = { it.id }, contentType = { if (it.kind == 30023) "article" else "post" }) { event ->
-                                if (event.kind == 30023) {
-                                    FeedArticleItem(
-                                        event = event,
-                                        viewModel = viewModel,
-                                        userPubkey = userPubkey,
-                                        isZapAnimating = event.id in zapAnimatingIds,
-                                        isZapInProgress = event.id in zapInProgress,
-                                        isInList = event.id in listedIds,
-                                        onArticleClick = onArticleClick,
-                                        onProfileClick = onProfileClick,
-                                        onReply = { onReply(event) },
-                                        onReact = { emoji -> onReact(event, emoji) },
-                                        onRepost = { onRepost(event) },
-                                        onQuote = { onQuote(event) },
-                                        onZap = { zapTargetEvent = event },
-                                        onAddToList = { onAddToList(event.id) },
-                                        onOpenEmojiLibrary = { showEmojiLibrary = true },
-                                        versions = engagementVersions
-                                    )
-                                } else {
-                                FeedItem(
-                                    event = event,
-                                    viewModel = viewModel,
-                                    userPubkey = userPubkey,
-                                    followList = followList,
-                                    isZapAnimating = event.id in zapAnimatingIds,
-                                    isZapInProgress = event.id in zapInProgress,
-                                    isInList = event.id in listedIds,
-                                    isPinned = event.id in pinnedIds,
-                                    onReply = { onReply(event) },
-                                    onProfileClick = { onProfileClick(event.pubkey) },
-                                    onNavigateToProfile = onProfileClick,
-                                    onNoteClick = { onNoteClick(event) },
-                                    onQuotedNoteClick = onQuotedNoteClick,
-                                    onReact = { emoji -> onReact(event, emoji) },
-                                    onRepost = { onRepost(event) },
-                                    onQuote = { onQuote(event) },
-                                    onZap = { zapTargetEvent = event },
-                                    onAddToList = { onAddToList(event.id) },
-                                    onPin = { viewModel.togglePin(event.id) },
-                                    onDelete = { viewModel.deleteEvent(event.id, event.kind) },
-                                    onRelayClick = { url ->
-                                        viewModel.setSelectedRelay(url)
-                                        viewModel.setFeedType(FeedType.RELAY)
-                                    },
-                                    noteActions = noteActions,
-                                    onOpenEmojiLibrary = { showEmojiLibrary = true },
-                                    versions = engagementVersions,
-                                    onPollVote = { optionIds -> viewModel.publishPollVote(event.id, optionIds) },
-                                    onZapPollVote = { optionIndex -> zapPollTarget = Pair(event, optionIndex) }
-                                )
-                                }
+                                feedRow(event)
                             }
                             if (initialLoadDone) {
                                 item(key = "load-more", contentType = "loader") {
@@ -1267,7 +1309,7 @@ fun FeedScreen(
                 hasUnread = hasUnreadActivity,
                 onClick = {
                     barsGate.restored()
-                    scope.launch { listState.stopScroll() }
+                    scope.launch { activeListState.stopScroll() }
                     viewModel.setBarsVisible(true)
                 },
                 modifier = Modifier.graphicsLayer { alpha = chromeAlpha }

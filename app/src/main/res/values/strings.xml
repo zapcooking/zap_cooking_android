@@ -320,6 +320,23 @@
     <string name="tab_hashtags">Hashtags</string>
     <string name="tab_onlyfood">OnlyFood</string>
     <string name="tab_fresh">Fresh</string>
+    <!-- Fresh feed: the words are the iOS app's (FreshCopyTest pins them). Free tier only. -->
+    <plurals name="fresh_new_since_last_visit">
+        <item quantity="one">%d new since your last visit</item>
+        <item quantity="other">%d new since your last visit</item>
+    </plurals>
+    <plurals name="fresh_new_posts">
+        <item quantity="one">%d new post</item>
+        <item quantity="other">%d new posts</item>
+    </plurals>
+    <string name="fresh_caught_up_title">You\'re all caught up</string>
+    <string name="fresh_caught_up_subtitle">That\'s everything fresh for now.</string>
+    <string name="fresh_recipes_heading">Recipes</string>
+    <string name="fresh_empty_title">Nothing fresh yet</string>
+    <string name="fresh_empty_detail">Pull down to refresh.</string>
+    <string name="fresh_failure_title">Couldn\'t reach Fresh</string>
+    <string name="fresh_failure_detail">Pull down to retry.</string>
+    <string name="fresh_loading">Loading Fresh</string>
     <string name="feed_onlyfood_empty">No food posts yet — pull to refresh</string>
     <plurals name="feed_onlyfood_wot_hidden">
         <item quantity="one">%d post was hidden by the food trust filter.</item>
