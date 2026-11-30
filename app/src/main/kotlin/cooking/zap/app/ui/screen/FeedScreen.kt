@@ -197,6 +197,8 @@ fun FeedScreen(
     onHashtagClick: ((String) -> Unit)? = null,
     onViewSetFeed: ((cooking.zap.app.nostr.InterestSet) -> Unit)? = null,
     onArticleClick: ((Int, String, String) -> Unit)? = null,
+    /** Open an addressable NIP-71 video (diVine shorts) tapped in a card. */
+    onVideoClick: ((Int, String, String) -> Unit)? = null,
     onGroupRoom: ((String, String) -> Unit)? = null,
     onLiveStreamClick: ((String, String, String?) -> Unit)? = null,
     onMemories: (() -> Unit)? = null,
@@ -370,6 +372,7 @@ fun FeedScreen(
                 viewModel.setFeedType(FeedType.RELAY)
             },
             onArticleClick = onArticleClick,
+            onVideoClick = onVideoClick,
             onPayInvoice = { bolt11 -> viewModel.payInvoice(bolt11) },
             onGroupRoom = onGroupRoom,
             onLiveStreamClick = onLiveStreamClick,

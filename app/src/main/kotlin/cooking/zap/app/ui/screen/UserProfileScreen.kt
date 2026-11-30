@@ -199,6 +199,8 @@ fun UserProfileScreen(
     translationRepo: TranslationRepository? = null,
     autoTranslate: Boolean = false,
     onArticleClick: ((Int, String, String) -> Unit)? = null,
+    /** Open an addressable NIP-71 video (diVine shorts) tapped in a card. */
+    onVideoClick: ((Int, String, String) -> Unit)? = null,
     onPollVote: (String, List<String>) -> Unit = { _, _ -> },
     onZapPollVote: (String, Int) -> Unit = { _, _ -> },
     resolvedEmojis: Map<String, String> = emptyMap(),
@@ -219,12 +221,13 @@ fun UserProfileScreen(
 ) {
     val resolvedEmojisState = rememberUpdatedState(resolvedEmojis)
     val unicodeEmojisState = rememberUpdatedState(unicodeEmojis)
-    val invoiceNoteActions = remember(onPayInvoice, onGroupRoom, onLiveStreamClick, fetchGroupPreview, onAddEmojiSet, onOpenEmojiLibrary) {
-        if (onPayInvoice != null || onGroupRoom != null || fetchGroupPreview != null || onAddEmojiSet != null || onLiveStreamClick != null || onOpenEmojiLibrary != null) {
+    val invoiceNoteActions = remember(onPayInvoice, onVideoClick, onGroupRoom, onLiveStreamClick, fetchGroupPreview, onAddEmojiSet, onOpenEmojiLibrary) {
+        if (onPayInvoice != null || onVideoClick != null || onGroupRoom != null || fetchGroupPreview != null || onAddEmojiSet != null || onLiveStreamClick != null || onOpenEmojiLibrary != null) {
             cooking.zap.app.ui.component.NoteActions(
             onBroadcast = onBroadcast,
             onProfileClick = { pubkey -> onNavigateToProfile?.invoke(pubkey) },
             onPayInvoice = onPayInvoice,
+            onVideoClick = onVideoClick,
             onGroupRoom = onGroupRoom,
             onLiveStreamClick = onLiveStreamClick,
             fetchGroupPreview = fetchGroupPreview,
@@ -1205,6 +1208,7 @@ fun UserProfileScreen(
                             onNoteClick = { onNoteClick(event) },
                             onQuotedNoteClick = onQuotedNoteClick,
                             onArticleClick = onArticleClick,
+                            onVideoClick = onVideoClick,
                             onReact = { emoji -> onReact(event, emoji) },
                             onRepost = { onRepost(event) },
                             onQuote = { onQuote(event) },

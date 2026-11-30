@@ -105,6 +105,8 @@ fun ThreadScreen(
     onHashtagClick: ((String) -> Unit)? = null,
     onRelayClick: ((String) -> Unit)? = null,
     onArticleClick: ((Int, String, String) -> Unit)? = null,
+    /** Open an addressable NIP-71 video (diVine shorts) tapped in a card. */
+    onVideoClick: ((Int, String, String) -> Unit)? = null,
     onPayInvoice: (suspend (String) -> Boolean)? = null,
     onBroadcast: ((NostrEvent) -> Unit)? = null,
     translationRepo: TranslationRepository? = null,
@@ -216,6 +218,7 @@ fun ThreadScreen(
             onHashtagClick = onHashtagClick,
             onRelayClick = onRelayClick,
             onArticleClick = onArticleClick,
+            onVideoClick = onVideoClick,
             onPayInvoice = onPayInvoice,
             onGroupRoom = onGroupRoom,
             onLiveStreamClick = onLiveStreamClick,

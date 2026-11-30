@@ -901,6 +901,11 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         metadataFetcher?.requestAddressableEvent(kind, author, dTag, relayHints)
     }
 
+    /** Broader addressable retry — adds relay.divine.video for NIP-71 video (see MetadataFetcher). */
+    fun retryAddressableEvent(kind: Int, author: String, dTag: String, relayHints: List<String> = emptyList()) {
+        metadataFetcher?.retryAddressableEvent(kind, author, dTag, relayHints)
+    }
+
     /**
      * The cached event for a replaceable coordinate `(kind, author, dTag)`, or
      * null when none is cached.

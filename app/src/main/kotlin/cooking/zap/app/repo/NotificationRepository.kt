@@ -8,6 +8,7 @@ import cooking.zap.app.nostr.Nip22
 import cooking.zap.app.nostr.Nip30
 import cooking.zap.app.nostr.Nip57
 import cooking.zap.app.nostr.Nip69
+import cooking.zap.app.nostr.Nip71
 import cooking.zap.app.nostr.Nip88
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.FlatNotificationItem
@@ -750,6 +751,18 @@ class NotificationRepository(
         val key = "quote:${event.id}"
         val qTag = event.tags.firstOrNull { it.size >= 2 && it[0] == "q" && it[1] == quotedEventId }
         val hint = qTag?.getOrNull(2)?.takeIf { it.startsWith("wss://") || it.startsWith("ws://") }
+        // NIP-18 allows the `q` value to be an addressable coordinate
+        // ("34236:pubkey:d") instead of an event id — e.g. the benchmark
+        // quote of a diVine video. referencedEventId then carries the
+        // coordinate string (QUOTE rows prefer quoteEventId, so rendering is
+        // safe), and the quoted video is prefetched so the quote preview's
+        // embed resolves without waiting on the content naddr scan.
+        Nip71.parseCoordinate(quotedEventId)?.let { coordinate ->
+            eventRepo?.requestAddressableEvent(
+                coordinate.kind, coordinate.pubkey, coordinate.dTag,
+                listOfNotNull(hint)
+            )
+        }
         groupMap[key] = NotificationGroup.QuoteNotification(
             groupId = key,
             senderPubkey = event.pubkey,

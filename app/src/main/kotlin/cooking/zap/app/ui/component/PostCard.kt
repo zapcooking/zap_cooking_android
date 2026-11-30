@@ -91,6 +91,7 @@ import cooking.zap.app.nostr.Nip10
 import cooking.zap.app.nostr.Nip13
 import cooking.zap.app.nostr.Nip19
 import cooking.zap.app.nostr.Nip22
+import cooking.zap.app.nostr.Nip71
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.ProfileData
 import cooking.zap.app.nostr.RecipeParser
@@ -161,6 +162,8 @@ fun PostCard(
     onQuotedNoteClick: ((String) -> Unit)? = null,
     /** Open a long-form (kind 30023) subject — recipe/article — via its article route. */
     onArticleClick: ((kind: Int, author: String, dTag: String) -> Unit)? = null,
+    /** Open an addressable NIP-71 video (diVine shorts) tapped in a card. */
+    onVideoClick: ((kind: Int, author: String, dTag: String) -> Unit)? = null,
     noteActions: NoteActions? = null,
     repostDetails: List<String> = emptyList(),
     reactionEmojiUrls: Map<String, String> = emptyMap(),
@@ -757,6 +760,18 @@ fun PostCard(
             // Collapsible content (~1 viewport of text). Truncation is scoped to the text
             // itself inside RichContent — media, quote cards, and other embeds always render
             // in full, so they can never end up sliced under the "Show more" gradient.
+            if (Nip71.isVideoKind(event.kind)) {
+                // NIP-71 addressable video (diVine shorts, 34235/34236): content is
+                // empty by design, so the default note body would render a blank
+                // card. Arrives via a kind-6 repost whose embedded JSON is the
+                // video itself, or a direct row (search results).
+                VideoCardContent(
+                    event = event,
+                    profile = eventRepo?.getProfileData(event.pubkey),
+                    onVideoClick = noteActions?.onVideoClick ?: onVideoClick,
+                    onProfileClick = onNavigateToProfile
+                )
+            } else {
             RichContent(
                 content = event.content,
                 style = MaterialTheme.typography.bodyLarge,
@@ -772,6 +787,7 @@ fun PostCard(
                 quoteDepth = quoteDepth,
                 collapsible = true
             )
+            }
 
             // Hide button to re-collapse CW content
             if (contentWarning != null) {
