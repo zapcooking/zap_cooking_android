@@ -197,6 +197,7 @@
     <string name="tab_follows">Abonnements</string>
     <string name="tab_extended">Étendu</string>
     <string name="tab_trending">Tendances</string>
+    <string name="tab_live_video">Vidéo en direct</string>
     <string name="tab_relay">Relais</string>
     <string name="tab_list">Liste</string>
     <string name="tab_hashtags">Hashtags</string>

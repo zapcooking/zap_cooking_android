@@ -49,7 +49,12 @@ class FreshFeedSwitchTest {
 
     @Test
     fun `every feed type is covered by a case`() {
-        assertEquals(FeedType.entries.toSet() - FeedType.FRESH, live.map { it.type }.toSet())
+        // LIVE_VIDEO joins FRESH as the exception: both are overlay feeds with
+        // no note subscription underneath (discovery rows / curated relay).
+        assertEquals(
+            FeedType.entries.toSet() - FeedType.FRESH - FeedType.LIVE_VIDEO,
+            live.map { it.type }.toSet()
+        )
     }
 
     @Test

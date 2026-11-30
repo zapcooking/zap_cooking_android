@@ -197,6 +197,7 @@
     <string name="tab_follows">Volgend</string>
     <string name="tab_extended">Uitgebreid</string>
     <string name="tab_trending">Trending</string>
+    <string name="tab_live_video">Live video</string>
     <string name="tab_relay">Relay</string>
     <string name="tab_list">Lijst</string>
     <string name="tab_hashtags">Hashtags</string>
