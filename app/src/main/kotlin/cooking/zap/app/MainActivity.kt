@@ -2,6 +2,7 @@ package cooking.zap.app
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Bundle
 import androidx.activity.SystemBarStyle
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
@@ -31,6 +32,15 @@ import cooking.zap.app.ui.theme.WispTheme
 class MainActivity : FragmentActivity() {
     var deepLinkUri = mutableStateOf<String?>(null)
         private set
+
+    /** True while the activity renders in the system picture-in-picture window. */
+    var isInSystemPip = mutableStateOf(false)
+        private set
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInSystemPip.value = isInPictureInPictureMode
+    }
 
     override fun attachBaseContext(newBase: Context) {
         val prefs = newBase.getSharedPreferences("wisp_settings", Context.MODE_PRIVATE)
