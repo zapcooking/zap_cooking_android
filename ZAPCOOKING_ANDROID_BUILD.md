@@ -182,6 +182,25 @@ before relying on a number. Rules that hold on Android (Seth, 2026-11-25):
 - Fresh as the cold-start landing marks initial load done without subscribing
   a pool feed. Before Fresh becomes a default landing, verify on a device
   that a new account's profile, notifications and messages still load.
+- Device tests not yet run on the Fresh screen (#330). Each **blocks turning
+  `FeatureFlags.FRESH_FEED_ENABLED` on**:
+  - Tail revive after background: background the app for five minutes,
+    resume, and a new post still reaches the pill without a refresh.
+  - Divider on a second visit: after a restart, "N new since your last
+    visit" shows before the first post already seen, with the right count.
+  - Block removes rows at once: blocking an author from a Fresh row drops
+    their rows without a refresh.
+  - Read-only account: Fresh loads for an account with no signing key (no
+    compose button).
+  - TalkBack labels: the divider reads its count; the pill reads "N new
+    posts" with Close as a separate action; "You're all caught up" and
+    "Recipes" are announced as headings.
+
+  Passed on a device with the flag flipped locally (2026-11-29): Fresh
+  loads; the pill appears for someone else's post without a refresh; tap
+  inserts and scrolls to the top, Close dismisses; an airplane-mode refresh
+  keeps the list; an airplane-mode cold start shows the failure screen and
+  Retry works.
 
 **Android differences from iOS:**
 
