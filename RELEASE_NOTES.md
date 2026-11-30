@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.8.0]
+
+💵 USD balance — The built-in wallet can now hold a dollar balance (USDB) alongside your sats. It's opt-in: nothing converts until you turn USD mode on, the two balances are never added together, and history shows each conversion in the currency it produced.
+
+⚡ Wallet fixes — New Lightning addresses are now @sats.zap.cooking (existing @breez.tips addresses keep working). Transaction history appears as soon as an NWC wallet connects, Remove Wallet works again for custom wallets, and the zap button no longer shows on notes whose author can't receive zaps.
+
+🗓️ Scheduled posts that send — Scheduling now runs on Zap Cooking's own scheduler, so scheduled posts go out again. The Scheduled tab lists every kind of post you can schedule (notes, replies, pictures, videos, polls, articles) with a preview, tells you plainly when one failed and why, and confirms a cancel only once it has really been cancelled.
+
+✍️ Tidier composer — NSFW, proof of work and scheduling move into a More options panel, leaving the attach row for media, GIFs and polls. Posting from the OnlyFood feed now suggests food tags so your note shows up in the feed you wrote it from, and asks before posting without one.
+
+🔍 Search is back — Search moves to a new backend, fixing searches that returned nothing for people, notes, recipes and @-mentions.
+
+🎬 More media shows up — Videos shared from diVine and other NIP-71 apps now render as playable cards wherever they're quoted, reposted or linked. Images referenced by blossom: links load, and old-style #[1] mentions in older notes show names again.
+
+📺 Better live streams — Dead and test streams no longer linger in the LIVE row, chat loads older messages as you scroll up, and zap totals add up across relays.
+
+😀 Every emoji — The reaction picker now has the complete emoji set, including flags, with a new set of 24 quick reactions shared with iOS and web.
+
+🔇 Mute, not block — "Block" is now called "Mute" everywhere, matching what it does. In threads, a muted person's reply can be revealed one at a time.
+
+🔔 Plus: comments on recipes and articles now count as replies in notifications and reply counts; an optional "Hide bars while scrolling" setting under Interface, with a one-tap circle to bring the bars back; one account-switcher pill in the sidebar; a new egg-timer icon for Gadgets; and link previews no longer show stray codes like &#039; in titles.
+
+
 ## [1.7.0]
 
 🛟 Data recovery — Lost follows, mutes, bookmarks, relay lists or profile details to another app overwriting them? Data recovery finds earlier versions of your lists on relays, shows you exactly what a restore would change, and puts them back with one confirmation.

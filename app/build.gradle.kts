@@ -81,8 +81,8 @@ android {
         applicationId = baseApplicationId
         minSdk = 26
         targetSdk = 36
-        versionCode = 96
-        versionName = "1.7.0"
+        versionCode = 97
+        versionName = "1.8.0"
         resValue("string", "app_name", "Zap Cooking")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
