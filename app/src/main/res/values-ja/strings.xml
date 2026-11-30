@@ -197,6 +197,7 @@
     <string name="tab_follows">フォロー中</string>
     <string name="tab_extended">拡張</string>
     <string name="tab_trending">トレンド</string>
+    <string name="tab_live_video">ライブ動画</string>
     <string name="tab_relay">リレー</string>
     <string name="tab_list">リスト</string>
     <string name="tab_hashtags">ハッシュタグ</string>

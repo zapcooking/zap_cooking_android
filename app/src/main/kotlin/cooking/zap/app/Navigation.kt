@@ -6,6 +6,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
@@ -5401,15 +5402,20 @@ fun WispNavHost(
     }
 
     FloatingVideoPlayer(
+        onReturnToStream = { hostPubkey, dTag, relayHint ->
+            val route = buildString {
+                append("live_stream/$hostPubkey/${android.net.Uri.encode(dTag)}")
+                if (relayHint != null) append("?relayHint=${android.net.Uri.encode(relayHint)}")
+            }
+            navController.navigate(route)
+        },
         onExpandToFullScreen = { url, positionMs, player, aspectRatio ->
             pipFullScreenPlayer = player
             pipFullScreenAspectRatio = aspectRatio
             pipFullScreenVideoUrl = url
             pipFullScreenStartPosition = positionMs
         },
-        modifier = Modifier
-            .align(Alignment.BottomEnd)
-            .padding(end = 12.dp, bottom = 72.dp)
+        modifier = Modifier.fillMaxSize()
     )
 
     if (pipFullScreenVideoUrl != null) {

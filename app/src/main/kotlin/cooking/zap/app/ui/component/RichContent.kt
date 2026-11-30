@@ -2890,7 +2890,15 @@ private fun ImageWithContextMenu(meta: MediaMeta, onFullScreen: () -> Unit) {
 
 @OptIn(UnstableApi::class)
 @Composable
-internal fun InlineVideoPlayerWithFullscreen(meta: MediaMeta, onFullScreen: (positionMs: Long) -> Unit) {
+internal fun InlineVideoPlayerWithFullscreen(
+    meta: MediaMeta,
+    onFullScreen: (positionMs: Long) -> Unit,
+    onVideoAspectRatio: (Float) -> Unit = {},
+    /** The player once created (tap-to-load / autoplay) — lets hosts hand it
+     * to [PipController.enterPip] for the in-app mini player without losing
+     * playback position. */
+    onPlayerReady: ((ExoPlayer) -> Unit)? = null
+) {
     val url = meta.url
     val mediaSettings = LocalMediaSettings.current
     var loaded by remember { mutableStateOf(mediaSettings.autoLoadMedia) }
@@ -2980,6 +2988,9 @@ internal fun InlineVideoPlayerWithFullscreen(meta: MediaMeta, onFullScreen: (pos
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     var videoAspectRatio by remember { mutableFloatStateOf(parseAspectRatio(meta.dimension) ?: (16f / 9f)) }
+    // Report the effective ratio (dimension hint first, then the decoder's
+    // actual video size) so hosts can size system PiP correctly.
+    LaunchedEffect(videoAspectRatio) { onVideoAspectRatio(videoAspectRatio) }
     val isMuted by globalMuted.collectAsState()
     var showControls by remember { mutableStateOf(false) }
     var userPaused by remember { mutableStateOf(false) }
@@ -3038,6 +3049,7 @@ internal fun InlineVideoPlayerWithFullscreen(meta: MediaMeta, onFullScreen: (pos
             player.play()
         }
         exoPlayer = player
+        onPlayerReady?.invoke(player)
         onDispose {
             player.removeListener(listener)
             activeVideoUrl.compareAndSet(url, null)

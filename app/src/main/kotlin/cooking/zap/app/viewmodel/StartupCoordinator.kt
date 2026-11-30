@@ -1,6 +1,7 @@
 package cooking.zap.app.viewmodel
 
 import android.util.Log
+import cooking.zap.app.BuildConfig
 import cooking.zap.app.nostr.Blossom
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
@@ -819,14 +820,32 @@ class StartupCoordinator(
         // Without this, whichever sub wins the dedup race silently drops the other copy.
         relayPool.registerDedupBypass("live-chat-")
 
-        // Subscription 1: discover live activities
-        val activityFilter = Filter(kinds = listOf(30311), limit = 50)
-        relayPool.sendToReadRelays(ClientMessage.req("live-activities", activityFilter))
-
-        // Subscription 2: global chat discovery — find streams with recent chat activity
+        // The relay set live discovery asks: the user's read relays PLUS the
+        // app's indexers and a known live-coverage set. A read-relay-only
+        // subscription misses streams whose activities live on relays the
+        // account doesn't read, and busy relays crowd a newest-N window with
+        // stale broadcasters. Bounded at 16 so a large read list can't open
+        // dozens of sockets for a passive row.
+        val relays = discoveryRelays(relayPool.getReadRelayUrls())
+        // All live activities republished in the last hour — the same window
+        // the repository's liveness rule keeps — so every fresh event arrives
+        // instead of whatever survives a newest-N cut.
         val since = System.currentTimeMillis() / 1000 - 3600
-        val chatFilter = Filter(kinds = listOf(1311), since = since, limit = 500)
-        relayPool.sendToReadRelays(ClientMessage.req("live-chat-discovery", chatFilter))
+        val activityMsg = ClientMessage.req(
+            "live-activities",
+            Filter(kinds = listOf(30311), limit = 200, since = since)
+        )
+        val chatMsg = ClientMessage.req(
+            "live-chat-discovery",
+            Filter(kinds = listOf(1311), since = since, limit = 500)
+        )
+        for (url in relays) {
+            relayPool.sendToRelayOrEphemeral(url, activityMsg, skipBadCheck = true)
+            relayPool.sendToRelayOrEphemeral(url, chatMsg, skipBadCheck = true)
+        }
+        if (BuildConfig.DEBUG) {
+            Log.d("LiveDiscovery", "discovery: start on ${relays.size} relays: ${relays.joinToString()}")
+        }
     }
 
     /** Re-run NIP-53 discovery after the "Hide live streams" switch turns off. */
@@ -1008,4 +1027,25 @@ class StartupCoordinator(
         relayPool.updateDmRelays(dmRelays)
         feedSub.subscribeFeed()
     }
+}
+
+/** Relays known to carry live-stream activity beyond the generic indexers. */
+private val LIVE_COVERAGE_RELAYS = listOf(
+    "wss://relay.ditto.pub",
+    "wss://relay.primal.net",
+    "wss://nos.lol",
+    "wss://relay.damus.io",
+)
+
+/**
+ * The relay set live discovery asks: the user's read relays plus the app's
+ * indexers plus a known live-coverage set, de-duplicated and bounded at 16.
+ */
+internal fun discoveryRelays(readRelays: List<String>): List<String> {
+    val seen = mutableSetOf<String>()
+    val out = mutableListOf<String>()
+    for (url in readRelays + RelayConfig.DEFAULT_INDEXER_RELAYS + LIVE_COVERAGE_RELAYS) {
+        if (url.isNotEmpty() && seen.add(url)) out.add(url)
+    }
+    return if (out.size > 16) out.take(16) else out
 }

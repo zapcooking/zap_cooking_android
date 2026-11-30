@@ -355,6 +355,12 @@ class FeedSubscriptionManager(
                 eventRepo.paintOnlyFoodFromCache()
                 subscribeOnlyFoodFeed()
             }
+            FeedType.LIVE_VIDEO -> {
+                // Nothing to subscribe here — the list comes from
+                // LiveStreamRepository, fed by NIP-53 discovery (re-kicked by
+                // the view model on selection and by the feed's on-appear
+                // refresh).
+            }
         }
     }
 
@@ -650,6 +656,13 @@ class FeedSubscriptionManager(
                 Log.w("RLC", "[FeedSub] resubscribeFeed() called for ${_feedType.value} type, skipping")
                 return
             }
+            FeedType.LIVE_VIDEO -> {
+                // Discovery feeds the list; no notes feed to subscribe or wait
+                // on, so the initial load is done the moment it's asked for.
+                _initialLoadDone.value = true
+                _initLoadingState.value = InitLoadingState.Done
+                return
+            }
             FeedType.LIST -> {
                 relayStatusMonitorJob?.cancel()
                 _relayFeedStatus.value = RelayFeedStatus.Idle
@@ -746,6 +759,7 @@ class FeedSubscriptionManager(
         if (isLoadingMore) return
         if (_feedType.value == FeedType.TRENDING) return  // trending relay sends full ranked set
         if (_feedType.value == FeedType.FRESH) return  // Fresh pages on its own socket (FeedViewModel.loadMore)
+        if (_feedType.value == FeedType.LIVE_VIDEO) return  // paged by live discovery, not notes
         isLoadingMore = true
 
         val indexerRelays = getIndexerRelays()
@@ -847,6 +861,7 @@ class FeedSubscriptionManager(
                 )
             }
             FeedType.TRENDING, FeedType.FRESH -> return  // guarded above, but required for exhaustiveness
+            FeedType.LIVE_VIDEO -> return  // paged by live discovery, not notes
         }
 
         // RELAY and ONLY_FOOD both page the isolated relay feed via "relay-loadmore".

@@ -83,7 +83,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 enum class FeedType {
-    FOR_YOU, FOLLOWS, EXTENDED_FOLLOWS, RELAY, LIST, TRENDING, ONLY_FOOD,
+    FOR_YOU, FOLLOWS, EXTENDED_FOLLOWS, RELAY, LIST, TRENDING, ONLY_FOOD, LIVE_VIDEO,
 
     /** The curated feed relay, on its own socket. Behind `FeatureFlags.FRESH_FEED_ENABLED`. */
     FRESH,
@@ -576,7 +576,10 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
             val now = System.currentTimeMillis() / 1000
             streams.values
                 .filter { Nip53.isLiveNow(it.activity, now) }
-                .sortedByDescending { it.chatters.size }
+                .sortedWith(
+                    compareByDescending<cooking.zap.app.repo.LiveStream> { it.chatters.size }
+                        .thenByDescending { it.lastChatAt }
+                )
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -779,8 +782,15 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshNotifRepliesEtag() = startup.refreshNotifRepliesEtag()
 
     // -- Feed subscription delegates --
-    fun setFeedType(type: FeedType) = feedSub.setFeedType(type)
+    fun setFeedType(type: FeedType) {
+        feedSub.setFeedType(type)
+        // Entering the Live Video feed re-kicks NIP-53 discovery (honors the
+        // "Show live streams" switch — a no-op while it's off).
+        if (type == FeedType.LIVE_VIDEO) startup.startLiveDiscovery()
+    }
     fun setSelectedRelay(url: String) = feedSub.setSelectedRelay(url)
+    /** Re-run NIP-53 discovery now (pull-to-refresh on the Live Video feed). */
+    fun startLiveDiscovery() = startup.startLiveDiscovery()
     fun refreshFeed() {
         if (feedType.value == FeedType.FRESH) freshController.value?.refresh() else feedSub.refreshFeed()
     }
