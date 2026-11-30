@@ -173,7 +173,7 @@ before relying on a number. Rules that hold on Android (Seth, 2026-11-25):
    and failure messages, and the list (memories teaser, posts with the
    "new since your last visit" divider, paging spinner, caught-up card,
    recipe row) under the new-posts pill. Port of iOS #206 and #218. The words
-   are the iOS app's (`FreshCopyTest`). Flag still **off** — done (#PRNUM).
+   are the iOS app's (`FreshCopyTest`). Flag still **off** — done (#330).
 6. Default-on for new sign-ins.
 7. Specials (recipe box, topic spotlights).
 
