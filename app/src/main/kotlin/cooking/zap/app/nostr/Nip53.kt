@@ -50,8 +50,8 @@ object Nip53 {
             it.second.equals("Host", ignoreCase = true)
         }?.first
         val relayHints = event.tags
-            .filter { it.size >= 2 && (it[0] == "relay" || it[0] == "r") && it[1].startsWith("wss://") }
-            .map { it[1] }
+            .filter { it.size >= 2 && (it[0] == "relay" || it[0] == "r") }
+            .mapNotNull { RelayHints.sanitizeOrNull(it[1]) }
             .distinct()
         return LiveActivity(
             dTag = dTag,
@@ -83,14 +83,24 @@ object Nip53 {
         dTag: String,
         relayHint: String,
         content: String,
-        replyToId: String? = null
+        replyToId: String? = null,
+        replyToPubkey: String? = null,
     ): NostrEvent {
+        val hint = RelayHints.sanitize(relayHint)
+        val aValue = aTagValue(hostPubkey, dTag)
         val tags = mutableListOf(
-            listOf("a", aTagValue(hostPubkey, dTag), relayHint),
-            listOf("p", hostPubkey)
+            if (hint.isNotEmpty()) listOf("a", aValue, hint) else listOf("a", aValue),
+            if (hint.isNotEmpty()) listOf("p", hostPubkey, hint) else listOf("p", hostPubkey),
         )
-        if (replyToId != null) {
-            tags.add(listOf("e", replyToId, "", "reply"))
+        if (!replyToId.isNullOrBlank()) {
+            val cleanReplyAuthor = replyToPubkey?.trim()?.takeIf { it.isNotEmpty() }
+            tags.add(
+                if (cleanReplyAuthor != null) listOf("e", replyToId, hint, "reply", cleanReplyAuthor)
+                else listOf("e", replyToId, hint, "reply")
+            )
+            if (cleanReplyAuthor != null && cleanReplyAuthor != hostPubkey) {
+                tags.add(if (hint.isNotEmpty()) listOf("p", cleanReplyAuthor, hint) else listOf("p", cleanReplyAuthor))
+            }
         }
         return NostrEvent.create(
             privkey = privkey,

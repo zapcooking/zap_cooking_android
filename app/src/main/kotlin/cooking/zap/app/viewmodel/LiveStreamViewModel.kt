@@ -10,6 +10,7 @@ import cooking.zap.app.nostr.Nip30
 import cooking.zap.app.nostr.Nip53
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.NostrUriData
+import cooking.zap.app.nostr.RelayHints
 import cooking.zap.app.relay.OutboxRouter
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
@@ -43,10 +44,111 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
             "wss://nostr21.com", "wss://relay.ditto.pub", "wss://nostr-01.yakihonne.com",
             "wss://relay.nostr.net", "wss://soloco.nl"
         )
+
+        /**
+         * Build the deduplicated chat relay list for a live stream, validating
+         * `naddrRelayHints`, activity hints, and NIP-65 relays as public `wss://`
+         * URLs (never admitting non-`wss://`, local/IP, or private relays).
+         */
+        fun resolveChatRelays(
+            naddrRelayHints: List<String>,
+            activityHints: List<String>,
+            inboxRelays: List<String>,
+            outboxRelays: List<String>,
+            fallbackReadRelays: List<String>,
+        ): List<String> {
+            val validatedNaddr = naddrRelayHints.mapNotNull { RelayHints.sanitizeOrNull(it) }
+            val validatedActivity = activityHints.mapNotNull { RelayHints.sanitizeOrNull(it) }
+            val validatedInbox = inboxRelays.mapNotNull { RelayHints.sanitizeOrNull(it) }
+            val validatedOutbox = outboxRelays.mapNotNull { RelayHints.sanitizeOrNull(it) }
+            return (validatedNaddr + validatedActivity + validatedInbox + validatedOutbox)
+                .distinct()
+                .take(10)
+                .ifEmpty {
+                    fallbackReadRelays.mapNotNull { RelayHints.sanitizeOrNull(it) }.distinct().take(3)
+                }
+        }
+
+        /** Pick the first validated public `wss://` stream relay hint from [chatRelays]. */
+        fun selectStreamRelayHint(chatRelays: List<String>): String =
+            chatRelays.firstNotNullOfOrNull { RelayHints.sanitizeOrNull(it) }.orEmpty()
+
+        /**
+         * Build NIP-53 kind-1311 live chat message tags with validated stream relay hints
+         * and referenced author pubkeys (host, reply target, and `nostr:` mentions).
+         */
+        fun buildChatMessageTags(
+            aTagValue: String,
+            hostPubkey: String,
+            text: String,
+            chatRelays: List<String>,
+            replyTarget: LiveChatMessage? = null,
+            authorHintLookup: (String) -> String = { "" },
+        ): List<List<String>> {
+            val streamHint = selectStreamRelayHint(chatRelays)
+            fun pTag(pubkey: String): List<String> {
+                val hint = RelayHints.sanitize(authorHintLookup(pubkey)).ifEmpty { streamHint }
+                return if (hint.isNotEmpty()) listOf("p", pubkey, hint) else listOf("p", pubkey)
+            }
+
+            val tags = mutableListOf(
+                if (streamHint.isNotEmpty()) listOf("a", aTagValue, streamHint) else listOf("a", aTagValue),
+                pTag(hostPubkey),
+            )
+            if (replyTarget != null) {
+                val replyAuthor = replyTarget.senderPubkey.trim().takeIf { it.isNotEmpty() }
+                tags.add(
+                    if (replyAuthor != null) listOf("e", replyTarget.id, streamHint, "reply", replyAuthor)
+                    else listOf("e", replyTarget.id, streamHint, "reply")
+                )
+                if (replyAuthor != null && tags.none { it.size >= 2 && it[0] == "p" && it[1] == replyAuthor }) {
+                    tags.add(pTag(replyAuthor))
+                }
+            }
+            // Auto-add p tags for nostr: mentions
+            val mentionRegex = Regex("nostr:(npub1[a-z0-9]+|nprofile1[a-z0-9]+)")
+            mentionRegex.findAll(text).forEach { match ->
+                val data = Nip19.decodeNostrUri(match.value)
+                val pubkey = when (data) {
+                    is NostrUriData.ProfileRef -> data.pubkey
+                    else -> null
+                }
+                if (pubkey != null && tags.none { it.size >= 2 && it[0] == "p" && it[1] == pubkey }) {
+                    tags.add(pTag(pubkey))
+                }
+            }
+            return tags
+        }
+
+        /**
+         * Build NIP-25 / NIP-53 kind-7 reaction tags for a live chat message,
+         * attaching validated stream relay hints and the referenced message author pubkey.
+         */
+        fun buildChatReactionTags(
+            aTagValue: String,
+            messageId: String,
+            targetPubkey: String,
+            chatRelays: List<String>,
+            emoji: String = "+",
+            emojiUrl: String? = null,
+        ): List<List<String>> {
+            val streamHint = selectStreamRelayHint(chatRelays)
+            val tags = mutableListOf(
+                listOf("e", messageId, streamHint, targetPubkey),
+                if (streamHint.isNotEmpty()) listOf("p", targetPubkey, streamHint) else listOf("p", targetPubkey),
+                if (streamHint.isNotEmpty()) listOf("a", aTagValue, streamHint) else listOf("a", aTagValue),
+                listOf("k", Nip53.KIND_LIVE_CHAT_MESSAGE.toString()),
+            )
+            if (emojiUrl != null) {
+                tags.add(listOf("emoji", emoji.removeSurrounding(":"), emojiUrl))
+            }
+            return tags
+        }
     }
 
     private var liveStreamRepo: LiveStreamRepository? = null
     private var relayPool: RelayPool? = null
+    private var outboxRouter: OutboxRouter? = null
     private var subManager: SubscriptionManager? = null
     private var contactRepo: ContactRepository? = null
     var hostPubkey: String = ""
@@ -114,6 +216,7 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         this.dTag = dTag
         this.liveStreamRepo = liveStreamRepo
         this.relayPool = relayPool
+        this.outboxRouter = outboxRouter
         this.subManager = subManager
         this.contactRepo = contactRepo
         if (mentionSearchRepo == null) {
@@ -177,9 +280,14 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
             val inboxRelays = relayListRepo.getReadRelays(hostPubkey) ?: emptyList()
             val outboxRelays = relayListRepo.getWriteRelays(hostPubkey) ?: emptyList()
             val activityHints = _activity.value?.relayHints ?: emptyList()
-            // Prioritize relay hints (most likely to have chat), then inbox/outbox
-            chatRelays = (naddrRelayHints + activityHints + inboxRelays + outboxRelays)
-                .distinct().take(10).ifEmpty { relayPool.getReadRelayUrls().take(3) }
+            // Prioritize validated relay hints (most likely to have chat), then inbox/outbox
+            chatRelays = resolveChatRelays(
+                naddrRelayHints = naddrRelayHints,
+                activityHints = activityHints,
+                inboxRelays = inboxRelays,
+                outboxRelays = outboxRelays,
+                fallbackReadRelays = relayPool.getReadRelayUrls(),
+            )
 
             // Bypass pool dedup for live chat subs — the discovery sub, the
             // per-stream sub, and the history pager all receive kind 1311
@@ -345,31 +453,20 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
     fun sendMessage(signer: NostrSigner?) {
         val text = messageText.value.trim()
         if (text.isEmpty() || signer == null || sending.value) return
-        val replyId = _replyTarget.value?.id
-        val relayHint = chatRelays.firstOrNull() ?: ""
+        val replyTarget = _replyTarget.value
 
         viewModelScope.launch(Dispatchers.Default) {
             _sending.value = true
             try {
-                val tags = mutableListOf(
-                    listOf("a", aTagValue, relayHint),
-                    listOf("p", hostPubkey)
+                val router = outboxRouter
+                val tags = buildChatMessageTags(
+                    aTagValue = aTagValue,
+                    hostPubkey = hostPubkey,
+                    text = text,
+                    chatRelays = chatRelays,
+                    replyTarget = replyTarget,
+                    authorHintLookup = { pk -> router?.getRelayHint(pk).orEmpty() },
                 )
-                if (replyId != null) {
-                    tags.add(listOf("e", replyId, "", "reply"))
-                }
-                // Auto-add p tags for nostr: mentions
-                val mentionRegex = Regex("nostr:(npub1[a-z0-9]+|nprofile1[a-z0-9]+)")
-                mentionRegex.findAll(text).forEach { match ->
-                    val data = Nip19.decodeNostrUri(match.value)
-                    val pubkey = when (data) {
-                        is NostrUriData.ProfileRef -> data.pubkey
-                        else -> null
-                    }
-                    if (pubkey != null && tags.none { it.size >= 2 && it[0] == "p" && it[1] == pubkey }) {
-                        tags.add(listOf("p", pubkey))
-                    }
-                }
                 val event = signer.signEvent(
                     kind = Nip53.KIND_LIVE_CHAT_MESSAGE,
                     content = text,
@@ -410,15 +507,14 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         repo.addReaction(aTagValue, messageId, signer.pubkeyHex, emoji)
         viewModelScope.launch(Dispatchers.Default) {
             try {
-                val tags = mutableListOf(
-                    listOf("e", messageId),
-                    listOf("p", targetPubkey),
-                    listOf("a", aTagValue),
-                    listOf("k", Nip53.KIND_LIVE_CHAT_MESSAGE.toString())
+                val tags = buildChatReactionTags(
+                    aTagValue = aTagValue,
+                    messageId = messageId,
+                    targetPubkey = targetPubkey,
+                    chatRelays = chatRelays,
+                    emoji = emoji,
+                    emojiUrl = emojiUrl,
                 )
-                if (emojiUrl != null) {
-                    tags.add(listOf("emoji", emoji.removeSurrounding(":"), emojiUrl))
-                }
                 val event = signer.signEvent(kind = 7, content = emoji, tags = tags)
                 for (url in chatRelays) {
                     relayPool?.sendToRelayOrEphemeral(url, ClientMessage.event(event))

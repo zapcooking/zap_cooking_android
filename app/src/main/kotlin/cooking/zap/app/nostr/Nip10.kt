@@ -104,23 +104,99 @@ object Nip10 {
         return !hasMarkedETag
     }
 
-    fun buildReplyTags(replyTo: NostrEvent, relayHint: String = ""): List<List<String>> {
+    /**
+     * Returns the thread root author's pubkey when carried in the 5th slot of a marked
+     * NIP-10 `root` e-tag (or in NIP-22 uppercase `P` / `E` / `A` tags for comments).
+     */
+    fun getRootAuthor(event: NostrEvent): String? {
+        if (Nip22.isComment(event)) {
+            Nip22.rootAuthor(event)?.let { return it }
+            (Nip22.eventRoot(event) as? Nip22.EventRootRef.ById)?.authorPubkey?.let { return it }
+            (Nip22.eventRoot(event) as? Nip22.EventRootRef.Addressable)?.pubkey?.let { return it }
+        }
+        val rootTag = event.tags.firstOrNull {
+            it.size >= 4 && it[0] == "e" && it[3] == "root" && it[1].isNotBlank()
+        }
+        return rootTag?.getOrNull(4)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * Build NIP-10 reply tags for a new kind-1 event replying to [replyTo].
+     *
+     * - Emits `["e", id, relay, "root"|"reply", author]` (omitting the 5th slot
+     *   only when the root author is unknown).
+     * - Validates existing root relay hints (`existingRoot[2]`) as public `wss://`
+     *   URLs via [RelayHints.sanitize], backfilling empty/invalid/excluded hints
+     *   with [rootRelayHint] (or [relayHint] as last resort).
+     * - Preserves `existingRoot[4]` (or falls back to [rootAuthorPubkey]).
+     * - Emits `p` tags with validated relay hints when non-empty.
+     */
+    fun buildReplyTags(
+        replyTo: NostrEvent,
+        relayHint: String = "",
+        rootRelayHint: String = "",
+        rootAuthorPubkey: String? = null,
+    ): List<List<String>> {
         val tags = mutableListOf<List<String>>()
+        val cleanReplyHint = RelayHints.sanitize(relayHint)
+        val cleanRootFallback = RelayHints.sanitize(rootRelayHint)
 
         // Find existing root tag in the event we're replying to
-        val existingRoot = replyTo.tags.firstOrNull { it.size >= 4 && it[0] == "e" && it[3] == "root" }
+        val existingRoot = replyTo.tags.firstOrNull {
+            it.size >= 4 && it[0] == "e" && it[3] == "root" && it[1].isNotBlank() && it[1] != replyTo.id
+        }
 
+        val resolvedRootAuthor: String?
+        val resolvedRootHint: String
         if (existingRoot != null) {
-            // Thread reply: keep the original root hint, mark replyTo as reply
-            tags.add(listOf("e", existingRoot[1], existingRoot.getOrElse(2) { "" }, "root"))
-            tags.add(listOf("e", replyTo.id, relayHint, "reply"))
+            val rootId = existingRoot[1]
+            resolvedRootHint = RelayHints.sanitize(existingRoot.getOrNull(2))
+                .ifEmpty { cleanRootFallback.ifEmpty { cleanReplyHint } }
+            resolvedRootAuthor = existingRoot.getOrNull(4)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: rootAuthorPubkey?.trim()?.takeIf { it.isNotEmpty() }
+
+            // Thread reply: preserve/backfill root hint and author pubkey, mark replyTo as reply
+            tags.add(
+                if (resolvedRootAuthor != null) {
+                    listOf("e", rootId, resolvedRootHint, "root", resolvedRootAuthor)
+                } else {
+                    listOf("e", rootId, resolvedRootHint, "root")
+                }
+            )
+            tags.add(
+                if (replyTo.pubkey.isNotBlank()) {
+                    listOf("e", replyTo.id, cleanReplyHint, "reply", replyTo.pubkey)
+                } else {
+                    listOf("e", replyTo.id, cleanReplyHint, "reply")
+                }
+            )
         } else {
+            resolvedRootAuthor = null
+            resolvedRootHint = cleanReplyHint
             // Direct reply: replyTo is the root
-            tags.add(listOf("e", replyTo.id, relayHint, "root"))
+            tags.add(
+                if (replyTo.pubkey.isNotBlank()) {
+                    listOf("e", replyTo.id, cleanReplyHint, "root", replyTo.pubkey)
+                } else {
+                    listOf("e", replyTo.id, cleanReplyHint, "root")
+                }
+            )
         }
 
         // Add p-tag for the author we're replying to
-        tags.add(listOf("p", replyTo.pubkey))
+        if (replyTo.pubkey.isNotBlank()) {
+            tags.add(
+                if (cleanReplyHint.isNotEmpty()) listOf("p", replyTo.pubkey, cleanReplyHint)
+                else listOf("p", replyTo.pubkey)
+            )
+        }
+        // Also p-tag the thread root author when known and distinct
+        if (resolvedRootAuthor != null && resolvedRootAuthor != replyTo.pubkey) {
+            tags.add(
+                if (resolvedRootHint.isNotEmpty()) listOf("p", resolvedRootAuthor, resolvedRootHint)
+                else listOf("p", resolvedRootAuthor)
+            )
+        }
 
         return tags
     }

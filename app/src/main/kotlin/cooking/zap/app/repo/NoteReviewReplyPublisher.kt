@@ -83,7 +83,22 @@ class RelayNoteReviewReplyPublisher(
         signer: NostrSigner,
         clientTagEnabled: Boolean,
     ): NoteReviewReplyPublisher.Outcome {
-        val tags = buildReplyTags(parent, outboxRouter.getRelayHint(parent.pubkey), clientTagEnabled)
+        val replyHint = outboxRouter.getRelayHint(parent.pubkey, parent.id)
+        val rootId = Nip10.getRootId(parent)?.takeIf { it != parent.id }
+        val rootAuthor = Nip10.getRootAuthor(parent)
+            ?: rootId?.let { eventRepo.getEvent(it)?.pubkey }
+        val rootRelayHint = if (rootId != null) {
+            outboxRouter.getRelayHint(rootAuthor.orEmpty(), rootId)
+        } else {
+            ""
+        }
+        val tags = buildReplyTags(
+            parent = parent,
+            relayHint = replyHint,
+            clientTagEnabled = clientTagEnabled,
+            rootRelayHint = rootRelayHint,
+            rootAuthorPubkey = rootAuthor,
+        )
         val event = try {
             signer.signEvent(kind = 1, content = content, tags = tags)
         } catch (e: CancellationException) {
@@ -113,11 +128,19 @@ class RelayNoteReviewReplyPublisher(
             }
         }
 
-        // Own write relays + the parent author's NIP-65 inbox, with one
+        val rootId = Nip10.getRootId(parent)?.takeIf { it != parent.id }
+        val rootAuthor = Nip10.getRootAuthor(parent)
+            ?: rootId?.let { eventRepo.getEvent(it)?.pubkey }
+        val inboxPubkeys = buildSet {
+            add(parent.pubkey)
+            rootAuthor?.takeIf { it.isNotBlank() }?.let { add(it) }
+        }
+
+        // Own write relays + the parent/root authors' NIP-65 inboxes, with one
         // reconnect-and-retry pass — same shape as publishNote.
-        var sent = outboxRouter.publishToInbox(msg, setOf(parent.pubkey))
+        var sent = outboxRouter.publishToInbox(msg, inboxPubkeys)
         if (sent == 0 && relayPool.ensureWriteRelaysConnected() > 0) {
-            sent = outboxRouter.publishToInbox(msg, setOf(parent.pubkey))
+            sent = outboxRouter.publishToInbox(msg, inboxPubkeys)
         }
         if (sent == 0) {
             firstOk.cancel()
@@ -133,8 +156,7 @@ class RelayNoteReviewReplyPublisher(
         // counts appear immediately without waiting for the relay echo.
         eventRepo.addEvent(event)
         eventRepo.addReplyCount(parent.id, event.id)
-        val rootId = Nip10.getRootId(parent)
-        if (rootId != null && rootId != parent.id) {
+        if (rootId != null) {
             eventRepo.addReplyCount(rootId, event.id)
         }
         NoteReviewReplyPublisher.Outcome.Published(event)
@@ -156,9 +178,11 @@ class RelayNoteReviewReplyPublisher(
             parent: NostrEvent,
             relayHint: String,
             clientTagEnabled: Boolean,
+            rootRelayHint: String = "",
+            rootAuthorPubkey: String? = null,
         ): List<List<String>> {
             val tags = mutableListOf<List<String>>()
-            tags.addAll(Nip10.buildReplyTags(parent, relayHint))
+            tags.addAll(Nip10.buildReplyTags(parent, relayHint, rootRelayHint, rootAuthorPubkey))
             if (clientTagEnabled) tags.add(Nip89.clientTag())
             return tags
         }
