@@ -4,13 +4,16 @@ import android.util.Log
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Nip22
+import cooking.zap.app.nostr.RelayHints
+import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.RelayListRepository
 
 class OutboxRouter(
     private val relayPool: RelayPool,
     private val relayListRepo: RelayListRepository,
     private val relayHintStore: cooking.zap.app.repo.RelayHintStore? = null,
-    private val relayScoreBoard: RelayScoreBoard? = null
+    private val relayScoreBoard: RelayScoreBoard? = null,
+    private val eventRepo: EventRepository? = null
 ) {
     companion object {
         /**
@@ -25,6 +28,49 @@ class OutboxRouter(
          * exceed their limit. Chunking e-tags into multi-filter REQs avoids silent rejections.
          */
         const val MAX_ETAGS_PER_FILTER = 150
+
+        /**
+         * Pure relay-hint selector used by [getRelayHint].
+         *
+         * All candidate tiers are sanitized with [RelayHints.sanitizeOrNull] so
+         * non-`wss://`, local/IP, curated feed (`feed.zap.cooking`), and private
+         * (`pantry.zap.cooking`) relays are never emitted as hints.
+         *
+         * Tier order:
+         * 1. Overlap between the referenced author's NIP-65 write (outbox) relays
+         *    and seen-on relays for the event.
+         * 2. Overlap between the referenced author's NIP-65 write relays and our
+         *    outbox relays.
+         * 3. The referenced author's first valid NIP-65 write relay.
+         * 4. First valid seen-on relay for the referenced event.
+         * 5. First valid accumulated hint for the author (`RelayHintStore`).
+         * 6. First valid relay from our own outbox.
+         * 7. Empty string when no valid public `wss://` relay exists.
+         */
+        fun selectRelayHint(
+            authorWriteRelays: Collection<String>,
+            seenOnRelays: Collection<String> = emptyList(),
+            hintStoreRelays: Collection<String> = emptyList(),
+            ourOutboxRelays: Collection<String> = emptyList(),
+        ): String {
+            val validWrite = authorWriteRelays.mapNotNull { RelayHints.sanitizeOrNull(it) }.distinct()
+            val validSeenOn = seenOnRelays.mapNotNull { RelayHints.sanitizeOrNull(it) }.distinct()
+            val validHints = hintStoreRelays.mapNotNull { RelayHints.sanitizeOrNull(it) }.distinct()
+            val validOurOutbox = ourOutboxRelays.mapNotNull { RelayHints.sanitizeOrNull(it) }.distinct()
+
+            if (validWrite.isNotEmpty()) {
+                val seenSet = validSeenOn.toSet()
+                validWrite.firstOrNull { it in seenSet }?.let { return it }
+                val ourSet = validOurOutbox.toSet()
+                validWrite.firstOrNull { it in ourSet }?.let { return it }
+                return validWrite.first()
+            }
+
+            if (validSeenOn.isNotEmpty()) return validSeenOn.first()
+            if (validHints.isNotEmpty()) return validHints.first()
+            if (validOurOutbox.isNotEmpty()) return validOurOutbox.first()
+            return ""
+        }
     }
 
     /**
@@ -367,29 +413,35 @@ class OutboxRouter(
     }
 
     /**
-     * Pick the best relay hint URL for an event authored by [pubkey].
-     * Prefers a relay in both the target's inbox and our outbox,
-     * then falls back to their inbox, then our outbox, then empty.
+     * Pick the best validated public `wss://` relay hint URL for an event
+     * authored by [pubkey] (optionally identified by [eventId]).
+     *
+     * Prefers the referenced author's NIP-65 write (outbox) relays where the
+     * event was published, falls back to seen-on relays for [eventId], then
+     * accumulated author hints, then our sanitized outbox, and never emits
+     * private/non-public relays (`wss://pantry.zap.cooking`, `wss://feed.zap.cooking`).
      */
-    fun getRelayHint(pubkey: String): String {
-        val theirInbox = relayListRepo.getReadRelays(pubkey)?.toSet() ?: emptySet()
-        val ourOutbox = relayPool.getWriteRelayUrls().toSet()
-
-        // Best: a relay in both sets
-        val overlap = theirInbox.intersect(ourOutbox)
-        if (overlap.isNotEmpty()) return overlap.first()
-
-        // Next: their inbox
-        if (theirInbox.isNotEmpty()) return theirInbox.first()
-
-        // Hint tier: accumulated relay hints
-        val hints = relayHintStore?.getHints(pubkey) ?: emptySet()
-        if (hints.isNotEmpty()) return hints.first()
-
-        // Fallback: our outbox
-        if (ourOutbox.isNotEmpty()) return ourOutbox.first()
-
-        return ""
+    fun getRelayHint(pubkey: String, eventId: String? = null): String {
+        val theirOutbox = if (pubkey.isNotBlank()) {
+            relayListRepo.getWriteRelays(pubkey).orEmpty()
+        } else {
+            emptyList()
+        }
+        val seenOn = eventId?.takeIf { it.isNotBlank() }?.let { id ->
+            runCatching { eventRepo?.getEventRelays(id) }.getOrNull()
+        }.orEmpty()
+        val hints = if (pubkey.isNotBlank()) {
+            relayHintStore?.getHints(pubkey).orEmpty()
+        } else {
+            emptySet()
+        }
+        val ourOutbox = relayPool.getWriteRelayUrls()
+        return selectRelayHint(
+            authorWriteRelays = theirOutbox,
+            seenOnRelays = seenOn,
+            hintStoreRelays = hints,
+            ourOutboxRelays = ourOutbox,
+        )
     }
 
     /**
