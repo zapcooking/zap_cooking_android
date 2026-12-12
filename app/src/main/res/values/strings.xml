@@ -619,6 +619,17 @@
     <string name="lightning_invoice_btn_pay">Pay</string>
     <string name="lightning_invoice_paid">Paid</string>
     <string name="lightning_payment_failed">Payment Failed</string>
+    <!-- "Zap instead" on an invoice card that can no longer be paid -->
+    <plurals name="lightning_invoice_zap_instead">
+        <item quantity="one">Zap %1$s sat instead</item>
+        <item quantity="other">Zap %1$s sats instead</item>
+    </plurals>
+    <string name="lightning_invoice_send_zap">Send zap</string>
+    <string name="lightning_invoice_zapping">Zapping…</string>
+    <string name="lightning_invoice_zapped">Zapped</string>
+    <string name="lightning_invoice_already_paid">This invoice has already been paid.</string>
+    <string name="lightning_invoice_paid_or_canceled">Invoice already paid or canceled.</string>
+    <string name="lightning_invoice_expired_error">This invoice has expired.</string>
     <string name="lnurl_pay_confirm_amount">Pay %d sats?</string>
     <string name="lnurl_pay_amount_range">Enter an amount between %1$d and %2$d sats</string>
     <string name="lnurl_type_lnurl">LNURL Payment</string>

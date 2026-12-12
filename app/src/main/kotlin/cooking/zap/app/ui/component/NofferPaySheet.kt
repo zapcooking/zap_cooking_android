@@ -103,7 +103,7 @@ private fun priceLabel(price: Long, currency: String?): String =
 fun NofferCard(
     noffer: NofferData,
     eventRepo: EventRepository? = null,
-    onPayInvoice: (suspend (String) -> Boolean)? = null
+    onPayInvoice: (suspend (String) -> Result<String>)? = null
 ) {
     val zapColor = WispThemeColors.zapColor
     var showSheet by remember { mutableStateOf(false) }
@@ -203,7 +203,7 @@ fun NofferCard(
 fun NofferPaySheet(
     noffer: NofferData,
     recipientProfile: ProfileData? = null,
-    onPayInvoice: (suspend (String) -> Boolean)? = null,
+    onPayInvoice: (suspend (String) -> Result<String>)? = null,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -237,7 +237,7 @@ fun NofferPaySheet(
 fun NofferPaySheetContent(
     noffer: NofferData,
     recipientProfile: ProfileData? = null,
-    onPayInvoice: (suspend (String) -> Boolean)? = null,
+    onPayInvoice: (suspend (String) -> Result<String>)? = null,
     onDone: () -> Unit
 ) {
     val zapColor = WispThemeColors.zapColor
@@ -300,7 +300,7 @@ fun NofferPaySheetContent(
                 Bolt11.decode(bolt11)?.paymentHash?.let {
                     ZapSender.persistRecipient(it, noffer.pubkey)
                 }
-                if (payInvoice(bolt11)) {
+                if (payInvoice(bolt11).isSuccess) {
                     didPay = true
                 } else {
                     status = "Payment failed."

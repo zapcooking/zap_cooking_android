@@ -345,7 +345,7 @@ fun FeedScreen(
         onDispose { cooking.zap.app.ui.component.emojiRemoveCallback = null }
     }
 
-    val noteActions = remember(userPubkey) {
+    val noteActions = remember(userPubkey, isWalletConnected) {
         NoteActions(
             onReply = onReply,
             onReact = onReact,
@@ -380,6 +380,7 @@ fun FeedScreen(
             onArticleClick = onArticleClick,
             onVideoClick = onVideoClick,
             onPayInvoice = { bolt11 -> viewModel.payInvoice(bolt11) },
+            onZapInstead = viewModel.zapInsteadAction,
             onGroupRoom = onGroupRoom,
             onLiveStreamClick = onLiveStreamClick,
             groupMetadataProvider = { relayUrl, groupId -> viewModel.groupRepo.getRoom(relayUrl, groupId)?.metadata },

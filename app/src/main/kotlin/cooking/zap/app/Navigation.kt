@@ -1832,6 +1832,7 @@ fun WispNavHost(
                     }
                 },
                 onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                onZapInstead = feedViewModel.zapInsteadAction,
                 onGroupRoom = { relayUrl, groupId ->
                     val encodedRelay = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(relayUrl.toByteArray())
                     navController.navigate("group_room/$encodedRelay/${android.net.Uri.encode(groupId)}")
@@ -2755,6 +2756,7 @@ fun WispNavHost(
                 onOpenEmojiLibrary = { showThreadEmojiLibrary = true },
                 onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
                 onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                onZapInstead = feedViewModel.zapInsteadAction,
                 onGroupRoom = { relayUrl, groupId ->
                     val encodedRelay = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(relayUrl.toByteArray())
                     navController.navigate("group_room/$encodedRelay/${android.net.Uri.encode(groupId)}")
@@ -2909,6 +2911,7 @@ fun WispNavHost(
                         navController.navigate(Routes.video(kind, author, dTag))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                    onZapInstead = feedViewModel.zapInsteadAction,
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
                     onGroupRoom = { relayUrl, groupId ->
                         val encoded = android.util.Base64.encodeToString(
@@ -3078,6 +3081,7 @@ fun WispNavHost(
                         navController.navigate(Routes.video(kind, author, dTag))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                    onZapInstead = feedViewModel.zapInsteadAction,
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
                     onGroupRoom = { relayUrl, groupId ->
                         val encoded = android.util.Base64.encodeToString(
@@ -3255,6 +3259,7 @@ fun WispNavHost(
                         navController.navigate(Routes.video(kind, author, dTag))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                    onZapInstead = feedViewModel.zapInsteadAction,
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
                     onGroupRoom = { relayUrl, groupId ->
                         val encoded = android.util.Base64.encodeToString(
@@ -3470,6 +3475,7 @@ fun WispNavHost(
                         navController.navigate(Routes.video(k, a, d))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                    onZapInstead = feedViewModel.zapInsteadAction,
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
                     onGroupRoom = { relayUrl, groupId ->
                         val encoded = android.util.Base64.encodeToString(
@@ -4335,6 +4341,7 @@ fun WispNavHost(
                         navController.navigate(Routes.video(kind, author, dTag))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                    onZapInstead = feedViewModel.zapInsteadAction,
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
                     onAskCheffy = { noteReviewTarget = it }
                 )
@@ -4447,6 +4454,7 @@ fun WispNavHost(
                         navController.navigate(Routes.video(kind, author, dTag))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                    onZapInstead = feedViewModel.zapInsteadAction,
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) }
                 )
             }
@@ -5353,6 +5361,7 @@ fun WispNavHost(
                     }
                 },
                 onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                onZapInstead = feedViewModel.zapInsteadAction,
                 onVideoClick = { kind, author, dTag ->
                     navController.navigate(Routes.video(kind, author, dTag))
                 },
