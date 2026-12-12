@@ -466,7 +466,9 @@ class SocialActionManager(
      * out is recorded like any other.
      */
     suspend fun sendZapAndReport(event: NostrEvent, amountMsats: Long): Result<Unit> {
-        val lud16 = eventRepo.getProfileData(event.pubkey)?.lud16
+        val profileData = eventRepo.getProfileData(event.pubkey)
+            ?: return Result.failure(Exception("Could not load recipient profile"))
+        val lud16 = profileData.lud16
         if (lud16.isNullOrBlank()) {
             return Result.failure(ZapRefusedException("This user has no lightning address"))
         }

@@ -609,6 +609,8 @@ fun GalleryCard(
                 eventRepo = eventRepo,
                 emojiMap = emojiMap,
                 eventTags = event.tags,
+                noteActions = noteActions,
+                noteEvent = event,
                 modifier = Modifier,
                 style = MaterialTheme.typography.bodyMedium.copy(
                     color = MaterialTheme.colorScheme.onSurface

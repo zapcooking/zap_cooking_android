@@ -2860,7 +2860,7 @@ fun WispNavHost(
                 )
             }
 
-            val hashtagNoteActions = remember {
+            val hashtagNoteActions = remember(feedViewModel.getUserPubkey(), feedViewModel.zapInsteadAction) {
                 cooking.zap.app.ui.component.NoteActions(
                     onReply = { event ->
                         replyTarget = event
@@ -3030,7 +3030,7 @@ fun WispNavHost(
                 )
             }
 
-            val setFeedNoteActions = remember {
+            val setFeedNoteActions = remember(feedViewModel.getUserPubkey(), feedViewModel.zapInsteadAction) {
                 cooking.zap.app.ui.component.NoteActions(
                     onReply = { event ->
                         replyTarget = event
@@ -3213,7 +3213,7 @@ fun WispNavHost(
                 )
             }
 
-            val articleNoteActions = remember {
+            val articleNoteActions = remember(feedViewModel.getUserPubkey(), feedViewModel.zapInsteadAction) {
                 cooking.zap.app.ui.component.NoteActions(
                     onReply = { event ->
                         replyTarget = event
@@ -3429,7 +3429,7 @@ fun WispNavHost(
                 )
             }
 
-            val videoNoteActions = remember {
+            val videoNoteActions = remember(feedViewModel.getUserPubkey(), feedViewModel.zapInsteadAction) {
                 cooking.zap.app.ui.component.NoteActions(
                     onReply = { event ->
                         replyTarget = event
@@ -4295,7 +4295,7 @@ fun WispNavHost(
                 )
             }
 
-            val onlyFoodNoteActions = remember {
+            val onlyFoodNoteActions = remember(feedViewModel.getUserPubkey(), feedViewModel.zapInsteadAction) {
                 cooking.zap.app.ui.component.NoteActions(
                     onReply = { event ->
                         replyTarget = event
@@ -4408,7 +4408,7 @@ fun WispNavHost(
                 )
             }
 
-            val memoriesNoteActions = remember {
+            val memoriesNoteActions = remember(feedViewModel.getUserPubkey(), feedViewModel.zapInsteadAction) {
                 cooking.zap.app.ui.component.NoteActions(
                     onReply = { event ->
                         replyTarget = event

@@ -46,7 +46,11 @@ class InvoiceZapInsteadTest {
     fun `recipient-rejected wording is paid or canceled`() {
         val messages = listOf(
             "Received payment failed event: RecipientRejected.",
+            "recipientrejected",
+            "RECIPIENTREJECTED",
             "Received payment failed event: IncorrectPaymentDetails.",
+            "incorrectpaymentdetails",
+            "INCORRECTPAYMENTDETAILS",
             "incorrect_or_unknown_payment_details",
             "FAILURE_REASON_INCORRECT_PAYMENT_DETAILS",
             "Incorrect or unknown payment details",
@@ -58,6 +62,8 @@ class InvoiceZapInsteadTest {
 
     @Test
     fun `an invoice the wallet reports expired is expired`() {
+        assertEquals(InvoicePayRefusal.EXPIRED, classifyInvoicePayRefusal(NwcRpcError("EXPIRED", "")))
+        assertEquals(InvoicePayRefusal.EXPIRED, classifyInvoicePayRefusal(NwcRpcError("INVOICE_EXPIRED", "")))
         assertEquals(InvoicePayRefusal.EXPIRED, classifyInvoicePayRefusal(Exception("Invoice has expired at 1731312000")))
         assertEquals(InvoicePayRefusal.EXPIRED, classifyInvoicePayRefusal(Exception("invoice expired")))
         assertEquals(InvoicePayRefusal.EXPIRED, classifyInvoicePayRefusal(NwcRpcError("PAYMENT_FAILED", "The invoice is expired")))
@@ -93,36 +99,41 @@ class InvoiceZapInsteadTest {
 
     // -- whether the pill is offered ------------------------------------------
 
+    private val eventId = "ee".repeat(32)
     private val author = "aa".repeat(32)
     private val viewer = "bb".repeat(32)
 
     @Test
     fun `offered for another author's note with an amount`() {
-        assertTrue(zapInsteadOffered(21L, author, viewer))
-        assertTrue(zapInsteadOffered(21L, author, null))
+        assertTrue(zapInsteadOffered(21L, eventId, author, viewer))
     }
 
     @Test
     fun `not offered without an amount to match`() {
-        assertFalse(zapInsteadOffered(null, author, viewer))
-        assertFalse(zapInsteadOffered(0L, author, viewer))
-        assertFalse(zapInsteadOffered(-5L, author, viewer))
+        assertFalse(zapInsteadOffered(null, eventId, author, viewer))
+        assertFalse(zapInsteadOffered(0L, eventId, author, viewer))
+        assertFalse(zapInsteadOffered(-5L, eventId, author, viewer))
     }
 
     @Test
-    fun `never offered on the viewer's own note`() {
-        assertFalse(zapInsteadOffered(21L, viewer, viewer))
+    fun `never offered on the viewer's own note or when viewer is unknown`() {
+        assertFalse(zapInsteadOffered(21L, eventId, viewer, viewer))
+        assertFalse(zapInsteadOffered(21L, eventId, author, null))
+        assertFalse(zapInsteadOffered(21L, eventId, author, ""))
     }
 
     @Test
-    fun `not offered without a note to attach the zap to`() {
-        assertFalse(zapInsteadOffered(21L, null, viewer))
+    fun `not offered without full note context (event id and author pubkey)`() {
+        assertFalse(zapInsteadOffered(21L, null, author, viewer))
+        assertFalse(zapInsteadOffered(21L, "", author, viewer))
+        assertFalse(zapInsteadOffered(21L, eventId, null, viewer))
+        assertFalse(zapInsteadOffered(21L, eventId, "", viewer))
     }
 
     @Test
     fun `not offered above the zap sheet's hard cap`() {
-        assertTrue(zapInsteadOffered(ZAP_HARD_CAP_SATS, author, viewer))
-        assertFalse(zapInsteadOffered(ZAP_HARD_CAP_SATS + 1, author, viewer))
+        assertTrue(zapInsteadOffered(ZAP_HARD_CAP_SATS, eventId, author, viewer))
+        assertFalse(zapInsteadOffered(ZAP_HARD_CAP_SATS + 1, eventId, author, viewer))
     }
 
     // -- whether the first tap only arms --------------------------------------

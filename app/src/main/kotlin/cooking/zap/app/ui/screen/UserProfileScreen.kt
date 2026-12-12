@@ -222,11 +222,12 @@ fun UserProfileScreen(
 ) {
     val resolvedEmojisState = rememberUpdatedState(resolvedEmojis)
     val unicodeEmojisState = rememberUpdatedState(unicodeEmojis)
-    val invoiceNoteActions = remember(onPayInvoice, onZapInstead, onVideoClick, onGroupRoom, onLiveStreamClick, fetchGroupPreview, onAddEmojiSet, onOpenEmojiLibrary) {
+    val invoiceNoteActions = remember(userPubkey, onPayInvoice, onZapInstead, onVideoClick, onGroupRoom, onLiveStreamClick, fetchGroupPreview, onAddEmojiSet, onOpenEmojiLibrary) {
         if (onPayInvoice != null || onZapInstead != null || onVideoClick != null || onGroupRoom != null || fetchGroupPreview != null || onAddEmojiSet != null || onLiveStreamClick != null || onOpenEmojiLibrary != null) {
             cooking.zap.app.ui.component.NoteActions(
             onBroadcast = onBroadcast,
             onProfileClick = { pubkey -> onNavigateToProfile?.invoke(pubkey) },
+            userPubkey = userPubkey,
             onPayInvoice = onPayInvoice,
             onZapInstead = onZapInstead,
             onVideoClick = onVideoClick,

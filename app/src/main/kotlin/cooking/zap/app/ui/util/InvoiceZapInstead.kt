@@ -24,7 +24,7 @@ private val alreadyPaidMarker = Regex(
     RegexOption.IGNORE_CASE
 )
 private val rejectedMarker = Regex(
-    """\b(?:recipient rejected|incorrect payment details|incorrect or unknown payment details)\b""",
+    """\b(?:recipient ?rejected|incorrect ?payment ?details|incorrect or unknown payment details)\b""",
     RegexOption.IGNORE_CASE
 )
 private val expiredMarker = Regex(
@@ -45,8 +45,13 @@ private val camelBoundary = Regex("""([a-z0-9])([A-Z])""")
  */
 fun classifyInvoicePayRefusal(error: Throwable?): InvoicePayRefusal? {
     val code = (error as? NwcRpcError)?.code
-    if (code != null && alreadyPaidMarker.containsMatchIn(openWordBoundaries(code))) {
-        return InvoicePayRefusal.ALREADY_PAID
+    if (code != null) {
+        val normalizedCode = openWordBoundaries(code)
+        when {
+            alreadyPaidMarker.containsMatchIn(normalizedCode) -> return InvoicePayRefusal.ALREADY_PAID
+            code.equals("EXPIRED", ignoreCase = true) || expiredMarker.containsMatchIn(normalizedCode) ->
+                return InvoicePayRefusal.EXPIRED
+        }
     }
     val text = openWordBoundaries(error?.message ?: return null)
     return when {
@@ -64,12 +69,21 @@ private fun openWordBoundaries(text: String): String =
 /**
  * Whether an invoice card may offer "Zap N sats instead" for the note it sits
  * in. Never for an amountless invoice (nothing to match), the viewer's own
- * note, or content with no note to attach the zap to — and not above
- * [ZAP_HARD_CAP_SATS], the most the zap sheet will send.
+ * note, or content with no note context (missing event id or author pubkey) —
+ * and not above [ZAP_HARD_CAP_SATS], the most the zap sheet will send.
+ * Fails closed when [viewerPubkey] is unknown so self-zapping is never offered.
  */
-fun zapInsteadOffered(amountSats: Long?, noteAuthorPubkey: String?, viewerPubkey: String?): Boolean =
+fun zapInsteadOffered(
+    amountSats: Long?,
+    noteEventId: String?,
+    noteAuthorPubkey: String?,
+    viewerPubkey: String?
+): Boolean =
     amountSats != null && amountSats in 1..ZAP_HARD_CAP_SATS &&
-        noteAuthorPubkey != null && noteAuthorPubkey != viewerPubkey
+        !noteEventId.isNullOrBlank() &&
+        !noteAuthorPubkey.isNullOrBlank() &&
+        !viewerPubkey.isNullOrBlank() &&
+        noteAuthorPubkey != viewerPubkey
 
 /** Large enough that the pill first arms ("Send zap") — the zap sheet's own confirm line. */
 fun zapInsteadNeedsConfirm(amountSats: Long): Boolean = amountSats > ZAP_SOFT_CONFIRM_SATS

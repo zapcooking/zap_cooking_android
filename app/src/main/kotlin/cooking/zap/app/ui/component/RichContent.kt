@@ -716,16 +716,16 @@ private fun LightningInvoiceCard(
     val primary = MaterialTheme.colorScheme.primary
     val onPrimary = MaterialTheme.colorScheme.onPrimary
     val ctx = LocalContext.current
-    var showPaySheet by remember { mutableStateOf(false) }
-    var payState by remember { mutableStateOf(InvoicePayState.Idle) }
+    var showPaySheet by remember(invoice) { mutableStateOf(false) }
+    var payState by remember(invoice) { mutableStateOf(InvoicePayState.Idle) }
     // Why the wallet refused the invoice, once it has. Cleared when a new pay attempt starts.
-    var refusal by remember { mutableStateOf<InvoicePayRefusal?>(null) }
+    var refusal by remember(invoice) { mutableStateOf<InvoicePayRefusal?>(null) }
     // Inline error line: why the invoice can't be paid, or why "Zap instead" failed.
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var errorText by remember(invoice) { mutableStateOf<String?>(null) }
     // The zap was refused outright: no lightning address, no zap support, amount out of range.
-    var zapInsteadRefused by remember { mutableStateOf(false) }
-    var zapArmed by remember { mutableStateOf(false) }
-    var zapping by remember { mutableStateOf(false) }
+    var zapInsteadRefused by remember(invoice) { mutableStateOf(false) }
+    var zapArmed by remember(invoice) { mutableStateOf(false) }
+    var zapping by remember(invoice) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     val alreadyPaidLine = stringResource(cooking.zap.app.R.string.lightning_invoice_already_paid)
@@ -738,12 +738,13 @@ private fun LightningInvoiceCard(
     val sendZapInstead = noteActions?.onZapInstead
     // The amount offered as "Zap N sats instead", or null: nothing to match, the
     // viewer's own note, nowhere to send a zap from, the invoice still payable,
-    // or the zap itself already refused.
+    // already paid/zapped in-app, or the zap itself already refused.
     val zapInsteadSats = decoded.amountSats?.takeIf {
         sendZapInstead != null && LocalCanSign.current &&
-            zapInsteadOffered(it, noteEvent?.pubkey, noteActions?.userPubkey)
+            zapInsteadOffered(it, noteEvent?.id, noteEvent?.pubkey, noteActions?.userPubkey)
     }?.takeIf {
         (isExpired || refusal != null) && payState != InvoicePayState.Paying &&
+            payState != InvoicePayState.Paid &&
             payState != InvoicePayState.Zapped && !zapInsteadRefused
     }
 
