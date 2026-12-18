@@ -2,6 +2,8 @@ package cooking.zap.app.repo
 
 import cooking.zap.app.nostr.GroceryEvents.GroceryItem
 import cooking.zap.app.nostr.GroceryEvents.GroceryList
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Pure list/item transforms for grocery lists — the testable core of
@@ -36,9 +38,28 @@ object GroceryMutations {
     fun addItem(list: GroceryList, item: GroceryItem): GroceryList =
         list.copy(items = list.items + item)
 
-    /** Replace the item with [item.id]; no-op if absent. */
+    /**
+     * Replace the item with [item.id]; no-op if absent.
+     *
+     * A changed name or amount belongs to the cook. This app can't recalculate
+     * `sources`, so it drops them and marks the item "manual", which stops web
+     * from overwriting the edit. `recipeId` stays. A category-only edit keeps
+     * every field.
+     */
     fun editItem(list: GroceryList, item: GroceryItem): GroceryList =
-        list.copy(items = list.items.map { if (it.id == item.id) item else it })
+        list.copy(items = list.items.map { old ->
+            when {
+                old.id != item.id -> old
+                old.name.trim() == item.name.trim() && old.quantity.trim() == item.quantity.trim() ->
+                    item.copy(extras = old.extras)
+                else -> item.copy(
+                    extras = JsonObject(old.extras - RECALCULATED_FIELDS + ("origin" to JsonPrimitive("manual")))
+                )
+            }
+        })
+
+    /** Web derives these from an item's recipes, so they're wrong once a cook edits it. */
+    private val RECALCULATED_FIELDS = setOf("sources", "unit", "normalizedName")
 
     fun setChecked(list: GroceryList, itemId: String, checked: Boolean): GroceryList =
         list.copy(items = list.items.map { if (it.id == itemId) it.copy(checked = checked) else it })

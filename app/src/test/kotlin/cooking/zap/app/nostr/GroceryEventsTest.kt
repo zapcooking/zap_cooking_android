@@ -114,10 +114,11 @@ class GroceryEventsTest {
     // ---- payload: web JSON.stringify byte order ----------------------------
 
     @Test
-    fun encodePayload_byteMatchesWebJsonStringify() {
+    fun encodePayload_writesKnownFieldsInWebOrder() {
         val expected = """{"id":"m3abc-x1y2z3","title":"Weekly Shop",""" +
             """"items":[{"id":"i1","name":"flour","quantity":"2 cup","category":"pantry",""" +
             """"checked":false,"recipeId":"30023:$pubkey:bread","addedAt":1700000001}],""" +
+            """"recipeLinks":["30023:$pubkey:bread"],""" +
             """"notes":"from web","createdAt":1700000000,"updatedAt":1700000123}"""
         assertEquals(expected, GroceryEvents.encodePayload(sampleList()))
     }
@@ -179,7 +180,7 @@ class GroceryEventsTest {
         val event = GroceryEvents.createListEvent(signer, list)
 
         val decoded = GroceryEvents.decryptListEvent(event, signer)!!
-        assertEquals(list, decoded) // recipeLinks reconstructed from tags, not payload
+        assertEquals(list, decoded)
         assertEquals(1, signer.nip44DecryptCalls)
         assertEquals(0, signer.nip04DecryptCalls)
     }
