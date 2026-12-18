@@ -72,6 +72,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -106,12 +107,19 @@ import kotlinx.coroutines.launch
 import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
 import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import cooking.zap.app.R
+import cooking.zap.app.repo.ZapRefusedException
 import cooking.zap.app.ui.theme.WispThemeColors
+import cooking.zap.app.ui.util.LocalCanSign
+import cooking.zap.app.ui.util.InvoicePayRefusal
+import cooking.zap.app.ui.util.classifyInvoicePayRefusal
+import cooking.zap.app.ui.util.zapInsteadNeedsConfirm
+import cooking.zap.app.ui.util.zapInsteadOffered
 import cooking.zap.app.nostr.Bolt11
 import cooking.zap.app.nostr.BlossomUri
 import cooking.zap.app.nostr.Noffer
@@ -186,7 +194,15 @@ data class NoteActions(
     val onArticleClick: ((Int, String, String) -> Unit)? = null,
     /** Addressable NIP-71 video (kinds 21/22/34235/34236 with a d tag) tapped in a card. */
     val onVideoClick: ((Int, String, String) -> Unit)? = null,
-    val onPayInvoice: (suspend (String) -> Boolean)? = null,
+    /** Pays a bolt11 through the in-app wallet and hands back the wallet's own result, refusals included. */
+    val onPayInvoice: (suspend (String) -> Result<String>)? = null,
+    /**
+     * "Zap instead" for an invoice card that can no longer be paid: zaps the
+     * carrying note's author the given amount of msats — public, no comment —
+     * and reports the outcome to the card, which shows it inline. Null where a
+     * zap has no wallet to pay from: the zap sheet's own gate.
+     */
+    val onZapInstead: (suspend (NostrEvent, Long) -> Result<Unit>)? = null,
     val onGroupRoom: ((String, String) -> Unit)? = null,
     val onLiveStreamClick: ((hostPubkey: String, dTag: String, relayHint: String?) -> Unit)? = null,
     val groupMetadataProvider: ((String, String) -> Nip29.GroupMetadata?)? = null,
@@ -678,21 +694,101 @@ private fun splitTextForEmojis(text: String, emojiMap: Map<String, String>): Lis
     return result
 }
 
-private enum class InvoicePayState { Idle, Paying, Success, Failed }
+private enum class InvoicePayState { Idle, Paying, Paid, Zapped, Failed }
 
+/** How long "Send zap" stays armed before the pill asks again. */
+private const val ZAP_INSTEAD_ARM_MS = 15_000L
+
+/**
+ * A bolt11 invoice in note content. While it can be paid it pays through
+ * [NoteActions.onPayInvoice]. Once it can't — expired, or the wallet refused it
+ * as already paid — it offers "Zap N sats instead": the same amount to the
+ * carrying note's author, as an ordinary zap.
+ */
 @Composable
 private fun LightningInvoiceCard(
     invoice: String,
     decoded: Bolt11.DecodedInvoice,
-    onPayInvoice: (suspend (String) -> Boolean)?
+    noteActions: NoteActions?,
+    noteEvent: NostrEvent?
 ) {
+    val onPayInvoice = noteActions?.onPayInvoice
     val primary = MaterialTheme.colorScheme.primary
     val onPrimary = MaterialTheme.colorScheme.onPrimary
-    val isExpired = decoded.isExpired()
-    var showPaySheet by remember { mutableStateOf(false) }
-    var payState by remember { mutableStateOf(InvoicePayState.Idle) }
-    val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
+    var showPaySheet by remember(invoice) { mutableStateOf(false) }
+    var payState by remember(invoice) { mutableStateOf(InvoicePayState.Idle) }
+    // Why the wallet refused the invoice, once it has. Cleared when a new pay attempt starts.
+    var refusal by remember(invoice) { mutableStateOf<InvoicePayRefusal?>(null) }
+    // Inline error line: why the invoice can't be paid, or why "Zap instead" failed.
+    var errorText by remember(invoice) { mutableStateOf<String?>(null) }
+    // The zap was refused outright: no lightning address, no zap support, amount out of range.
+    var zapInsteadRefused by remember(invoice) { mutableStateOf(false) }
+    var zapArmed by remember(invoice) { mutableStateOf(false) }
+    var zapping by remember(invoice) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    val alreadyPaidLine = stringResource(cooking.zap.app.R.string.lightning_invoice_already_paid)
+    val paidOrCanceledLine = stringResource(cooking.zap.app.R.string.lightning_invoice_paid_or_canceled)
+    val expiredLine = stringResource(cooking.zap.app.R.string.lightning_invoice_expired_error)
+    val zapFailedLine = stringResource(cooking.zap.app.R.string.zap_failed)
+
+    // Re-read on every recomposition, so a card that outlives its invoice still turns Expired.
+    val isExpired = decoded.isExpired() || refusal == InvoicePayRefusal.EXPIRED
+    val sendZapInstead = noteActions?.onZapInstead
+    // The amount offered as "Zap N sats instead", or null: nothing to match, the
+    // viewer's own note, nowhere to send a zap from, the invoice still payable,
+    // already paid/zapped in-app, or the zap itself already refused.
+    val zapInsteadSats = decoded.amountSats?.takeIf {
+        sendZapInstead != null && LocalCanSign.current &&
+            zapInsteadOffered(it, noteEvent?.id, noteEvent?.pubkey, noteActions?.userPubkey)
+    }?.takeIf {
+        (isExpired || refusal != null) && payState != InvoicePayState.Paying &&
+            payState != InvoicePayState.Paid &&
+            payState != InvoicePayState.Zapped && !zapInsteadRefused
+    }
+
+    // The invoice can no longer be paid: say why, and put a zap in its place.
+    fun refuse(invoiceRefusal: InvoicePayRefusal) {
+        refusal = invoiceRefusal
+        errorText = when (invoiceRefusal) {
+            InvoicePayRefusal.ALREADY_PAID -> alreadyPaidLine
+            InvoicePayRefusal.PAID_OR_CANCELED -> paidOrCanceledLine
+            InvoicePayRefusal.EXPIRED -> expiredLine
+        }
+        zapInsteadRefused = false
+    }
+
+    fun zapInstead(amountMsats: Long) {
+        // A tap can land twice before the disabled state is drawn.
+        if (zapping) return
+        val zap = sendZapInstead ?: return
+        val event = noteEvent ?: return
+        zapping = true
+        errorText = null
+        scope.launch {
+            val result = zap(event, amountMsats)
+            zapping = false
+            zapArmed = false
+            val error = result.exceptionOrNull()
+            when {
+                result.isSuccess -> payState = InvoicePayState.Zapped
+                else -> {
+                    errorText = error?.message?.takeIf { it.isNotBlank() } ?: zapFailedLine
+                    // Sending again cannot succeed: no lightning address, no zap support, amount refused.
+                    if (error is ZapRefusedException) zapInsteadRefused = true
+                }
+            }
+        }
+    }
+
+    // A confirmation holds for a short while, then the pill asks again.
+    LaunchedEffect(zapArmed) {
+        if (zapArmed) {
+            delay(ZAP_INSTEAD_ARM_MS)
+            zapArmed = false
+        }
+    }
 
     if (showPaySheet) {
         LightningPaySheet(
@@ -704,11 +800,26 @@ private fun LightningInvoiceCard(
                 showPaySheet = false
                 if (onPayInvoice != null) {
                     scope.launch {
+                        // Expiry re-check at pay time: the card can outlive the invoice while the sheet is open.
+                        if (decoded.isExpired()) {
+                            refuse(InvoicePayRefusal.EXPIRED)
+                            return@launch
+                        }
                         payState = InvoicePayState.Paying
-                        val success = onPayInvoice(invoice)
-                        payState = if (success) InvoicePayState.Success else InvoicePayState.Failed
-                        delay(3000)
-                        payState = InvoicePayState.Idle
+                        refusal = null
+                        errorText = null
+                        val result = onPayInvoice(invoice)
+                        val invoiceRefusal = classifyInvoicePayRefusal(result.exceptionOrNull())
+                        if (result.isSuccess) {
+                            payState = InvoicePayState.Paid
+                        } else if (invoiceRefusal != null) {
+                            payState = InvoicePayState.Idle
+                            refuse(invoiceRefusal)
+                        } else {
+                            payState = InvoicePayState.Failed
+                            delay(3000)
+                            payState = InvoicePayState.Idle
+                        }
                     }
                 }
             }
@@ -723,84 +834,145 @@ private fun LightningInvoiceCard(
         color = MaterialTheme.colorScheme.surfaceVariant,
         border = BorderStroke(1.dp, primary.copy(alpha = 0.4f))
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
-            Icon(
-                painter = painterResource(cooking.zap.app.R.drawable.ic_bolt),
-                contentDescription = null,
-                tint = primary,
-                modifier = Modifier.size(20.dp)
-            )
-            Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = if (decoded.amountSats != null)
-                        cooking.zap.app.ui.util.AmountFormatter.formatFull(decoded.amountSats, ctx)
-                    else stringResource(cooking.zap.app.R.string.lightning_invoice_any_amount),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = primary
+            Row(
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    painter = painterResource(cooking.zap.app.R.drawable.ic_bolt),
+                    contentDescription = null,
+                    tint = primary,
+                    modifier = Modifier.size(20.dp)
                 )
-                if (!decoded.description.isNullOrBlank()) {
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
                     Text(
-                        text = decoded.description,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2
+                        text = if (decoded.amountSats != null)
+                            cooking.zap.app.ui.util.AmountFormatter.formatFull(decoded.amountSats, ctx)
+                        else stringResource(cooking.zap.app.R.string.lightning_invoice_any_amount),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = primary
                     )
-                }
-                if (isExpired) {
-                    Text(
-                        text = stringResource(cooking.zap.app.R.string.lightning_invoice_expired),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-            }
-            if (onPayInvoice != null) {
-                Spacer(Modifier.width(8.dp))
-                when (payState) {
-                    InvoicePayState.Paying -> CircularProgressIndicator(
-                        modifier = Modifier.size(24.dp),
-                        color = primary,
-                        strokeWidth = 2.dp
-                    )
-                    InvoicePayState.Success -> Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Filled.Check,
-                            contentDescription = null,
-                            tint = WispThemeColors.repostColor,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(4.dp))
+                    if (!decoded.description.isNullOrBlank()) {
                         Text(
-                            text = stringResource(cooking.zap.app.R.string.lightning_invoice_paid),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = WispThemeColors.repostColor
+                            text = decoded.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2
                         )
                     }
-                    InvoicePayState.Failed -> Text(
-                        text = "✗ ${stringResource(cooking.zap.app.R.string.lightning_payment_failed)}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.error
+                    when {
+                        payState == InvoicePayState.Paid -> InvoiceSettledBadge(
+                            stringResource(cooking.zap.app.R.string.lightning_invoice_paid)
+                        )
+                        payState == InvoicePayState.Zapped -> InvoiceSettledBadge(
+                            stringResource(cooking.zap.app.R.string.lightning_invoice_zapped)
+                        )
+                        isExpired -> Text(
+                            text = stringResource(cooking.zap.app.R.string.lightning_invoice_expired),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    errorText?.let { line ->
+                        Text(
+                            text = line,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+                if (onPayInvoice != null) {
+                    Spacer(Modifier.width(8.dp))
+                    val payButtonColors = ButtonDefaults.buttonColors(
+                        containerColor = primary,
+                        contentColor = onPrimary
                     )
-                    InvoicePayState.Idle -> Button(
-                        onClick = { if (!isExpired) showPaySheet = true },
-                        enabled = !isExpired,
+                    when (payState) {
+                        InvoicePayState.Paying -> CircularProgressIndicator(
+                            modifier = Modifier.size(24.dp),
+                            color = primary,
+                            strokeWidth = 2.dp
+                        )
+                        InvoicePayState.Failed -> Text(
+                            text = "✗ ${stringResource(cooking.zap.app.R.string.lightning_payment_failed)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        InvoicePayState.Paid -> Button(onClick = {}, enabled = false, colors = payButtonColors) {
+                            Text(stringResource(cooking.zap.app.R.string.lightning_invoice_paid))
+                        }
+                        InvoicePayState.Zapped -> Button(onClick = {}, enabled = false, colors = payButtonColors) {
+                            Text(stringResource(cooking.zap.app.R.string.lightning_invoice_zapped))
+                        }
+                        InvoicePayState.Idle -> Button(
+                            onClick = {
+                                // The card may have outlived the invoice without recomposing.
+                                if (decoded.isExpired()) refuse(InvoicePayRefusal.EXPIRED) else showPaySheet = true
+                            },
+                            enabled = !isExpired && !zapping,
+                            colors = payButtonColors
+                        ) {
+                            Text(
+                                if (isExpired) stringResource(cooking.zap.app.R.string.lightning_invoice_expired)
+                                else stringResource(cooking.zap.app.R.string.lightning_invoice_pay_now)
+                            )
+                        }
+                    }
+                }
+            }
+            if (zapInsteadSats != null) {
+                // Large amounts arm on the first tap ("Send zap"); everything else sends at once.
+                val needsConfirm = zapInsteadNeedsConfirm(zapInsteadSats)
+                val label = when {
+                    zapping -> stringResource(cooking.zap.app.R.string.lightning_invoice_zapping)
+                    needsConfirm && zapArmed -> stringResource(cooking.zap.app.R.string.lightning_invoice_send_zap)
+                    else -> pluralStringResource(
+                        cooking.zap.app.R.plurals.lightning_invoice_zap_instead,
+                        zapInsteadSats.toInt(),
+                        cooking.zap.app.ui.util.AmountFormatter.formatSatsOnly(zapInsteadSats)
+                    )
+                }
+                val onClick = {
+                    if (needsConfirm && !zapArmed) zapArmed = true else zapInstead(zapInsteadSats * 1000)
+                }
+                Spacer(Modifier.height(8.dp))
+                if (needsConfirm && !zapArmed && !zapping) {
+                    OutlinedButton(onClick = onClick, modifier = Modifier.fillMaxWidth()) { Text(label) }
+                } else {
+                    Button(
+                        onClick = onClick,
+                        enabled = !zapping,
+                        modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = primary,
                             contentColor = onPrimary
                         )
-                    ) {
-                        Text(
-                            if (isExpired) stringResource(cooking.zap.app.R.string.lightning_invoice_expired)
-                            else stringResource(cooking.zap.app.R.string.lightning_invoice_pay_now)
-                        )
-                    }
+                    ) { Text(label) }
                 }
             }
         }
+    }
+}
+
+/** "Paid" / "Zapped" on an invoice card's body, in the success color. */
+@Composable
+private fun InvoiceSettledBadge(text: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+            Icons.Filled.Check,
+            contentDescription = null,
+            tint = WispThemeColors.repostColor,
+            modifier = Modifier.size(18.dp)
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            color = WispThemeColors.repostColor
+        )
     }
 }
 
@@ -809,7 +981,7 @@ private enum class LnurlPayState { Idle, Resolving, Paying, Success, Failed }
 @Composable
 private fun LnurlPayableCard(
     value: String,
-    onPayInvoice: (suspend (String) -> Boolean)?
+    onPayInvoice: (suspend (String) -> Result<String>)?
 ) {
     val isLnurl = value.startsWith("lnurl1", ignoreCase = true)
     val primary = MaterialTheme.colorScheme.primary
@@ -846,7 +1018,7 @@ private fun LnurlPayableCard(
                     scope.launch {
                         payState = LnurlPayState.Paying
                         val bolt11 = Nip57.fetchSimpleInvoice(callback, amountSats * 1000, httpClient)
-                        val success = if (bolt11 != null && onPayInvoice != null) onPayInvoice(bolt11) else false
+                        val success = if (bolt11 != null && onPayInvoice != null) onPayInvoice(bolt11).isSuccess else false
                         payState = if (success) LnurlPayState.Success else LnurlPayState.Failed
                         delay(3000)
                         payState = LnurlPayState.Idle
@@ -1032,6 +1204,8 @@ fun RichContent(
     onLiveStreamClick: ((String, String, String?) -> Unit)? = null,
     noteActions: NoteActions? = null,
     authorPubkey: String? = null,
+    /** The note whose content this is, when it is a note's — what an invoice card's "Zap instead" zaps. A quoted note passes itself. */
+    noteEvent: NostrEvent? = null,
     quoteDepth: Int = 0,
     modifier: Modifier = Modifier,
     collapsible: Boolean = false,
@@ -1491,7 +1665,8 @@ fun RichContent(
                                 LightningInvoiceCard(
                                     invoice = segment.invoice,
                                     decoded = segment.decoded,
-                                    onPayInvoice = noteActions?.onPayInvoice
+                                    noteActions = noteActions,
+                                    noteEvent = noteEvent
                                 )
                             }
                             is ContentSegment.LnurlPayableSegment -> {

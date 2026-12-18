@@ -11,6 +11,13 @@ import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.relay.RelayPool
 import okhttp3.OkHttpClient
 
+/**
+ * A zap the recipient's setup refuses outright — no lightning address, no Nostr
+ * zap support, an amount outside their limits. Unlike a failed payment, sending
+ * it again cannot succeed, so a caller that offers a retry drops it instead.
+ */
+class ZapRefusedException(message: String) : Exception(message)
+
 class ZapSender(
     private val keyRepo: KeyRepository,
     private val getWalletProvider: () -> WalletProvider,
@@ -88,11 +95,11 @@ class ZapSender(
             ?: return Result.failure(Exception("Could not resolve lightning address"))
 
         if (!payInfo.allowsNostr) {
-            return Result.failure(Exception("Recipient does not support Nostr zaps"))
+            return Result.failure(ZapRefusedException("Recipient does not support Nostr zaps"))
         }
 
         if (amountMsats < payInfo.minSendable || amountMsats > payInfo.maxSendable) {
-            return Result.failure(Exception("Amount out of range (${payInfo.minSendable / 1000}-${payInfo.maxSendable / 1000} sats)"))
+            return Result.failure(ZapRefusedException("Amount out of range (${payInfo.minSendable / 1000}-${payInfo.maxSendable / 1000} sats)"))
         }
 
         // 2. Build zap request (kind 9734). For DIP-03 private zaps we route

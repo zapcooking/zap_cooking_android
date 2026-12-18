@@ -651,8 +651,20 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         _barsVisible.value = visible
     }
 
-    suspend fun payInvoice(bolt11: String): Boolean =
-        activeWalletProvider.payInvoice(bolt11).isSuccess
+    /** The wallet's own result, so an invoice card can tell a refusal (already paid, expired) from any other failure. */
+    suspend fun payInvoice(bolt11: String): Result<String> =
+        activeWalletProvider.payInvoice(bolt11)
+
+    private val sendZapAndReportAction: suspend (NostrEvent, Long) -> Result<Unit> =
+        { event, amountMsats -> socialActions.sendZapAndReport(event, amountMsats) }
+
+    /**
+     * An invoice card's "Zap instead", or null until a wallet is configured —
+     * the zap sheet's own gate, so the offer is not made with nothing to pay from.
+     */
+    val zapInsteadAction: (suspend (NostrEvent, Long) -> Result<Unit>)?
+        get() = if (activeWalletProvider.hasConnection()) sendZapAndReportAction else null
+
     val pendingFirstFollow: StateFlow<String?> = socialActions.pendingFirstFollow
     val firstFollowCheckDone: StateFlow<Boolean> = socialActions.firstFollowCheckDone
 

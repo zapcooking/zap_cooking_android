@@ -784,6 +784,7 @@ fun PostCard(
                 onNoteClick = onQuotedNoteClick,
                 noteActions = noteActions,
                 authorPubkey = event.pubkey,
+                noteEvent = event,
                 quoteDepth = quoteDepth,
                 collapsible = true
             )
@@ -858,6 +859,7 @@ fun PostCard(
                                 onProfileClick = onNavigateToProfile,
                                 onNoteClick = onQuotedNoteClick,
                                 noteActions = noteActions,
+                                noteEvent = event,
                                 quoteDepth = quoteDepth
                             )
                         }

@@ -191,7 +191,8 @@ fun NotificationsScreen(
     onDmZap: (peerPubkey: String, rumorId: String, senderPubkey: String) -> Unit = { _, _, _ -> },
     dmZapSats: (senderPubkey: String) -> Long = { 0L },
     onDmConversationClick: (conversationKey: String) -> Unit = {},
-    onPayInvoice: (suspend (String) -> Boolean)? = null,
+    onPayInvoice: (suspend (String) -> Result<String>)? = null,
+    onZapInstead: (suspend (NostrEvent, Long) -> Result<Unit>)? = null,
     /** Open an addressable NIP-71 video (diVine shorts) tapped in a card. */
     onVideoClick: ((Int, String, String) -> Unit)? = null,
     onBroadcast: ((NostrEvent) -> Unit)? = null,
@@ -254,7 +255,7 @@ fun NotificationsScreen(
     val postCardParams = remember(
         eventRepo, userPubkey, profileVersion, reactionVersion, zapVersion,
         replyCountVersion, repostVersion, followListSize, resolvedEmojis, unicodeEmojis, pollVoteVersion,
-        relaySourceVersion
+        relaySourceVersion, onZapInstead
     ) {
         NotifPostCardParams(
             eventRepo = eventRepo,
@@ -291,6 +292,7 @@ fun NotificationsScreen(
             onPollVote = onPollVote,
             onZapPollVote = onZapPollVote,
             onPayInvoice = onPayInvoice,
+            onZapInstead = onZapInstead,
             onVideoClick = onVideoClick,
             onBroadcast = onBroadcast,
             onGroupRoom = onGroupRoom,
@@ -1455,9 +1457,11 @@ private fun ReferencedNotePostCard(
             onQuotedNoteClick = params.onNoteClick,
             noteActions = run {
                 val p = params
-                if (p.onPayInvoice != null || p.onVideoClick != null || p.onGroupRoom != null || p.fetchGroupPreview != null || p.onAddEmojiSet != null || p.onOpenEmojiLibrary != null) {
+                if (p.onPayInvoice != null || p.onZapInstead != null || p.onVideoClick != null || p.onGroupRoom != null || p.fetchGroupPreview != null || p.onAddEmojiSet != null || p.onOpenEmojiLibrary != null) {
                     cooking.zap.app.ui.component.NoteActions(
                         onPayInvoice = p.onPayInvoice,
+                        onZapInstead = p.onZapInstead,
+                        userPubkey = p.userPubkey,
                         onVideoClick = p.onVideoClick,
                         onBroadcast = p.onBroadcast,
                         onGroupRoom = p.onGroupRoom,
@@ -1548,9 +1552,11 @@ private fun ReferencedNotePostCard(
             onZapPollVote = { idx -> params.onZapPollVote(event.id, idx) },
             noteActions = run {
                 val p = params
-                if (p.onPayInvoice != null || p.onVideoClick != null || p.onGroupRoom != null || p.fetchGroupPreview != null || p.onAddEmojiSet != null || p.onOpenEmojiLibrary != null) {
+                if (p.onPayInvoice != null || p.onZapInstead != null || p.onVideoClick != null || p.onGroupRoom != null || p.fetchGroupPreview != null || p.onAddEmojiSet != null || p.onOpenEmojiLibrary != null) {
                     cooking.zap.app.ui.component.NoteActions(
                         onPayInvoice = p.onPayInvoice,
+                        onZapInstead = p.onZapInstead,
+                        userPubkey = p.userPubkey,
                         onVideoClick = p.onVideoClick,
                         onBroadcast = p.onBroadcast,
                         onGroupRoom = p.onGroupRoom,
@@ -1607,7 +1613,8 @@ private data class NotifPostCardParams(
     val pollVoteVersion: Int = 0,
     val onPollVote: (String, List<String>) -> Unit = { _, _ -> },
     val onZapPollVote: (String, Int) -> Unit = { _, _ -> },
-    val onPayInvoice: (suspend (String) -> Boolean)? = null,
+    val onPayInvoice: (suspend (String) -> Result<String>)? = null,
+    val onZapInstead: (suspend (NostrEvent, Long) -> Result<Unit>)? = null,
     val onVideoClick: ((Int, String, String) -> Unit)? = null,
     val onBroadcast: ((NostrEvent) -> Unit)? = null,
     val onGroupRoom: ((String, String) -> Unit)? = null,
