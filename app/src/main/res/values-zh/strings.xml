@@ -197,6 +197,7 @@
     <string name="tab_follows">关注</string>
     <string name="tab_extended">扩展</string>
     <string name="tab_trending">热门</string>
+    <string name="tab_live_video">直播视频</string>
     <string name="tab_relay">中继</string>
     <string name="tab_list">列表</string>
     <string name="tab_hashtags">话题</string>

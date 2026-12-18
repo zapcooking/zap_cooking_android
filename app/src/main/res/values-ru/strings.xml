@@ -182,6 +182,7 @@
     <string name="tab_follows">Подписки</string>
     <string name="tab_extended">Расширенный</string>
     <string name="tab_trending">Тренды</string>
+    <string name="tab_live_video">Прямое видео</string>
     <string name="tab_relay">Рилэй</string>
     <string name="tab_list">Список</string>
     <string name="tab_hashtags">Хештеги</string>

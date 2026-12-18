@@ -337,6 +337,7 @@
     <string name="fresh_failure_title">Couldn\'t reach Fresh</string>
     <string name="fresh_failure_detail">Pull down to retry.</string>
     <string name="fresh_loading">Loading Fresh</string>
+    <string name="tab_live_video">Live Video</string>
     <string name="feed_onlyfood_empty">No food posts yet — pull to refresh</string>
     <plurals name="feed_onlyfood_wot_hidden">
         <item quantity="one">%d post was hidden by the food trust filter.</item>
