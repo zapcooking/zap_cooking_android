@@ -245,7 +245,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     val interestRepo = InterestRepository(app, pubkeyHex, deletedEventsRepo)
     val relayInfoRepo = RelayInfoRepository()
     val relayScoreBoard = RelayScoreBoard(app, relayListRepo, contactRepo, pubkeyHex)
-    val outboxRouter = OutboxRouter(relayPool, relayListRepo, relayHintStore, relayScoreBoard)
+    val outboxRouter = OutboxRouter(relayPool, relayListRepo, relayHintStore, relayScoreBoard, eventRepo)
     val subManager = SubscriptionManager(relayPool)
     /** Memories ("On this day") service — read-only, shared by the teaser card + screen. */
     val memoriesRepo = cooking.zap.app.repo.MemoriesRepository(app, relayPool, eventRepo)

@@ -245,7 +245,7 @@ class SocialActionManager(
         val s = getSigner() ?: return
         scope.launch {
             try {
-                val hint = outboxRouter.getRelayHint(event.pubkey)
+                val hint = outboxRouter.getRelayHint(event.pubkey, event.id)
                 val tags = Nip18.buildRepostTags(event, hint).toMutableList()
                 if (interfacePrefs.isClientTagEnabled()) {
                     tags.add(Nip89.clientTag())
@@ -327,19 +327,20 @@ class SocialActionManager(
                     relayPool.sendToWriteRelays(ClientMessage.event(deletionEvent))
                     eventRepo.removeReaction(event.id, myPubkey, emoji)
                 } else {
+                    val hint = outboxRouter.getRelayHint(event.pubkey, event.id)
                     val shortcodeMatch = Nip30.shortcodeRegex.matchEntire(emoji)
                     var tags: List<List<String>> = if (shortcodeMatch != null) {
                         val shortcode = shortcodeMatch.groupValues[1]
                         val url = customEmojiRepo.resolvedEmojis.value[shortcode]
                         if (url != null) {
                             Nip25.buildReactionTagsWithEmoji(
-                                event, CustomEmoji(shortcode, url)
+                                event, CustomEmoji(shortcode, url), hint
                             )
                         } else {
-                            Nip25.buildReactionTags(event)
+                            Nip25.buildReactionTags(event, hint)
                         }
                     } else {
-                        Nip25.buildReactionTags(event)
+                        Nip25.buildReactionTags(event, hint)
                     }
 
                     if (interfacePrefs.isClientTagEnabled()) {

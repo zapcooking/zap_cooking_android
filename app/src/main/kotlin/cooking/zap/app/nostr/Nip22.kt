@@ -241,26 +241,73 @@ object Nip22 {
      * Returns null when [parent] isn't a comment carrying a root scope —
      * callers fall back to NIP-10 kind-1 threading for plain notes.
      */
-    fun buildReplyTags(parent: NostrEvent, relayHint: String = ""): List<List<String>>? {
+    fun buildReplyTags(
+        parent: NostrEvent,
+        relayHint: String = "",
+        rootRelayHint: String = "",
+    ): List<List<String>>? {
         if (!isComment(parent)) return null
-        // Copy the root scope verbatim, one tag per name: `E`/`A`/`I` name the
+        // Carry the root scope forward, one tag per name: `E`/`A`/`I` name the
         // root, `K` its kind, `P` its author. A parent without any of E/A/I is
         // malformed — the reply would be unscoped and unthreadable, so refuse.
         val rootScopeNames = setOf("E", "A", "I", "K", "P")
         val seenNames = mutableSetOf<String>()
-        val rootScope = parent.tags.filter { tag ->
+        val rawRootScope = parent.tags.filter { tag ->
             if (tag.size < 2 || tag[1].isEmpty()) return@filter false
             val name = tag[0]
             name in rootScopeNames && seenNames.add(name)
         }
-        if (rootScope.none { it[0] == "E" || it[0] == "A" || it[0] == "I" }) return null
+        if (rawRootScope.none { it[0] == "E" || it[0] == "A" || it[0] == "I" }) return null
 
-        val tags = rootScope.toMutableList()
+        val cleanParentHint = RelayHints.sanitize(relayHint)
+        val cleanRootFallback = RelayHints.sanitize(rootRelayHint)
+        val hasEventRoot = rawRootScope.any { it[0] == "E" || it[0] == "A" }
+        val rootAuthorFromPTag = rawRootScope
+            .firstOrNull { it[0] == "P" }
+            ?.getOrNull(1)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+        val tags = rawRootScope.map { tag ->
+            when (tag[0]) {
+                "E" -> {
+                    val existingHint = RelayHints.sanitize(tag.getOrNull(2))
+                    val resolvedHint = existingHint.ifEmpty { cleanRootFallback.ifEmpty { cleanParentHint } }
+                    val rootAuthor = tag.getOrNull(3)?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: rootAuthorFromPTag
+                    when {
+                        rootAuthor != null -> listOf("E", tag[1], resolvedHint, rootAuthor)
+                        resolvedHint.isNotEmpty() -> listOf("E", tag[1], resolvedHint)
+                        else -> listOf("E", tag[1])
+                    }
+                }
+                "A" -> {
+                    val existingHint = RelayHints.sanitize(tag.getOrNull(2))
+                    val resolvedHint = existingHint.ifEmpty { cleanRootFallback.ifEmpty { cleanParentHint } }
+                    if (resolvedHint.isNotEmpty()) listOf("A", tag[1], resolvedHint)
+                    else listOf("A", tag[1])
+                }
+                "P" -> {
+                    val existingHint = RelayHints.sanitize(tag.getOrNull(2))
+                    val resolvedHint = existingHint.ifEmpty {
+                        cleanRootFallback.ifEmpty { if (hasEventRoot) cleanParentHint else "" }
+                    }
+                    if (resolvedHint.isNotEmpty()) listOf("P", tag[1], resolvedHint)
+                    else listOf("P", tag[1])
+                }
+                // `I` (NIP-73 web URL / external identifier + optional web hint) and `K` are left untouched.
+                else -> tag
+            }
+        }.toMutableList()
+
         // Parent is the comment itself — an event — so the lowercase side uses
         // e/k/p regardless of which form the root scope takes.
-        tags.add(listOf("e", parent.id, relayHint, parent.pubkey))
+        tags.add(listOf("e", parent.id, cleanParentHint, parent.pubkey))
         tags.add(listOf("k", KIND_COMMENT.toString()))
-        tags.add(listOf("p", parent.pubkey))
+        tags.add(
+            if (cleanParentHint.isNotEmpty()) listOf("p", parent.pubkey, cleanParentHint)
+            else listOf("p", parent.pubkey)
+        )
         return tags
     }
 

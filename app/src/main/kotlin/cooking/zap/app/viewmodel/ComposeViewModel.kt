@@ -34,6 +34,7 @@ import cooking.zap.app.nostr.Nip88
 import cooking.zap.app.nostr.OnlyFoodCompose
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
+import cooking.zap.app.nostr.RelayHints
 import cooking.zap.app.nostr.toHex
 import cooking.zap.app.nostr.toNpub
 import cooking.zap.app.relay.OutboxRouter
@@ -76,6 +77,41 @@ private val HASHTAG_REGEX = Regex("(?:^|(?<=\\s))#([\\p{L}\\p{M}0-9_]+)")
 
 /** Tracks an inserted @mention as a range in the compose text, mapped to its pubkey. */
 data class Mention(val start: Int, val end: Int, val pubkey: String)
+
+/**
+ * Build the inner event kind and reply tag set persisted inside a NIP-37 draft.
+ * Preserves validated `wss://` root/reply relay hints and author pubkeys (for both
+ * NIP-22 comments and NIP-10 replies), never leaking private relays.
+ */
+internal fun buildDraftReplyTags(
+    replyTo: NostrEvent,
+    replyHint: String = "",
+    rootRelayHint: String = "",
+    rootAuthorPubkey: String? = null,
+): Pair<Int, List<List<String>>> {
+    val commentTags = Nip22.buildReplyTags(replyTo, replyHint, rootRelayHint)
+    if (commentTags != null) return Nip22.KIND_COMMENT to commentTags
+    return 1 to Nip10.buildReplyTags(replyTo, replyHint, rootRelayHint, rootAuthorPubkey)
+}
+
+/**
+ * Compute all recipient pubkeys whose NIP-65 read (inbox) relays should receive
+ * a published note: the reply target author, the thread root author (NIP-10 or
+ * NIP-22), the quoted event author, and any mentioned pubkeys.
+ */
+internal fun computeInboxPubkeys(
+    replyTo: NostrEvent?,
+    rootAuthor: String?,
+    quoteTo: NostrEvent?,
+    mentionedPubkeys: Collection<String>,
+): Set<String> = buildSet {
+    replyTo?.pubkey?.takeIf { it.isNotBlank() }?.let { add(it) }
+    rootAuthor?.takeIf { it.isNotBlank() }?.let { add(it) }
+    quoteTo?.pubkey?.takeIf { it.isNotBlank() }?.let { add(it) }
+    for (pk in mentionedPubkeys) {
+        if (pk.isNotBlank()) add(pk)
+    }
+}
 
 /**
  * Discard-on-dispose decision for the composer: should emptying the editor and leaving discard
@@ -890,7 +926,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         val fingerprint: String,
         val draftId: String?,
         /** [composeSession] when deferred — identifies the editor the snapshot came from. */
-        val session: Long
+        val session: Long,
+        val outboxRouter: OutboxRouter? = null,
     )
 
     private var deferredDraftSave: DeferredDraftSave? = null
@@ -929,7 +966,63 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             currentDraftId = draftId
             lastPersistedContent = d.fingerprint
         }
-        persistDraft(draftId, d.text, d.media, d.replyTo, d.quoteTo, d.signer, d.relayPool)
+        persistDraft(draftId, d.text, d.media, d.replyTo, d.quoteTo, d.signer, d.relayPool, d.outboxRouter)
+    }
+
+    private var restoredReplyRelayHint: String = ""
+    private var restoredRootRelayHint: String = ""
+    private var restoredRootAuthorPubkey: String? = null
+
+    private data class ResolvedReplyHints(
+        val replyHint: String,
+        val rootHint: String,
+        val rootAuthor: String?,
+    )
+
+    private fun resolveReplyHints(
+        replyTo: NostrEvent,
+        outboxRouter: OutboxRouter?,
+    ): ResolvedReplyHints {
+        val replyHint = outboxRouter?.getRelayHint(replyTo.pubkey, replyTo.id)
+            ?.takeIf { it.isNotEmpty() }
+            ?: RelayHints.sanitize(restoredReplyRelayHint)
+
+        if (Nip22.isComment(replyTo)) {
+            val rootAuthor = Nip10.getRootAuthor(replyTo)
+                ?: Nip22.rootEventId(replyTo)?.let { eventRepo?.getEvent(it)?.pubkey }
+                ?: restoredRootAuthorPubkey
+            val rootHint = when (val rootRef = Nip22.eventRoot(replyTo)) {
+                is Nip22.EventRootRef.ById -> {
+                    outboxRouter?.getRelayHint(rootAuthor.orEmpty(), rootRef.id)
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: RelayHints.sanitize(restoredRootRelayHint)
+                }
+                is Nip22.EventRootRef.Addressable -> {
+                    outboxRouter?.getRelayHint(rootRef.pubkey)
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: RelayHints.sanitize(restoredRootRelayHint)
+                }
+                null -> ""
+            }
+            return ResolvedReplyHints(replyHint, rootHint, rootAuthor)
+        }
+
+        val rootId = Nip10.getRootId(replyTo)?.takeIf { it != replyTo.id }
+        val rootAuthor = if (rootId != null) {
+            Nip10.getRootAuthor(replyTo)
+                ?: eventRepo?.getEvent(rootId)?.pubkey
+                ?: restoredRootAuthorPubkey
+        } else {
+            null
+        }
+        val rootHint = if (rootId != null) {
+            outboxRouter?.getRelayHint(rootAuthor.orEmpty(), rootId)
+                ?.takeIf { it.isNotEmpty() }
+                ?: RelayHints.sanitize(restoredRootRelayHint)
+        } else {
+            ""
+        }
+        return ResolvedReplyHints(replyHint, rootHint, rootAuthor)
     }
 
     private var mentionSearchRepo: MentionSearchRepository? = null
@@ -1457,26 +1550,29 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         // tags — NIP-22 E/K/e/k/p tags on a kind-1 rumor would contradict the
         // rumor's own kind.
         var replyingToComment = false
+        var resolvedReplyRootAuthor: String? = null
         if (replyTo != null) {
-            val hint = outboxRouter?.getRelayHint(replyTo.pubkey) ?: ""
+            val hints = resolveReplyHints(replyTo, outboxRouter)
+            resolvedReplyRootAuthor = hints.rootAuthor
             if (inputs.privateReply) {
-                tags.addAll(Nip10.buildReplyTags(replyTo, hint))
+                tags.addAll(Nip10.buildReplyTags(replyTo, hints.replyHint, hints.rootHint, hints.rootAuthor))
             } else {
-                val commentTags = Nip22.buildReplyTags(replyTo, hint)
+                val commentTags = Nip22.buildReplyTags(replyTo, hints.replyHint, hints.rootHint)
                 if (commentTags != null) {
                     tags.addAll(commentTags)
                     replyingToComment = true
                 } else {
-                    tags.addAll(Nip10.buildReplyTags(replyTo, hint))
+                    tags.addAll(Nip10.buildReplyTags(replyTo, hints.replyHint, hints.rootHint, hints.rootAuthor))
                 }
             }
         }
 
         val (mentionedPubkeys, _) = extractNostrRefs(content)
-        val existingPubkeys = tags.filter { it.firstOrNull() == "p" }.map { it[1] }.toSet()
+        val existingPubkeys = tags.filter { it.size >= 2 && it[0] == "p" }.map { it[1] }.toSet()
         for (pubkey in mentionedPubkeys) {
             if (pubkey !in existingPubkeys) {
-                tags.add(listOf("p", pubkey))
+                val mentionHint = outboxRouter?.getRelayHint(pubkey) ?: ""
+                tags.add(if (mentionHint.isNotEmpty()) listOf("p", pubkey, mentionHint) else listOf("p", pubkey))
             }
         }
 
@@ -1499,8 +1595,12 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         }
 
         val finalContent = if (quoteTo != null) {
-            val quoteHint = outboxRouter?.getRelayHint(quoteTo.pubkey) ?: ""
-            tags.addAll(Nip18.buildQuoteTags(quoteTo, quoteHint))
+            val quoteHint = outboxRouter?.getRelayHint(quoteTo.pubkey, quoteTo.id) ?: ""
+            val existingPTags = tags.filter { it.size >= 2 && it[0] == "p" }.map { it[1] }.toSet()
+            for (quoteTag in Nip18.buildQuoteTags(quoteTo, quoteHint)) {
+                if (quoteTag.size >= 2 && quoteTag[0] == "p" && quoteTag[1] in existingPTags) continue
+                tags.add(quoteTag)
+            }
             val relayHints = if (quoteHint.isNotEmpty()) listOf(quoteHint) else emptyList()
             Nip18.appendNoteUri(content, quoteTo.id, relayHints, quoteTo.pubkey)
         } else {
@@ -1646,12 +1746,15 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             return 1
         }
 
-        // Pubkeys whose inbox relays should also receive this note: the reply target plus
-        // anyone mentioned in the content. Dedup happens inside OutboxRouter.publishToInbox.
-        val inboxPubkeys = buildSet {
-            replyTo?.pubkey?.let { add(it) }
-            addAll(mentionedPubkeys)
-        }
+        // Pubkeys whose inbox relays should also receive this note: the reply target,
+        // thread root author, quoted event author, and anyone mentioned in the content.
+        // Dedup happens inside OutboxRouter.publishToInbox.
+        val inboxPubkeys = computeInboxPubkeys(
+            replyTo = replyTo,
+            rootAuthor = resolvedReplyRootAuthor,
+            quoteTo = quoteTo,
+            mentionedPubkeys = mentionedPubkeys,
+        )
 
         // Hand off to PowManager for background mining if PoW enabled
         if (inputs.powEnabled && powManager != null) {
@@ -1940,6 +2043,10 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         // A draft picked from the Drafts list is not an auto-restore; the slow restore path
         // re-marks it right after calling this.
         restoredDraftId = null
+        val replyCtx = Nip37.extractReplyTargetContext(draft)
+        restoredReplyRelayHint = replyCtx?.replyRelayHint.orEmpty()
+        restoredRootRelayHint = replyCtx?.rootRelayHint.orEmpty()
+        restoredRootAuthorPubkey = replyCtx?.rootAuthorPubkey
         // The draft's imeta records ARE the attachment slots (one per
         // attachment, in order — undescribed included, since a draft is
         // private bookkeeping).
@@ -2196,7 +2303,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         relayPool: RelayPool,
         replyTo: NostrEvent?,
         signer: NostrSigner?,
-        quoteTo: NostrEvent? = null
+        quoteTo: NostrEvent? = null,
+        outboxRouter: OutboxRouter? = null,
     ) {
         // Materialize @mentions into nostr:nprofile URIs so the draft is restorable as a standalone text.
         val (materialized, _) = materializeMentions(_content.value.text, _mentions.value)
@@ -2213,7 +2321,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         // case the publish doesn't happen — settleDeferredDraftSave persists it then.
         if (publishPending()) {
             deferredDraftSave = DeferredDraftSave(
-                relayPool, replyTo, quoteTo, signer, text, media, fingerprint, currentDraftId, composeSession
+                relayPool, replyTo, quoteTo, signer, text, media, fingerprint, currentDraftId, composeSession, outboxRouter
             )
             return
         }
@@ -2221,7 +2329,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         val draftId = reusableDraftId(currentDraftId, signer) ?: Nip37.newDraftId()
         currentDraftId = draftId
         lastPersistedContent = fingerprint
-        persistDraft(draftId, text, media, replyTo, quoteTo, signer, relayPool)
+        persistDraft(draftId, text, media, replyTo, quoteTo, signer, relayPool, outboxRouter)
     }
 
     /**
@@ -2242,7 +2350,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         replyTo: NostrEvent?,
         quoteTo: NostrEvent?,
         signer: NostrSigner,
-        relayPool: RelayPool
+        relayPool: RelayPool,
+        outboxRouter: OutboxRouter? = null,
     ) {
         // The local last-draft cache backs top-level "continue where you left off". Only populate
         // it for top-level composers — reply/quote drafts carry context that restoreLatestDraft
@@ -2253,11 +2362,22 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         }
         _draftSaved.tryEmit(Unit)
 
+        // Snapshot restored/outbox reply hints synchronously before leaving the screen may call clear().
+        val resolvedReplyHints = replyTo?.let { resolveReplyHints(it, outboxRouter) }
+
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
             try {
                 val innerTags = mutableListOf<List<String>>()
-                if (replyTo != null) {
-                    innerTags.addAll(Nip10.buildReplyTags(replyTo))
+                var innerKind = 1
+                if (replyTo != null && resolvedReplyHints != null) {
+                    val (draftKind, replyTags) = buildDraftReplyTags(
+                        replyTo = replyTo,
+                        replyHint = resolvedReplyHints.replyHint,
+                        rootRelayHint = resolvedReplyHints.rootHint,
+                        rootAuthorPubkey = resolvedReplyHints.rootAuthor,
+                    )
+                    innerKind = draftKind
+                    innerTags.addAll(replyTags)
                 }
                 // Every attachment as a private imeta record, in slot order —
                 // undescribed ones carry just url/m/dim/thumbhash (no `alt`
@@ -2275,12 +2395,12 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 }
                 val innerJson = Nip37.serializeDraftContent(
                     pubkeyHex = signer.pubkeyHex,
-                    innerKind = 1,
+                    innerKind = innerKind,
                     content = text,
                     tags = innerTags
                 )
                 val encrypted = signer.nip44Encrypt(innerJson, signer.pubkeyHex)
-                val wrapperTags = Nip37.buildDraftTags(draftId, 1)
+                val wrapperTags = Nip37.buildDraftTags(draftId, innerKind)
                 val event = signer.signEvent(
                     kind = Nip37.KIND_DRAFT,
                     content = encrypted,
@@ -2461,6 +2581,9 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         composeSession++
         currentDraftId = null
         restoredDraftId = null
+        restoredReplyRelayHint = ""
+        restoredRootRelayHint = ""
+        restoredRootAuthorPubkey = null
         lastPersistedContent = null
         restoringDraft = false
         _content.value = TextFieldValue()

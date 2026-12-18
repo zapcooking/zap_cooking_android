@@ -1547,7 +1547,13 @@ fun WispNavHost(
                     if (composeViewModel.content.value.text.isNotBlank() ||
                         composeViewModel.uploadedUrls.value.isNotEmpty()
                     ) {
-                        composeViewModel.saveDraft(feedViewModel.relayPool, replyTarget, activeSigner, quoteTarget)
+                        composeViewModel.saveDraft(
+                            feedViewModel.relayPool,
+                            replyTarget,
+                            activeSigner,
+                            quoteTarget,
+                            feedViewModel.outboxRouter
+                        )
                     } else {
                         // Emptying a restored top-level draft = discard it: clear the fast-path
                         // cache so it can't resurrect, and best-effort tombstone the relay copy.
@@ -1634,30 +1640,11 @@ fun WispNavHost(
                 viewModel = draftsViewModel,
                 onBack = { navController.popBackStack() },
                 onDraftClick = { draft ->
-                    // Extract reply target from draft tags if present
-                    // Prefer "reply" marker, fall back to "root"
-                    val replyTag = draft.tags
-                        .firstOrNull { it.size >= 4 && it[0] == "e" && it[3] == "reply" }
-                        ?: draft.tags.firstOrNull { it.size >= 4 && it[0] == "e" && it[3] == "root" }
-                    if (replyTag != null) {
-                        val eventId = replyTag[1]
-                        val cached = feedViewModel.eventRepo.getEvent(eventId)
-                        replyTarget = cached ?: run {
-                            // Build a stub event from draft tags so reply context works
-                            val peerPubkey = draft.tags
-                                .firstOrNull { it.size >= 2 && it[0] == "p" }?.get(1) ?: ""
-                            NostrEvent(
-                                id = eventId,
-                                pubkey = peerPubkey,
-                                created_at = 0L,
-                                kind = 1,
-                                tags = draft.tags.filter { it.firstOrNull() == "e" },
-                                content = "",
-                                sig = ""
-                            )
-                        }
+                    val replyCtx = cooking.zap.app.nostr.Nip37.extractReplyTargetContext(draft)
+                    replyTarget = if (replyCtx != null) {
+                        feedViewModel.eventRepo.getEvent(replyCtx.eventId) ?: replyCtx.stubEvent
                     } else {
-                        replyTarget = null
+                        null
                     }
                     quoteTarget = null
                     composeViewModel.loadDraft(draft)
