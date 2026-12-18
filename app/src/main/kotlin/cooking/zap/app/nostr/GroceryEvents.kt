@@ -2,30 +2,35 @@ package cooking.zap.app.nostr
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
 
 /**
  * Grocery-list events — the Android side of the web's canonical grocery
- * contract (frontend `src/lib/services/groceryService.ts`). **Byte parity with
- * web is the acceptance criterion**: an event written here must be structurally
- * indistinguishable from a web-written one (same kind, same tag array, same
- * payload JSON key order), and both clients must read each other's events.
+ * contract (frontend `src/lib/services/groceryService.ts`). Both clients must
+ * read each other's events, and neither may drop what the other wrote. The
+ * shared cases are in `fixtures/grocery-list.vectors.json`.
  *
  * Event shape:
  *  - kind [KIND] (NIP-78 application data, addressable per d-tag)
  *  - tags `[["d","grocery-{id}"],["client","Zap Cooking"]]` plus one
  *    `["a","30023:..."]` per linked recipe
- *  - content: NIP-44 self-encrypted JSON `{id,title,items,notes,createdAt,updatedAt}`
- *    (web `JSON.stringify` key order; `recipeLinks` live in tags only)
+ *  - content: NIP-44 self-encrypted JSON
+ *    `{id,title,items,recipeLinks,notes,createdAt,updatedAt}` plus any field this
+ *    app doesn't know, kept as it was read ([GroceryList.extras], [GroceryItem.extras])
  *
- * PRIVACY NOTE (ported as-is for parity): the recipe `a` tags are PLAINTEXT —
- * any relay operator can see which recipes feed a user's shopping list, even
- * though the list contents are encrypted. This deliberately mirrors web (the
- * mealplan contract explicitly deviates from it; see
- * docs/mealplan-contract.md "No plaintext recipe tags"). Tracked upstream as
- * zapcooking/frontend#549 — do not "fix" here without a cross-platform
- * decision, or the two clients stop round-tripping.
+ * PRIVACY NOTE: the recipe `a` tags are PLAINTEXT, so any relay operator can see
+ * which recipes feed a user's shopping list. `recipeLinks` in the encrypted
+ * content replaces them (zapcooking/frontend#549). This is release 1 of two: both
+ * copies are written so older apps keep working. Don't drop the tags here without
+ * the cross-platform release 2 decision.
  *
  * Grocery has NO decrypt-failed state — an unreadable list is skipped
  * per-list ([decryptListEvent] returns null). That distinction is
@@ -45,6 +50,14 @@ object GroceryEvents {
 
     private const val ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
+    private val NO_EXTRAS = JsonObject(emptyMap())
+    private const val RECIPE_LINKS_KEY = "recipeLinks"
+    private const val RECIPE_COORDINATE_PREFIX = "30023:"
+    private val LIST_KEYS =
+        setOf("id", "title", "items", RECIPE_LINKS_KEY, "notes", "createdAt", "updatedAt")
+    private val ITEM_KEYS =
+        setOf("id", "name", "quantity", "category", "checked", "recipeId", "addedAt")
+
     // Web parity: readers ignore unknown keys; writers omit null/absent fields
     // (JSON.stringify drops undefined) but DO emit defaults like checked=false.
     private val json = Json {
@@ -57,6 +70,9 @@ object GroceryEvents {
      * One grocery item. Field order IS the wire order (web createGroceryItem's
      * object literal): id, name, quantity, category, checked, recipeId, addedAt.
      * All fields defaulted so a sparse/legacy web item still decodes.
+     *
+     * [extras] holds every other field, untouched (web's `sources`, `unit`,
+     * `origin`...). Always derive a changed item with `copy`, so they survive.
      */
     @Serializable
     data class GroceryItem(
@@ -68,9 +84,13 @@ object GroceryEvents {
         /** a-coordinate of the recipe this item came from ("30023:pubkey:dTag"). */
         val recipeId: String? = null,
         val addedAt: Long = 0,
+        @Transient val extras: JsonObject = NO_EXTRAS,
     )
 
-    /** A decrypted grocery list. [recipeLinks] come from the event's `a` tags, not the payload. */
+    /**
+     * A decrypted grocery list. See [readRecipeLinks] for where [recipeLinks]
+     * come from. [extras] holds the payload fields this app doesn't know, untouched.
+     */
     data class GroceryList(
         val id: String,
         val title: String,
@@ -79,10 +99,11 @@ object GroceryEvents {
         val notes: String? = null,
         val createdAt: Long,
         val updatedAt: Long,
+        val extras: JsonObject = NO_EXTRAS,
     )
 
-    /** The encrypted JSON payload — declaration order is the wire key order
-     *  (web saveGroceryList's object literal). */
+    /** The payload fields this app knows, except `recipeLinks`, which is read
+     *  separately so that a malformed one can't stop the list from opening. */
     @Serializable
     private data class Payload(
         val id: String = "",
@@ -130,17 +151,21 @@ object GroceryEvents {
         return tags
     }
 
-    /** The encrypted-payload JSON, byte-matching web's `JSON.stringify` output. */
-    fun encodePayload(list: GroceryList): String = json.encodeToString(
-        Payload(
-            id = list.id,
-            title = list.title,
-            items = list.items,
-            notes = list.notes,
-            createdAt = list.createdAt,
-            updatedAt = list.updatedAt,
+    /** The payload JSON: known fields first, then whatever else the list carried. */
+    fun encodePayload(list: GroceryList): String {
+        val known = LinkedHashMap<String, JsonElement>()
+        known["id"] = JsonPrimitive(list.id)
+        known["title"] = JsonPrimitive(list.title)
+        known["items"] = JsonArray(
+            list.items.map { JsonObject(json.encodeToJsonElement(it).jsonObject + it.extras) }
         )
-    )
+        // Always present, even when empty: a missing field means an older app saved last.
+        known[RECIPE_LINKS_KEY] = JsonArray(list.recipeLinks.map(::JsonPrimitive))
+        list.notes?.let { known["notes"] = JsonPrimitive(it) }
+        known["createdAt"] = JsonPrimitive(list.createdAt)
+        known["updatedAt"] = JsonPrimitive(list.updatedAt)
+        return JsonObject(known + list.extras).toString()
+    }
 
     /**
      * Build + sign a grocery-list event: NIP-44 self-encrypt the payload, then
@@ -171,11 +196,29 @@ object GroceryEvents {
         return dTagOf(event)?.startsWith(D_TAG_PREFIX) == true
     }
 
-    /** Web parity: only kind-30023 recipe coordinates count as links. */
-    fun extractRecipeLinks(event: NostrEvent): List<String> =
-        event.tags
-            .filter { it.size >= 2 && it[0] == "a" && it[1].startsWith("30023:") }
-            .map { it[1] }
+    /**
+     * Recipe links, from the first of these that exists:
+     *  1. `recipeLinks` in the content, if it's a list. Empty means no links, and
+     *     bad entries are skipped.
+     *  2. The event's `a` tags (the last save was by an app without `recipeLinks`).
+     *  3. The items' own recipe ids.
+     *
+     * Only kind-30023 coordinates count. Repeats are dropped: the list screen
+     * keys its chips by coordinate and would crash on a duplicate.
+     */
+    private fun readRecipeLinks(payload: JsonObject, event: NostrEvent, items: List<GroceryItem>): List<String> {
+        val inContent = payload[RECIPE_LINKS_KEY] as? JsonArray
+        val links = if (inContent != null) {
+            inContent.mapNotNull { entry -> (entry as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull }
+        } else {
+            event.tags.filter { it.size >= 2 && it[0] == "a" }.map { it[1] }
+                .filter { it.startsWith(RECIPE_COORDINATE_PREFIX) }
+                .ifEmpty { items.mapNotNull { it.recipeId } }
+        }
+        return links.filter { it.startsWith(RECIPE_COORDINATE_PREFIX) }.distinct()
+    }
+
+    private fun JsonObject.extrasBeyond(known: Set<String>) = JsonObject(filterKeys { it !in known })
 
     /** Author-scoped fetch filter (web parity: no `#d` — relays can't prefix-match,
      *  so reads fetch the author's 30078s and filter client-side). */
@@ -212,15 +255,23 @@ object GroceryEvents {
             }
             val plaintext = (if (gate != null) gate.attempt(event.content, decrypt) else decrypt())
                 ?: return null
-            val payload = json.decodeFromString<Payload>(plaintext)
+            val raw = json.parseToJsonElement(plaintext).jsonObject
+            val payload = json.decodeFromJsonElement(Payload.serializer(), raw)
+            val rawItems = raw["items"] as? JsonArray ?: JsonArray(emptyList())
+            val items = payload.items.mapIndexed { i, item ->
+                item.copy(extras = rawItems[i].jsonObject.extrasBeyond(ITEM_KEYS))
+            }
             GroceryList(
                 id = payload.id.ifBlank { listId },
                 title = payload.title.ifBlank { UNTITLED },
-                items = payload.items,
-                recipeLinks = extractRecipeLinks(event),
+                items = items,
+                recipeLinks = readRecipeLinks(raw, event, items),
                 notes = payload.notes,
                 createdAt = payload.createdAt.takeIf { it > 0 } ?: event.created_at,
-                updatedAt = payload.updatedAt.takeIf { it > 0 } ?: event.created_at,
+                // Web stamps the payload before signing, so created_at can be later.
+                // The next save has to beat both.
+                updatedAt = maxOf(payload.updatedAt, event.created_at),
+                extras = raw.extrasBeyond(LIST_KEYS),
             )
         } catch (e: CancellationException) {
             throw e

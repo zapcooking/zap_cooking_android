@@ -25,6 +25,9 @@ class ContractFixtureChecksumTest {
             // From frontend docs/mealplan-contract.md (PR #649).
             "mealplan-eligibility.vectors.json" to
                 "36e19caaa2ecc7df9005c1dc6f342a92a7cbe4b685faa3461c236fd3c39f531d",
+            // Shared grocery list format, release 1 (zapcooking/frontend#549).
+            "grocery-list.vectors.json" to
+                "e95d042007ca6f2f81638b4aa30ed16149336a9df915505504a3d4ef3724001c",
         )
     }
 
