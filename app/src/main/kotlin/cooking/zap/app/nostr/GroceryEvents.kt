@@ -177,19 +177,13 @@ object GroceryEvents {
             .filter { it.size >= 2 && it[0] == "a" && it[1].startsWith("30023:") }
             .map { it[1] }
 
-    /** Author-scoped fetch filter (web parity: no `#d` — relays can't prefix-match,
-     *  so reads fetch the author's 30078s and filter client-side). */
-    fun groceryFilter(pubkeyHex: String): Filter = Filter(
-        kinds = listOf(KIND),
-        authors = listOf(pubkeyHex),
-        limit = 100,
-    )
-
     /**
      * Decrypt + parse one grocery event. Returns null for non-grocery d-tags,
-     * refused/denied prompts (via [gate]), and any decrypt/parse failure — a
-     * broken list is skipped, never fatal, and grocery deliberately has no
-     * decrypt-failed state (planner-only distinction).
+     * refused/denied prompts (via [gate]), and any decrypt/parse failure. That
+     * one list is locked: it isn't gone or empty, and the others still load.
+     *
+     * [askAgain]: the cook tapped Try again about this list, so an earlier
+     * denial doesn't count.
      *
      * Legacy web lists may be NIP-04 (`?iv=` envelope) — dispatched by
      * [detectEncryptionMethod] to the signer's nip04 path.
@@ -198,6 +192,7 @@ object GroceryEvents {
         event: NostrEvent,
         signer: NostrSigner,
         gate: SignerDecryptGate? = null,
+        askAgain: Boolean = false,
     ): GroceryList? {
         val listId = listIdFrom(event) ?: return null
         if (event.content.isBlank()) return null
@@ -210,7 +205,7 @@ object GroceryEvents {
                     { signer.nip04Decrypt(event.content, event.pubkey) }
                 }
             }
-            val plaintext = (if (gate != null) gate.attempt(event.content, decrypt) else decrypt())
+            val plaintext = (if (gate != null) gate.attempt(event.content, askAgain, decrypt) else decrypt())
                 ?: return null
             val payload = json.decodeFromString<Payload>(plaintext)
             GroceryList(

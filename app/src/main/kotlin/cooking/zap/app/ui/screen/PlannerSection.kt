@@ -9,23 +9,18 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -40,7 +35,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -59,9 +53,6 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -87,9 +78,13 @@ import cooking.zap.app.repo.RecipeRepository
 import cooking.zap.app.ui.component.CheffyIcon
 import cooking.zap.app.ui.component.CheffyPlanSheet
 import cooking.zap.app.ui.component.GenerateGrocerySheet
+import cooking.zap.app.ui.component.NewerVersionNotice
+import cooking.zap.app.ui.component.PinnedNotice
 import cooking.zap.app.ui.component.PlannerNotesDialog
 import cooking.zap.app.ui.component.RecipePickerSheet
+import cooking.zap.app.ui.component.RecordNotice
 import cooking.zap.app.ui.component.SlotEditorDialog
+import cooking.zap.app.ui.component.dimmed
 import cooking.zap.app.ui.util.LocalCanSign
 import cooking.zap.app.viewmodel.CheffyPlanViewModel
 import cooking.zap.app.viewmodel.CookbookViewModel
@@ -287,9 +282,9 @@ fun PlannerSection(
                         editable = editable,
                         notice = {
                             when {
-                                heldNotice != null && (refreshing || newer == null) -> WeekNotice(heldNotice)
-                                heldNotice != null && newer?.plan == null -> WeekNotice(heldNotice) {
-                                    RetryButton { viewModel.retry() }
+                                heldNotice != null && (refreshing || newer == null) -> RecordNotice(heldNotice)
+                                heldNotice != null && newer?.plan == null -> RecordNotice(heldNotice) {
+                                    TextButton(onClick = { viewModel.retry() }) { Text(stringResource(R.string.planner_retry)) }
                                 }
                                 heldNotice != null && newer != null -> NewerVersionNotice(
                                     text = heldNotice,
@@ -299,8 +294,8 @@ fun PlannerSection(
                                     onKeepMine = { viewModel.keepMine(currentWeekId) },
                                     onUseNewer = { viewModel.useNewer(currentWeekId) },
                                 )
-                                currentWeekId in staleWeeks -> WeekNotice(stringResource(R.string.planner_stale_notice)) {
-                                    RetryButton { viewModel.retry() }
+                                currentWeekId in staleWeeks -> RecordNotice(stringResource(R.string.planner_stale_notice)) {
+                                    TextButton(onClick = { viewModel.retry() }) { Text(stringResource(R.string.planner_retry)) }
                                 }
                             }
                         },
@@ -421,11 +416,11 @@ fun PlannerSection(
                         showGenerate = false
                         return@launch
                     }
-                    resolvedATags.forEach { groceryViewModel.addRecipeLink(listId, it) }
                     val addedAt = System.currentTimeMillis() / 1000
-                    rows.forEach { row ->
-                        groceryViewModel.addItem(
-                            listId,
+                    groceryViewModel.addFromRecipes(
+                        listId,
+                        resolvedATags,
+                        rows.map { row ->
                             GroceryEvents.GroceryItem(
                                 id = UUID.randomUUID().toString(),
                                 name = row.ingredient.name,
@@ -433,9 +428,9 @@ fun PlannerSection(
                                 category = row.ingredient.category,
                                 recipeId = row.recipeId,
                                 addedAt = addedAt,
-                            ),
-                        )
-                    }
+                            )
+                        },
+                    )
                     showGenerate = false
                     onOpenGroceryList(listId)
                 }
@@ -685,23 +680,8 @@ private fun WeekBody(
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val half = maxHeight / 2
         Column(Modifier.fillMaxSize()) {
-            // Not in the list, which opens scrolled to today. With large text on a small screen it
-            // scrolls by itself, so the week keeps at least half.
-            Box(
-                Modifier
-                    .heightIn(max = half)
-                    .padding(horizontal = 12.dp)
-                    .verticalScroll(rememberScrollState()),
-            ) { notice() }
-            if (showing != null) {
-                Text(
-                    showing,
-                    style = MaterialTheme.typography.titleSmall,
-                    modifier = Modifier
-                        .padding(start = 12.dp, end = 12.dp, bottom = 8.dp)
-                        .semantics { liveRegion = LiveRegionMode.Polite },
-                )
-            }
+            // Not in the list, which opens scrolled to today.
+            PinnedNotice(maxHeight = half, showing = showing, notice = notice)
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxWidth().weight(1f),
@@ -734,63 +714,6 @@ private fun WeekBody(
             }
         }
     }
-}
-
-/** A notice above the week, with what the cook can do about it. */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun WeekNotice(text: String, buttons: (@Composable () -> Unit)? = null) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .padding(bottom = 8.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = if (buttons == null) 12.dp else 4.dp),
-    ) {
-        Text(
-            text,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        if (buttons != null) {
-            Spacer(Modifier.height(8.dp))
-            FlowRow(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) { buttons() }
-        }
-    }
-}
-
-/** The cook's changes aren't saved, and a newer version exists. Neither choice is preselected. */
-@Composable
-private fun NewerVersionNotice(
-    text: String,
-    canKeepMine: Boolean,
-    showingNewer: Boolean,
-    onShowNewer: (Boolean) -> Unit,
-    onKeepMine: () -> Unit,
-    onUseNewer: () -> Unit,
-) {
-    WeekNotice(text) {
-        if (canKeepMine) {
-            OutlinedButton(onClick = onKeepMine) { Text(stringResource(R.string.planner_keep_mine)) }
-        }
-        OutlinedButton(onClick = onUseNewer) { Text(stringResource(R.string.planner_use_newer)) }
-        TextButton(onClick = { onShowNewer(!showingNewer) }) {
-            Text(
-                stringResource(if (showingNewer) R.string.planner_see_mine else R.string.planner_see_newer),
-                style = MaterialTheme.typography.labelSmall,
-            )
-        }
-    }
-}
-
-@Composable
-private fun RetryButton(onClick: () -> Unit) {
-    TextButton(onClick = onClick) { Text(stringResource(R.string.planner_retry)) }
 }
 
 @Composable
@@ -856,9 +779,6 @@ private fun WeekNotesRow(notes: String?, editable: Boolean, paused: Boolean, onT
         )
     }
 }
-
-/** Material's opacity for something disabled. */
-private fun Modifier.dimmed(on: Boolean): Modifier = if (on) alpha(0.38f) else this
 
 @Composable
 private fun DayCard(

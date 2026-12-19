@@ -183,6 +183,7 @@ import cooking.zap.app.ui.util.LocalCanSign
 import cooking.zap.app.ui.component.CookingUtilitiesSheet
 import cooking.zap.app.ui.component.FloatingTimerBar
 import cooking.zap.app.ui.component.TimerCompletionOverlay
+import cooking.zap.app.ui.component.groceryProblemText
 import cooking.zap.app.viewmodel.CookingTimerViewModel
 import android.widget.Toast
 
@@ -1130,7 +1131,15 @@ fun WispNavHost(
                     context.getString(R.string.grocery_error_signer_missing)
                 is cooking.zap.app.repo.GroceryRepository.WriteResult.SignerError ->
                     context.getString(R.string.grocery_error_signer, result.message)
-                is cooking.zap.app.repo.GroceryRepository.WriteResult.Ok -> null
+                is cooking.zap.app.repo.GroceryRepository.WriteResult.NewerExists ->
+                    context.getString(R.string.grocery_error_save_stopped, result.title)
+                is cooking.zap.app.repo.GroceryRepository.WriteResult.DeleteStopped ->
+                    context.getString(R.string.grocery_error_delete_stopped, result.title)
+                is cooking.zap.app.repo.GroceryRepository.WriteResult.NotAdded ->
+                    context.getString(R.string.grocery_error_not_added)
+                is cooking.zap.app.repo.GroceryRepository.WriteResult.Ok,
+                is cooking.zap.app.repo.GroceryRepository.WriteResult.AccountChanged,
+                -> null
             }
             if (message != null) {
                 android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
@@ -3768,6 +3777,7 @@ fun WispNavHost(
             if (showAddToGrocery) {
                 val groceryLists by addToGroceryViewModel.lists.collectAsState()
                 val groceryListsLoading by addToGroceryViewModel.isLoading.collectAsState()
+                val groceryStatus by addToGroceryViewModel.status.collectAsState()
                 val groceryRecipe by recipeDetailViewModel.recipe.collectAsState()
                 val groceryRecipeEvent = recipeDetailEvent
                 // Web parity: parse the raw markdown body (the fixture-governed
@@ -3785,19 +3795,18 @@ fun WispNavHost(
                     ingredients = parsedIngredients,
                     lists = groceryLists,
                     listsLoading = groceryListsLoading,
+                    listsProblem = groceryProblemText(groceryStatus, groceryLists.size),
+                    onRetry = { addToGroceryViewModel.retry() },
                     onCreateList = { name -> addToGroceryViewModel.createListReturningId(name) },
                     onConfirm = { listId, selected ->
                         showAddToGrocery = false
                         // Web AddToListModal order: link the recipe, then add each
-                        // selected item stamped with the recipe coordinate. The
-                        // debounced saver coalesces this burst into one publish.
-                        if (recipeCoordinate != null) {
-                            addToGroceryViewModel.addRecipeLink(listId, recipeCoordinate)
-                        }
+                        // selected item stamped with the recipe coordinate, in one save.
                         val addedAt = System.currentTimeMillis() / 1000
-                        selected.forEach { ingredient ->
-                            addToGroceryViewModel.addItem(
-                                listId,
+                        addToGroceryViewModel.addFromRecipes(
+                            listId,
+                            listOfNotNull(recipeCoordinate),
+                            selected.map { ingredient ->
                                 cooking.zap.app.nostr.GroceryEvents.GroceryItem(
                                     id = java.util.UUID.randomUUID().toString(),
                                     name = ingredient.name,
@@ -3805,9 +3814,9 @@ fun WispNavHost(
                                     category = ingredient.category,
                                     recipeId = recipeCoordinate,
                                     addedAt = addedAt,
-                                ),
-                            )
-                        }
+                                )
+                            },
+                        )
                         // "Open list": land on the target list so the add is
                         // immediately visible (the planner/grocery nav idiom).
                         navController.navigate(Routes.groceryList(listId))
@@ -4036,7 +4045,7 @@ fun WispNavHost(
                 // Cold entry (process-death restore straight into this route):
                 // the repo hasn't loaded yet — cache-paint + relay fill. Warm
                 // entry from the section skips this; reloading would be wasted.
-                if (feedViewModel.groceryRepo.lists.value.isEmpty()) groceryDetailViewModel.load()
+                if (!feedViewModel.groceryRepo.status.value.initialized) groceryDetailViewModel.load()
             }
             GroceryListDetailScreen(
                 viewModel = groceryDetailViewModel,

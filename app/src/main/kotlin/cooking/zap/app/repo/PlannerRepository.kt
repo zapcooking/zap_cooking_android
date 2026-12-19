@@ -8,12 +8,12 @@ import cooking.zap.app.mealplan.Schema
 import cooking.zap.app.mealplan.Week
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
-import cooking.zap.app.nostr.Nip65
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.SignerDecryptGate
 import cooking.zap.app.relay.OutboxRouter
 import cooking.zap.app.relay.OwnRecordReader
+import cooking.zap.app.relay.OwnRecordRelays
 import cooking.zap.app.relay.OwnRecords
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
@@ -91,9 +91,8 @@ class PlannerRepository(
 
     private val reader = OwnRecordReader(relayPool, readTimeouts)
 
-    /** Asked for before the plans, so it waits less. */
-    private val relayListReader =
-        OwnRecordReader(relayPool, readTimeouts.copy(silentMs = minOf(readTimeouts.silentMs, 4_000)))
+    private val relays =
+        OwnRecordRelays(relayPool, outboxRouter, readTimeouts, WRITE_EXCLUDE, userReadRelaysProvider)
 
     /** Replaced by [reset], so a save the last account's signer never answered can't block the next one. */
     @Volatile private var writeMutex = Mutex()
@@ -103,9 +102,6 @@ class PlannerRepository(
 
     /** Ids of the versions published this session. */
     private val ownSaves: MutableSet<String> = ConcurrentHashMap.newKeySet()
-
-    /** Write relays found by [ownWriteRelays]. Empty when the cook has no relay list. */
-    private val foundWriteRelays = ConcurrentHashMap<String, List<String>>()
 
     /** Newest stamp seen or published per weekId — saves and deletions must exceed this. */
     private val lastPublishStamp = ConcurrentHashMap<String, Long>()
@@ -205,48 +201,17 @@ class PlannerRepository(
         maxOf(lastPublishStamp[weekId] ?: 0L, newestSeen[weekId]?.created_at ?: 0L)
 
     private suspend fun fetchFromRelays(author: String, dTags: List<String>): OwnRecords {
-        val (own, allKnown) = ownWriteRelays(author)
+        val (own, allKnown) = relays.own("mealplan-", author)
         val read = reader.read(
             subIdPrefix = "mealplan-",
             author = author,
             filter = Filter(kinds = listOf(KIND), authors = listOf(author), dTags = dTags, limit = dTags.size * 3),
             counted = own,
-            also = readRelays(),
+            also = relays.others(),
         )
         // Plans may be on relays nobody was told to ask.
         return if (allKnown) read else read.copy(complete = false)
     }
-
-    /**
-     * Every relay this cook's plans are saved to: their relay list, where other apps and
-     * web publish, plus this app's write relays. Not pantry (#174), which never stores them.
-     *
-     * On a new phone the relay list may not have arrived yet, and the default relays alone
-     * would wrongly confirm there's no plan. So it's asked for first, once. The second value
-     * is false when that went unanswered.
-     */
-    private suspend fun ownWriteRelays(author: String): Pair<List<String>, Boolean> {
-        val pool = relayPool.getWriteRelayUrls()
-        var listed = outboxRouter.knownWriteRelays(author) ?: foundWriteRelays[author]
-        if (listed == null) {
-            val found = relayListReader.read(
-                subIdPrefix = "mealplan-relays-",
-                author = author,
-                filter = Filter(kinds = listOf(10002), authors = listOf(author), limit = 1),
-                counted = withoutPantry(pool),
-                also = RelayConfig.DEFAULT_INDEXER_RELAYS,
-            )
-            listed = found.events.firstOrNull()
-                ?.let { Nip65.parseRelayList(it) }
-                ?.filter { it.write }?.map { it.url }
-                .orEmpty()
-            if (listed.isEmpty() && !found.complete) return withoutPantry(pool) to false
-            foundWriteRelays[author] = listed
-        }
-        return withoutPantry(listed + pool) to true
-    }
-
-    private fun withoutPantry(urls: List<String>) = PlannerLogic.writeTargets(urls, WRITE_EXCLUDE)
 
     // ---- publish / delete ---------------------------------------------------
 
@@ -348,19 +313,4 @@ class PlannerRepository(
     }
 
     private fun nowSeconds(): Long = System.currentTimeMillis() / 1000
-
-    private fun readRelays(): List<String> {
-        val bad = relayPool.healthTracker?.getBadRelays().orEmpty()
-        val excludeNormalized = WRITE_EXCLUDE.mapTo(HashSet()) { RelayConfig.normalizeForCompare(it) }
-        val union = LinkedHashSet<String>()
-        fun add(url: String) {
-            val normalized = url.trim().trimEnd('/')
-            if (normalized.isBlank() || normalized in bad) return
-            if (RelayConfig.normalizeForCompare(normalized) in excludeNormalized) return
-            union.add(normalized)
-        }
-        RelayConfig.DEFAULTS.filter { it.read }.forEach { add(it.url) }
-        userReadRelaysProvider().forEach(::add)
-        return union.toList()
-    }
 }

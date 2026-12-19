@@ -16,8 +16,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.Button
@@ -76,6 +78,9 @@ fun AddToGroceryListSheet(
     ingredients: List<IngredientParser.ParsedIngredient>,
     lists: List<GroceryList>,
     listsLoading: Boolean,
+    /** Why lists may be missing below. */
+    listsProblem: String?,
+    onRetry: () -> Unit,
     onCreateList: suspend (name: String) -> String?,
     onConfirm: (listId: String, selected: List<IngredientParser.ParsedIngredient>) -> Unit,
     onDismiss: () -> Unit,
@@ -108,6 +113,8 @@ fun AddToGroceryListSheet(
 
         Column(
             modifier = Modifier
+                // With large text, or a notice, this can be taller than the screen.
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp)
                 .navigationBarsPadding(),
@@ -199,6 +206,10 @@ fun AddToGroceryListSheet(
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (listsProblem != null) {
+                Spacer(Modifier.height(8.dp))
+                RecordNotice(listsProblem) { GroceryTryAgain(loading = listsLoading, onClick = onRetry) }
+            }
             if (listsLoading && lists.isEmpty()) {
                 Box(
                     contentAlignment = Alignment.Center,

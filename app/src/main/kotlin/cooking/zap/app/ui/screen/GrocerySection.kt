@@ -45,6 +45,10 @@ import androidx.compose.ui.unit.dp
 import cooking.zap.app.R
 import cooking.zap.app.nostr.GroceryEvents.GroceryList
 import cooking.zap.app.ui.component.DeleteGroceryListDialog
+import cooking.zap.app.ui.component.GroceryTryAgain
+import cooking.zap.app.ui.component.RecordNotice
+import cooking.zap.app.ui.component.dimmed
+import cooking.zap.app.ui.component.groceryProblemText
 import cooking.zap.app.viewmodel.GroceryListViewModel
 import kotlinx.coroutines.launch
 
@@ -65,6 +69,8 @@ fun GrocerySection(
 ) {
     val lists by viewModel.lists.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
+    val status by viewModel.status.collectAsState()
+    val problem = groceryProblemText(status, lists.size)
     val scope = rememberCoroutineScope()
     var isCreating by remember { mutableStateOf(false) }
     var deleteTarget by rememberSaveable { mutableStateOf<String?>(null) }
@@ -85,11 +91,11 @@ fun GrocerySection(
     }
 
     when {
-        isLoading && lists.isEmpty() -> Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        lists.isEmpty() && (isLoading || !status.initialized) && problem == null -> Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator(Modifier.size(32.dp), strokeWidth = 2.dp)
         }
 
-        lists.isEmpty() -> Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        lists.isEmpty() && problem == null -> Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier.padding(horizontal = 32.dp),
@@ -122,12 +128,23 @@ fun GrocerySection(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
+                Text(
+                    if (status.refreshing.isEmpty()) "" else stringResource(R.string.planner_refreshing),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
                 FilledTonalButton(onClick = ::createAndOpen, enabled = !isCreating) {
                     Icon(Icons.Default.Add, contentDescription = null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(stringResource(R.string.grocery_new_list))
+                }
+            }
+            if (problem != null) {
+                Column(Modifier.padding(horizontal = 16.dp)) {
+                    RecordNotice(problem) { GroceryTryAgain(isLoading) { viewModel.retry() } }
                 }
             }
             LazyColumn(
@@ -138,6 +155,8 @@ fun GrocerySection(
                 items(lists, key = { it.id }) { list ->
                     GroceryListCard(
                         list = list,
+                        canDelete = !status.isHeld(list.id),
+                        notSaved = list.id in status.newer,
                         onClick = { onOpenList(list.id) },
                         onDelete = { deleteTarget = list.id },
                     )
@@ -162,6 +181,9 @@ fun GrocerySection(
 @Composable
 private fun GroceryListCard(
     list: GroceryList,
+    canDelete: Boolean,
+    /** A newer version exists, so the cook has to open it and choose. */
+    notSaved: Boolean,
     onClick: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -180,15 +202,18 @@ private fun GroceryListCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = DateUtils.getRelativeTimeSpanString(list.updatedAt * 1000).toString(),
+                        text = if (notSaved) stringResource(R.string.grocery_changes_not_saved)
+                        else DateUtils.getRelativeTimeSpanString(list.updatedAt * 1000).toString(),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (notSaved) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                IconButton(onClick = onDelete) {
+                IconButton(onClick = onDelete, enabled = canDelete) {
                     Icon(
                         Icons.Outlined.Delete,
                         contentDescription = stringResource(R.string.cookbook_action_delete),
+                        modifier = Modifier.dimmed(!canDelete),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
