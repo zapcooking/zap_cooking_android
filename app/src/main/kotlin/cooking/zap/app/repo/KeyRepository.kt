@@ -232,7 +232,7 @@ class KeyRepository internal constructor(
 
     /**
      * Keep the active key from now on, even if its onboarding is never finished. Called before
-     * the sign-up publishes or registers anything under the key.
+     * the sign-up publishes, uploads or registers anything under the key.
      */
     fun keepSignUpKey() {
         encPrefs.edit().putBoolean(SIGN_UP_KEPT, true).apply()

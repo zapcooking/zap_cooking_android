@@ -95,6 +95,10 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
 
     private var suggestionsJob: Job? = null
     private var discoveryJob: Job? = null
+    private var uploadJob: Job? = null
+
+    /** The account the profile form was filled in for. */
+    private var formPubkey: String? = null
 
     companion object {
         private const val TAG = "OnboardingSuggestions"
@@ -154,7 +158,10 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
     fun updateAbout(value: String) { _about.value = value }
 
     fun uploadImage(contentResolver: ContentResolver, uri: Uri, signer: NostrSigner? = null) {
-        viewModelScope.launch {
+        // The upload is signed with the new key, so it counts as publishing: Back keeps the key.
+        keyRepo.keepSignUpKey()
+        uploadJob?.cancel()
+        uploadJob = viewModelScope.launch {
             try {
                 _uploading.value = "Uploading..."
                 val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
@@ -162,8 +169,11 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                 val mimeType = contentResolver.getType(uri) ?: "application/octet-stream"
                 val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin"
                 val url = blossomRepo.uploadMedia(bytes, mimeType, ext, signer)
+                currentCoroutineContext().ensureActive()
                 _picture.value = url
                 _uploading.value = null
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _error.value = "Upload failed: ${e.message}"
                 _uploading.value = null
@@ -187,6 +197,17 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
         val pubHex = keyRepo.getPubkeyHex() ?: keypair.pubkey.toHex()
         keyRepo.reloadPrefs(pubHex)
         blossomRepo.reload(pubHex)
+
+        // One account's name, bio and photo must not be filled in for the next. Same account
+        // (the screen was recreated): keep what was typed.
+        if (formPubkey != pubHex) {
+            formPubkey = pubHex
+            uploadJob?.cancel()
+            _uploading.value = null
+            _name.value = ""
+            _about.value = ""
+            _picture.value = ""
+        }
 
         // Reload wallet repos so mnemonic + mode are stored under the correct pubkey prefs
         walletModeRepo?.reload(pubHex)
@@ -227,12 +248,15 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Stop the work [startDiscovery] began. It ends by connecting the new account's wallet,
-     * which must not happen once another account is active.
+     * Stop the work [startDiscovery] began, and any photo upload. Discovery ends by connecting
+     * the new account's wallet, which must not happen once another account is active.
      */
     fun cancelDiscovery() {
         discoveryJob?.cancel()
         discoveryJob = null
+        uploadJob?.cancel()
+        uploadJob = null
+        _uploading.value = null
         _probingUrl.value = null
     }
 
