@@ -16,7 +16,12 @@ data class ListVersion(val at: Long, val id: String) {
 }
 
 /** A save that was signed and sent, whether or not any relay is known to have it. */
-data class SentList(val version: ListVersion, val list: GroceryList)
+data class SentList(
+    val version: ListVersion,
+    val list: GroceryList,
+    /** Ids of the items that were in no version before this one. */
+    val added: List<String>,
+)
 
 /**
  * Puts the cook's changes on top of a newer version of a grocery list, saved somewhere
@@ -103,17 +108,24 @@ object GroceryCombine {
         return Combined(list.copy(updatedAt = maxOf(mine.updatedAt, newer.updatedAt)), kept, changed = true)
     }
 
+    /** A save, with the items first added in it. [confirmed] and [sent] are what came before. */
+    fun sentList(version: ListVersion, list: GroceryList, confirmed: GroceryList?, sent: List<SentList>): SentList {
+        val earlier = (sent.map { it.list } + listOfNotNull(confirmed)).flatMapTo(HashSet()) { l -> l.items.map { it.id } }
+        return SentList(version, list, list.items.map { it.id }.filterNot { it in earlier })
+    }
+
     /**
      * What the newer version was built on. A save can reach a relay even though it looked
-     * like it failed. If the newer version is one of those, or holds an item that only ever
-     * existed in one, the cook's changes are the ones made since.
+     * like it failed. If the newer version is one of those, or holds an item first added in
+     * one, the cook's changes are the ones made since. An item in the confirmed version says
+     * nothing: the newer version can have it from there.
      */
     fun baseFor(newerId: String, newer: GroceryList, confirmed: GroceryList?, sent: List<SentList>): GroceryList {
         val ids = newer.items.mapTo(HashSet()) { it.id }
-        val earlier = confirmed?.items.orEmpty().mapTo(HashSet()) { it.id }
+        val known = confirmed?.items.orEmpty().mapTo(HashSet()) { it.id }
         for (save in sent.asReversed()) {
             if (save.version.id == newerId) return save.list
-            if (save.list.items.any { it.id !in earlier && it.id in ids }) return save.list
+            if (save.added.any { it in ids && it !in known }) return save.list
         }
         // Nothing known: everything here counts as the cook's, except what can only be one or the other.
         return confirmed ?: newer.copy(items = emptyList(), recipeLinks = emptyList(), notes = null)

@@ -77,7 +77,7 @@ data class UnsentList(
     private data class StoredList(val payload: String, val links: List<String> = emptyList())
 
     @Serializable
-    private data class StoredSent(val at: Long, val versionId: String, val list: StoredList)
+    private data class StoredSent(val at: Long, val versionId: String, val list: StoredList, val added: List<String> = emptyList())
 
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
@@ -93,7 +93,7 @@ data class UnsentList(
                     base = u.base?.stored(),
                     at = u.version.at,
                     versionId = u.version.id,
-                    sent = u.sent.map { StoredSent(it.version.at, it.version.id, it.list.stored()) },
+                    sent = u.sent.map { StoredSent(it.version.at, it.version.id, it.list.stored(), it.added) },
                     keptAfter = u.keptAfter,
                     keptItems = u.keptItems,
                 )
@@ -106,7 +106,7 @@ data class UnsentList(
                 mine = s.mine.list(s.id),
                 base = s.base?.list(s.id),
                 version = ListVersion(s.at, s.versionId),
-                sent = s.sent.map { SentList(ListVersion(it.at, it.versionId), it.list.list(s.id)) },
+                sent = s.sent.map { SentList(ListVersion(it.at, it.versionId), it.list.list(s.id), it.added) },
                 keptAfter = s.keptAfter,
                 keptItems = s.keptItems,
             )

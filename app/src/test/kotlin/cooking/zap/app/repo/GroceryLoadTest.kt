@@ -840,6 +840,48 @@ class GroceryLoadTest {
         assertEquals(listOf("Milk"), shown())
     }
 
+    /** The saves the phone remembers sending for its one unsaved list. */
+    private fun sentFromPhone() = phone[me.pubkeyHex]?.let { UnsentList.decode(it).single().sent }.orEmpty()
+
+    /** Two saves look failed, then another device adds Bread to the first one. */
+    private suspend fun twoSavesFail_andTheFirstIsAddedTo() {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        refuseEvents += urls
+        for (name in listOf("Eggs", "Tea")) {
+            add(name)
+            repo.saveNow("a")
+            // It was sent, and has stopped. The second time that's no news, so the cook isn't told again.
+            withTimeout(20_000) {
+                while (sentFromPhone().none { save -> save.list.items.any { it.name == name } }) delay(20)
+                repo.status.first { "a" !in it.saving && it.notices["a"]?.why == NotSaved.UNCONFIRMED }
+            }
+        }
+        assertEquals(listOf("Milk"), saved())
+        settle()
+        refuseEvents.clear()
+        save(list(System.currentTimeMillis() / 1000 + 100, "Milk", "Eggs", "Bread"))
+    }
+
+    @Test
+    fun twoSavesFailed_andTheFirstWasAddedTo_nothingIsLost() = runBlocking {
+        twoSavesFail_andTheFirstIsAddedTo()
+        repo.retrySave("a")
+        awaitSaved("Milk", "Eggs", "Bread", "Tea")
+        assertEquals(listOf("Milk", "Eggs", "Bread", "Tea"), shown())
+    }
+
+    @Test
+    fun twoSavesFailed_andTheAppWasClosed_nothingIsLostNextTime() = runBlocking {
+        twoSavesFail_andTheFirstIsAddedTo()
+        val added = sentFromPhone().map { it.added }.filter { it.isNotEmpty() }
+        assertEquals(listOf(listOf("Eggs"), listOf("Tea")), added)
+        // Eggs is taken off, which only counts if the phone still knows it was first added here.
+        repo.removeItem("a", "Eggs")
+        reopen(); load()
+        awaitSaved("Milk", "Bread", "Tea")
+    }
+
     // ---- relays that don't answer ----------------------------------------------------
 
     @Test

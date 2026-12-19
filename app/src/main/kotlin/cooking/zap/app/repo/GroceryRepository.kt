@@ -913,7 +913,8 @@ class GroceryRepository(
                 if (_status.value.notices[id]?.signingAgain == true) setNotice(id, null)
                 (second == Found.Same && !state.isBehind).also {
                     if (it) {
-                        state.sent = (state.sent + SentList(event.version(), list)).takeLast(SENT_KEPT)
+                        val save = GroceryCombine.sentList(event.version(), list, state.base, state.sent)
+                        state.sent = (state.sent + save).takeLast(SENT_KEPT)
                         remember()
                     }
                 }

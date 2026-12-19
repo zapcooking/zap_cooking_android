@@ -143,18 +143,97 @@ class GroceryCombineTest {
 
     // ---- what the newer version was built on ----------------------------------------
 
+    private val milk = list(item("Milk"))
+    private val eggs = list(item("Milk"), item("Eggs"))
+    private val tea = list(item("Milk"), item("Eggs"), item("Tea"))
+    private val bread = list(item("Milk"), item("Eggs"), item("Bread"))
+
+    /** Saves sent one after the other, with [confirmed] the same throughout. */
+    private fun send(confirmed: GroceryList?, vararg saves: GroceryList) =
+        saves.foldIndexed(emptyList<SentList>()) { i, sent, save ->
+            sent + GroceryCombine.sentList(ListVersion(i + 1L, "save${i + 1}"), save, confirmed, sent)
+        }
+
+    private fun result(
+        newer: GroceryList,
+        mine: GroceryList,
+        confirmed: GroceryList,
+        sent: List<SentList>,
+        id: String = "elsewhere",
+    ) = combine(GroceryCombine.baseFor(id, newer, confirmed, sent), mine, newer).list.items
+
     @Test
-    fun baseIsOurOwnSave_orOneWithAnItemOnlyOursHad() {
-        val confirmed = list(item("Milk"))
-        val sent = listOf(
-            SentList(ListVersion(1, "one"), list(item("Milk"), item("Eggs"))),
-            SentList(ListVersion(2, "two"), list(item("Milk"), item("Eggs"), item("Tea"))),
+    fun eachSave_knowsWhichItemsWereFirstAddedInIt() {
+        assertEquals(
+            listOf(listOf("Eggs"), listOf("Tea"), emptyList()),
+            send(milk, eggs, tea, list(item("Tea"))).map { it.added },
         )
-        fun base(id: String, vararg items: GroceryItem) = GroceryCombine.baseFor(id, list(*items), confirmed, sent)
-        assertEquals(sent[0].list, base("one"))
-        assertEquals(sent[1].list, base("other", item("Tea")))
-        assertEquals(sent[1].list, base("other", item("Eggs")))
-        assertEquals(confirmed, base("other", item("Milk")))
+        assertEquals(listOf("Milk"), send(null, milk).single().added)
+    }
+
+    @Test
+    fun aSaveThatIsTheNewerVersionItself_isTheBase_evenWhenItAddedNothing() {
+        val ticked = list(item("Milk", checked = true))
+        val sent = send(milk, eggs, ticked)
+        assertEquals(ticked, GroceryCombine.baseFor("save2", ticked, milk, sent))
+        assertEquals(eggs, GroceryCombine.baseFor("save1", eggs, milk, sent))
+        // Milk was ticked in that save, and unticked here since.
+        assertEquals(milk.items, result(ticked, milk, milk, sent, "save2"))
+        // Also when everything it added is confirmed by now.
+        assertEquals(eggs, GroceryCombine.baseFor("save1", eggs, bread, sent))
+    }
+
+    @Test
+    fun onlyWhatWasThereBefore_theBaseIsTheConfirmedVersion() {
+        assertEquals(milk, GroceryCombine.baseFor("elsewhere", list(item("Milk"), item("Oil")), milk, send(milk, eggs)))
+    }
+
+    /** Bread was removed there, which was taken in here, and then it was put back. */
+    @Test
+    fun anItemFromBeforeASave_removedThereAndPutBack_isNotOneThatSaveAdded() {
+        val before = list(item("Milk"), item("Bread"))
+        val sent = send(before, list(item("Milk"), item("Bread"), item("Eggs")))
+        assertEquals(before.items + item("Eggs"), result(before, eggs, milk, sent))
+    }
+
+    @Test
+    fun c21_builtOnTheFirstSave_whatTheSecondAddedStays() =
+        assertEquals(bread.items + item("Tea"), result(bread, tea, milk, send(milk, eggs, tea)))
+
+    @Test
+    fun c22_builtOnTheSecond_andOneThingItAddedWasRemoved_staysRemoved() {
+        val both = list(item("Milk"), item("Eggs"), item("Tea"), item("Rice"))
+        val there = list(item("Milk"), item("Eggs"), item("Rice"))
+        assertEquals(there.items, result(there, both, milk, send(milk, eggs, both)))
+    }
+
+    @Test
+    fun c23_theSecondWasFoundHereBeforeItsItemWasRemoved_staysRemoved() {
+        val sent = send(milk, eggs, tea)
+        assertEquals(tea, GroceryCombine.baseFor("save2", tea, milk, sent))
+        assertEquals(eggs.items, result(eggs, tea, tea, sent))
+    }
+
+    @Test
+    fun c24_builtOnTheFirst_aTickInTheSecondStays() {
+        val ticked = list(item("Milk", checked = true), item("Eggs"))
+        assertEquals(ticked.items + item("Bread"), result(bread, ticked, milk, send(milk, eggs, ticked)))
+    }
+
+    @Test
+    fun c25_tenMoreAfterThem_andOnlyTheLastTenAreKnown() {
+        val sent = send(milk, eggs, *Array(11) { tea })
+        assertEquals(bread.items + item("Tea"), result(bread, tea, milk, sent.takeLast(10)))
+    }
+
+    @Test
+    fun c26_c27_anEarlierSaveThatWentThrough_doesNotBringBackWhatWasRemoved() {
+        val sent = send(milk, eggs)
+        val ticked = item("Milk", checked = true)
+        val tickedBread = list(ticked, item("Eggs"), item("Bread"))
+        val expected = listOf(ticked, item("Eggs"))
+        assertEquals("C26: Bread removed here, Milk ticked there", expected, result(tickedBread, eggs, bread, sent))
+        assertEquals("C27: Milk ticked here, Bread removed there", expected, result(eggs, tickedBread, bread, sent))
     }
 
     @Test
@@ -174,7 +253,7 @@ class GroceryCombineTest {
         val mine = list(item("Milk", "2", checked = true, recipe = "r"), notes = "n", links = listOf("r"))
         val unsent = UnsentList(
             mine, list(item("Milk")), ListVersion(5, "v"),
-            listOf(SentList(ListVersion(6, "w"), mine)), keptAfter = 4, keptItems = listOf("Milk"),
+            listOf(SentList(ListVersion(6, "w"), mine, added = listOf("Milk"))), keptAfter = 4, keptItems = listOf("Milk"),
         )
         val new = UnsentList(list(), null, ListVersion.NONE, emptyList(), 0, emptyList())
         assertEquals(listOf(unsent, new), UnsentList.decode(UnsentList.encode(listOf(unsent, new))!!))
