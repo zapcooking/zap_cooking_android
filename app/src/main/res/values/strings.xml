@@ -923,6 +923,9 @@
     <string name="planner_empty_body">Tap any slot below to plan a meal.</string>
     <string name="planner_decrypt_failed_title">Couldn\'t unlock this week\'s plan</string>
     <string name="planner_decrypt_failed_body">The plan exists but couldn\'t be decrypted — your signer may have denied the request.</string>
+    <string name="planner_load_failed_title">Couldn\'t load this week\'s plan</string>
+    <string name="planner_load_failed_body">Check your connection and try again.</string>
+    <string name="planner_stale_notice">This week couldn\'t be refreshed. It may be out of date.</string>
     <string name="planner_retry">Retry</string>
     <string name="planner_read_only_banner">This week was created by a newer version of Zap Cooking and is read-only here.</string>
     <string name="planner_week_notes">Week notes</string>

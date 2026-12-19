@@ -71,7 +71,8 @@ object PlannerLogic {
 
     /**
      * Map a fetch result (or absence) to a sealed week state.
-     * Absent → [PlannerWeekState.Empty]; never collapse decrypt-failed into empty.
+     * Absent means relays confirmed there's no plan → [PlannerWeekState.Empty]. Never
+     * collapse decrypt-failed, or a week that couldn't be read, into empty.
      */
     fun toWeekState(
         weekId: String,
@@ -82,13 +83,14 @@ object PlannerLogic {
             PlannerWeekState.Loaded(result.plan, result.readOnly)
         is MealPlanFetchResult.DecryptFailed ->
             PlannerWeekState.DecryptFailed(result.error)
+        is MealPlanFetchResult.Unavailable -> PlannerWeekState.LoadFailed
     }
 
     /** Mutation allowed only on Empty or Loaded(readOnly=false). */
     fun canMutate(state: PlannerWeekState?): Boolean = when (state) {
         is PlannerWeekState.Empty -> true
         is PlannerWeekState.Loaded -> !state.readOnly
-        else -> false // null / Loading / DecryptFailed
+        else -> false // null / Loading / LoadFailed / DecryptFailed
     }
 
     fun planOf(state: PlannerWeekState?): Schema.MealPlan? = when (state) {
@@ -117,20 +119,30 @@ object PlannerLogic {
  */
 sealed class PlannerWeekState {
     data object Loading : PlannerWeekState()
-    /** Relays had no event for this week — editable empty skeleton. */
+    /**
+     * Relays didn't say whether there's a plan. A save replaces the whole week, so it
+     * can't be edited, deleted or shopped from.
+     */
+    data object LoadFailed : PlannerWeekState()
+    /** Relays confirmed there's no plan for this week — editable empty skeleton. */
     data class Empty(val plan: Schema.MealPlan) : PlannerWeekState()
     data class Loaded(val plan: Schema.MealPlan, val readOnly: Boolean) : PlannerWeekState()
     data class DecryptFailed(val error: String) : PlannerWeekState()
 }
 
-/** Repository fetch outcome for one week that had an event on relays. */
+/** Repository fetch outcome for one week. A week with no outcome is confirmed to have no plan. */
 sealed class MealPlanFetchResult {
     data class Ok(
         val weekId: String,
         val plan: Schema.MealPlan,
         val readOnly: Boolean,
         val event: NostrEvent,
+        /** The phone's copy, when relays didn't answer: there may be a newer one. */
+        val mayBeOutOfDate: Boolean = false,
     ) : MealPlanFetchResult()
+
+    /** Not found, but not enough relays answered to know. Never treat this as an empty week. */
+    data class Unavailable(val weekId: String) : MealPlanFetchResult()
 
     data class DecryptFailed(
         val weekId: String,

@@ -109,8 +109,8 @@ private val DAY_DATE_FMT = DateTimeFormatter.ofPattern("MMM d", Locale.US)
  * Recipe cells RENDER with title + thumbnail (cache + denormalized title
  * snapshot for offline).
  *
- * The four sealed [PlannerWeekState]s render distinctly (acceptance criteria):
- * Loading, Empty (banner + editable grid), Loaded (grid; read-only variant
+ * The sealed [PlannerWeekState]s render distinctly (acceptance criteria):
+ * Loading, LoadFailed (never shown as empty), Empty (banner + editable grid), Loaded (grid; read-only variant
  * shows a banner and disables editing), DecryptFailed (never shown as empty).
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -136,6 +136,7 @@ fun PlannerSection(
     val currentWeekId by viewModel.currentWeekId.collectAsState()
     val loading by viewModel.loading.collectAsState()
     val saving by viewModel.saving.collectAsState()
+    val staleWeeks by viewModel.staleWeeks.collectAsState()
     val canWrite by viewModel.canWrite.collectAsState()
     val canSign = LocalCanSign.current
     val cheffyVm: CheffyPlanViewModel = viewModel()
@@ -163,7 +164,7 @@ fun PlannerSection(
         candidateSource == null || zapCookingApi == null || signer == null -> null
         !canSign -> null
         state == null || state is PlannerWeekState.Loading -> null
-        state is PlannerWeekState.DecryptFailed -> null
+        state is PlannerWeekState.DecryptFailed || state is PlannerWeekState.LoadFailed -> null
         state is PlannerWeekState.Loaded && state.readOnly -> null
         else -> true
     }
@@ -229,7 +230,20 @@ fun PlannerSection(
                     }
 
                 state is PlannerWeekState.DecryptFailed ->
-                    DecryptFailedBody(onRetry = { viewModel.refresh() })
+                    WeekUnavailableBody(
+                        emoji = "🔒",
+                        title = stringResource(R.string.planner_decrypt_failed_title),
+                        body = stringResource(R.string.planner_decrypt_failed_body),
+                        onRetry = { viewModel.refresh() },
+                    )
+
+                state is PlannerWeekState.LoadFailed ->
+                    WeekUnavailableBody(
+                        emoji = "📡",
+                        title = stringResource(R.string.planner_load_failed_title),
+                        body = stringResource(R.string.planner_load_failed_body),
+                        onRetry = { viewModel.refresh() },
+                    )
 
                 plan != null ->
                     WeekBody(
@@ -238,6 +252,10 @@ fun PlannerSection(
                         isEmpty = state is PlannerWeekState.Empty,
                         readOnly = state is PlannerWeekState.Loaded && state.readOnly,
                         editable = editable,
+                        onRetryStale = if (currentWeekId in staleWeeks) {
+                            { viewModel.refresh() }
+                        } else null,
+                        loading = loading,
                         isCurrentWeek = isCurrentWeek,
                         recipeRepo = recipeRepo,
                         onSlotTap = { day, slot -> if (editable) slotTarget = "$day|$slot" },
@@ -542,22 +560,22 @@ private fun PlannerHeader(
 }
 
 @Composable
-private fun DecryptFailedBody(onRetry: () -> Unit) {
+private fun WeekUnavailableBody(emoji: String, title: String, body: String, onRetry: () -> Unit) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier.padding(horizontal = 32.dp),
         ) {
-            Text("🔒", style = MaterialTheme.typography.displaySmall)
+            Text(emoji, style = MaterialTheme.typography.displaySmall)
             Spacer(Modifier.height(8.dp))
             Text(
-                stringResource(R.string.planner_decrypt_failed_title),
+                title,
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurface,
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                stringResource(R.string.planner_decrypt_failed_body),
+                body,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -575,6 +593,9 @@ private fun WeekBody(
     isEmpty: Boolean,
     readOnly: Boolean,
     editable: Boolean,
+    /** Set when the last refresh failed, so this copy may be out of date. */
+    onRetryStale: (() -> Unit)?,
+    loading: Boolean,
     isCurrentWeek: Boolean,
     recipeRepo: RecipeRepository,
     onSlotTap: (day: String, slot: String) -> Unit,
@@ -607,6 +628,7 @@ private fun WeekBody(
     ) {
         item(key = "header") {
             Column {
+                if (onRetryStale != null) StaleBanner(loading = loading, onRetry = onRetryStale)
                 if (readOnly) ReadOnlyBanner()
                 if (isEmpty) EmptyBanner(onCheffyPlan = onCheffyPlan)
                 WeekNotesRow(notes = plan.notes, editable = editable, onTap = onWeekNotesTap)
@@ -627,6 +649,27 @@ private fun WeekBody(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun StaleBanner(loading: Boolean, onRetry: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(bottom = 8.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .padding(start = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            stringResource(R.string.planner_stale_notice),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onRetry, enabled = !loading) { Text(stringResource(R.string.planner_retry)) }
     }
 }
 

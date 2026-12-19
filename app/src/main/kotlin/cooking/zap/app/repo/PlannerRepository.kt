@@ -8,25 +8,23 @@ import cooking.zap.app.mealplan.Schema
 import cooking.zap.app.mealplan.Week
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
+import cooking.zap.app.nostr.Nip65
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.SignerDecryptGate
 import cooking.zap.app.relay.OutboxRouter
+import cooking.zap.app.relay.OwnRecordReader
+import cooking.zap.app.relay.OwnRecords
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
-import cooking.zap.app.relay.SubscriptionManager
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 
 /**
@@ -34,10 +32,12 @@ import kotlin.coroutines.CoroutineContext
  * web `plannerService.ts` on top of [Week]/[Schema]/[MealPlanEvents] (#173).
  *
  * **Pantry exclusion (adopted from #174 grocery):** publishes via
- * [RelayPool.sendToWriteRelaysExcluding] with [WRITE_EXCLUDE]; fetches pass
- * the same exclude into [OutboxRouter.subscribeToUserWriteRelays] (pantry
- * answers CLOSED not EOSE and would stall EOSE-counted waits). URL compares
- * use [RelayConfig.normalizeForCompare].
+ * [RelayPool.sendToWriteRelaysExcluding] with [WRITE_EXCLUDE]; fetches leave it
+ * out too (pantry refuses these kinds, which says nothing about whether a plan
+ * exists). URL compares use [RelayConfig.normalizeForCompare].
+ *
+ * **A week is one saved record, so a save replaces all of it.** A week is empty
+ * only when enough relays confirm it ([OwnRecordReader], same rule as web).
  *
  * Reads use exact multi-value `#d` ([Filter.dTags]) for a batch of week ids
  * (current + neighbors in one REQ). Decrypt failures surface as
@@ -48,17 +48,18 @@ class PlannerRepository(
     private val relayPool: RelayPool,
     private val outboxRouter: OutboxRouter,
     private val eventRepo: EventRepository,
-    private val subManager: SubscriptionManager,
-    private val scope: CoroutineScope,
     private val processingContext: CoroutineContext = Dispatchers.Default,
     private val userReadRelaysProvider: () -> List<String> = { emptyList() },
     private val userPubkeyProvider: () -> String? = { null },
     private val signerProvider: () -> NostrSigner? = { null },
+    /** This account's meal plans saved on the phone. */
+    private val savedOnPhone: (author: String) -> List<NostrEvent> = { author ->
+        eventRepo.eventPersistence?.getEventsByAuthorAndKind(author, KIND, limit = CACHE_LIMIT).orEmpty()
+    },
+    readTimeouts: OwnRecordReader.Timeouts = OwnRecordReader.Timeouts(),
 ) {
     companion object {
         const val KIND = MealPlanEvents.KIND
-        private const val EOSE_GRACE_MS = 2_000L
-        private const val FETCH_TIMEOUT_MS = 8_000L
         private const val CACHE_LIMIT = 200
 
         /** Relays a meal-plan event must never reach — same exclusion as grocery (#174). */
@@ -79,15 +80,29 @@ class PlannerRepository(
         ) : WriteResult
         data class SignerMissing(override val weekId: String) : WriteResult
         data class SignerError(override val weekId: String, val message: String) : WriteResult
+        /** The plan belongs to an account that's no longer signed in, so nothing was saved. */
+        data class AccountChanged(override val weekId: String) : WriteResult
     }
 
     private val _writeResults = MutableSharedFlow<WriteResult>(extraBufferCapacity = 16)
     val writeResults: SharedFlow<WriteResult> = _writeResults
 
-    private val subCounter = AtomicInteger(0)
-    private val writeMutex = Mutex()
+    private val reader = OwnRecordReader(relayPool, readTimeouts)
 
-    /** Last monotonic publish stamp per weekId — deletions must exceed this. */
+    /** Asked for before the plans, so it waits less. */
+    private val relayListReader =
+        OwnRecordReader(relayPool, readTimeouts.copy(silentMs = minOf(readTimeouts.silentMs, 4_000)))
+
+    /** Replaced by [reset], so a save the last account's signer never answered can't block the next one. */
+    @Volatile private var writeMutex = Mutex()
+
+    /** The newest version of each week published this session. */
+    private val published = ConcurrentHashMap<String, NostrEvent>()
+
+    /** Write relays found by [ownWriteRelays]. Empty when the cook has no relay list. */
+    private val foundWriteRelays = ConcurrentHashMap<String, List<String>>()
+
+    /** Newest stamp seen or published per weekId — saves and deletions must exceed this. */
     private val lastPublishStamp = ConcurrentHashMap<String, Long>()
 
     @Volatile private var decryptGate = SignerDecryptGate()
@@ -95,107 +110,112 @@ class PlannerRepository(
     // ---- fetch --------------------------------------------------------------
 
     /**
-     * Exact multi-#d fetch for [weekIds]. Returns a map keyed by weekId —
-     * absent key = no plan on relays; present = ok or decrypt-failed.
-     * Cache-first paint for matching d-tags, then relay fill.
+     * Exact multi-#d fetch for [weekIds], from relays and the phone together. The newest
+     * version wins wherever it came from, even when it can't be unlocked.
+     *
+     * Returns a map keyed by weekId. An absent key means relays confirmed there's no plan
+     * for that week; a week they didn't answer about is [MealPlanFetchResult.Unavailable].
      */
     suspend fun fetchMealPlans(weekIds: List<String>): Map<String, MealPlanFetchResult> =
         withContext(processingContext) {
             val author = userPubkeyProvider()?.trim().orEmpty()
             val signer = signerProvider()
-            if (author.isBlank() || signer == null || weekIds.isEmpty()) return@withContext emptyMap()
-
-            val dTags = weekIds.map { Week.dTagForWeek(it) }
-            val fromCache = decryptCached(author, weekIds, signer)
-            val fromRelays = fetchFromRelays(author, dTags, signer)
-
-            val merged = LinkedHashMap<String, MealPlanFetchResult>()
-            merged.putAll(fromCache)
-            merged.putAll(fromRelays)
-            merged
-        }
-
-    private suspend fun decryptCached(
-        author: String,
-        weekIds: List<String>,
-        signer: NostrSigner,
-    ): Map<String, MealPlanFetchResult> {
-        val wanted = weekIds.toSet()
-        val cached = eventRepo.eventPersistence
-            ?.getEventsByAuthorAndKind(author, KIND, limit = CACHE_LIMIT)
-            ?.filter { eventRepo.deletedEventsRepo?.isEventDeleted(it) != true }
-            ?.filter { MealPlanEvents.weekIdFrom(it) in wanted }
-            ?: return emptyMap()
-        return decryptNewest(cached, signer)
-    }
-
-    private suspend fun fetchFromRelays(
-        author: String,
-        dTags: List<String>,
-        signer: NostrSigner,
-    ): Map<String, MealPlanFetchResult> {
-        val subId = "mealplan-${subCounter.getAndIncrement()}"
-        val collected = LinkedHashMap<String, NostrEvent>()
-        val collector = scope.launch(processingContext) {
-            relayPool.relayEvents.collect { relayEvent ->
-                if (relayEvent.subscriptionId != subId) return@collect
-                val event = relayEvent.event
-                if (event.kind != KIND || event.pubkey != author) return@collect
-                if (MealPlanEvents.weekIdFrom(event) == null) return@collect
-                collected[event.id] = event
-                eventRepo.cacheEvent(event)
+            if (author.isBlank() || signer == null || signer.pubkeyHex != author) {
+                return@withContext weekIds.associateWith { MealPlanFetchResult.Unavailable(it) }
             }
+            if (weekIds.isEmpty()) return@withContext emptyMap()
+
+            val read = fetchFromRelays(author, weekIds.map { Week.dTagForWeek(it) })
+            val fromRelays = read.events.filter(::isWanted)
+            fromRelays.forEach { eventRepo.cacheEvent(it) }
+            // Looked up after the relays answer, so a save made meanwhile is included.
+            val candidates = fromRelays + onThisPhone(author)
+            val newest = PlannerLogic.newestPerWeek(candidates)
+            val relayIds = fromRelays.mapTo(HashSet()) { it.id }
+
+            val out = LinkedHashMap<String, MealPlanFetchResult>()
+            for (weekId in weekIds) {
+                val event = newest[weekId]
+                if (event == null) {
+                    if (!read.complete) out[weekId] = MealPlanFetchResult.Unavailable(weekId)
+                    continue
+                }
+                out[weekId] = when (val parsed = MealPlanEvents.decryptPlanEvent(event, weekId, signer, decryptGate)) {
+                    is Schema.MealPlanPayloadResult.Ok -> {
+                        // The next save must be dated after the version it replaces.
+                        if (userPubkeyProvider() == author) lastPublishStamp.merge(weekId, event.created_at, ::maxOf)
+                        MealPlanFetchResult.Ok(
+                            weekId, parsed.plan, parsed.readOnly, event,
+                            mayBeOutOfDate = !read.complete && event.id !in relayIds,
+                        )
+                    }
+                    is Schema.MealPlanPayloadResult.DecryptFailed ->
+                        MealPlanFetchResult.DecryptFailed(weekId, event, parsed.error)
+                }
+            }
+            out
         }
-        val filter = Filter(
-            kinds = listOf(KIND),
-            authors = listOf(author),
-            dTags = dTags,
-            limit = dTags.size * 3,
+
+    private fun isWanted(event: NostrEvent): Boolean =
+        MealPlanEvents.weekIdFrom(event) != null && eventRepo.deletedEventsRepo?.isEventDeleted(event) != true
+
+    /** Saved copies, and ones published this session that may not be stored yet. */
+    private fun onThisPhone(author: String): List<NostrEvent> =
+        (savedOnPhone(author) + published.values.filter { it.pubkey == author }).filter(::isWanted)
+
+    private suspend fun fetchFromRelays(author: String, dTags: List<String>): OwnRecords {
+        val (own, allKnown) = ownWriteRelays(author)
+        val read = reader.read(
+            subIdPrefix = "mealplan-",
+            author = author,
+            filter = Filter(kinds = listOf(KIND), authors = listOf(author), dTags = dTags, limit = dTags.size * 3),
+            counted = own,
+            also = readRelays(),
         )
-        val req = ClientMessage.req(subId, filter)
-        val targeted = mutableSetOf<String>()
-        for (url in readRelays()) {
-            if (relayPool.sendToRelayOrEphemeral(url, req)) targeted.add(url)
-        }
-        // #174: exclude pantry — CLOSED instead of EOSE stalls the wait.
-        targeted.addAll(
-            outboxRouter.subscribeToUserWriteRelays(subId, author, filter, exclude = WRITE_EXCLUDE),
-        )
-        val expectedEose = targeted.count { relayPool.healthTracker?.isBad(it) != true }
-        try {
-            if (expectedEose > 0) {
-                subManager.awaitEoseCount(subId, expectedCount = expectedEose, timeoutMs = FETCH_TIMEOUT_MS)
-                delay(EOSE_GRACE_MS)
-            }
-        } finally {
-            collector.cancelAndJoin()
-            subManager.closeSubscription(subId)
-        }
-        return decryptNewest(collected.values, signer)
+        // Plans may be on relays nobody was told to ask.
+        return if (allKnown) read else read.copy(complete = false)
     }
 
-    private suspend fun decryptNewest(
-        events: Collection<NostrEvent>,
-        signer: NostrSigner,
-    ): Map<String, MealPlanFetchResult> {
-        val newest = PlannerLogic.newestPerWeek(events)
-        val out = LinkedHashMap<String, MealPlanFetchResult>()
-        for ((weekId, event) in newest) {
-            out[weekId] = when (val parsed = MealPlanEvents.decryptPlanEvent(event, weekId, signer, decryptGate)) {
-                is Schema.MealPlanPayloadResult.Ok ->
-                    MealPlanFetchResult.Ok(weekId, parsed.plan, parsed.readOnly, event)
-                is Schema.MealPlanPayloadResult.DecryptFailed ->
-                    MealPlanFetchResult.DecryptFailed(weekId, event, parsed.error)
-            }
+    /**
+     * Every relay this cook's plans are saved to: their relay list, where other apps and
+     * web publish, plus this app's write relays. Not pantry (#174), which never stores them.
+     *
+     * On a new phone the relay list may not have arrived yet, and the default relays alone
+     * would wrongly confirm there's no plan. So it's asked for first, once. The second value
+     * is false when that went unanswered.
+     */
+    private suspend fun ownWriteRelays(author: String): Pair<List<String>, Boolean> {
+        val pool = relayPool.getWriteRelayUrls()
+        var listed = outboxRouter.knownWriteRelays(author) ?: foundWriteRelays[author]
+        if (listed == null) {
+            val found = relayListReader.read(
+                subIdPrefix = "mealplan-relays-",
+                author = author,
+                filter = Filter(kinds = listOf(10002), authors = listOf(author), limit = 1),
+                counted = withoutPantry(pool),
+                also = RelayConfig.DEFAULT_INDEXER_RELAYS,
+            )
+            listed = found.events.firstOrNull()
+                ?.let { Nip65.parseRelayList(it) }
+                ?.filter { it.write }?.map { it.url }
+                .orEmpty()
+            if (listed.isEmpty() && !found.complete) return withoutPantry(pool) to false
+            foundWriteRelays[author] = listed
         }
-        return out
+        return withoutPantry(listed + pool) to true
     }
+
+    private fun withoutPantry(urls: List<String>) = PlannerLogic.writeTargets(urls, WRITE_EXCLUDE)
 
     // ---- publish / delete ---------------------------------------------------
 
-    /** Sign + cache + publish [plan] (monotonic stamp), pantry-excluded. */
-    suspend fun saveMealPlan(plan: Schema.MealPlan): WriteResult {
+    /**
+     * Sign + cache + publish [plan] (monotonic stamp), pantry-excluded. With [author],
+     * refuses to save as any other account, before signing and again after.
+     */
+    suspend fun saveMealPlan(plan: Schema.MealPlan, author: String? = null): WriteResult {
         val signer = signerProvider() ?: return WriteResult.SignerMissing(plan.week)
+        if (author != null && signer.pubkeyHex != author) return WriteResult.AccountChanged(plan.week)
         return writeMutex.withLock {
             val stamped = PlannerMutations.stampForPublish(
                 plan,
@@ -204,11 +224,17 @@ class PlannerRepository(
             )
             try {
                 val event = MealPlanEvents.createPlanEvent(signer, stamped)
+                if (author != null && userPubkeyProvider() != author) {
+                    return@withLock WriteResult.AccountChanged(stamped.week)
+                }
                 eventRepo.cacheEvent(event)
+                published[stamped.week] = event
                 lastPublishStamp[stamped.week] = stamped.updatedAt
                 val count = relayPool.sendToWriteRelaysExcluding(ClientMessage.event(event), WRITE_EXCLUDE)
                 if (count > 0) WriteResult.Ok(stamped.week, count, stamped)
                 else WriteResult.NoRelays(stamped.week, stamped)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 WriteResult.SignerError(stamped.week, e.message ?: e.javaClass.simpleName)
             }
@@ -220,8 +246,9 @@ class PlannerRepository(
      * last publish so NIP-09's up-to-created_at rule doesn't leave the newest
      * plan alive (grocery #174 precedent).
      */
-    suspend fun deleteMealPlan(weekId: String, lastKnownUpdatedAt: Long = 0L): WriteResult {
+    suspend fun deleteMealPlan(weekId: String, lastKnownUpdatedAt: Long = 0L, author: String? = null): WriteResult {
         val signer = signerProvider() ?: return WriteResult.SignerMissing(weekId)
+        if (author != null && signer.pubkeyHex != author) return WriteResult.AccountChanged(weekId)
         val eventId = latestEventIdFor(signer.pubkeyHex, weekId)
         return writeMutex.withLock {
             val prior = maxOf(lastKnownUpdatedAt, lastPublishStamp[weekId] ?: 0L)
@@ -230,6 +257,10 @@ class PlannerRepository(
                 val deletion = MealPlanEvents.createDeletionEvent(
                     signer, weekId, eventId, createdAt = deleteStamp,
                 )
+                if (author != null && userPubkeyProvider() != author) {
+                    return@withLock WriteResult.AccountChanged(weekId)
+                }
+                published.remove(weekId)
                 eventRepo.deletedEventsRepo?.markDeletedAddress(
                     KIND,
                     signer.pubkeyHex,
@@ -240,6 +271,8 @@ class PlannerRepository(
                 val count = relayPool.sendToWriteRelaysExcluding(ClientMessage.event(deletion), WRITE_EXCLUDE)
                 if (count > 0) WriteResult.Ok(weekId, count, Schema.createEmptyMealPlan(weekId))
                 else WriteResult.NoRelays(weekId, Schema.createEmptyMealPlan(weekId))
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 WriteResult.SignerError(weekId, e.message ?: e.javaClass.simpleName)
             }
@@ -247,17 +280,17 @@ class PlannerRepository(
     }
 
     private fun latestEventIdFor(author: String, weekId: String): String? =
-        eventRepo.eventPersistence
-            ?.getEventsByAuthorAndKind(author, KIND, limit = CACHE_LIMIT)
-            ?.filter { eventRepo.deletedEventsRepo?.isEventDeleted(it) != true }
-            ?.filter { MealPlanEvents.weekIdFrom(it) == weekId }
-            ?.maxByOrNull { it.created_at }
+        onThisPhone(author)
+            .filter { MealPlanEvents.weekIdFrom(it) == weekId }
+            .maxByOrNull { it.created_at }
             ?.id
 
-    /** Logout / account switch: reset the decrypt gate and publish stamps. */
+    /** Logout / account switch: forget everything about the last account. */
     fun reset() {
         decryptGate = SignerDecryptGate()
         lastPublishStamp.clear()
+        published.clear()
+        writeMutex = Mutex()
     }
 
     private fun nowSeconds(): Long = System.currentTimeMillis() / 1000

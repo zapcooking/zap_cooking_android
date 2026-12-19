@@ -2,6 +2,7 @@ package cooking.zap.app.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import cooking.zap.app.mealplan.MealPlanFetchResult
 import cooking.zap.app.mealplan.MealPlanGeneration
 import cooking.zap.app.mealplan.PlannerLogic
 import cooking.zap.app.mealplan.PlannerMutations
@@ -9,6 +10,7 @@ import cooking.zap.app.mealplan.PlannerWeekState
 import cooking.zap.app.mealplan.Schema
 import cooking.zap.app.mealplan.Week
 import cooking.zap.app.repo.PlannerRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -29,7 +31,11 @@ import kotlinx.serialization.json.JsonObject
  * prefetch, refresh flushes pending saves first, logout clears timers + state.
  *
  * Sealed week states ([PlannerWeekState]) are the investigation's new-pattern
- * flag — Loading | Empty | Loaded(plan, readOnly) | DecryptFailed.
+ * flag — Loading | LoadFailed | Empty | Loaded(plan, readOnly) | DecryptFailed.
+ *
+ * A save replaces the whole week, so: a week that didn't load can't be changed, a
+ * save that finishes late never puts its older plan back over a newer edit, and
+ * nothing started for one account is applied to the next ([generation]).
  */
 class PlannerViewModel : ViewModel() {
 
@@ -39,6 +45,10 @@ class PlannerViewModel : ViewModel() {
 
     private val _weeks = MutableStateFlow<Map<String, PlannerWeekState>>(emptyMap())
     val weeks: StateFlow<Map<String, PlannerWeekState>> = _weeks.asStateFlow()
+
+    private val _staleWeeks = MutableStateFlow<Set<String>>(emptySet())
+    /** Weeks on screen whose last load didn't reach enough relays, so they may be out of date. */
+    val staleWeeks: StateFlow<Set<String>> = _staleWeeks.asStateFlow()
 
     private val _currentWeekId = MutableStateFlow(Week.currentWeekId())
     val currentWeekId: StateFlow<String> = _currentWeekId.asStateFlow()
@@ -72,9 +82,20 @@ class PlannerViewModel : ViewModel() {
 
     private var loadJob: Job? = null
     private val saveJobs = HashMap<String, Job>()
-    private val pendingSaves = HashSet<String>()
-    private val saveLock = Any()
     private val loadMutex = Mutex()
+
+    /** Guards the week map together with everything below. Never held while suspended. */
+    private val lock = Any()
+    /** Edits made to each week, and how many of them the last finished save included. */
+    private val edits = HashMap<String, Int>()
+    private val savedEdits = HashMap<String, Int>()
+    /** Date (seconds) of the version of each week on screen. */
+    private val versions = HashMap<String, Long>()
+    /** One save or delete at a time per week; the next one waits, then saves the latest plan. */
+    private val writeLocks = HashMap<String, Mutex>()
+    private var savesRunning = 0
+    /** Goes up in [clear], so work for the last account is dropped. */
+    private var generation = 0
 
     /**
      * How many times [scheduleSave] has been invoked on this instance.
@@ -125,10 +146,12 @@ class PlannerViewModel : ViewModel() {
         }
     }
 
-    /** Force-refetch neighborhood — flushes pending saves first (dirty-week). */
+    /** Force-refetch neighborhood — saves unsaved edits first. The weeks stay on screen. */
     fun refresh() {
+        // On its own, so that leaving this week can't cancel a save halfway.
+        val saving = viewModelScope.launch(Dispatchers.Default) { flushPendingSaves() }
         launchLoad {
-            flushPendingSaves()
+            saving.join()
             loadWeeks(PlannerLogic.neighborhood(_currentWeekId.value), force = true)
         }
     }
@@ -147,52 +170,74 @@ class PlannerViewModel : ViewModel() {
 
     private suspend fun loadWeeks(weekIds: List<String>, force: Boolean = false) {
         val r = repo ?: return
-        val dirty = synchronized(saveLock) {
-            saveJobs.keys.toSet() + pendingSaves
-        }
-        // PR 8 one-line accommodation (callout): a week left in Loading by a
-        // load that was cancelled mid-fetch (rapid prev/next navigation) must
-        // NOT count as loaded, or fetchTargets skips it and it hangs on the
-        // spinner forever. Loads are serialized (loadMutex) + the prior job is
-        // cancelled, so re-fetching a stale-Loading week can't double-fetch.
-        val loaded = _weeks.value.filterValues { it !is PlannerWeekState.Loading }.keys
-        val targets = PlannerLogic.fetchTargets(weekIds, loaded, dirty, force)
-        if (targets.isEmpty()) {
-            _initialized.value = true
-            return
-        }
         loadMutex.withLock {
+            val startedIn: Int
+            val targets = synchronized(lock) {
+                startedIn = generation
+                // A week left in Loading by a cancelled load, or one that didn't load, is tried again.
+                val loaded = _weeks.value
+                    .filterValues { it !is PlannerWeekState.Loading && it !is PlannerWeekState.LoadFailed }.keys
+                PlannerLogic.fetchTargets(weekIds, loaded, weekIds.filterTo(HashSet(), ::hasUnsavedEdit), force)
+                    .onEach { id -> if (id !in loaded) putWeek(id, PlannerWeekState.Loading) }
+            }
+            if (targets.isEmpty()) {
+                _initialized.value = true
+                return
+            }
             _loading.value = true
             try {
-                // Mark targets Loading so the UI doesn't flash Empty mid-fetch.
-                patchWeeks { map ->
-                    val next = map.toMutableMap()
-                    for (id in targets) {
-                        if (force || id !in next) next[id] = PlannerWeekState.Loading
-                    }
-                    next
+                var failure: String? = null
+                val results = try {
+                    r.fetchMealPlans(targets)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failure = e.message ?: "Failed to load meal plans"
+                    targets.associateWith { MealPlanFetchResult.Unavailable(it) }
                 }
-                val results = r.fetchMealPlans(targets)
-                patchWeeks { map ->
-                    val next = map.toMutableMap()
-                    for (id in targets) {
-                        // Re-check dirty: a mutation may have landed during fetch.
-                        val stillDirty = synchronized(saveLock) {
-                            saveJobs.containsKey(id) || pendingSaves.contains(id)
-                        }
-                        if (stillDirty) continue
-                        next[id] = PlannerLogic.toWeekState(id, results[id])
-                    }
-                    next
+                synchronized(lock) {
+                    // Signed out, or switched account.
+                    if (startedIn != generation) return
+                    for (id in targets) applyLoaded(id, results[id])
+                    _error.value = failure
+                    _initialized.value = true
                 }
-                _error.value = null
-            } catch (e: Exception) {
-                _error.value = e.message ?: "Failed to load meal plans"
             } finally {
                 _loading.value = false
-                _initialized.value = true
             }
         }
+    }
+
+    /** Put one loaded week on screen, unless what's there is newer. Call with [lock] held. */
+    private fun applyLoaded(weekId: String, result: MealPlanFetchResult?) {
+        // Edited while this load was under way.
+        if (hasUnsavedEdit(weekId)) return
+        val onScreen = _weeks.value[weekId]
+            ?.takeIf { it !is PlannerWeekState.Loading && it !is PlannerWeekState.LoadFailed }
+        val version = versions[weekId] ?: 0L
+        val fetched = when (result) {
+            is MealPlanFetchResult.Ok -> result.event.created_at
+            is MealPlanFetchResult.DecryptFailed -> result.event?.created_at ?: 0L
+            else -> 0L
+        }
+        if (onScreen != null) {
+            // Relays didn't answer, or the same version couldn't be unlocked this time.
+            if (result is MealPlanFetchResult.Unavailable ||
+                (result is MealPlanFetchResult.DecryptFailed && onScreen is PlannerWeekState.Loaded && fetched == version)
+            ) {
+                _staleWeeks.value += weekId
+                return
+            }
+            // An older version, or none, after a save made here.
+            if (fetched < version) {
+                _staleWeeks.value -= weekId
+                return
+            }
+        }
+        versions[weekId] = fetched
+        if (result is MealPlanFetchResult.Ok && result.mayBeOutOfDate) _staleWeeks.value += weekId
+        else _staleWeeks.value -= weekId
+        putWeek(weekId, PlannerLogic.toWeekState(weekId, result))
     }
 
     // ---- mutations (return false when rejected — overwrite guard) -----------
@@ -227,142 +272,185 @@ class PlannerViewModel : ViewModel() {
 
     /** Test seam: paint a week state without a repository fetch. */
     internal fun seedWeekForTest(weekId: String, state: PlannerWeekState) {
-        patchWeeks { it + (weekId to state) }
+        synchronized(lock) { putWeek(weekId, state) }
     }
 
-    private fun mutatePlan(weekId: String, transform: (Schema.MealPlan) -> Schema.MealPlan): Boolean {
+    private fun mutatePlan(
+        weekId: String,
+        transform: (Schema.MealPlan) -> Schema.MealPlan,
+    ): Boolean = synchronized(lock) {
         val state = _weeks.value[weekId]
         if (!PlannerLogic.canMutate(state)) return false
-        val plan = PlannerLogic.planOf(state!!) ?: return false
+        val plan = PlannerLogic.planOf(state) ?: return false
         val transformed = transform(plan)
         if (transformed.json == plan.json) return false
-        val next = PlannerLogic.afterMutation(transformed)
-        patchWeeks { it + (weekId to next) }
+        putWeek(weekId, PlannerLogic.afterMutation(transformed))
+        edits[weekId] = (edits[weekId] ?: 0) + 1
         scheduleSave(weekId)
-        return true
+        true
     }
 
+    /** Refused for a week that didn't load: nobody has seen what would be deleted. */
     fun deleteWeek(weekId: String) {
-        cancelSave(weekId)
-        val priorUpdated = PlannerLogic.planOf(_weeks.value[weekId])?.updatedAt ?: 0L
-        viewModelScope.launch(Dispatchers.Default) {
-            // Drain any in-flight performSave for this week before delete —
-            // otherwise delete can win the repo writeMutex and the later save
-            // republishes, resurrecting the plan on relays.
-            while (synchronized(saveLock) { weekId in pendingSaves }) {
-                delay(25)
+        val startedIn: Int
+        synchronized(lock) {
+            when (_weeks.value[weekId]) {
+                null, is PlannerWeekState.Loading, is PlannerWeekState.LoadFailed -> return
+                else -> Unit
             }
-            val r = repo ?: return@launch
-            when (val result = r.deleteMealPlan(weekId, lastKnownUpdatedAt = priorUpdated)) {
-                is PlannerRepository.WriteResult.Ok,
-                is PlannerRepository.WriteResult.NoRelays,
-                -> {
-                    // Even NoRelays: local reset (web resets after service call;
-                    // surface NoRelays via writeResults).
-                    patchWeeks {
-                        it + (weekId to PlannerWeekState.Empty(Schema.createEmptyMealPlan(weekId)))
-                    }
-                    if (result is PlannerRepository.WriteResult.NoRelays) {
-                        _error.value = "Meal plan delete reached 0 relays"
-                    } else {
-                        _error.value = null
+            startedIn = generation
+            saveJobs.remove(weekId)?.cancel()
+        }
+        viewModelScope.launch(Dispatchers.Default) {
+            // Waits for a save already under way — otherwise it could land after the
+            // delete and bring the plan back on relays.
+            writeLock(weekId).withLock {
+                val r = repo ?: return@launch
+                val (priorUpdated, author) = synchronized(lock) {
+                    if (startedIn != generation) return@launch
+                    maxOf(PlannerLogic.planOf(_weeks.value[weekId])?.updatedAt ?: 0L, versions[weekId] ?: 0L) to
+                        boundAccountKey
+                }
+                val result = r.deleteMealPlan(weekId, lastKnownUpdatedAt = priorUpdated, author = author)
+                synchronized(lock) {
+                    if (startedIn != generation) return@launch
+                    when (result) {
+                        is PlannerRepository.WriteResult.Ok,
+                        is PlannerRepository.WriteResult.NoRelays,
+                        -> {
+                            // Even NoRelays: local reset (web resets after service call;
+                            // surface NoRelays via writeResults).
+                            saveJobs.remove(weekId)?.cancel()
+                            savedEdits[weekId] = edits[weekId] ?: 0
+                            putWeek(weekId, PlannerWeekState.Empty(Schema.createEmptyMealPlan(weekId)))
+                            _error.value = if (result is PlannerRepository.WriteResult.NoRelays) {
+                                "Meal plan delete reached 0 relays"
+                            } else null
+                        }
+                        is PlannerRepository.WriteResult.SignerMissing ->
+                            _error.value = "Cannot delete — no signer"
+                        is PlannerRepository.WriteResult.SignerError ->
+                            _error.value = result.message
+                        is PlannerRepository.WriteResult.AccountChanged -> Unit
                     }
                 }
-                is PlannerRepository.WriteResult.SignerMissing ->
-                    _error.value = "Cannot delete — no signer"
-                is PlannerRepository.WriteResult.SignerError ->
-                    _error.value = result.message
             }
         }
     }
 
     // ---- debounce -----------------------------------------------------------
 
+    /** Call with [lock] held. */
     private fun scheduleSave(weekId: String) {
-        synchronized(saveLock) {
-            scheduledSaveCount++
-            saveJobs.remove(weekId)?.cancel()
-            saveJobs[weekId] = viewModelScope.launch(Dispatchers.Default) {
-                delay(SAVE_DEBOUNCE_MS)
-                synchronized(saveLock) { saveJobs.remove(weekId) }
-                performSave(weekId)
-            }
+        scheduledSaveCount++
+        saveJobs.remove(weekId)?.cancel()
+        saveJobs[weekId] = viewModelScope.launch(Dispatchers.Default) {
+            delay(SAVE_DEBOUNCE_MS)
+            // From here a newer edit schedules its own save, and no longer cancels this one.
+            synchronized(lock) { saveJobs.remove(weekId) }
+            performSave(weekId)
         }
     }
 
-    private fun cancelSave(weekId: String) {
-        synchronized(saveLock) { saveJobs.remove(weekId)?.cancel() }
-    }
+    private fun writeLock(weekId: String): Mutex =
+        synchronized(lock) { writeLocks.getOrPut(weekId) { Mutex() } }
 
-    private fun clearAllTimers() {
-        synchronized(saveLock) {
-            saveJobs.values.forEach { it.cancel() }
-            saveJobs.clear()
-            pendingSaves.clear()
-        }
-    }
+    /** An edit to [weekId] that no finished save included. Call with [lock] held. */
+    private fun hasUnsavedEdit(weekId: String): Boolean =
+        (edits[weekId] ?: 0) > (savedEdits[weekId] ?: 0)
 
+    /** Saves the week as it is now. Waits for a save already under way. */
     private suspend fun performSave(weekId: String) {
-        val already = synchronized(saveLock) {
-            if (weekId in pendingSaves) true
-            else { pendingSaves.add(weekId); false }
-        }
-        if (already) return
-
-        _saving.value = true
-        try {
-            val state = _weeks.value[weekId]
-            if (state is PlannerWeekState.Loaded && !state.readOnly) {
-                val r = repo ?: return
-                when (val result = r.saveMealPlan(state.plan)) {
-                    is PlannerRepository.WriteResult.Ok -> {
-                        patchSavedPlan(weekId, result.plan)
-                        _lastSaved.value = System.currentTimeMillis()
-                        _error.value = null
+        writeLock(weekId).withLock {
+            val r = repo ?: return
+            val startedIn: Int
+            val edit: Int
+            val author: String?
+            val plan: Schema.MealPlan
+            synchronized(lock) {
+                val state = _weeks.value[weekId]
+                if (!hasUnsavedEdit(weekId) || state !is PlannerWeekState.Loaded || state.readOnly) return
+                startedIn = generation
+                edit = edits[weekId] ?: 0
+                author = boundAccountKey
+                plan = state.plan
+                savesRunning++
+                _saving.value = true
+            }
+            var result: PlannerRepository.WriteResult? = null
+            try {
+                result = r.saveMealPlan(plan, author)
+            } finally {
+                synchronized(lock) {
+                    if (startedIn == generation) {
+                        savesRunning--
+                        if (savesRunning == 0 && saveJobs.isEmpty()) _saving.value = false
+                        result?.let { afterSave(weekId, edit, it) }
                     }
-                    is PlannerRepository.WriteResult.NoRelays -> {
-                        patchSavedPlan(weekId, result.plan)
-                        _error.value = "Meal plan save reached 0 relays"
-                    }
-                    is PlannerRepository.WriteResult.SignerMissing ->
-                        _error.value = "Cannot save — no signer"
-                    is PlannerRepository.WriteResult.SignerError ->
-                        _error.value = result.message
                 }
             }
-        } finally {
-            synchronized(saveLock) { pendingSaves.remove(weekId) }
-            val anyPending = synchronized(saveLock) { pendingSaves.isNotEmpty() || saveJobs.isNotEmpty() }
-            if (!anyPending) _saving.value = false
         }
+    }
+
+    /** Call with [lock] held, and only for the account that saved. */
+    private fun afterSave(weekId: String, edit: Int, result: PlannerRepository.WriteResult) {
+        when (result) {
+            is PlannerRepository.WriteResult.Ok -> {
+                saved(weekId, edit, result.plan)
+                _lastSaved.value = System.currentTimeMillis()
+                _error.value = null
+            }
+            is PlannerRepository.WriteResult.NoRelays -> {
+                saved(weekId, edit, result.plan)
+                _error.value = "Meal plan save reached 0 relays"
+            }
+            is PlannerRepository.WriteResult.SignerMissing ->
+                _error.value = "Cannot save — no signer"
+            is PlannerRepository.WriteResult.SignerError ->
+                _error.value = result.message
+            is PlannerRepository.WriteResult.AccountChanged -> Unit
+        }
+    }
+
+    private fun saved(weekId: String, edit: Int, plan: Schema.MealPlan) {
+        savedEdits[weekId] = edit
+        versions[weekId] = maxOf(versions[weekId] ?: 0L, plan.updatedAt)
+        // Show the saved stamps, but never over an edit made while this was saving.
+        if (!hasUnsavedEdit(weekId)) putWeek(weekId, PlannerWeekState.Loaded(plan, readOnly = false))
     }
 
     /** Flush all pending debounced saves immediately. */
     suspend fun saveNow() = flushPendingSaves()
 
+    /** Also tries again for edits whose last save failed. */
     private suspend fun flushPendingSaves() {
-        val ids = synchronized(saveLock) {
-            val keys = saveJobs.keys.toList()
+        val ids = synchronized(lock) {
             saveJobs.values.forEach { it.cancel() }
             saveJobs.clear()
-            keys
+            edits.keys.filter(::hasUnsavedEdit)
         }
         for (id in ids) performSave(id)
     }
 
-    /** True while [weekId] has a pending debounced or in-flight save. */
-    fun isDirty(weekId: String): Boolean = synchronized(saveLock) {
-        saveJobs.containsKey(weekId) || pendingSaves.contains(weekId)
-    }
+    /** True while [weekId] has an edit that isn't saved yet. */
+    fun isDirty(weekId: String): Boolean = synchronized(lock) { hasUnsavedEdit(weekId) }
 
     // ---- logout -------------------------------------------------------------
 
-    fun clear() {
+    fun clear() = synchronized(lock) {
+        generation++
         loadJob?.cancel()
         loadJob = null
-        clearAllTimers()
+        saveJobs.values.forEach { it.cancel() }
+        saveJobs.clear()
+        edits.clear()
+        savedEdits.clear()
+        versions.clear()
+        writeLocks.clear()
+        savesRunning = 0
         repo?.reset()
         _weeks.value = emptyMap()
+        _staleWeeks.value = emptySet()
         _currentWeekId.value = Week.currentWeekId()
         _loading.value = false
         _initialized.value = false
@@ -373,22 +461,13 @@ class PlannerViewModel : ViewModel() {
         // Keep hasBoundIdentity / boundAccountKey / boundCanWrite — bind() owns identity tracking.
     }
 
-    private fun patchWeeks(transform: (Map<String, PlannerWeekState>) -> Map<String, PlannerWeekState>) {
-        _weeks.value = transform(_weeks.value)
+    /** Call with [lock] held. */
+    private fun putWeek(weekId: String, state: PlannerWeekState) {
+        _weeks.value += (weekId to state)
     }
 
     private fun launchLoad(block: suspend () -> Unit) {
         loadJob?.cancel()
         loadJob = viewModelScope.launch(Dispatchers.Default) { block() }
-    }
-
-    private fun patchSavedPlan(weekId: String, plan: Schema.MealPlan) {
-        patchWeeks { weeks ->
-            when (val state = weeks[weekId]) {
-                is PlannerWeekState.Loaded -> weeks + (weekId to state.copy(plan = plan))
-                is PlannerWeekState.Empty -> weeks + (weekId to PlannerWeekState.Loaded(plan, readOnly = false))
-                else -> weeks
-            }
-        }
     }
 }

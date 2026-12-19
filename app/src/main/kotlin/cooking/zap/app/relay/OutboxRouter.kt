@@ -444,6 +444,9 @@ class OutboxRouter(
         )
     }
 
+    /** Where [pubkey]'s own relay list says they publish, or null when we don't have their list. */
+    fun knownWriteRelays(pubkey: String): List<String>? = relayListRepo.getWriteRelays(pubkey)
+
     /**
      * Request kind 10002 relay lists for pubkeys we don't have cached yet.
      * Returns the subscription ID if a request was sent, null otherwise.

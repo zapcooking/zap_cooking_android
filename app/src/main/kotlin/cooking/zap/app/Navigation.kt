@@ -1150,7 +1150,9 @@ fun WispNavHost(
                     context.getString(R.string.planner_error_signer_missing)
                 is cooking.zap.app.repo.PlannerRepository.WriteResult.SignerError ->
                     context.getString(R.string.planner_error_signer, result.message)
-                is cooking.zap.app.repo.PlannerRepository.WriteResult.Ok -> null
+                is cooking.zap.app.repo.PlannerRepository.WriteResult.Ok,
+                is cooking.zap.app.repo.PlannerRepository.WriteResult.AccountChanged,
+                -> null
             }
             if (message != null) {
                 android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()

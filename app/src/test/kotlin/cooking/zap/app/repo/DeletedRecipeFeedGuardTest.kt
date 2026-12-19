@@ -30,11 +30,8 @@ import org.junit.Test
  * **Why this is reachable from the JVM suite.** Kind 30023 touches no Android
  * API on this path — `addEvent`'s `Log` calls are gated on kinds 1018 and
  * 20/21/22, as are `binaryInsert`'s, and every collaborator (`muteRepo`,
- * `eventPersistence`, `contactRepo`, …) is null here. Two things it must work
- * around, both noted at their use below: `getNewestFeedEventTimestamp` reaches
- * `android.util.LruCache` as soon as the feed is non-empty, and `binaryInsert`
- * reaches it via its binary search from the *second* insert onward. So each
- * test drives one event into its own repository.
+ * `eventPersistence`, `contactRepo`, …) is null here. Each test drives
+ * one event into its own repository.
  */
 class DeletedRecipeFeedGuardTest {
 
@@ -77,14 +74,10 @@ class DeletedRecipeFeedGuardTest {
     /**
      * True iff nothing is in `feedList`.
      *
-     * `getNewestFeedEventTimestamp` is `maxOfOrNull { effectiveSortTime(it) }`:
-     * on an empty list the lambda never runs and it returns null, and on a
-     * non-empty one it reaches `android.util.LruCache.get`, which throws in the
-     * JVM suite. So *both* outcomes are evidence, and a throw means an event
-     * got in — which is why it maps to false rather than propagating.
+     * `getNewestFeedEventTimestamp` is `maxOfOrNull { effectiveSortTime(it) }`,
+     * which is null only for an empty list.
      */
-    private fun EventRepository.feedIsEmpty(): Boolean =
-        runCatching { getNewestFeedEventTimestamp() == null }.getOrDefault(false)
+    private fun EventRepository.feedIsEmpty(): Boolean = getNewestFeedEventTimestamp() == null
 
     @Test
     fun blankedReplacement_neverEntersTheFeed() {
@@ -124,9 +117,7 @@ class DeletedRecipeFeedGuardTest {
         repo.addEvent(live)
 
         // The guard keys on the `deleted` marker, not on kind 30023. Read back
-        // through the `feed` flow rather than the timestamp: the feed is now
-        // non-empty, which is exactly the case the timestamp reader cannot
-        // survive here. The flow is emitted after a 50ms settle window.
+        // through the `feed` flow, which is emitted after a 50ms settle window.
         val feed = runBlocking {
             withTimeout(5_000) { repo.feed.first { it.isNotEmpty() } }
         }

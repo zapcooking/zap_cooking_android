@@ -81,31 +81,20 @@ class FeedRelayHintTest {
         runCurrent()
         assertEquals(listOf(post.id), controller.state.value.posts.map { it.id })
 
-        // Cached, so a thread opens from it. In this JVM any use of the
-        // source-relay record throws (android.util.LruCache is a stub: see
-        // the next case), so getting here shows cacheEvent never touched it.
+        // Cached, so a thread opens from it, and nothing recorded where it came from.
         assertNotNull(repo.getEvent(post.id))
+        assertEquals(emptySet<String>(), repo.getEventRelays(post.id))
         controller.close()
     }
 
-    /**
-     * android.util.LruCache is an unmocked stub in the hermetic suite: every
-     * method on it throws. That makes the order checkable. A relay that may
-     * be a hint reaches the record (and throws here); the feed relay is
-     * turned away before the record is touched (and does not).
-     */
     @Test
-    fun `the source-relay record refuses the feed relay before it is touched`() {
+    fun `the source-relay record refuses the feed relay and keeps others`() {
         val repo = EventRepository()
         val id = "d".repeat(64)
         for (url in spellings) repo.addEventRelay(id, url)
-        val reached = try {
-            repo.addEventRelay(id, "wss://nos.lol")
-            false
-        } catch (e: RuntimeException) {
-            e.message.orEmpty().contains("LruCache")
-        }
-        assertTrue("the control must reach the record, or the case above proves nothing", reached)
+        assertEquals(emptySet<String>(), repo.getEventRelays(id))
+        repo.addEventRelay(id, "wss://nos.lol")
+        assertEquals(setOf("wss://nos.lol"), repo.getEventRelays(id))
     }
 
     /** "Copy note ID" (PostCard) mints the nevent from the recorded relays: what the record refuses can't be in it. */
