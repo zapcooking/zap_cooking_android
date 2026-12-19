@@ -725,8 +725,8 @@ fun ZapDialogContent(
 
 // ─── Helpers ─────────────────────────────────────────────────────────────
 
-private const val ZAP_SOFT_CONFIRM_SATS = 10_000L
-private const val ZAP_HARD_CAP_SATS = 1_000_000L
+internal const val ZAP_SOFT_CONFIRM_SATS = 10_000L
+internal const val ZAP_HARD_CAP_SATS = 1_000_000L
 
 internal val ThousandsSeparatorTransformation: VisualTransformation = VisualTransformation { text ->
     val raw = text.text

@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.CircularProgressIndicator
@@ -57,6 +59,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -96,6 +99,7 @@ import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.ui.component.EmojiReactionPopup
 import cooking.zap.app.ui.component.InlineVideoPlayerWithFullscreen
 import cooking.zap.app.ui.component.MediaMeta
+import cooking.zap.app.ui.component.PipController
 import cooking.zap.app.ui.component.ProfilePicture
 import cooking.zap.app.ui.component.RichContent
 import cooking.zap.app.viewmodel.LiveStreamViewModel
@@ -145,20 +149,37 @@ fun LiveStreamScreen(
     }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    // Newest row id seen at the last count change — distinguishes appends
-    // (new chat, autoscroll to bottom) from prepends (older history, keep
-    // the reading position).
+    // The reversed layout starts at the newest row, so an asynchronously
+    // arriving first page (slow relays) lands pinned to the live edge on its
+    // own. What needs help is staying current afterwards: follow the newest
+    // row ONLY while the reader rests at the bottom (firstVisibleItemIndex is
+    // 0/1 — 1 right after a prepend shifts the anchor). Scrolled-up readers
+    // keep their position; older history pages in from the top sentinel
+    // without the reading position being yanked.
     var lastNewestId by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(messages.size) {
         if (messages.isEmpty()) return@LaunchedEffect
         val newest = messages.last().id
         if (newest != lastNewestId) {
             lastNewestId = newest
-            listState.animateScrollToItem(0)
+            if (listState.firstVisibleItemIndex <= 1) {
+                listState.animateScrollToItem(0)
+            }
         }
     }
 
     val context = LocalContext.current
+    val hostActivity = remember { context.findHostActivity() as? cooking.zap.app.MainActivity }
+    // True while the whole activity renders in the system picture-in-picture
+    // window — there, every chrome but the player is dropped; expanding the
+    // window brings the full stream view back.
+    val inPip = hostActivity?.isInSystemPip?.value ?: false
+    // The stream player once the inline player has created it — handed to the
+    // in-app mini player on minimize (below).
+    var streamPlayer by remember { mutableStateOf<androidx.media3.exoplayer.ExoPlayer?>(null) }
+    // The stream's real aspect ratio, reported by the player once the decoder
+    // knows it (16:9 until then).
+    var pipAspectRatio by remember { mutableFloatStateOf(16f / 9f) }
     DisposableEffect(context) {
         val window = context.findHostActivity()?.window
         window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -169,7 +190,7 @@ fun LiveStreamScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Top bar
-        TopAppBar(
+        if (!inPip) TopAppBar(
             title = {
                 Text(
                     text = activity?.title ?: "Live Stream",
@@ -192,7 +213,8 @@ fun LiveStreamScreen(
         val imageUrl = activity?.image
         if (streamUrl != null) {
             Box(
-                modifier = Modifier
+                modifier = if (inPip) Modifier.fillMaxSize()
+                else Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 9f)
             ) {
@@ -206,10 +228,74 @@ fun LiveStreamScreen(
                     ),
                     onFullScreen = { posMs ->
                         onFullScreenVideo?.invoke(streamUrl, posMs)
-                    }
+                    },
+                    onVideoAspectRatio = { pipAspectRatio = it },
+                    onPlayerReady = { streamPlayer = it }
                 )
+                if (!inPip) {
+                    // Minimize (top-right overlay, rect-in-rect glyph): hand the
+                    // playing stream to the app's in-app mini player and stay in
+                    // the app — system PiP would dismiss the whole app to a
+                    // floating window over the launcher. The inline player
+                    // already renders a "playing in mini player" placeholder and
+                    // reclaims the player when expanded, so playback and
+                    // position survive the round trip. Shown only where a
+                    // player can exist.
+                    val pipSupported = remember {
+                        hostActivity?.packageManager?.hasSystemFeature(
+                            android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE
+                        ) == true
+                    }
+                    if (pipSupported) {
+                        Surface(
+                            onClick = {
+                                // The inline player normally reports its player
+                                // via onPlayerReady, but while the stream is
+                                // minimized the page shows the "playing in mini
+                                // player" placeholder instead and none exists —
+                                // fall back to a fresh player on the live edge.
+                                val player = streamPlayer
+                                    ?: cooking.zap.app.relay.HttpClientFactory.createExoPlayer(context).apply {
+                                        setMediaItem(
+                                            androidx.media3.common.MediaItem.fromUri(
+                                                android.net.Uri.parse(streamUrl)
+                                            )
+                                        )
+                                        prepare()
+                                        playWhenReady = true
+                                    }
+                                val ref = activity?.let {
+                                    cooking.zap.app.ui.component.PipStreamRef(
+                                        hostPubkey = it.hostPubkey,
+                                        dTag = it.dTag,
+                                        relayHint = it.relayHints.firstOrNull()
+                                    )
+                                }
+                                PipController.enterPip(
+                                    streamUrl, player,
+                                    pipAspectRatio.coerceIn(0.41841f, 2.39f),
+                                    ref
+                                )
+                                onBack()
+                            },
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = 0.55f),
+                            contentColor = Color.White,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(8.dp)
+                                .size(32.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.PictureInPictureAlt,
+                                contentDescription = "Minimize to mini player",
+                                modifier = Modifier.padding(6.dp)
+                            )
+                        }
+                    }
+                }
             }
-        } else if (imageUrl != null) {
+        } else if (imageUrl != null && !inPip) {
             AsyncImage(
                 model = imageUrl,
                 contentDescription = activity?.title,
@@ -223,7 +309,7 @@ fun LiveStreamScreen(
         // Stream info bar
         val isStreamZapInProgress = streamActivityEventId != null && streamActivityEventId in zapInProgressIds
         val isStreamZapAnimating = streamActivityEventId != null && streamActivityEventId in zapAnimatingIds
-        StreamInfoBar(
+        if (!inPip) StreamInfoBar(
             hostPubkey = activity?.streamerPubkey ?: activity?.hostPubkey ?: viewModel.hostPubkey,
             title = activity?.title,
             status = activity?.status,
@@ -236,10 +322,10 @@ fun LiveStreamScreen(
             isZapAnimating = isStreamZapAnimating
         )
 
-        HorizontalDivider()
+        if (!inPip) HorizontalDivider()
 
         // Chat messages
-        Box(modifier = Modifier.weight(1f)) {
+        if (!inPip) Box(modifier = Modifier.weight(1f)) {
             if (messages.isEmpty()) {
                 Text(
                     text = "No chat messages yet",
@@ -327,7 +413,7 @@ fun LiveStreamScreen(
         }
 
         // Reply quote bar
-        AnimatedVisibility(visible = replyTarget != null) {
+        AnimatedVisibility(visible = !inPip && replyTarget != null) {
             replyTarget?.let { reply ->
                 val replyProfile = remember(reply.senderPubkey) { eventRepo.getProfileData(reply.senderPubkey) }
                 val replyName = replyProfile?.displayString ?: reply.senderPubkey.toNpub().let { "${it.take(12)}...${it.takeLast(4)}" }
@@ -359,7 +445,7 @@ fun LiveStreamScreen(
         }
 
         // Mention candidates
-        if (mentionCandidates.isNotEmpty() && mentionAutocomplete != null) {
+        if (!inPip && mentionCandidates.isNotEmpty() && mentionAutocomplete != null) {
             Surface(
                 shape = RoundedCornerShape(8.dp),
                 tonalElevation = 3.dp,
@@ -400,7 +486,7 @@ fun LiveStreamScreen(
         }
 
         // Input bar
-        Row(
+        if (!inPip) Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
@@ -1124,8 +1210,10 @@ private fun liveChatMemberColor(pubkey: String): Color {
     return liveChatMemberColors[(hash % liveChatMemberColors.size).toInt().let { if (it < 0) it + liveChatMemberColors.size else it }]
 }
 
-private val liveChatTimeFormat = java.text.SimpleDateFormat("HH:mm", java.util.Locale.US)
-private val liveChatDateTimeFormat = java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.US)
+// 12-hour clock with an explicit AM/PM marker, regardless of the device's
+// 24-hour setting. Explicit Locale.US so the marker is always ASCII AM/PM.
+private val liveChatTimeFormat = java.text.SimpleDateFormat("h:mm a", java.util.Locale.US)
+private val liveChatDateTimeFormat = java.text.SimpleDateFormat("MMM d, h:mm a", java.util.Locale.US)
 
 private fun formatLiveChatTimestamp(epoch: Long): String {
     if (epoch == 0L) return ""

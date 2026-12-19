@@ -39,6 +39,15 @@ class NourishRepository(private val relayPool: RelayPool) {
     private val reader = AuthedRelayReader(relayPool)
     private val scoreCache = ConcurrentHashMap<String, NourishScore>()
 
+    /** What pantry said about one recipe's score. */
+    sealed interface ScoreResult {
+        data class Scored(val score: NourishScore) : ScoreResult
+        /** Pantry answered, and has none. */
+        data object NotScored : ScoreResult
+        /** Pantry didn't answer, or has a score this app can't read: there may well be one. */
+        data object Unknown : ScoreResult
+    }
+
     /**
      * @param hasSigningKey retained for call-site compatibility; no longer
      *   gates the pantry read (anonymous service-key 30078 REQs are public).
@@ -48,10 +57,10 @@ class NourishRepository(private val relayPool: RelayPool) {
         recipeAuthor: String,
         recipeDTag: String,
         @Suppress("UNUSED_PARAMETER") hasSigningKey: Boolean = true,
-    ): NourishScore? {
-        if (recipeAuthor.isBlank() || recipeDTag.isBlank()) return null
+    ): ScoreResult {
+        if (recipeAuthor.isBlank() || recipeDTag.isBlank()) return ScoreResult.Unknown
         val key = "$recipeAuthor:$recipeDTag"
-        scoreCache[key]?.let { return it }
+        scoreCache[key]?.let { return ScoreResult.Scored(it) }
 
         val filter = Filter(
             kinds = listOf(NourishParser.KIND),
@@ -60,11 +69,12 @@ class NourishRepository(private val relayPool: RelayPool) {
             limit = 1,
         )
         ensurePantryConnected()
-        val event = reader.read(RelayConfig.MEMBERS_RELAY, filter)
-            .firstOrNull { it.kind == NourishParser.KIND } ?: return null
-        val parsed = NourishParser.parse(event.content) ?: return null
+        val reply = reader.ask(RelayConfig.MEMBERS_RELAY, filter)
+        val event = reply.events.firstOrNull { it.kind == NourishParser.KIND }
+            ?: return if (reply.answered) ScoreResult.NotScored else ScoreResult.Unknown
+        val parsed = NourishParser.parse(event.content) ?: return ScoreResult.Unknown
         scoreCache[key] = parsed
-        return parsed
+        return ScoreResult.Scored(parsed)
     }
 
     /**

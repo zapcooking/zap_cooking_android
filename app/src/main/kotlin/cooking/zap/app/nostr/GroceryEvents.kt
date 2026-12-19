@@ -220,19 +220,42 @@ object GroceryEvents {
 
     private fun JsonObject.extrasBeyond(known: Set<String>) = JsonObject(filterKeys { it !in known })
 
-    /** Author-scoped fetch filter (web parity: no `#d` — relays can't prefix-match,
-     *  so reads fetch the author's 30078s and filter client-side). */
-    fun groceryFilter(pubkeyHex: String): Filter = Filter(
-        kinds = listOf(KIND),
-        authors = listOf(pubkeyHex),
-        limit = 100,
-    )
+    /** A list kept on this phone, from its payload JSON. Throws when [text] isn't one. */
+    fun decodePayload(text: String, listId: String, recipeLinks: List<String>): GroceryList =
+        decode(text, listId, at = 0) { _, _ -> recipeLinks }
+
+    /** Every field in [text] is kept, known or not. [at] is for lists that don't say when they were made. */
+    private fun decode(
+        text: String,
+        listId: String,
+        at: Long,
+        links: (payload: JsonObject, items: List<GroceryItem>) -> List<String>,
+    ): GroceryList {
+        val raw = json.parseToJsonElement(text).jsonObject
+        val payload = json.decodeFromJsonElement(Payload.serializer(), raw)
+        val rawItems = raw["items"] as? JsonArray ?: JsonArray(emptyList())
+        val items = payload.items.mapIndexed { i, item ->
+            item.copy(extras = rawItems[i].jsonObject.extrasBeyond(ITEM_KEYS))
+        }
+        return GroceryList(
+            id = payload.id.ifBlank { listId },
+            title = payload.title.ifBlank { UNTITLED },
+            items = items,
+            recipeLinks = links(raw, items),
+            notes = payload.notes,
+            createdAt = payload.createdAt.takeIf { it > 0 } ?: at,
+            updatedAt = payload.updatedAt.takeIf { it > 0 } ?: at,
+            extras = raw.extrasBeyond(LIST_KEYS),
+        )
+    }
 
     /**
      * Decrypt + parse one grocery event. Returns null for non-grocery d-tags,
-     * refused/denied prompts (via [gate]), and any decrypt/parse failure — a
-     * broken list is skipped, never fatal, and grocery deliberately has no
-     * decrypt-failed state (planner-only distinction).
+     * refused/denied prompts (via [gate]), and any decrypt/parse failure. That
+     * one list is locked: it isn't gone or empty, and the others still load.
+     *
+     * [askAgain]: the cook tapped Try again about this list, so an earlier
+     * denial doesn't count.
      *
      * Legacy web lists may be NIP-04 (`?iv=` envelope) — dispatched by
      * [detectEncryptionMethod] to the signer's nip04 path.
@@ -241,6 +264,7 @@ object GroceryEvents {
         event: NostrEvent,
         signer: NostrSigner,
         gate: SignerDecryptGate? = null,
+        askAgain: Boolean = false,
     ): GroceryList? {
         val listId = listIdFrom(event) ?: return null
         if (event.content.isBlank()) return null
@@ -253,26 +277,12 @@ object GroceryEvents {
                     { signer.nip04Decrypt(event.content, event.pubkey) }
                 }
             }
-            val plaintext = (if (gate != null) gate.attempt(event.content, decrypt) else decrypt())
+            val plaintext = (if (gate != null) gate.attempt(event.content, askAgain, decrypt) else decrypt())
                 ?: return null
-            val raw = json.parseToJsonElement(plaintext).jsonObject
-            val payload = json.decodeFromJsonElement(Payload.serializer(), raw)
-            val rawItems = raw["items"] as? JsonArray ?: JsonArray(emptyList())
-            val items = payload.items.mapIndexed { i, item ->
-                item.copy(extras = rawItems[i].jsonObject.extrasBeyond(ITEM_KEYS))
-            }
-            GroceryList(
-                id = payload.id.ifBlank { listId },
-                title = payload.title.ifBlank { UNTITLED },
-                items = items,
-                recipeLinks = readRecipeLinks(raw, event, items),
-                notes = payload.notes,
-                createdAt = payload.createdAt.takeIf { it > 0 } ?: event.created_at,
+            decode(plaintext, listId, event.created_at) { raw, items -> readRecipeLinks(raw, event, items) }
                 // Web stamps the payload before signing, so created_at can be later.
                 // The next save has to beat both.
-                updatedAt = maxOf(payload.updatedAt, event.created_at),
-                extras = raw.extrasBeyond(LIST_KEYS),
-            )
+                .let { it.copy(updatedAt = maxOf(it.updatedAt, event.created_at)) }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {

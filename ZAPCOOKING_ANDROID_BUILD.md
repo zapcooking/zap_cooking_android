@@ -481,14 +481,15 @@ has since migrated most of them: frontend `04cf67cd` (2026-08-17, "require
 NIP-98 on AI-backed and gated-content endpoints") moved `/api/zappy` and
 `/api/zappy/scan` to NIP-98 — Android missed it and served every paying
 member a members-only wall for two weeks (issue #247). **Current state
-(verified against frontend `main` + production probes, 2026-09-01):**
+(verified against frontend `main` + production probes, 2026-09-01;
+`/api/nourish` re-checked 2026-12-19, issue #343):**
 
 | Endpoint | Auth | Android helper |
 |---|---|---|
 | `POST /api/zappy`, `/api/zappy/scan`, `/api/zappy/note-review`, `/api/zappy/meal-plan` | **NIP-98**, body-hash bound; body `pubkey` ignored | `authedRaw` |
 | `POST /api/extract-recipe` (image/text) | **NIP-98** | `authedPost` |
 | `POST /api/extract-recipe/public` | none (URL only, per-IP cap) | `postJson` |
-| `POST /api/nourish` | **pubkey-in-body** (the last one; `requireMembership(body.pubkey)`, header ignored) | bare compute call |
+| `POST /api/nourish`, `/api/nourish/scan` | **NIP-98**, body-hash bound; body `pubkey` ignored (frontend `3ece3896`, 2026-10-08) | `authedRaw` |
 | `POST /api/membership/check-status` | NIP-98 | `authedPost` |
 | `GET /api/membership`, `/api/pantry/recipes-by-week` | none | `getJson` |
 
@@ -533,8 +534,8 @@ means it is ignored.
    recipe key; content is JSON scores. The resolver **never computes** — a
    `miss` means the member-gated `POST /api/nourish` computes AND the server
    **publishes the score back to pantry** for future reads. Compute body
-   `{ pubkey, eventId, title, ingredients[], tags[], servings, recipePubkey?,
-   recipeDTag?, contentHash? }` → `{ success, scores, improvements[],
+   `{ eventId, title, ingredients[], tags[], servings, recipePubkey?,
+   recipeDTag?, contentHash? }` (NIP-98 signed, no pubkey) → `{ success, scores, improvements[],
    ingredient_signals[], promptVersion, createdAt }`, **member-gated
    fail-closed**. Scores = **8 dimensions** (gut, protein, realFood,
    antiInflammatory, bloodSugar, immuneSupportive, brainHealth, heartHealth)
@@ -736,8 +737,7 @@ membership link-out, `MembershipRepository` (Phase 3).
   signing account auth-and-read pantry (share-once-read-many implies yes), or
   does pantry restrict reads to active members (→ Nourish read becomes
   member-gated)? **2.4b COMPUTE** ✅ — `ZapCookingApi.computeNourish` →
-  `POST /api/nourish` (pubkey-in-body, NOT NIP-98 — still true on 2026-09-01,
-  the last endpoint on that shape; re-probe before trusting) on a long-timeout compute
+  `POST /api/nourish` (NIP-98 through `authedRaw` since #343) on a long-timeout compute
   client (`getComputeClient`, 75s — LLM + awaited pantry publish exceed the
   general 15s). **Response-direct** (no pantry re-read; the server publishes to
   pantry for future viewers). Request carries `recipePubkey`/`recipeDTag`/
@@ -774,13 +774,10 @@ Branding note: the bespoke icons (`CheffyIcon`, Sous Chef / Nourish marks) are
 SVG components — port them per-feature during each build, against the live site.
 
 **Phase 2 tracked follow-ups (don't lose these):**
-- **NIP-98 auth-migration parity.** Mostly landed server-side (frontend
-  `04cf67cd`); Android caught up for Cheffy in #247. **Only `/api/nourish`
-  still trusts a body `pubkey`.** When it moves, `computeNourish` swaps to
-  `authedRaw` exactly as `sendCheffy` did (drop `pubkey` from the request
-  model; sign the one serialized body string). Because the server gives no
-  signal other than a 403 to an anonymous caller, watch the frontend
-  `src/routes/api/nourish/+server.ts` for a `verifyNip98` import.
+- **NIP-98 auth-migration parity.** Done for the endpoints the app calls: Cheffy
+  in #247, `/api/nourish` in #343. No AI endpoint trusts a body `pubkey`. The
+  server gives no signal when one changes except a 401 or 403, so check the
+  frontend route before adding a call.
 - **NIP-101n — consider later** (per Seth; tracked, not scoped). Evaluate
   its relevance when the auth-migration item above is picked up; out of scope
   for the current Phase 2 build order. Specifics TBD.

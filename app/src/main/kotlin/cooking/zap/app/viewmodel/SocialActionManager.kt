@@ -30,8 +30,10 @@ import cooking.zap.app.repo.CustomEmojiRepository
 import cooking.zap.app.repo.DeletedEventsRepository
 import cooking.zap.app.repo.InterfacePreferences
 import cooking.zap.app.repo.PowPreferences
+import cooking.zap.app.repo.ZapRefusedException
 import cooking.zap.app.repo.ZapSender
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -245,7 +247,7 @@ class SocialActionManager(
         val s = getSigner() ?: return
         scope.launch {
             try {
-                val hint = outboxRouter.getRelayHint(event.pubkey)
+                val hint = outboxRouter.getRelayHint(event.pubkey, event.id)
                 val tags = Nip18.buildRepostTags(event, hint).toMutableList()
                 if (interfacePrefs.isClientTagEnabled()) {
                     tags.add(Nip89.clientTag())
@@ -327,19 +329,20 @@ class SocialActionManager(
                     relayPool.sendToWriteRelays(ClientMessage.event(deletionEvent))
                     eventRepo.removeReaction(event.id, myPubkey, emoji)
                 } else {
+                    val hint = outboxRouter.getRelayHint(event.pubkey, event.id)
                     val shortcodeMatch = Nip30.shortcodeRegex.matchEntire(emoji)
                     var tags: List<List<String>> = if (shortcodeMatch != null) {
                         val shortcode = shortcodeMatch.groupValues[1]
                         val url = customEmojiRepo.resolvedEmojis.value[shortcode]
                         if (url != null) {
                             Nip25.buildReactionTagsWithEmoji(
-                                event, CustomEmoji(shortcode, url)
+                                event, CustomEmoji(shortcode, url), hint
                             )
                         } else {
-                            Nip25.buildReactionTags(event)
+                            Nip25.buildReactionTags(event, hint)
                         }
                     } else {
-                        Nip25.buildReactionTags(event)
+                        Nip25.buildReactionTags(event, hint)
                     }
 
                     if (interfacePrefs.isClientTagEnabled()) {
@@ -450,88 +453,146 @@ class SocialActionManager(
             wallet.connect()
         }
         scope.launch {
-            _zapInProgress.value = _zapInProgress.value + event.id
-            // Open receipt subscription BEFORE paying so we catch the 9735
-            // even if the LNURL provider publishes it before NWC confirms
-            val receiptSubId = if (eventATag != null) {
-                // Addressable event — receipt will have an "a" tag, not "e"
-                val subId = "zap-rcpt-${event.id.take(12)}"
-                val filter = Filter(kinds = listOf(9735), aTags = listOf(eventATag))
-                relayPool.sendToReadRelays(ClientMessage.req(subId, filter))
-                scope.launch {
-                    kotlinx.coroutines.delay(30_000)
-                    relayPool.closeOnAllRelays(subId)
-                }
-                subId
-            } else {
-                subscribeZapReceipt(event.id)
-            }
-            // For private zaps, also subscribe on our DM relays — that's where
-            // the LNURL will publish the receipt (per ZapSender's `relays` tag).
-            // Subscriptions over DM relays go through NIP-42 AUTH automatically
-            // via the relay's existing auth handshake.
-            if (isPrivate && relayPool.hasDmRelays()) {
-                val dmFilter = if (eventATag != null) {
-                    Filter(kinds = listOf(9735), aTags = listOf(eventATag))
-                } else {
-                    Filter(kinds = listOf(9735), eTags = listOf(event.id))
-                }
-                relayPool.sendToDmRelays(ClientMessage.req("zap-rcpt-dm-${event.id.take(12)}", dmFilter))
-            }
-            // Also subscribe for receipt on extra relay hints (e.g. live stream chat relays)
-            if (extraRelayHints.isNotEmpty()) {
-                val hintFilter = if (eventATag != null) {
-                    Filter(kinds = listOf(9735), aTags = listOf(eventATag))
-                } else {
-                    Filter(kinds = listOf(9735), eTags = listOf(event.id))
-                }
-                val hintSubId = "zap-rcpt-hint-${event.id.take(12)}"
-                for (url in extraRelayHints) {
-                    relayPool.sendToRelayOrEphemeral(url, ClientMessage.req(hintSubId, hintFilter))
-                }
-                scope.launch {
-                    kotlinx.coroutines.delay(30_000)
-                    relayPool.closeOnAllRelays(hintSubId)
-                }
-            }
-            // For addressable events (e.g. live streams), use "a" tag instead of "e" tag
-            // per NIP-57 so the receipt is properly associated with the event.
-            val zapExtraTags = if (eventATag != null) listOf(listOf("a", eventATag)) else emptyList()
-            val result = zapSender.sendZap(
-                recipientLud16 = lud16,
-                recipientPubkey = recipientPubkey,
-                eventId = if (eventATag != null) null else event.id,
-                amountMsats = amountMsats,
-                message = message,
-                isAnonymous = isAnonymous,
-                isPrivate = isPrivate,
-                extraTags = zapExtraTags,
-                extraRelayHints = extraRelayHints,
-                eventCreatedAt = event.created_at
-            )
-            _zapInProgress.value = _zapInProgress.value - event.id
-            result.fold(
-                onSuccess = {
-                    val myPubkey = if (isAnonymous) "" else (getUserPubkey() ?: "")
-                    eventRepo.addOptimisticZap(event.id, myPubkey, amountMsats / 1000, message, isPrivate)
-                    _zapSuccess.tryEmit(event.id)
-                },
-                onFailure = { e ->
-                    if (isPaymentInFlight(e)) {
-                        // Payment was sent but we lost the connection before confirmation.
-                        // Treat as success to avoid prompting the user to pay again.
-                        val myPubkey = if (isAnonymous) "" else (getUserPubkey() ?: "")
-                        eventRepo.addOptimisticZap(event.id, myPubkey, amountMsats / 1000, message, isPrivate)
-                        _zapSuccess.tryEmit(event.id)
-                    } else {
-                        _zapError.tryEmit(e.message ?: "Zap failed")
-                        // Close receipt subscription on failure
-                        relayPool.closeOnAllRelays(receiptSubId)
-                        if (isPrivate) relayPool.closeOnAllRelays("zap-rcpt-dm-${event.id.take(12)}")
-                    }
-                }
+            runZap(event, amountMsats, message, isAnonymous, isPrivate, extraRelayHints, recipientPubkey, lud16, eventATag).fold(
+                onSuccess = { recordZapSent(event, amountMsats, message, isAnonymous, isPrivate) },
+                onFailure = { e -> _zapError.tryEmit(e.message ?: "Zap failed") }
             )
         }
+    }
+
+    /**
+     * [sendZap] for a caller that owns the zap's result — the invoice card's
+     * "Zap instead". Same path, but the outcome is returned here instead of
+     * raised on [zapError], so the card can show it inline. A zap that went
+     * out is recorded like any other.
+     */
+    suspend fun sendZapAndReport(event: NostrEvent, amountMsats: Long): Result<Unit> {
+        val profileData = eventRepo.getProfileData(event.pubkey)
+            ?: return Result.failure(Exception("Could not load recipient profile"))
+        val lud16 = profileData.lud16
+        if (lud16.isNullOrBlank()) {
+            return Result.failure(ZapRefusedException("This user has no lightning address"))
+        }
+        val wallet = getWalletProvider()
+        // A race backstop: the card only offers this once a wallet is configured.
+        if (!wallet.hasConnection()) {
+            return Result.failure(Exception("Wallet not connected"))
+        }
+        if (!wallet.isConnected.value) {
+            wallet.connect()
+        }
+        // NIP-17 private reply targets stay private — see [sendZap].
+        val isPrivate = eventRepo.isPrivate(event.id)
+        // On this scope, not the caller's: a zap in flight must outlive the card that asked for it.
+        return scope.async {
+            runZap(event, amountMsats, message = "", isAnonymous = false, isPrivate = isPrivate, extraRelayHints = emptyList(), recipientPubkey = event.pubkey, lud16 = lud16, eventATag = null).fold(
+                onSuccess = {
+                    recordZapSent(event, amountMsats, message = "", isAnonymous = false, isPrivate = isPrivate)
+                    Result.success(Unit)
+                },
+                onFailure = { Result.failure(it) }
+            )
+        }.await()
+    }
+
+    /** A zap that went out: counted on the note at once, and announced like any other. */
+    private fun recordZapSent(event: NostrEvent, amountMsats: Long, message: String, isAnonymous: Boolean, isPrivate: Boolean) {
+        val myPubkey = if (isAnonymous) "" else (getUserPubkey() ?: "")
+        eventRepo.addOptimisticZap(event.id, myPubkey, amountMsats / 1000, message, isPrivate)
+        _zapSuccess.tryEmit(event.id)
+    }
+
+    /**
+     * One zap, receipt subscription through wallet payment. The subscriptions it
+     * opens are closed when the zap fails; a payment that was sent but whose
+     * answer was lost reports success so no caller asks for it twice.
+     */
+    private suspend fun runZap(
+        event: NostrEvent,
+        amountMsats: Long,
+        message: String,
+        isAnonymous: Boolean,
+        isPrivate: Boolean,
+        extraRelayHints: List<String>,
+        recipientPubkey: String,
+        lud16: String,
+        eventATag: String?
+    ): Result<Unit> {
+        _zapInProgress.value = _zapInProgress.value + event.id
+        // Open receipt subscription BEFORE paying so we catch the 9735
+        // even if the LNURL provider publishes it before NWC confirms
+        val receiptSubId = if (eventATag != null) {
+            // Addressable event — receipt will have an "a" tag, not "e"
+            val subId = "zap-rcpt-${event.id.take(12)}"
+            val filter = Filter(kinds = listOf(9735), aTags = listOf(eventATag))
+            relayPool.sendToReadRelays(ClientMessage.req(subId, filter))
+            scope.launch {
+                kotlinx.coroutines.delay(30_000)
+                relayPool.closeOnAllRelays(subId)
+            }
+            subId
+        } else {
+            subscribeZapReceipt(event.id)
+        }
+        // For private zaps, also subscribe on our DM relays — that's where
+        // the LNURL will publish the receipt (per ZapSender's `relays` tag).
+        // Subscriptions over DM relays go through NIP-42 AUTH automatically
+        // via the relay's existing auth handshake.
+        if (isPrivate && relayPool.hasDmRelays()) {
+            val dmFilter = if (eventATag != null) {
+                Filter(kinds = listOf(9735), aTags = listOf(eventATag))
+            } else {
+                Filter(kinds = listOf(9735), eTags = listOf(event.id))
+            }
+            relayPool.sendToDmRelays(ClientMessage.req("zap-rcpt-dm-${event.id.take(12)}", dmFilter))
+        }
+        // Also subscribe for receipt on extra relay hints (e.g. live stream chat relays)
+        if (extraRelayHints.isNotEmpty()) {
+            val hintFilter = if (eventATag != null) {
+                Filter(kinds = listOf(9735), aTags = listOf(eventATag))
+            } else {
+                Filter(kinds = listOf(9735), eTags = listOf(event.id))
+            }
+            val hintSubId = "zap-rcpt-hint-${event.id.take(12)}"
+            for (url in extraRelayHints) {
+                relayPool.sendToRelayOrEphemeral(url, ClientMessage.req(hintSubId, hintFilter))
+            }
+            scope.launch {
+                kotlinx.coroutines.delay(30_000)
+                relayPool.closeOnAllRelays(hintSubId)
+            }
+        }
+        // For addressable events (e.g. live streams), use "a" tag instead of "e" tag
+        // per NIP-57 so the receipt is properly associated with the event.
+        val zapExtraTags = if (eventATag != null) listOf(listOf("a", eventATag)) else emptyList()
+        val result = zapSender.sendZap(
+            recipientLud16 = lud16,
+            recipientPubkey = recipientPubkey,
+            eventId = if (eventATag != null) null else event.id,
+            amountMsats = amountMsats,
+            message = message,
+            isAnonymous = isAnonymous,
+            isPrivate = isPrivate,
+            extraTags = zapExtraTags,
+            extraRelayHints = extraRelayHints,
+            eventCreatedAt = event.created_at
+        )
+        _zapInProgress.value = _zapInProgress.value - event.id
+        return result.fold(
+            onSuccess = { Result.success(Unit) },
+            onFailure = { e ->
+                if (isPaymentInFlight(e)) {
+                    // Payment was sent but we lost the connection before confirmation.
+                    // Treat as success to avoid prompting the user to pay again.
+                    Result.success(Unit)
+                } else {
+                    // Close receipt subscription on failure
+                    relayPool.closeOnAllRelays(receiptSubId)
+                    if (isPrivate) relayPool.closeOnAllRelays("zap-rcpt-dm-${event.id.take(12)}")
+                    Result.failure(e)
+                }
+            }
+        )
     }
 
     fun sendZapToPubkey(

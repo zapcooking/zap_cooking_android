@@ -322,6 +322,13 @@ class EventRouter(
             }
         } else if (subscriptionId == "live-activities") {
             if (event.kind == Nip53.KIND_LIVE_ACTIVITY) {
+                if (cooking.zap.app.BuildConfig.DEBUG) {
+                    // Ingest tracing so empty-live-feed reports show whether
+                    // events arrived and what the liveness rule dropped.
+                    val a = Nip53.parseLiveActivity(event)
+                    val ageMin = (System.currentTimeMillis() / 1000 - event.created_at) / 60
+                    Log.d("LiveDiscovery", "activity '${a?.title ?: "?"}' age=${ageMin}min url=${if (a?.streamingUrl.isNullOrEmpty()) "NO" else "yes"} status=${a?.status ?: "?"}")
+                }
                 liveStreamRepo?.addActivity(event)
                 // Also cache in eventRepo so LiveStreamCard can find it via findAddressableEvent
                 eventRepo.cacheEvent(event)

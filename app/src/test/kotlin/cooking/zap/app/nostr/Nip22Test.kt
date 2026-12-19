@@ -217,4 +217,61 @@ class Nip22Test {
         )
         assertFalse(Nip22.isStrayKind1OnComment(unknownParent, kindOf))
     }
+
+    // Relay hints & uppercase validation/backfill
+
+    @Test fun buildReplyTagsPopulatesParentHintOnEAndP() {
+        val url = "https://example.com/article"
+        val parent = comment(listOf(listOf("I", url), listOf("K", "web"), listOf("i", url), listOf("k", "web")))
+        val tags = Nip22.buildReplyTags(parent, relayHint = "wss://nos.lol/")!!
+        assertTrue(tags.contains(listOf("I", url)))
+        assertTrue(tags.contains(listOf("K", "web")))
+        assertTrue(tags.contains(listOf("e", parent.id, "wss://nos.lol", parent.pubkey)))
+        assertTrue(tags.contains(listOf("p", parent.pubkey, "wss://nos.lol")))
+    }
+
+    @Test fun buildReplyTagsLeavesExternalIWebUrlHintUntouched() {
+        val parent = comment(listOf(
+            listOf("I", "podcast:item:guid:d98d189b", "https://fountain.fm/episode/z1y9"),
+            listOf("K", "podcast:item:guid"),
+        ))
+        val tags = Nip22.buildReplyTags(parent, relayHint = "wss://nos.lol", rootRelayHint = "wss://relay.primal.net")!!
+        assertTrue(tags.contains(listOf("I", "podcast:item:guid:d98d189b", "https://fountain.fm/episode/z1y9")))
+        assertTrue(tags.contains(listOf("p", parent.pubkey, "wss://nos.lol")))
+    }
+
+    @Test fun buildReplyTagsValidatesAndBackfillsUppercaseEAndATags() {
+        val parent = comment(listOf(
+            listOf("E", "rootid", "wss://pantry.zap.cooking", "rootpk"),
+            listOf("A", "30023:rootpk:my-recipe", "http://not-wss.example"),
+            listOf("K", "30023"),
+            listOf("P", "rootpk", "wss://feed.zap.cooking"),
+        ))
+        val tags = Nip22.buildReplyTags(
+            parent = parent,
+            relayHint = "wss://parent-write.example.com",
+            rootRelayHint = "wss://root-write.example.com",
+        )!!
+        assertTrue(tags.contains(listOf("E", "rootid", "wss://root-write.example.com", "rootpk")))
+        assertTrue(tags.contains(listOf("A", "30023:rootpk:my-recipe", "wss://root-write.example.com")))
+        assertTrue(tags.contains(listOf("P", "rootpk", "wss://root-write.example.com")))
+        assertTrue(tags.contains(listOf("e", parent.id, "wss://parent-write.example.com", parent.pubkey)))
+        assertTrue(tags.contains(listOf("p", parent.pubkey, "wss://parent-write.example.com")))
+        assertFalse(tags.flatten().any { "pantry.zap.cooking" in it || "feed.zap.cooking" in it || "http://" in it })
+    }
+
+    @Test fun buildReplyTagsPreservesValidUppercaseRootHintAndStripsPrivateParentHint() {
+        val parent = comment(listOf(
+            listOf("E", "rootid", "wss://existing-root.example.com/", "rootpk"),
+            listOf("K", "1"),
+        ))
+        val tags = Nip22.buildReplyTags(
+            parent = parent,
+            relayHint = "wss://pantry.zap.cooking",
+            rootRelayHint = "wss://other.example.com",
+        )!!
+        assertTrue(tags.contains(listOf("E", "rootid", "wss://existing-root.example.com", "rootpk")))
+        assertTrue(tags.contains(listOf("e", parent.id, "", parent.pubkey)))
+        assertTrue(tags.contains(listOf("p", parent.pubkey)))
+    }
 }

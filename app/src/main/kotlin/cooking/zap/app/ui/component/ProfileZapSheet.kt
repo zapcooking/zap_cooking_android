@@ -70,7 +70,7 @@ fun ProfileZapSheet(
     recipientHasLud16: Boolean = true,
     // CLINK params (mirrors NofferPaySheet/NofferPaySheetContent)
     recipientProfile: ProfileData? = null,
-    onPayInvoice: (suspend (String) -> Boolean)? = null,
+    onPayInvoice: (suspend (String) -> Result<String>)? = null,
 ) {
     when {
         hasZap && noffer != null -> ProfileZapTabbedSheet(
@@ -123,7 +123,7 @@ private fun ProfileZapTabbedSheet(
     profileLookup: (String) -> ProfileData?,
     recipientHasLud16: Boolean,
     recipientProfile: ProfileData?,
-    onPayInvoice: (suspend (String) -> Boolean)?,
+    onPayInvoice: (suspend (String) -> Result<String>)?,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()

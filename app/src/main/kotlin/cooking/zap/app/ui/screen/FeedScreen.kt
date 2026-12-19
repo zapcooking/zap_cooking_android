@@ -345,7 +345,7 @@ fun FeedScreen(
         onDispose { cooking.zap.app.ui.component.emojiRemoveCallback = null }
     }
 
-    val noteActions = remember(userPubkey) {
+    val noteActions = remember(userPubkey, isWalletConnected) {
         NoteActions(
             onReply = onReply,
             onReact = onReact,
@@ -380,6 +380,7 @@ fun FeedScreen(
             onArticleClick = onArticleClick,
             onVideoClick = onVideoClick,
             onPayInvoice = { bolt11 -> viewModel.payInvoice(bolt11) },
+            onZapInstead = viewModel.zapInsteadAction,
             onGroupRoom = onGroupRoom,
             onLiveStreamClick = onLiveStreamClick,
             groupMetadataProvider = { relayUrl, groupId -> viewModel.groupRepo.getRoom(relayUrl, groupId)?.metadata },
@@ -750,6 +751,7 @@ fun FeedScreen(
                                                 FeedType.TRENDING -> stringResource(R.string.tab_trending)
                                                 FeedType.ONLY_FOOD -> stringResource(R.string.tab_onlyfood)
                                                 FeedType.FRESH -> stringResource(R.string.tab_fresh)
+                                                FeedType.LIVE_VIDEO -> stringResource(R.string.tab_live_video)
                                             }
                                             Text(
                                                 feedLabel,
@@ -833,6 +835,20 @@ fun FeedScreen(
                                             Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
                                         }} else null
                                     )
+                                    // Live Video feed — hidden entirely while the
+                                    // "Show live streams" switch is off.
+                                    if (!viewModel.interfacePrefs.isLiveStreamsHidden()) {
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.tab_live_video)) },
+                                            onClick = {
+                                                showFeedTypeDropdown = false
+                                                viewModel.setFeedType(FeedType.LIVE_VIDEO)
+                                            },
+                                            trailingIcon = if (feedType == FeedType.LIVE_VIDEO) {{
+                                                Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            }} else null
+                                        )
+                                    }
                                     DropdownMenuItem(
                                         text = { Text(stringResource(R.string.tab_trending)) },
                                         onClick = {
@@ -1072,7 +1088,24 @@ fun FeedScreen(
             Box(
                 modifier = Modifier.fillMaxSize()
             ) {
-                if (feedType == FeedType.TRENDING && trendingMode == TrendingMode.USERS) {
+                if (feedType == FeedType.LIVE_VIDEO) {
+                    // The Live Video feed renders from discovery state, not the
+                    // notes pipeline — every fresh stream, an honest empty state,
+                    // and a pull-to-refresh that re-kicks discovery.
+                    cooking.zap.app.ui.component.LiveVideoFeed(
+                        streams = liveNowStreams,
+                        liveContentHidden = viewModel.interfacePrefs.isLiveStreamsHidden(),
+                        eventRepo = viewModel.eventRepo,
+                        queueProfileFetch = { viewModel.queueProfileFetch(it) },
+                        onRefresh = { viewModel.startLiveDiscovery() },
+                        onSelect = { hostPubkey, dTag, relayHint ->
+                            onLiveStreamClick?.invoke(hostPubkey, dTag, relayHint)
+                        },
+                        contentPadding = PaddingValues(
+                            top = if (hasFixedHeaderBar) 0.dp else padding.calculateTopPadding()
+                        )
+                    )
+                } else if (feedType == FeedType.TRENDING && trendingMode == TrendingMode.USERS) {
                     TrendingUsersContent(
                         users = trendingUsers,
                         isLoading = trendingUsersLoading,
@@ -1233,15 +1266,6 @@ fun FeedScreen(
                                 top = if (hasFixedHeaderBar) 0.dp else padding.calculateTopPadding()
                             )
                         ) {
-                            if (liveNowStreams.isNotEmpty() && onLiveStreamClick != null && !viewModel.interfacePrefs.isLiveStreamsHidden()) {
-                                item(key = "live-now", contentType = "live-now") {
-                                    cooking.zap.app.ui.component.LiveNowRow(
-                                        streams = liveNowStreams,
-                                        eventRepo = viewModel.eventRepo,
-                                        onStreamClick = onLiveStreamClick
-                                    )
-                                }
-                            }
                             // Memories ("On this day") teaser — dismissible, read-only, and
                             // self-hiding (renders nothing when dismissed / no memories today).
                             if (onMemories != null) {

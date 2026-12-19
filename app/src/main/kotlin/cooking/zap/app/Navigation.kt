@@ -6,6 +6,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
@@ -57,6 +58,8 @@ import cooking.zap.app.repo.SigningMode
 import android.content.Context
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import cooking.zap.app.ui.component.GroceryDeleteStoppedDialog
+import cooking.zap.app.ui.component.text
 import cooking.zap.app.ui.component.DraftSavedPill
 import cooking.zap.app.ui.component.HapticHelper
 import cooking.zap.app.ui.component.NotifBlipSound
@@ -182,6 +185,7 @@ import cooking.zap.app.ui.util.LocalCanSign
 import cooking.zap.app.ui.component.CookingUtilitiesSheet
 import cooking.zap.app.ui.component.FloatingTimerBar
 import cooking.zap.app.ui.component.TimerCompletionOverlay
+import cooking.zap.app.ui.component.groceryProblemText
 import cooking.zap.app.viewmodel.CookingTimerViewModel
 import android.widget.Toast
 
@@ -1120,21 +1124,39 @@ fun WispNavHost(
     // Global surface for grocery publish failures (arc discipline: "sent to 0
     // relays" is a visible state, never silence). Global because the debounced
     // save can complete after the user has already left the grocery screens.
+    // Android cuts a toast at two lines, so why a delete stopped goes in a dialog.
+    var stoppedDeletes by rememberSaveable { mutableStateOf(emptyList<String>()) }
     LaunchedEffect(feedViewModel) {
         feedViewModel.groceryRepo.writeResults.collect { result ->
             val message = when (result) {
-                is cooking.zap.app.repo.GroceryRepository.WriteResult.NoRelays ->
-                    context.getString(R.string.grocery_error_no_relays)
                 is cooking.zap.app.repo.GroceryRepository.WriteResult.SignerMissing ->
                     context.getString(R.string.grocery_error_signer_missing)
-                is cooking.zap.app.repo.GroceryRepository.WriteResult.SignerError ->
-                    context.getString(R.string.grocery_error_signer, result.message)
-                is cooking.zap.app.repo.GroceryRepository.WriteResult.Ok -> null
+                is cooking.zap.app.repo.GroceryRepository.WriteResult.SaveStopped -> {
+                    // When it's open on screen, a notice there already says why.
+                    val open = navController.currentBackStackEntry?.let { entry ->
+                        entry.destination.route == Routes.GROCERY_LIST &&
+                            entry.arguments?.getString("listId") == result.listId
+                    } == true
+                    if (open) null else context.getString(R.string.grocery_unsaved_one, "“${result.title}”")
+                }
+                is cooking.zap.app.repo.GroceryRepository.WriteResult.DeleteStopped -> {
+                    val why = context.getString(result.why.text, result.title)
+                    if (why !in stoppedDeletes) stoppedDeletes = stoppedDeletes + why
+                    null
+                }
+                is cooking.zap.app.repo.GroceryRepository.WriteResult.NotAdded ->
+                    context.getString(R.string.grocery_error_not_added)
+                is cooking.zap.app.repo.GroceryRepository.WriteResult.Ok,
+                is cooking.zap.app.repo.GroceryRepository.WriteResult.AccountChanged,
+                -> null
             }
             if (message != null) {
                 android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
             }
         }
+    }
+    stoppedDeletes.firstOrNull()?.let { why ->
+        GroceryDeleteStoppedDialog(why, onDismiss = { stoppedDeletes = stoppedDeletes.drop(1) })
     }
 
     // Global surface for meal-plan publish failures — same discipline as grocery
@@ -1149,7 +1171,14 @@ fun WispNavHost(
                     context.getString(R.string.planner_error_signer_missing)
                 is cooking.zap.app.repo.PlannerRepository.WriteResult.SignerError ->
                     context.getString(R.string.planner_error_signer, result.message)
-                is cooking.zap.app.repo.PlannerRepository.WriteResult.Ok -> null
+                is cooking.zap.app.repo.PlannerRepository.WriteResult.NewerExists ->
+                    context.getString(
+                        R.string.planner_error_save_stopped,
+                        cooking.zap.app.mealplan.Week.weekDisplayRange(result.weekId),
+                    )
+                is cooking.zap.app.repo.PlannerRepository.WriteResult.Ok,
+                is cooking.zap.app.repo.PlannerRepository.WriteResult.AccountChanged,
+                -> null
             }
             if (message != null) {
                 android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
@@ -1547,7 +1576,13 @@ fun WispNavHost(
                     if (composeViewModel.content.value.text.isNotBlank() ||
                         composeViewModel.uploadedUrls.value.isNotEmpty()
                     ) {
-                        composeViewModel.saveDraft(feedViewModel.relayPool, replyTarget, activeSigner, quoteTarget)
+                        composeViewModel.saveDraft(
+                            feedViewModel.relayPool,
+                            replyTarget,
+                            activeSigner,
+                            quoteTarget,
+                            feedViewModel.outboxRouter
+                        )
                     } else {
                         // Emptying a restored top-level draft = discard it: clear the fast-path
                         // cache so it can't resurrect, and best-effort tombstone the relay copy.
@@ -1634,30 +1669,11 @@ fun WispNavHost(
                 viewModel = draftsViewModel,
                 onBack = { navController.popBackStack() },
                 onDraftClick = { draft ->
-                    // Extract reply target from draft tags if present
-                    // Prefer "reply" marker, fall back to "root"
-                    val replyTag = draft.tags
-                        .firstOrNull { it.size >= 4 && it[0] == "e" && it[3] == "reply" }
-                        ?: draft.tags.firstOrNull { it.size >= 4 && it[0] == "e" && it[3] == "root" }
-                    if (replyTag != null) {
-                        val eventId = replyTag[1]
-                        val cached = feedViewModel.eventRepo.getEvent(eventId)
-                        replyTarget = cached ?: run {
-                            // Build a stub event from draft tags so reply context works
-                            val peerPubkey = draft.tags
-                                .firstOrNull { it.size >= 2 && it[0] == "p" }?.get(1) ?: ""
-                            NostrEvent(
-                                id = eventId,
-                                pubkey = peerPubkey,
-                                created_at = 0L,
-                                kind = 1,
-                                tags = draft.tags.filter { it.firstOrNull() == "e" },
-                                content = "",
-                                sig = ""
-                            )
-                        }
+                    val replyCtx = cooking.zap.app.nostr.Nip37.extractReplyTargetContext(draft)
+                    replyTarget = if (replyCtx != null) {
+                        feedViewModel.eventRepo.getEvent(replyCtx.eventId) ?: replyCtx.stubEvent
                     } else {
-                        replyTarget = null
+                        null
                     }
                     quoteTarget = null
                     composeViewModel.loadDraft(draft)
@@ -1832,6 +1848,7 @@ fun WispNavHost(
                     }
                 },
                 onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                onZapInstead = feedViewModel.zapInsteadAction,
                 onGroupRoom = { relayUrl, groupId ->
                     val encodedRelay = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(relayUrl.toByteArray())
                     navController.navigate("group_room/$encodedRelay/${android.net.Uri.encode(groupId)}")
@@ -2755,6 +2772,7 @@ fun WispNavHost(
                 onOpenEmojiLibrary = { showThreadEmojiLibrary = true },
                 onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
                 onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                onZapInstead = feedViewModel.zapInsteadAction,
                 onGroupRoom = { relayUrl, groupId ->
                     val encodedRelay = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(relayUrl.toByteArray())
                     navController.navigate("group_room/$encodedRelay/${android.net.Uri.encode(groupId)}")
@@ -2858,7 +2876,7 @@ fun WispNavHost(
                 )
             }
 
-            val hashtagNoteActions = remember {
+            val hashtagNoteActions = remember(feedViewModel.getUserPubkey(), feedViewModel.zapInsteadAction) {
                 cooking.zap.app.ui.component.NoteActions(
                     onReply = { event ->
                         replyTarget = event
@@ -2909,6 +2927,7 @@ fun WispNavHost(
                         navController.navigate(Routes.video(kind, author, dTag))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                    onZapInstead = feedViewModel.zapInsteadAction,
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
                     onGroupRoom = { relayUrl, groupId ->
                         val encoded = android.util.Base64.encodeToString(
@@ -3027,7 +3046,7 @@ fun WispNavHost(
                 )
             }
 
-            val setFeedNoteActions = remember {
+            val setFeedNoteActions = remember(feedViewModel.getUserPubkey(), feedViewModel.zapInsteadAction) {
                 cooking.zap.app.ui.component.NoteActions(
                     onReply = { event ->
                         replyTarget = event
@@ -3078,6 +3097,7 @@ fun WispNavHost(
                         navController.navigate(Routes.video(kind, author, dTag))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                    onZapInstead = feedViewModel.zapInsteadAction,
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
                     onGroupRoom = { relayUrl, groupId ->
                         val encoded = android.util.Base64.encodeToString(
@@ -3209,7 +3229,7 @@ fun WispNavHost(
                 )
             }
 
-            val articleNoteActions = remember {
+            val articleNoteActions = remember(feedViewModel.getUserPubkey(), feedViewModel.zapInsteadAction) {
                 cooking.zap.app.ui.component.NoteActions(
                     onReply = { event ->
                         replyTarget = event
@@ -3255,6 +3275,7 @@ fun WispNavHost(
                         navController.navigate(Routes.video(kind, author, dTag))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                    onZapInstead = feedViewModel.zapInsteadAction,
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
                     onGroupRoom = { relayUrl, groupId ->
                         val encoded = android.util.Base64.encodeToString(
@@ -3424,7 +3445,7 @@ fun WispNavHost(
                 )
             }
 
-            val videoNoteActions = remember {
+            val videoNoteActions = remember(feedViewModel.getUserPubkey(), feedViewModel.zapInsteadAction) {
                 cooking.zap.app.ui.component.NoteActions(
                     onReply = { event ->
                         replyTarget = event
@@ -3470,6 +3491,7 @@ fun WispNavHost(
                         navController.navigate(Routes.video(k, a, d))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                    onZapInstead = feedViewModel.zapInsteadAction,
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
                     onGroupRoom = { relayUrl, groupId ->
                         val encoded = android.util.Base64.encodeToString(
@@ -3610,8 +3632,9 @@ fun WispNavHost(
             var showAddToGrocery by remember { mutableStateOf(false) }
             LaunchedEffect(showAddToGrocery) {
                 // Web parity (AddToListModal): hydrate the lists when the sheet
-                // opens and the store hasn't loaded yet.
-                if (showAddToGrocery && feedViewModel.groceryRepo.lists.value.isEmpty()) {
+                // opens and the store hasn't loaded yet. Changes put back from the
+                // phone can be there before that.
+                if (showAddToGrocery && !feedViewModel.groceryRepo.status.value.initialized) {
                     addToGroceryViewModel.load()
                 }
             }
@@ -3767,6 +3790,7 @@ fun WispNavHost(
             if (showAddToGrocery) {
                 val groceryLists by addToGroceryViewModel.lists.collectAsState()
                 val groceryListsLoading by addToGroceryViewModel.isLoading.collectAsState()
+                val groceryStatus by addToGroceryViewModel.status.collectAsState()
                 val groceryRecipe by recipeDetailViewModel.recipe.collectAsState()
                 val groceryRecipeEvent = recipeDetailEvent
                 // Web parity: parse the raw markdown body (the fixture-governed
@@ -3784,19 +3808,18 @@ fun WispNavHost(
                     ingredients = parsedIngredients,
                     lists = groceryLists,
                     listsLoading = groceryListsLoading,
+                    listsProblem = groceryProblemText(groceryStatus, groceryLists.size),
+                    onRetry = { addToGroceryViewModel.retry() },
                     onCreateList = { name -> addToGroceryViewModel.createListReturningId(name) },
                     onConfirm = { listId, selected ->
                         showAddToGrocery = false
                         // Web AddToListModal order: link the recipe, then add each
-                        // selected item stamped with the recipe coordinate. The
-                        // debounced saver coalesces this burst into one publish.
-                        if (recipeCoordinate != null) {
-                            addToGroceryViewModel.addRecipeLink(listId, recipeCoordinate)
-                        }
+                        // selected item stamped with the recipe coordinate, in one save.
                         val addedAt = System.currentTimeMillis() / 1000
-                        selected.forEach { ingredient ->
-                            addToGroceryViewModel.addItem(
-                                listId,
+                        addToGroceryViewModel.addFromRecipes(
+                            listId,
+                            listOfNotNull(recipeCoordinate),
+                            selected.map { ingredient ->
                                 cooking.zap.app.nostr.GroceryEvents.GroceryItem(
                                     id = java.util.UUID.randomUUID().toString(),
                                     name = ingredient.name,
@@ -3804,9 +3827,9 @@ fun WispNavHost(
                                     category = ingredient.category,
                                     recipeId = recipeCoordinate,
                                     addedAt = addedAt,
-                                ),
-                            )
-                        }
+                                )
+                            },
+                        )
                         // "Open list": land on the target list so the add is
                         // immediately visible (the planner/grocery nav idiom).
                         navController.navigate(Routes.groceryList(listId))
@@ -3834,11 +3857,13 @@ fun WispNavHost(
             }
         }
 
-        composable(Routes.RECIPES) {
+        composable(Routes.RECIPES) { visit ->
             val recipeFeedViewModel: RecipeFeedViewModel = viewModel()
             val recipePacksViewModel: RecipePacksViewModel = viewModel()
             val cookbookViewModel: CookbookViewModel = viewModel()
-            val plannerViewModel: cooking.zap.app.viewmodel.PlannerViewModel = viewModel()
+            // Kept while the app is open: it can hold changes that aren't saved yet.
+            val plannerViewModel: cooking.zap.app.viewmodel.PlannerViewModel =
+                viewModel(viewModelStoreOwner = activity)
             val plannerPubkey = feedViewModel.getUserPubkey()
             // DEBUG-only: plant / clean up an undecryptable meal-plan event so
             // the PR 8 DecryptFailed week state can be exercised on-device.
@@ -3884,11 +3909,13 @@ fun WispNavHost(
                     feedViewModel.recipeRepo,
                 ) { feedViewModel.getUserPubkey() }
             }
-            LaunchedEffect(signingMode, plannerPubkey) {
+            // Bound in composition, so the last account's weeks are gone before anything is drawn.
+            remember(signingMode, plannerPubkey, visit.id) {
                 plannerViewModel.bind(
                     feedViewModel.plannerRepo,
                     canWriteProvider = { signingMode != SigningMode.READ_ONLY && feedViewModel.getUserPubkey() != null },
                     accountKey = plannerPubkey,
+                    visit = visit.id,
                 )
             }
             val groceryListViewModel: cooking.zap.app.viewmodel.GroceryListViewModel = viewModel()
@@ -4031,12 +4058,11 @@ fun WispNavHost(
                 // Cold entry (process-death restore straight into this route):
                 // the repo hasn't loaded yet — cache-paint + relay fill. Warm
                 // entry from the section skips this; reloading would be wasted.
-                if (feedViewModel.groceryRepo.lists.value.isEmpty()) groceryDetailViewModel.load()
+                if (!feedViewModel.groceryRepo.status.value.initialized) groceryDetailViewModel.load()
             }
             GroceryListDetailScreen(
                 viewModel = groceryDetailViewModel,
                 recipeRepo = feedViewModel.recipeRepo,
-                writeResults = feedViewModel.groceryRepo.writeResults,
                 onBack = { navController.popBackStack() },
                 onRecipeClick = { recipeAuthor, recipeDTag ->
                     navController.navigate(Routes.recipe(recipeAuthor, recipeDTag))
@@ -4289,7 +4315,7 @@ fun WispNavHost(
                 )
             }
 
-            val onlyFoodNoteActions = remember {
+            val onlyFoodNoteActions = remember(feedViewModel.getUserPubkey(), feedViewModel.zapInsteadAction) {
                 cooking.zap.app.ui.component.NoteActions(
                     onReply = { event ->
                         replyTarget = event
@@ -4335,6 +4361,7 @@ fun WispNavHost(
                         navController.navigate(Routes.video(kind, author, dTag))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                    onZapInstead = feedViewModel.zapInsteadAction,
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
                     onAskCheffy = { noteReviewTarget = it }
                 )
@@ -4401,7 +4428,7 @@ fun WispNavHost(
                 )
             }
 
-            val memoriesNoteActions = remember {
+            val memoriesNoteActions = remember(feedViewModel.getUserPubkey(), feedViewModel.zapInsteadAction) {
                 cooking.zap.app.ui.component.NoteActions(
                     onReply = { event ->
                         replyTarget = event
@@ -4447,6 +4474,7 @@ fun WispNavHost(
                         navController.navigate(Routes.video(kind, author, dTag))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                    onZapInstead = feedViewModel.zapInsteadAction,
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) }
                 )
             }
@@ -5353,6 +5381,7 @@ fun WispNavHost(
                     }
                 },
                 onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                onZapInstead = feedViewModel.zapInsteadAction,
                 onVideoClick = { kind, author, dTag ->
                     navController.navigate(Routes.video(kind, author, dTag))
                 },
@@ -5401,15 +5430,20 @@ fun WispNavHost(
     }
 
     FloatingVideoPlayer(
+        onReturnToStream = { hostPubkey, dTag, relayHint ->
+            val route = buildString {
+                append("live_stream/$hostPubkey/${android.net.Uri.encode(dTag)}")
+                if (relayHint != null) append("?relayHint=${android.net.Uri.encode(relayHint)}")
+            }
+            navController.navigate(route)
+        },
         onExpandToFullScreen = { url, positionMs, player, aspectRatio ->
             pipFullScreenPlayer = player
             pipFullScreenAspectRatio = aspectRatio
             pipFullScreenVideoUrl = url
             pipFullScreenStartPosition = positionMs
         },
-        modifier = Modifier
-            .align(Alignment.BottomEnd)
-            .padding(end = 12.dp, bottom = 72.dp)
+        modifier = Modifier.fillMaxSize()
     )
 
     if (pipFullScreenVideoUrl != null) {

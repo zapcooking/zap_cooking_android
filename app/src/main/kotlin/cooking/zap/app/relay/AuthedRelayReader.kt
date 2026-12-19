@@ -4,13 +4,12 @@ import android.util.Log
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.NostrEvent
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicLong
@@ -43,13 +42,25 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class AuthedRelayReader(private val relayPool: RelayPool) {
 
+    /** What a relay sent. Not [answered] means it never finished, so nothing here proves nothing. */
+    data class Reply(val events: List<NostrEvent>, val answered: Boolean)
+
     suspend fun read(
         url: String,
         filter: Filter,
         authTimeoutMs: Long = 8_000,
         queryTimeoutMs: Long = 6_000,
         maxAttempts: Int = 3,
-    ): List<NostrEvent> {
+    ): List<NostrEvent> = ask(url, filter, authTimeoutMs, queryTimeoutMs, maxAttempts).events
+
+    /** [read], and whether the relay said that was everything. */
+    suspend fun ask(
+        url: String,
+        filter: Filter,
+        authTimeoutMs: Long = 8_000,
+        queryTimeoutMs: Long = 6_000,
+        maxAttempts: Int = 3,
+    ): Reply {
         relayPool.autoApproveRelayAuth(url)
         relayPool.pinEphemeral(url)
         try {
@@ -61,27 +72,34 @@ class AuthedRelayReader(private val relayPool: RelayPool) {
                 var outcome: Outcome? = null
                 try {
                     coroutineScope {
-                        val collector = launch {
+                        val collector = launch(start = CoroutineStart.UNDISPATCHED) {
                             relayPool.relayEvents.collect { if (it.subscriptionId == sub) events.add(it.event) }
                         }
                         // Wait for the socket before REQ so we don't race connect/AUTH
                         // and spend the query timeout on a queued-but-undrained frame.
                         relayPool.awaitRelayConnected(url, timeoutMs = authTimeoutMs)
 
+                        // Listening starts before the REQ goes out: a missed EOSE would
+                        // look like a relay that never answered.
+                        val signal = CompletableDeferred<Outcome>()
+                        val signals = listOf(
+                            launch(start = CoroutineStart.UNDISPATCHED) {
+                                relayPool.eoseSignals.first { it == sub }
+                                signal.complete(Outcome.EOSE)
+                            },
+                            launch(start = CoroutineStart.UNDISPATCHED) {
+                                relayPool.closedSignals.first { it.first == sub && isAuthRequired(it.second) }
+                                signal.complete(Outcome.AUTH_CLOSED)
+                            },
+                        )
                         val frame = ClientMessage.req(sub, filter)
                         Log.d(TAG, "REQ frame relay=$url sub=$sub frame=$frame")
                         // autoReconnect=true: the read must survive a transient drop of the
                         // ephemeral socket (the whole point) — without it the socket would
                         // never come back and retries would stall.
                         relayPool.sendToRelayOrEphemeral(url, frame, autoReconnect = true)
-                        outcome = withTimeoutOrNull(queryTimeoutMs) {
-                            merge(
-                                relayPool.eoseSignals.filter { it == sub }.map { Outcome.EOSE },
-                                relayPool.closedSignals
-                                    .filter { it.first == sub && isAuthRequired(it.second) }
-                                    .map { Outcome.AUTH_CLOSED },
-                            ).first()
-                        }
+                        outcome = withTimeoutOrNull(queryTimeoutMs) { signal.await() }
+                        signals.forEach { it.cancel() }
                         // events and EOSE arrive on separate SharedFlows — a brief grace so
                         // the last event(s) land before we stop collecting (no dropped results).
                         if (outcome == Outcome.EOSE) delay(STRAGGLER_MS)
@@ -94,7 +112,7 @@ class AuthedRelayReader(private val relayPool: RelayPool) {
                 when (outcome) {
                     Outcome.EOSE -> {
                         Log.d(TAG, "EOSE relay=$url sub events=${events.size}")
-                        return events
+                        return Reply(events, answered = true)
                     }
                     Outcome.AUTH_CLOSED -> {
                         // Wait for the (async) auto-AUTH on the live socket, then retry.
@@ -106,13 +124,13 @@ class AuthedRelayReader(private val relayPool: RelayPool) {
                         // Genuine timeout vs a reconnect that raced the query.
                         if (relayPool.reconnectGeneration == gen) {
                             Log.d(TAG, "timeout relay=$url events=${events.size}")
-                            return events
+                            return Reply(events, answered = false)
                         }
                         // else: socket reconnected mid-query → retry on the fresh one.
                     }
                 }
             }
-            return emptyList() // exhausted retries (kept auth-closing / reconnecting)
+            return Reply(emptyList(), answered = false) // exhausted retries (kept auth-closing / reconnecting)
         } finally {
             relayPool.unpinEphemeral(url)
         }

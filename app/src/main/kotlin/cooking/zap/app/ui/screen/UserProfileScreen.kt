@@ -207,7 +207,8 @@ fun UserProfileScreen(
     unicodeEmojis: List<String> = emptyList(),
     onOpenEmojiLibrary: (() -> Unit)? = null,
     onSearchAuthor: (() -> Unit)? = null,
-    onPayInvoice: (suspend (String) -> Boolean)? = null,
+    onPayInvoice: (suspend (String) -> Result<String>)? = null,
+    onZapInstead: (suspend (NostrEvent, Long) -> Result<Unit>)? = null,
     onBroadcast: ((NostrEvent) -> Unit)? = null,
     onGroupRoom: ((String, String) -> Unit)? = null,
     onLiveStreamClick: ((String, String, String?) -> Unit)? = null,
@@ -221,12 +222,14 @@ fun UserProfileScreen(
 ) {
     val resolvedEmojisState = rememberUpdatedState(resolvedEmojis)
     val unicodeEmojisState = rememberUpdatedState(unicodeEmojis)
-    val invoiceNoteActions = remember(onPayInvoice, onVideoClick, onGroupRoom, onLiveStreamClick, fetchGroupPreview, onAddEmojiSet, onOpenEmojiLibrary) {
-        if (onPayInvoice != null || onVideoClick != null || onGroupRoom != null || fetchGroupPreview != null || onAddEmojiSet != null || onLiveStreamClick != null || onOpenEmojiLibrary != null) {
+    val invoiceNoteActions = remember(userPubkey, onPayInvoice, onZapInstead, onVideoClick, onGroupRoom, onLiveStreamClick, fetchGroupPreview, onAddEmojiSet, onOpenEmojiLibrary) {
+        if (onPayInvoice != null || onZapInstead != null || onVideoClick != null || onGroupRoom != null || fetchGroupPreview != null || onAddEmojiSet != null || onLiveStreamClick != null || onOpenEmojiLibrary != null) {
             cooking.zap.app.ui.component.NoteActions(
             onBroadcast = onBroadcast,
             onProfileClick = { pubkey -> onNavigateToProfile?.invoke(pubkey) },
+            userPubkey = userPubkey,
             onPayInvoice = onPayInvoice,
+            onZapInstead = onZapInstead,
             onVideoClick = onVideoClick,
             onGroupRoom = onGroupRoom,
             onLiveStreamClick = onLiveStreamClick,

@@ -164,13 +164,13 @@ class GroceryRepositoryLogicTest {
     @Test
     fun supersedes_matchesNip01ReplaceableRules() {
         // Newer created_at always wins, regardless of id ordering.
-        assertTrue(GroceryRepository.supersedes(200, "ff", 100, "00"))
-        assertFalse(GroceryRepository.supersedes(100, "00", 200, "ff"))
+        assertTrue(ListVersion(200, "ff").isNewerThan(ListVersion(100, "00")))
+        assertFalse(ListVersion(100, "00").isNewerThan(ListVersion(200, "ff")))
         // Same created_at: LOWEST id wins (NIP-01 tie-break) — the version the
         // relay retains must be the version we keep locally.
-        assertTrue(GroceryRepository.supersedes(100, "0a", 100, "0b"))
-        assertFalse(GroceryRepository.supersedes(100, "0b", 100, "0a"))
-        assertFalse(GroceryRepository.supersedes(100, "0a", 100, "0a"))
+        assertTrue(ListVersion(100, "0a").isNewerThan(ListVersion(100, "0b")))
+        assertFalse(ListVersion(100, "0b").isNewerThan(ListVersion(100, "0a")))
+        assertFalse(ListVersion(100, "0a").isNewerThan(ListVersion(100, "0a")))
     }
 
     // ---- debounce coalescing (virtual time) --------------------------------

@@ -197,6 +197,7 @@
     <string name="tab_follows">팔로잉</string>
     <string name="tab_extended">확장</string>
     <string name="tab_trending">트렌딩</string>
+    <string name="tab_live_video">라이브 영상</string>
     <string name="tab_relay">릴레이</string>
     <string name="tab_list">리스트</string>
     <string name="tab_hashtags">해시태그</string>

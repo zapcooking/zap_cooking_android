@@ -107,7 +107,8 @@ fun ThreadScreen(
     onArticleClick: ((Int, String, String) -> Unit)? = null,
     /** Open an addressable NIP-71 video (diVine shorts) tapped in a card. */
     onVideoClick: ((Int, String, String) -> Unit)? = null,
-    onPayInvoice: (suspend (String) -> Boolean)? = null,
+    onPayInvoice: (suspend (String) -> Result<String>)? = null,
+    onZapInstead: (suspend (NostrEvent, Long) -> Result<Unit>)? = null,
     onBroadcast: ((NostrEvent) -> Unit)? = null,
     translationRepo: TranslationRepository? = null,
     autoTranslate: Boolean = false,
@@ -196,7 +197,7 @@ fun ThreadScreen(
 
     val resolvedEmojisState = rememberUpdatedState(resolvedEmojis)
     val unicodeEmojisState = rememberUpdatedState(unicodeEmojis)
-    val noteActions = remember(userPubkey) {
+    val noteActions = remember(userPubkey, onZapInstead) {
         NoteActions(
             onReply = onReply,
             onReact = onReact,
@@ -220,6 +221,7 @@ fun ThreadScreen(
             onArticleClick = onArticleClick,
             onVideoClick = onVideoClick,
             onPayInvoice = onPayInvoice,
+            onZapInstead = onZapInstead,
             onGroupRoom = onGroupRoom,
             onLiveStreamClick = onLiveStreamClick,
             fetchGroupPreview = fetchGroupPreview,

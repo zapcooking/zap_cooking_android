@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -48,6 +49,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -76,9 +78,13 @@ import cooking.zap.app.repo.RecipeRepository
 import cooking.zap.app.ui.component.CheffyIcon
 import cooking.zap.app.ui.component.CheffyPlanSheet
 import cooking.zap.app.ui.component.GenerateGrocerySheet
+import cooking.zap.app.ui.component.NewerVersionNotice
+import cooking.zap.app.ui.component.PinnedNotice
 import cooking.zap.app.ui.component.PlannerNotesDialog
 import cooking.zap.app.ui.component.RecipePickerSheet
+import cooking.zap.app.ui.component.RecordNotice
 import cooking.zap.app.ui.component.SlotEditorDialog
+import cooking.zap.app.ui.component.dimmed
 import cooking.zap.app.ui.util.LocalCanSign
 import cooking.zap.app.viewmodel.CheffyPlanViewModel
 import cooking.zap.app.viewmodel.CookbookViewModel
@@ -109,8 +115,8 @@ private val DAY_DATE_FMT = DateTimeFormatter.ofPattern("MMM d", Locale.US)
  * Recipe cells RENDER with title + thumbnail (cache + denormalized title
  * snapshot for offline).
  *
- * The four sealed [PlannerWeekState]s render distinctly (acceptance criteria):
- * Loading, Empty (banner + editable grid), Loaded (grid; read-only variant
+ * The sealed [PlannerWeekState]s render distinctly (acceptance criteria):
+ * Loading, LoadFailed (never shown as empty), Empty (banner + editable grid), Loaded (grid; read-only variant
  * shows a banner and disables editing), DecryptFailed (never shown as empty).
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -136,6 +142,9 @@ fun PlannerSection(
     val currentWeekId by viewModel.currentWeekId.collectAsState()
     val loading by viewModel.loading.collectAsState()
     val saving by viewModel.saving.collectAsState()
+    val staleWeeks by viewModel.staleWeeks.collectAsState()
+    val refreshingWeeks by viewModel.refreshingWeeks.collectAsState()
+    val newerVersions by viewModel.newerVersions.collectAsState()
     val canWrite by viewModel.canWrite.collectAsState()
     val canSign = LocalCanSign.current
     val cheffyVm: CheffyPlanViewModel = viewModel()
@@ -143,7 +152,24 @@ fun PlannerSection(
 
     val state = weeks[currentWeekId]
     val plan = PlannerLogic.planOf(state)
-    val editable = canWrite && PlannerLogic.canMutate(state)
+    val refreshing = currentWeekId in refreshingWeeks
+    val newer = newerVersions[currentWeekId]
+    var showNewer by remember(currentWeekId, newer) { mutableStateOf(false) }
+    val editable = canWrite && PlannerLogic.canMutate(state) && !refreshing && newer == null
+    val context = LocalContext.current
+    val heldNotice = when {
+        refreshing -> stringResource(R.string.planner_refreshing)
+        newer == null -> null
+        newer.locked -> stringResource(R.string.planner_newer_locked)
+        !newer.loaded -> stringResource(R.string.planner_newer_not_loaded)
+        !newer.canKeepMine -> stringResource(R.string.planner_newer_from_newer_app)
+        else -> stringResource(R.string.planner_newer_exists)
+    }
+    /** Runs [change], unless the week was put on hold while an editor was open: then it stays open. */
+    fun ifNotHeld(change: () -> Unit) {
+        if (heldNotice == null) change()
+        else android.widget.Toast.makeText(context, heldNotice, android.widget.Toast.LENGTH_LONG).show()
+    }
     val isCurrentWeek = currentWeekId == Week.currentWeekId()
 
     // Editing targets survive rotation / process death; the in-progress text
@@ -163,8 +189,9 @@ fun PlannerSection(
         candidateSource == null || zapCookingApi == null || signer == null -> null
         !canSign -> null
         state == null || state is PlannerWeekState.Loading -> null
-        state is PlannerWeekState.DecryptFailed -> null
+        state is PlannerWeekState.DecryptFailed || state is PlannerWeekState.LoadFailed -> null
         state is PlannerWeekState.Loaded && state.readOnly -> null
+        heldNotice != null -> false
         else -> true
     }
 
@@ -229,21 +256,58 @@ fun PlannerSection(
                     }
 
                 state is PlannerWeekState.DecryptFailed ->
-                    DecryptFailedBody(onRetry = { viewModel.refresh() })
+                    WeekUnavailableBody(
+                        emoji = "🔒",
+                        title = stringResource(R.string.planner_decrypt_failed_title),
+                        body = stringResource(R.string.planner_decrypt_failed_body),
+                        onRetry = { viewModel.retry() },
+                    )
+
+                state is PlannerWeekState.LoadFailed ->
+                    WeekUnavailableBody(
+                        emoji = "📡",
+                        title = stringResource(R.string.planner_load_failed_title),
+                        body = stringResource(R.string.planner_load_failed_body),
+                        onRetry = { viewModel.retry() },
+                    )
 
                 plan != null ->
                     WeekBody(
                         weekId = currentWeekId,
-                        plan = plan,
+                        plan = newer?.plan?.takeIf { showNewer } ?: plan,
                         isEmpty = state is PlannerWeekState.Empty,
                         readOnly = state is PlannerWeekState.Loaded && state.readOnly,
+                        choosing = newer != null,
+                        paused = refreshing && newer == null && canWrite && PlannerLogic.canMutate(state),
                         editable = editable,
+                        notice = {
+                            when {
+                                heldNotice != null && (refreshing || newer == null) -> RecordNotice(heldNotice)
+                                heldNotice != null && newer?.plan == null -> RecordNotice(heldNotice) {
+                                    TextButton(onClick = { viewModel.retry() }) { Text(stringResource(R.string.planner_retry)) }
+                                }
+                                heldNotice != null && newer != null -> NewerVersionNotice(
+                                    text = heldNotice,
+                                    canKeepMine = newer.canKeepMine,
+                                    showingNewer = showNewer,
+                                    onShowNewer = { showNewer = it },
+                                    onKeepMine = { viewModel.keepMine(currentWeekId) },
+                                    onUseNewer = { viewModel.useNewer(currentWeekId) },
+                                )
+                                currentWeekId in staleWeeks -> RecordNotice(stringResource(R.string.planner_stale_notice)) {
+                                    TextButton(onClick = { viewModel.retry() }) { Text(stringResource(R.string.planner_retry)) }
+                                }
+                            }
+                        },
+                        showing = newer?.plan?.let {
+                            stringResource(if (showNewer) R.string.planner_showing_newer else R.string.planner_showing_mine)
+                        },
                         isCurrentWeek = isCurrentWeek,
                         recipeRepo = recipeRepo,
                         onSlotTap = { day, slot -> if (editable) slotTarget = "$day|$slot" },
                         onWeekNotesTap = { if (editable) notesTarget = "week" },
                         onDayNotesTap = { day -> if (editable) notesTarget = "day|$day" },
-                        onCheffyPlan = cheffyPlanEnabled?.let {
+                        onCheffyPlan = cheffyPlanEnabled?.takeIf { it }?.let {
                             {
                                 cheffyVm.open(
                                     weekId = currentWeekId,
@@ -272,13 +336,17 @@ fun PlannerSection(
             existingText = existingText,
             existingRecipeTitle = recipeTitle,
             onSaveText = { text ->
-                slotTarget = null
-                if (text.isNotEmpty()) viewModel.setSlot(currentWeekId, day, slot, PlannerMutations.textSlot(text))
-                else viewModel.clearSlot(currentWeekId, day, slot)
+                ifNotHeld {
+                    slotTarget = null
+                    if (text.isNotEmpty()) viewModel.setSlot(currentWeekId, day, slot, PlannerMutations.textSlot(text))
+                    else viewModel.clearSlot(currentWeekId, day, slot)
+                }
             },
             onClear = {
-                slotTarget = null
-                viewModel.clearSlot(currentWeekId, day, slot)
+                ifNotHeld {
+                    slotTarget = null
+                    viewModel.clearSlot(currentWeekId, day, slot)
+                }
             },
             onDismiss = { slotTarget = null },
             onPickRecipe = {
@@ -297,13 +365,15 @@ fun PlannerSection(
             recipeRepo = recipeRepo,
             userPubkey = userPubkey,
             onSelect = { a, title ->
-                pickerTarget = null
-                viewModel.setSlot(
-                    currentWeekId,
-                    day,
-                    slot,
-                    RecipePickerLogic.recipeEntry(a, title),
-                )
+                ifNotHeld {
+                    pickerTarget = null
+                    viewModel.setSlot(
+                        currentWeekId,
+                        day,
+                        slot,
+                        RecipePickerLogic.recipeEntry(a, title),
+                    )
+                }
             },
             onDismiss = { pickerTarget = null },
             onBrowseRecipes = onBrowseRecipes,
@@ -346,11 +416,11 @@ fun PlannerSection(
                         showGenerate = false
                         return@launch
                     }
-                    resolvedATags.forEach { groceryViewModel.addRecipeLink(listId, it) }
                     val addedAt = System.currentTimeMillis() / 1000
-                    rows.forEach { row ->
-                        groceryViewModel.addItem(
-                            listId,
+                    groceryViewModel.addFromRecipes(
+                        listId,
+                        resolvedATags,
+                        rows.map { row ->
                             GroceryEvents.GroceryItem(
                                 id = UUID.randomUUID().toString(),
                                 name = row.ingredient.name,
@@ -358,9 +428,9 @@ fun PlannerSection(
                                 category = row.ingredient.category,
                                 recipeId = row.recipeId,
                                 addedAt = addedAt,
-                            ),
-                        )
-                    }
+                            )
+                        },
+                    )
                     showGenerate = false
                     onOpenGroceryList(listId)
                 }
@@ -406,7 +476,7 @@ fun PlannerSection(
                 title = stringResource(R.string.planner_week_notes),
                 hint = stringResource(R.string.planner_week_notes_hint_long),
                 existing = plan?.notes,
-                onSave = { notesTarget = null; viewModel.setWeekNotes(currentWeekId, it) },
+                onSave = { ifNotHeld { notesTarget = null; viewModel.setWeekNotes(currentWeekId, it) } },
                 onDismiss = { notesTarget = null },
             )
         } else {
@@ -415,7 +485,7 @@ fun PlannerSection(
                 title = stringResource(R.string.planner_day_notes_title, dayLabel(day)),
                 hint = stringResource(R.string.planner_day_notes_hint),
                 existing = plan?.day(day)?.stringField("notes"),
-                onSave = { notesTarget = null; viewModel.setDayNotes(currentWeekId, day, it) },
+                onSave = { ifNotHeld { notesTarget = null; viewModel.setDayNotes(currentWeekId, day, it) } },
                 onDismiss = { notesTarget = null },
             )
         }
@@ -542,22 +612,22 @@ private fun PlannerHeader(
 }
 
 @Composable
-private fun DecryptFailedBody(onRetry: () -> Unit) {
+private fun WeekUnavailableBody(emoji: String, title: String, body: String, onRetry: () -> Unit) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier.padding(horizontal = 32.dp),
         ) {
-            Text("🔒", style = MaterialTheme.typography.displaySmall)
+            Text(emoji, style = MaterialTheme.typography.displaySmall)
             Spacer(Modifier.height(8.dp))
             Text(
-                stringResource(R.string.planner_decrypt_failed_title),
+                title,
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurface,
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                stringResource(R.string.planner_decrypt_failed_body),
+                body,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -574,7 +644,15 @@ private fun WeekBody(
     plan: Schema.MealPlan,
     isEmpty: Boolean,
     readOnly: Boolean,
+    /** The cook must pick a version first, so nothing offers to add to this one. */
+    choosing: Boolean,
+    /** It can be changed again in a moment, so what adds to it stays in place, dimmed. */
+    paused: Boolean,
     editable: Boolean,
+    /** Why the week can't be changed right now, or may be out of date. */
+    notice: @Composable () -> Unit,
+    /** Which version this is, when the cook has two to choose from. */
+    showing: String?,
     isCurrentWeek: Boolean,
     recipeRepo: RecipeRepository,
     onSlotTap: (day: String, slot: String) -> Unit,
@@ -599,32 +677,40 @@ private fun WeekBody(
         }
     }
 
-    LazyColumn(
-        state = listState,
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 96.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        item(key = "header") {
-            Column {
-                if (readOnly) ReadOnlyBanner()
-                if (isEmpty) EmptyBanner(onCheffyPlan = onCheffyPlan)
-                WeekNotesRow(notes = plan.notes, editable = editable, onTap = onWeekNotesTap)
-            }
-        }
-        Schema.DAY_KEYS.forEachIndexed { i, dayKey ->
-            item(key = dayKey) {
-                DayCard(
-                    dayKey = dayKey,
-                    dateLabel = monday.plusDays(i.toLong()).format(DAY_DATE_FMT),
-                    isToday = dayKey == todayKey,
-                    plan = plan,
-                    editable = editable,
-                    readOnly = readOnly,
-                    recipeRepo = recipeRepo,
-                    onSlotTap = onSlotTap,
-                    onDayNotesTap = onDayNotesTap,
-                )
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val half = maxHeight / 2
+        Column(Modifier.fillMaxSize()) {
+            // Not in the list, which opens scrolled to today.
+            PinnedNotice(maxHeight = half, showing = showing, notice = notice)
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 96.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                item(key = "header") {
+                    Column {
+                        if (readOnly) ReadOnlyBanner()
+                        if (isEmpty) EmptyBanner(onCheffyPlan = onCheffyPlan)
+                        WeekNotesRow(notes = plan.notes, editable = editable, paused = paused, onTap = onWeekNotesTap)
+                    }
+                }
+                Schema.DAY_KEYS.forEachIndexed { i, dayKey ->
+                    item(key = dayKey) {
+                        DayCard(
+                            dayKey = dayKey,
+                            dateLabel = monday.plusDays(i.toLong()).format(DAY_DATE_FMT),
+                            isToday = dayKey == todayKey,
+                            plan = plan,
+                            editable = editable,
+                            readOnly = readOnly || choosing,
+                            paused = paused,
+                            recipeRepo = recipeRepo,
+                            onSlotTap = onSlotTap,
+                            onDayNotesTap = onDayNotesTap,
+                        )
+                    }
+                }
             }
         }
     }
@@ -672,7 +758,7 @@ private fun EmptyBanner(onCheffyPlan: (() -> Unit)? = null) {
 }
 
 @Composable
-private fun WeekNotesRow(notes: String?, editable: Boolean, onTap: () -> Unit) {
+private fun WeekNotesRow(notes: String?, editable: Boolean, paused: Boolean, onTap: () -> Unit) {
     val text = notes?.takeIf { it.isNotBlank() }
     Row(
         Modifier
@@ -686,6 +772,7 @@ private fun WeekNotesRow(notes: String?, editable: Boolean, onTap: () -> Unit) {
         Spacer(Modifier.width(6.dp))
         Text(
             text = text ?: stringResource(R.string.planner_week_notes_hint),
+            modifier = Modifier.dimmed(paused && text == null),
             style = MaterialTheme.typography.bodyMedium,
             color = if (text != null) MaterialTheme.colorScheme.onSurface
             else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -701,6 +788,7 @@ private fun DayCard(
     plan: Schema.MealPlan,
     editable: Boolean,
     readOnly: Boolean,
+    paused: Boolean,
     recipeRepo: RecipeRepository,
     onSlotTap: (day: String, slot: String) -> Unit,
     onDayNotesTap: (day: String) -> Unit,
@@ -741,18 +829,20 @@ private fun DayCard(
                     slotKey = slotKey,
                     editable = editable,
                     readOnly = readOnly,
+                    paused = paused,
                     recipeRepo = recipeRepo,
                     onTap = { onSlotTap(dayKey, slotKey) },
                 )
             }
             val dayNotes = plan.day(dayKey)?.stringField("notes")
-            if (dayNotes != null || editable) {
+            if (dayNotes != null || editable || paused) {
                 Spacer(Modifier.height(4.dp))
                 Text(
                     text = dayNotes ?: stringResource(R.string.planner_day_note_add),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
+                        .dimmed(paused && dayNotes == null)
                         .then(if (editable) Modifier.clickable { onDayNotesTap(dayKey) } else Modifier)
                         .padding(vertical = 4.dp),
                 )
@@ -767,6 +857,7 @@ private fun SlotRow(
     slotKey: String,
     editable: Boolean,
     readOnly: Boolean,
+    paused: Boolean,
     recipeRepo: RecipeRepository,
     onTap: () -> Unit,
 ) {
@@ -811,12 +902,13 @@ private fun SlotRow(
                     Icon(
                         Icons.Default.Add,
                         contentDescription = null,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(16.dp).dimmed(paused),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.width(4.dp))
                     Text(
                         stringResource(R.string.planner_slot_add),
+                        modifier = Modifier.dimmed(paused),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

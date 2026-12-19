@@ -2,6 +2,7 @@ package cooking.zap.app.ui.screen
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -52,6 +53,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -59,14 +61,16 @@ import cooking.zap.app.R
 import cooking.zap.app.nostr.GroceryEvents
 import cooking.zap.app.nostr.GroceryEvents.GroceryItem
 import cooking.zap.app.nostr.RecipeFormats
-import cooking.zap.app.repo.GroceryRepository
 import cooking.zap.app.repo.RecipeRepository
 import cooking.zap.app.ui.component.DeleteGroceryListDialog
 import cooking.zap.app.ui.component.EditGroceryItemDialog
 import cooking.zap.app.ui.component.RenameGroceryListDialog
+import cooking.zap.app.ui.component.GrocerySaveNotice
+import cooking.zap.app.ui.component.GroceryTryAgain
+import cooking.zap.app.ui.component.PinnedNotice
+import cooking.zap.app.ui.component.RecordNotice
 import cooking.zap.app.viewmodel.GroceryListViewModel
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
@@ -101,17 +105,14 @@ internal fun groceryCategoryLabel(category: String): String = when (category) {
  * on collapse/blur. Android additions over web (arc spec): per-item edit
  * dialog, resolved recipe-name chips (web shows only a count on the card).
  *
- * The "Saving…" indicator derives from mutations + [writeResults]: any local
- * mutation arms it; the next write result (the debounced publish finishing,
- * however it went) clears it. Failures also surface globally as toasts from
- * Navigation's collector.
+ * While changes wait to be saved it says "Saving…". When they can't be, a notice
+ * above the list says why, and what the cook can do. They can go on changing it.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GroceryListDetailScreen(
     viewModel: GroceryListViewModel,
     recipeRepo: RecipeRepository,
-    writeResults: SharedFlow<GroceryRepository.WriteResult>,
     onBack: () -> Unit,
     onRecipeClick: (author: String, dTag: String) -> Unit,
 ) {
@@ -119,20 +120,15 @@ fun GroceryListDetailScreen(
     val isLoading by viewModel.isLoading.collectAsState()
     val canWrite by viewModel.canWrite.collectAsState()
 
-    var saving by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        // Clear only for THIS list's publish — another list's debounced save
-        // finishing while this screen is open must not flip our indicator.
-        writeResults.collect { result ->
-            if (result.listId == viewModel.selectedListId.value) saving = false
-        }
-    }
-
     var showRename by rememberSaveable { mutableStateOf(false) }
     var showDelete by rememberSaveable { mutableStateOf(false) }
     var editItemId by rememberSaveable { mutableStateOf<String?>(null) }
 
     val current = list
+    val listId = viewModel.selectedListId.collectAsState().value.orEmpty()
+    val status by viewModel.status.collectAsState()
+    val notice = status.notices[listId]
+    val saving = listId in status.saving
     Scaffold(
         topBar = {
             TopAppBar(
@@ -162,7 +158,7 @@ fun GroceryListDetailScreen(
                     }
                 },
                 actions = {
-                    if (saving) {
+                    if (saving && !status.isUnsaved(listId)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
                             Spacer(Modifier.width(4.dp))
@@ -175,7 +171,7 @@ fun GroceryListDetailScreen(
                         }
                     }
                     if (canWrite && current != null) {
-                        IconButton(onClick = { showDelete = true }) {
+                        IconButton(onClick = { showDelete = true }, enabled = listId !in status.deleting) {
                             Icon(Icons.Outlined.Delete, contentDescription = stringResource(R.string.cookbook_action_delete))
                         }
                     }
@@ -186,7 +182,6 @@ fun GroceryListDetailScreen(
             if (canWrite && current != null) {
                 QuickAddBar(
                     onAdd = { name, qty ->
-                        saving = true
                         viewModel.addItem(
                             current.id,
                             GroceryItem(
@@ -203,7 +198,7 @@ fun GroceryListDetailScreen(
         },
     ) { padding ->
         when {
-            current == null && isLoading -> Box(
+            current == null && (isLoading || (canWrite && !status.initialized)) -> Box(
                 Modifier
                     .fillMaxSize()
                     .padding(padding),
@@ -216,33 +211,76 @@ fun GroceryListDetailScreen(
                     .padding(padding),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    stringResource(R.string.grocery_list_not_found),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 32.dp),
+                ) {
+                    val locked = listId in status.locked
+                    Text(
+                        stringResource(
+                            when {
+                                locked -> R.string.grocery_locked_this
+                                status.loadFailed -> R.string.grocery_load_failed
+                                else -> R.string.grocery_list_not_found
+                            },
+                        ),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                    if (locked || status.loadFailed) {
+                        Spacer(Modifier.height(16.dp))
+                        GroceryTryAgain(isLoading) { viewModel.retry(listId) }
+                    }
+                }
             }
 
-            else -> GroceryListBody(
-                listId = current.id,
-                items = current.items,
-                notes = current.notes,
-                recipeLinks = current.recipeLinks,
-                canWrite = canWrite,
-                recipeRepo = recipeRepo,
-                onRecipeClick = onRecipeClick,
-                onMutate = { saving = true },
-                onEditItem = { editItemId = it },
-                viewModel = viewModel,
-                contentPadding = padding,
-            )
+            else -> BoxWithConstraints(
+                Modifier
+                    .fillMaxSize()
+                    .padding(padding),
+            ) {
+                val half = maxHeight / 2
+                Column(Modifier.fillMaxSize()) {
+                    PinnedNotice(maxHeight = half, showing = null) {
+                        when {
+                            notice != null -> GrocerySaveNotice(
+                                notice = notice,
+                                saving = saving,
+                                onTryAgain = { viewModel.retrySave(listId) },
+                                onKeep = { viewModel.keepDeleted(listId) },
+                                onRemove = { viewModel.removeDeleted(listId) },
+                                onDismiss = { viewModel.dismissKept(listId) },
+                            )
+                            status.loadFailed -> RecordNotice(stringResource(R.string.grocery_stale_notice)) {
+                                GroceryTryAgain(isLoading) { viewModel.retry(listId) }
+                            }
+                        }
+                    }
+                    GroceryListBody(
+                        items = current.items,
+                        notes = current.notes,
+                        recipeLinks = current.recipeLinks,
+                        listId = listId,
+                        canWrite = canWrite,
+                        recipeRepo = recipeRepo,
+                        onRecipeClick = onRecipeClick,
+                        onEditItem = { editItemId = it },
+                        viewModel = viewModel,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
         }
     }
 
     if (showRename && current != null) {
         RenameGroceryListDialog(
             currentTitle = current.title,
-            onConfirm = { saving = true; viewModel.renameList(current.id, it); showRename = false },
+            onConfirm = { title ->
+                viewModel.renameList(current.id, title)
+                showRename = false
+            },
             onDismiss = { showRename = false },
         )
     }
@@ -261,7 +299,10 @@ fun GroceryListDetailScreen(
         val item = current?.items?.firstOrNull { it.id == id } ?: run { editItemId = null; return }
         EditGroceryItemDialog(
             item = item,
-            onConfirm = { saving = true; viewModel.editItem(current.id, it); editItemId = null },
+            onConfirm = { edited ->
+                viewModel.editItem(current.id, edited)
+                editItemId = null
+            },
             onDismiss = { editItemId = null },
         )
     }
@@ -277,10 +318,9 @@ private fun GroceryListBody(
     canWrite: Boolean,
     recipeRepo: RecipeRepository,
     onRecipeClick: (author: String, dTag: String) -> Unit,
-    onMutate: () -> Unit,
     onEditItem: (itemId: String) -> Unit,
     viewModel: GroceryListViewModel,
-    contentPadding: PaddingValues,
+    modifier: Modifier = Modifier,
 ) {
     val total = items.size
     val checkedCount = items.count { it.checked }
@@ -293,9 +333,7 @@ private fun GroceryListBody(
     }
 
     LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(contentPadding),
+        modifier = modifier.fillMaxWidth(),
         contentPadding = PaddingValues(bottom = 16.dp),
     ) {
         if (recipeLinks.isNotEmpty()) {
@@ -315,11 +353,10 @@ private fun GroceryListBody(
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).padding(bottom = 4.dp),
                     )
                     if (canWrite && checkedCount > 0) {
                         TextButton(onClick = {
-                            onMutate()
                             items.filter { it.checked }.forEach { viewModel.removeItem(listId, it.id) }
                         }) { Text(stringResource(R.string.grocery_clear_checked)) }
                     }
@@ -352,15 +389,9 @@ private fun GroceryListBody(
                 GroceryItemRow(
                     item = item,
                     canWrite = canWrite,
-                    onToggle = { checked ->
-                        onMutate()
-                        viewModel.setChecked(listId, item.id, checked)
-                    },
+                    onToggle = { checked -> viewModel.setChecked(listId, item.id, checked) },
                     onEdit = { onEditItem(item.id) },
-                    onRemove = {
-                        onMutate()
-                        viewModel.removeItem(listId, item.id)
-                    },
+                    onRemove = { viewModel.removeItem(listId, item.id) },
                 )
             }
         }
@@ -370,7 +401,6 @@ private fun GroceryListBody(
                 listId = listId,
                 notes = notes,
                 canWrite = canWrite,
-                onMutate = onMutate,
                 viewModel = viewModel,
             )
         }
@@ -389,10 +419,16 @@ private fun GroceryItemRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 4.dp, end = 4.dp)
+            .padding(start = 4.dp, end = if (canWrite) 4.dp else 16.dp)
             .alpha(if (item.checked) 0.6f else 1f),
     ) {
-        Checkbox(checked = item.checked, onCheckedChange = if (canWrite) onToggle else null)
+        Checkbox(
+            checked = item.checked,
+            onCheckedChange = if (canWrite) onToggle else null,
+            // Without a tap action it would shrink, and the row with it.
+            modifier = Modifier.size(48.dp),
+            enabled = canWrite,
+        )
         Text(
             text = item.name,
             style = MaterialTheme.typography.bodyLarge,
@@ -477,18 +513,12 @@ private fun NotesSection(
     listId: String,
     notes: String?,
     canWrite: Boolean,
-    onMutate: () -> Unit,
     viewModel: GroceryListViewModel,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     var buffer by rememberSaveable(listId) { mutableStateOf(notes.orEmpty()) }
-
-    fun commit() {
-        if (buffer != notes.orEmpty()) {
-            onMutate()
-            viewModel.setNotes(listId, buffer)
-        }
-    }
+    /** As it was when opened. A newer note can arrive from somewhere else meanwhile. */
+    var opened by rememberSaveable(listId) { mutableStateOf(notes.orEmpty()) }
 
     Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -498,9 +528,15 @@ private fun NotesSection(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f),
             )
-            TextButton(onClick = {
-                if (expanded) commit() else buffer = notes.orEmpty()
-                expanded = !expanded
+            if (canWrite || expanded) TextButton(onClick = {
+                if (expanded) {
+                    if (buffer != opened) viewModel.setNotes(listId, buffer)
+                    expanded = false
+                } else {
+                    buffer = notes.orEmpty()
+                    opened = buffer
+                    expanded = true
+                }
             }) {
                 Text(if (expanded) stringResource(R.string.action_save) else stringResource(R.string.grocery_notes))
             }
@@ -532,15 +568,14 @@ private fun NotesSection(
  * name). Text survives config change / process death via rememberSaveable.
  */
 @Composable
-private fun QuickAddBar(onAdd: (name: String, quantity: String) -> Unit) {
+private fun QuickAddBar(onAdd: (name: String, quantity: String) -> Boolean) {
     var name by rememberSaveable { mutableStateOf("") }
     var quantity by rememberSaveable { mutableStateOf("") }
     val nameFocus = remember { FocusRequester() }
 
     fun submit() {
         val trimmed = name.trim()
-        if (trimmed.isEmpty()) return
-        onAdd(trimmed, quantity.trim())
+        if (trimmed.isEmpty() || !onAdd(trimmed, quantity.trim())) return
         name = ""
         quantity = ""
         // Return focus to the name field — grocery entry is rapid-fire, and the

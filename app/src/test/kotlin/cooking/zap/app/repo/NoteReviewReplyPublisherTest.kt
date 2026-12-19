@@ -49,11 +49,11 @@ class NoteReviewReplyPublisherTest {
         assertEquals(expected, actual)
 
         // And the literal shape, so a change in either primitive is loud:
-        // direct reply → parent is the root.
+        // direct reply → parent is the root, with 5th-slot author pubkey and p-tag relay hint.
         assertEquals(
             listOf(
-                listOf("e", parent.id, relayHint, "root"),
-                listOf("p", parent.pubkey),
+                listOf("e", parent.id, relayHint, "root", parent.pubkey),
+                listOf("p", parent.pubkey, relayHint),
                 listOf("client", "Zap Cooking"),
             ),
             actual,
@@ -82,8 +82,40 @@ class NoteReviewReplyPublisherTest {
         assertEquals(
             listOf(
                 listOf("e", rootId, "wss://root.relay", "root"),
-                listOf("e", parent.id, relayHint, "reply"),
-                listOf("p", parent.pubkey),
+                listOf("e", parent.id, relayHint, "reply", parent.pubkey),
+                listOf("p", parent.pubkey, relayHint),
+                listOf("client", "Zap Cooking"),
+            ),
+            actual,
+        )
+    }
+
+    @Test
+    fun threadedParent_preservesRootAuthorAndBackfillsMissingRootHint() {
+        val rootId = "cc".repeat(32)
+        val rootAuthor = "ff".repeat(32)
+        val rootRelayHint = "wss://root-outbox.example.com"
+        val parent = event(
+            id = "aa".repeat(32),
+            pubkey = "bb".repeat(32),
+            tags = listOf(
+                listOf("e", rootId, "", "root", rootAuthor),
+            ),
+        )
+
+        val actual = RelayNoteReviewReplyPublisher.buildReplyTags(
+            parent = parent,
+            relayHint = relayHint,
+            clientTagEnabled = true,
+            rootRelayHint = rootRelayHint,
+            rootAuthorPubkey = rootAuthor,
+        )
+        assertEquals(
+            listOf(
+                listOf("e", rootId, rootRelayHint, "root", rootAuthor),
+                listOf("e", parent.id, relayHint, "reply", parent.pubkey),
+                listOf("p", parent.pubkey, relayHint),
+                listOf("p", rootAuthor, rootRelayHint),
                 listOf("client", "Zap Cooking"),
             ),
             actual,
@@ -96,8 +128,8 @@ class NoteReviewReplyPublisherTest {
         val actual = RelayNoteReviewReplyPublisher.buildReplyTags(parent, relayHint, clientTagEnabled = false)
         assertEquals(
             listOf(
-                listOf("e", parent.id, relayHint, "root"),
-                listOf("p", parent.pubkey),
+                listOf("e", parent.id, relayHint, "root", parent.pubkey),
+                listOf("p", parent.pubkey, relayHint),
             ),
             actual,
         )

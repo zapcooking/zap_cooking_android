@@ -95,12 +95,13 @@ class RecipeDetailViewModel : ViewModel() {
         // Nourish read runs independently (pantry REQ; anonymous OK) — never
         // blocks the recipe, never surfaces an error.
         viewModelScope.launch {
-            val score = runCatching { nourishRepo.fetchScore(author, dTag, hasSigningKey) }.getOrNull()
+            val result = runCatching { nourishRepo.fetchScore(author, dTag, hasSigningKey) }.getOrNull()
             if (loadedKey != key) return@launch // drop stale result on fast navigation
             _nourishUi.value = when {
-                score != null -> NourishUi.Scored(score)
-                hasSigningKey -> NourishUi.NotScored // signing account, no score → offer compute
-                else -> NourishUi.Hidden // READ_ONLY / no key, and no published score
+                result is NourishRepository.ScoreResult.Scored -> NourishUi.Scored(result.score)
+                // Signing account, and pantry says there's no score → offer compute.
+                result == NourishRepository.ScoreResult.NotScored && hasSigningKey -> NourishUi.NotScored
+                else -> NourishUi.Hidden // READ_ONLY / no key, or there may be a score we couldn't load
             }
         }
     }
@@ -153,13 +154,12 @@ class RecipeDetailViewModel : ViewModel() {
     fun computeNourish(api: ZapCookingApi, signer: NostrSigner?) {
         val event = _event.value ?: return
         val recipe = _recipe.value ?: return
-        val pubkey = signer?.pubkeyHex ?: return // READ_ONLY — no compute
+        if (signer == null) return // READ_ONLY — no compute
         if (_nourishUi.value == NourishUi.Computing) return
         val key = loadedKey
         _nourishUi.value = NourishUi.Computing
         viewModelScope.launch {
             val request = NourishComputeRequest(
-                pubkey = pubkey,
                 eventId = event.id,
                 title = recipe.title ?: "",
                 ingredients = recipe.content.ingredients,
@@ -170,7 +170,7 @@ class RecipeDetailViewModel : ViewModel() {
                 // Byte-exact with the server: SHA-256 over the raw event content (UTF-8), no trim.
                 contentHash = Nip98.sha256Hex(event.content.toByteArray(Charsets.UTF_8)),
             )
-            val result = api.computeNourish(request)
+            val result = api.computeNourish(request, signer)
             if (loadedKey != key) return@launch // navigated to another recipe — drop stale result
             _nourishUi.value = when (result) {
                 is NourishComputeResult.Success -> NourishUi.Scored(result.score)

@@ -60,6 +60,7 @@ object MealPlanEvents {
         weekId: String,
         signer: NostrSigner,
         gate: SignerDecryptGate? = null,
+        askAgain: Boolean = false,
     ): Schema.MealPlanPayloadResult {
         if (event.content.isBlank()) {
             return Schema.MealPlanPayloadResult.DecryptFailed("Event missing content")
@@ -74,7 +75,7 @@ object MealPlanEvents {
                 }
             }
             val plaintext = if (gate != null) {
-                gate.attempt(event.content, decrypt)
+                gate.attempt(event.content, askAgain, decrypt)
                     ?: return Schema.MealPlanPayloadResult.DecryptFailed("Decrypt denied")
             } else {
                 decrypt()

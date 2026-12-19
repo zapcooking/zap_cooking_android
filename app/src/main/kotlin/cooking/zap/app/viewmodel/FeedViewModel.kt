@@ -83,7 +83,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 enum class FeedType {
-    FOR_YOU, FOLLOWS, EXTENDED_FOLLOWS, RELAY, LIST, TRENDING, ONLY_FOOD,
+    FOR_YOU, FOLLOWS, EXTENDED_FOLLOWS, RELAY, LIST, TRENDING, ONLY_FOOD, LIVE_VIDEO,
 
     /** The curated feed relay, on its own socket. Behind `FeatureFlags.FRESH_FEED_ENABLED`. */
     FRESH,
@@ -245,7 +245,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     val interestRepo = InterestRepository(app, pubkeyHex, deletedEventsRepo)
     val relayInfoRepo = RelayInfoRepository()
     val relayScoreBoard = RelayScoreBoard(app, relayListRepo, contactRepo, pubkeyHex)
-    val outboxRouter = OutboxRouter(relayPool, relayListRepo, relayHintStore, relayScoreBoard)
+    val outboxRouter = OutboxRouter(relayPool, relayListRepo, relayHintStore, relayScoreBoard, eventRepo)
     val subManager = SubscriptionManager(relayPool)
     /** Memories ("On this day") service — read-only, shared by the teaser card + screen. */
     val memoriesRepo = cooking.zap.app.repo.MemoriesRepository(app, relayPool, eventRepo)
@@ -358,13 +358,13 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         relayPool = relayPool,
         outboxRouter = outboxRouter,
         eventRepo = eventRepo,
-        subManager = subManager,
         scope = viewModelScope,
         processingContext = processingDispatcher,
         userReadRelaysProvider = { pubkeyHex?.let { relayListRepo.getReadRelays(it) } ?: emptyList() },
         userPubkeyProvider = { getUserPubkey() },
         signerProvider = { signer },
-    )
+        unsentStore = cooking.zap.app.repo.EncryptedUnsentGroceryStore(app),
+    ).also { it.start() }
 
     /**
      * Meal planner (arc PR 7) — kind 30078 `mealplan-{week}` events. Pantry
@@ -374,8 +374,6 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         relayPool = relayPool,
         outboxRouter = outboxRouter,
         eventRepo = eventRepo,
-        subManager = subManager,
-        scope = viewModelScope,
         processingContext = processingDispatcher,
         userReadRelaysProvider = { getUserPubkey()?.let { relayListRepo.getReadRelays(it) } ?: emptyList() },
         userPubkeyProvider = { getUserPubkey() },
@@ -576,7 +574,10 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
             val now = System.currentTimeMillis() / 1000
             streams.values
                 .filter { Nip53.isLiveNow(it.activity, now) }
-                .sortedByDescending { it.chatters.size }
+                .sortedWith(
+                    compareByDescending<cooking.zap.app.repo.LiveStream> { it.chatters.size }
+                        .thenByDescending { it.lastChatAt }
+                )
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -651,8 +652,20 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         _barsVisible.value = visible
     }
 
-    suspend fun payInvoice(bolt11: String): Boolean =
-        activeWalletProvider.payInvoice(bolt11).isSuccess
+    /** The wallet's own result, so an invoice card can tell a refusal (already paid, expired) from any other failure. */
+    suspend fun payInvoice(bolt11: String): Result<String> =
+        activeWalletProvider.payInvoice(bolt11)
+
+    private val sendZapAndReportAction: suspend (NostrEvent, Long) -> Result<Unit> =
+        { event, amountMsats -> socialActions.sendZapAndReport(event, amountMsats) }
+
+    /**
+     * An invoice card's "Zap instead", or null until a wallet is configured —
+     * the zap sheet's own gate, so the offer is not made with nothing to pay from.
+     */
+    val zapInsteadAction: (suspend (NostrEvent, Long) -> Result<Unit>)?
+        get() = if (activeWalletProvider.hasConnection()) sendZapAndReportAction else null
+
     val pendingFirstFollow: StateFlow<String?> = socialActions.pendingFirstFollow
     val firstFollowCheckDone: StateFlow<Boolean> = socialActions.firstFollowCheckDone
 
@@ -686,6 +699,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         startup.reloadForNewAccount()
         groupRepo.reload(getUserPubkey())
         recipeBookmarkRepo.load(getUserPubkey())
+        groceryRepo.resume()
     }
 
     /** Cache-first paint + relay refresh of the canonical recipe-bookmark list. */
@@ -779,8 +793,15 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshNotifRepliesEtag() = startup.refreshNotifRepliesEtag()
 
     // -- Feed subscription delegates --
-    fun setFeedType(type: FeedType) = feedSub.setFeedType(type)
+    fun setFeedType(type: FeedType) {
+        feedSub.setFeedType(type)
+        // Entering the Live Video feed re-kicks NIP-53 discovery (honors the
+        // "Show live streams" switch — a no-op while it's off).
+        if (type == FeedType.LIVE_VIDEO) startup.startLiveDiscovery()
+    }
     fun setSelectedRelay(url: String) = feedSub.setSelectedRelay(url)
+    /** Re-run NIP-53 discovery now (pull-to-refresh on the Live Video feed). */
+    fun startLiveDiscovery() = startup.startLiveDiscovery()
     fun refreshFeed() {
         if (feedType.value == FeedType.FRESH) freshController.value?.refresh() else feedSub.refreshFeed()
     }

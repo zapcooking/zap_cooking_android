@@ -1,5 +1,9 @@
 package cooking.zap.app.relay
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
@@ -64,6 +68,17 @@ class SubscriptionManager(private val relayPool: RelayPool) {
         }
         return eoseCount
     }
+
+    /**
+     * Completes once any relay says it has sent everything for [subId]. Call it before
+     * sending the request, and cancel it after. Not completed means no relay answered,
+     * so finding nothing proves nothing.
+     */
+    fun watchAnswer(scope: CoroutineScope, subId: String): Deferred<Unit> =
+        scope.async(start = CoroutineStart.UNDISPATCHED) {
+            relayPool.eoseSignals.first { it == subId }
+            Unit
+        }
 
     /**
      * Close a subscription on all relays (including ephemeral).

@@ -6,6 +6,7 @@ import cooking.zap.app.nostr.RecipeParser
 import cooking.zap.app.repo.CookbookCovers
 import cooking.zap.app.repo.RecipeBookmarkRepository.CookbookList
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -56,6 +57,9 @@ object MealPlanCandidates {
         val a: String get() = recipe.a
     }
 
+    /** What a search found. [incomplete] means some recipes couldn't be loaded, so none isn't an answer. */
+    data class Discovery(val candidates: List<Candidate>, val incomplete: Boolean = false)
+
     /**
      * Build a candidate from the RAW EVENT. Returns null when the coordinate
      * is malformed, hidden, or otherwise unusable. Does not consult
@@ -63,7 +67,7 @@ object MealPlanCandidates {
      */
     fun candidateFromEvent(event: NostrEvent): Candidate? {
         val a = coordinateFromEvent(event) ?: return null
-        val dTag = a.substringAfterLast(':')
+        val dTag = RecipeParser.dTag(event)
         val title = (
             firstTag(event, "title")
                 ?: dTag.takeIf { it.isNotEmpty() }
@@ -100,10 +104,10 @@ object MealPlanCandidates {
     }
 
     /**
-     * Run [loaders] concurrently. A thrown loader degrades to empty rather
-     * than failing the whole run (web `discoverRecipesForPlanning` `all`).
+     * Run [loaders] concurrently. A thrown loader degrades to empty and
+     * incomplete rather than failing the whole run (web `discoverRecipesForPlanning` `all`).
      */
-    suspend fun mergeLoaders(loaders: List<suspend () -> List<Candidate>>): List<Candidate> =
+    suspend fun mergeLoaders(loaders: List<suspend () -> Discovery>): Discovery =
         coroutineScope {
             val results = loaders.map { loader ->
                 async {
@@ -112,11 +116,11 @@ object MealPlanCandidates {
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
-                        emptyList()
+                        Discovery(emptyList(), incomplete = true)
                     }
                 }
-            }
-            mergeFirstSeen(results.awaitAll())
+            }.awaitAll()
+            Discovery(mergeFirstSeen(results.map { it.candidates }), results.any { it.incomplete })
         }
 
     /**
@@ -124,21 +128,23 @@ object MealPlanCandidates {
      *
      * [cacheLookup] / [networkFetch] are injected so tests can assert call
      * counts without relays. Unresolved coordinates are dropped (no d-tag
-     * fallback row — Cheffy cannot plan a recipe it has not read).
+     * fallback row — Cheffy cannot plan a recipe it has not read). One that
+     * timed out, or whose [networkFetch] called `noAnswer`, makes the result
+     * incomplete.
      */
     suspend fun resolveSaved(
         lists: List<CookbookList>,
         cacheLookup: (kind: Int, author: String, dTag: String) -> NostrEvent?,
-        networkFetch: suspend (kind: Int, author: String, dTag: String) -> NostrEvent?,
+        networkFetch: suspend (kind: Int, author: String, dTag: String, noAnswer: () -> Unit) -> NostrEvent?,
         isUsable: (NostrEvent) -> Boolean = { true },
         networkCap: Int = SAVED_NETWORK_CAP,
         chunkSize: Int = SAVED_CHUNK_SIZE,
         timeoutMs: Long = FETCH_TIMEOUT_MS,
         onDrop: (String) -> Unit = {},
-    ): List<Candidate> {
+    ): Discovery {
         val coordinates = RecipePickerLogic.uniqueCoordinates(lists)
             .filter { MealPlanGeneration.isRecipeCoordinate(it) && !HiddenRecipes.isHidden(it) }
-        if (coordinates.isEmpty()) return emptyList()
+        if (coordinates.isEmpty()) return Discovery(emptyList())
 
         val byA = LinkedHashMap<String, Candidate>()
         val missing = mutableListOf<String>()
@@ -154,20 +160,21 @@ object MealPlanCandidates {
         }
 
         val toFetch = missing.take(networkCap)
+        val answered = ConcurrentHashMap.newKeySet<String>()
         if (toFetch.isNotEmpty()) {
             val fetched = fetchChunked(toFetch, chunkSize, timeoutMs) { a ->
                 val parsed = CookbookCovers.parseCoordinate(a) ?: return@fetchChunked null
-                val event = networkFetch(parsed.kind, parsed.author, parsed.dTag)
-                    ?.takeIf(isUsable)
-                    ?: return@fetchChunked null
-                candidateFromEvent(event)
+                var noAnswer = false
+                val event = networkFetch(parsed.kind, parsed.author, parsed.dTag) { noAnswer = true }
+                if (!noAnswer) answered.add(a)
+                event?.takeIf(isUsable)?.let { candidateFromEvent(it) }
             }
             for (candidate in fetched) byA[candidate.a] = candidate
         }
         for (a in missing) {
             if (a !in byA) onDrop(a)
         }
-        return coordinates.mapNotNull { byA[it] }
+        return Discovery(coordinates.mapNotNull { byA[it] }, incomplete = toFetch.any { it !in answered })
     }
 
     /**
