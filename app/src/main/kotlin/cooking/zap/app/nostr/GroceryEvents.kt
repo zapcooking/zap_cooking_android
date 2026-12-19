@@ -177,6 +177,20 @@ object GroceryEvents {
             .filter { it.size >= 2 && it[0] == "a" && it[1].startsWith("30023:") }
             .map { it[1] }
 
+    /** A list from its payload JSON. Throws when [text] isn't one. [at] is for lists that don't say when they were made. */
+    fun decodePayload(text: String, listId: String, recipeLinks: List<String>, at: Long = 0): GroceryList {
+        val payload = json.decodeFromString<Payload>(text)
+        return GroceryList(
+            id = payload.id.ifBlank { listId },
+            title = payload.title.ifBlank { UNTITLED },
+            items = payload.items,
+            recipeLinks = recipeLinks,
+            notes = payload.notes,
+            createdAt = payload.createdAt.takeIf { it > 0 } ?: at,
+            updatedAt = payload.updatedAt.takeIf { it > 0 } ?: at,
+        )
+    }
+
     /**
      * Decrypt + parse one grocery event. Returns null for non-grocery d-tags,
      * refused/denied prompts (via [gate]), and any decrypt/parse failure. That
@@ -207,16 +221,7 @@ object GroceryEvents {
             }
             val plaintext = (if (gate != null) gate.attempt(event.content, askAgain, decrypt) else decrypt())
                 ?: return null
-            val payload = json.decodeFromString<Payload>(plaintext)
-            GroceryList(
-                id = payload.id.ifBlank { listId },
-                title = payload.title.ifBlank { UNTITLED },
-                items = payload.items,
-                recipeLinks = extractRecipeLinks(event),
-                notes = payload.notes,
-                createdAt = payload.createdAt.takeIf { it > 0 } ?: event.created_at,
-                updatedAt = payload.updatedAt.takeIf { it > 0 } ?: event.created_at,
-            )
+            decodePayload(plaintext, listId, extractRecipeLinks(event), event.created_at)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {

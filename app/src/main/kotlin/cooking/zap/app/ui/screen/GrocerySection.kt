@@ -49,6 +49,7 @@ import cooking.zap.app.ui.component.GroceryTryAgain
 import cooking.zap.app.ui.component.RecordNotice
 import cooking.zap.app.ui.component.dimmed
 import cooking.zap.app.ui.component.groceryProblemText
+import cooking.zap.app.ui.component.unsavedListsText
 import cooking.zap.app.viewmodel.GroceryListViewModel
 import kotlinx.coroutines.launch
 
@@ -131,7 +132,7 @@ fun GrocerySection(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    if (status.refreshing.isEmpty()) "" else stringResource(R.string.planner_refreshing),
+                    if (!isLoading) "" else stringResource(R.string.planner_refreshing),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
@@ -147,6 +148,10 @@ fun GrocerySection(
                     RecordNotice(problem) { GroceryTryAgain(isLoading) { viewModel.retry() } }
                 }
             }
+            val unsaved = lists.filter { status.isUnsaved(it.id) }.map { it.title }
+            if (unsaved.isNotEmpty()) {
+                Column(Modifier.padding(horizontal = 16.dp)) { RecordNotice(unsavedListsText(unsaved)) }
+            }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 96.dp),
@@ -155,8 +160,8 @@ fun GrocerySection(
                 items(lists, key = { it.id }) { list ->
                     GroceryListCard(
                         list = list,
-                        canDelete = !status.isHeld(list.id),
-                        notSaved = list.id in status.newer,
+                        canDelete = list.id !in status.deleting,
+                        notSaved = status.isUnsaved(list.id),
                         onClick = { onOpenList(list.id) },
                         onDelete = { deleteTarget = list.id },
                     )
@@ -182,7 +187,7 @@ fun GrocerySection(
 private fun GroceryListCard(
     list: GroceryList,
     canDelete: Boolean,
-    /** A newer version exists, so the cook has to open it and choose. */
+    /** Its last save failed. Opening it says why. */
     notSaved: Boolean,
     onClick: () -> Unit,
     onDelete: () -> Unit,

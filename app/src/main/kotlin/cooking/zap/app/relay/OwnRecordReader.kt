@@ -2,6 +2,7 @@ package cooking.zap.app.relay
 
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
+import cooking.zap.app.nostr.Nip09
 import cooking.zap.app.nostr.NostrEvent
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicInteger
@@ -12,6 +13,10 @@ data class OwnRecords(
     val events: List<NostrEvent>,
     /** Whether that is all of them. See [OwnRecordReader.isComplete]. */
     val complete: Boolean,
+    /** The cook's own relays that were connected but never finished answering. */
+    val silent: List<String> = emptyList(),
+    /** Date (seconds) of the cook's newest deletion of each record asked about, by d-tag. */
+    val deletedAt: Map<String, Long> = emptyMap(),
 )
 
 /**
@@ -21,7 +26,8 @@ data class OwnRecords(
  *
  * [read] asks for one page, which a few known records always fit in. [readAll] is for when
  * the records aren't known beforehand: relays cap how much they send at once, so it reads
- * each one page by page, all the way back.
+ * each one page by page, all the way back. [readBeforeWrite] is for checking a record just
+ * before it's replaced or deleted.
  */
 class OwnRecordReader(
     private val relayPool: RelayPool,
@@ -84,6 +90,8 @@ class OwnRecordReader(
         /** Far more than anyone should have: stops a relay that ignores `until`. */
         private const val MAX_PAGES = 100
 
+        private const val DELETION = 5
+
         private val subCounter = AtomicInteger(0)
 
         /** Refuse these records, so having none proves nothing. nostr.wine takes them from paying members. */
@@ -143,13 +151,50 @@ class OwnRecordReader(
         also: List<String> = emptyList(),
     ): OwnRecords = read(subIdPrefix, author, filter.copy(limit = PAGE_SIZE), counted, also, paged = true)
 
+    /**
+     * One record, and the cook's deletions of it. Waits for every connected relay in
+     * [counted], except those in [skip]: one of them may hold something the others don't.
+     * Those that stay quiet are in [OwnRecords.silent].
+     */
+    suspend fun readBeforeWrite(
+        subIdPrefix: String,
+        author: String,
+        kind: Int,
+        dTag: String,
+        counted: List<String>,
+        also: List<String> = emptyList(),
+        skip: Set<String> = emptySet(),
+    ): OwnRecords = read(
+        subIdPrefix, author, Filter(kinds = listOf(kind), authors = listOf(author), dTags = listOf(dTag)),
+        counted, also, paged = false, deletionsOf = addresses(kind, author, listOf(dTag)), waitForAllBut = skip,
+    )
+
+    /** The cook's deletions of these records, in [OwnRecords.deletedAt]. */
+    suspend fun readDeletions(
+        subIdPrefix: String,
+        author: String,
+        kind: Int,
+        dTags: Collection<String>,
+        counted: List<String>,
+        also: List<String> = emptyList(),
+    ): OwnRecords {
+        val addresses = addresses(kind, author, dTags)
+        return read(subIdPrefix, author, filter = null, counted, also, paged = false, deletionsOf = addresses)
+    }
+
+    private fun addresses(kind: Int, author: String, dTags: Collection<String>) =
+        dTags.associateBy { Nip09.addressCoord(kind, author, it) }
+
+    /** @param deletionsOf addresses to look for the cook's deletions of, with each one's d-tag. */
     private suspend fun read(
         subIdPrefix: String,
         author: String,
-        filter: Filter,
+        filter: Filter?,
         counted: List<String>,
         also: List<String>,
         paged: Boolean,
+        deletionsOf: Map<String, String> = emptyMap(),
+        waitForAllBut: Set<String>? = null,
     ): OwnRecords {
         val reads = LinkedHashMap<String, RelayRead>()
         val names = HashSet<String>()
@@ -157,6 +202,8 @@ class OwnRecordReader(
         val others = also.filter { names.add(RelayConfig.normalizeForCompare(it)) }
 
         val newest = LinkedHashMap<String, NostrEvent>()
+        val deletedAt = HashMap<String, Long>()
+        val silent = ArrayList<String>()
         val subId = "$subIdPrefix${subCounter.getAndIncrement()}"
         val answers = relayPool.watchSubscription(subId)
         try {
@@ -175,7 +222,7 @@ class OwnRecordReader(
                     return false
                 }
                 return !page.tooMany &&
-                    relayPool.sendToRelayOrEphemeral(url, ClientMessage.req(subId, filter.copy(until = until)), skipBadCheck = true)
+                    relayPool.sendToRelayOrEphemeral(url, ClientMessage.req(subId, filter!!.copy(until = until)), skipBadCheck = true)
             }
 
             fun take(answer: RelayPool.RelayAnswer) {
@@ -189,13 +236,22 @@ class OwnRecordReader(
                     return
                 }
                 if (paged) pages.getOrPut(answer.relayUrl) { Pages() }.take(event)
-                if (event.pubkey == author && event.kind in filter.kinds.orEmpty() && event.verifySignature()) {
+                if (event.pubkey != author) return
+                if (event.kind == DELETION) {
+                    val dTags = Nip09.getDeletedAddresses(event).mapNotNull(deletionsOf::get)
+                    if (dTags.isEmpty() || !event.verifySignature()) return
+                    if (read != null) reads[answer.relayUrl] = read.copy(found = true)
+                    for (d in dTags) deletedAt[d] = maxOf(event.created_at, deletedAt[d] ?: 0L)
+                    return
+                }
+                if (filter != null && event.kind in filter.kinds.orEmpty() && event.verifySignature()) {
                     if (read != null) reads[answer.relayUrl] = read.copy(found = true)
                     if (isNewer(event, newest[dTag(event)])) newest[dTag(event)] = event
                 }
             }
 
-            val req = ClientMessage.req(subId, filter)
+            val deletions = Filter(kinds = listOf(DELETION), authors = listOf(author), aTags = deletionsOf.keys.toList())
+            val req = ClientMessage.req(subId, listOfNotNull(filter, deletions.takeIf { deletionsOf.isNotEmpty() }))
             // Their own relays are asked even after a bad spell: skipping one would count as no answer.
             for (url in reads.keys) if (relayPool.sendToRelayOrEphemeral(url, req, skipBadCheck = true)) pending.add(url)
             for (url in others) if (relayPool.sendToRelayOrEphemeral(url, req)) pending.add(url)
@@ -204,13 +260,19 @@ class OwnRecordReader(
             while (pending.isNotEmpty()) {
                 val time = now()
                 pending.removeAll { url ->
-                    if (relayPool.isRelayConnected(url)) time - heard.getOrPut(url) { time } >= timeouts.silentMs
-                    else time - started >= timeouts.connectMs
+                    if (relayPool.isRelayConnected(url)) {
+                        (time - heard.getOrPut(url) { time } >= timeouts.silentMs).also { if (it && url in reads) silent += url }
+                    } else {
+                        time - started >= timeouts.connectMs
+                    }
                 }
-                if (isComplete(reads.values)) {
+                val waiting = waitForAllBut != null &&
+                    pending.any { it in reads && it !in waitForAllBut && relayPool.isRelayConnected(it) }
+                if (isComplete(reads.values) && !waiting) {
                     // Enough is known. Give the rest a moment: one may hold something newer.
                     val since = enoughSince ?: time.also { enoughSince = it }
-                    val grace = if (pending.any(relayPool::isRelayConnected)) timeouts.slowGraceMs else timeouts.downGraceMs
+                    val slow = waitForAllBut == null && pending.any(relayPool::isRelayConnected)
+                    val grace = if (slow) timeouts.slowGraceMs else timeouts.downGraceMs
                     if (time - since >= grace) break
                 } else {
                     enoughSince = null
@@ -222,7 +284,7 @@ class OwnRecordReader(
             relayPool.unwatchSubscription(subId)
             relayPool.closeOnAllRelays(subId)
         }
-        return OwnRecords(newest.values.toList(), isComplete(reads.values))
+        return OwnRecords(newest.values.toList(), isComplete(reads.values), silent, deletedAt)
     }
 
     private fun now() = System.nanoTime() / 1_000_000

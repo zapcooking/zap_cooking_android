@@ -363,7 +363,8 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         userReadRelaysProvider = { pubkeyHex?.let { relayListRepo.getReadRelays(it) } ?: emptyList() },
         userPubkeyProvider = { getUserPubkey() },
         signerProvider = { signer },
-    )
+        unsentStore = cooking.zap.app.repo.EncryptedUnsentGroceryStore(app),
+    ).also { it.start() }
 
     /**
      * Meal planner (arc PR 7) — kind 30078 `mealplan-{week}` events. Pantry
@@ -698,6 +699,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         startup.reloadForNewAccount()
         groupRepo.reload(getUserPubkey())
         recipeBookmarkRepo.load(getUserPubkey())
+        groceryRepo.resume()
     }
 
     /** Cache-first paint + relay refresh of the canonical recipe-bookmark list. */

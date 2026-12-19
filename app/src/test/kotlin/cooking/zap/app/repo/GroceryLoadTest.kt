@@ -14,6 +14,8 @@ import cooking.zap.app.relay.OutboxRouter
 import cooking.zap.app.relay.OwnRecordReader
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
+import cooking.zap.app.repo.GroceryRepository.NotDeleted
+import cooking.zap.app.repo.GroceryRepository.NotSaved
 import cooking.zap.app.repo.GroceryRepository.WriteResult
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -48,18 +50,22 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.Timeout
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * A grocery list is one saved record, so every save replaces all of it. Lists that didn't
- * load must never look like "you have none", and a save must never replace a newer version
- * the cook hasn't seen.
+ * load must never look like "you have none", and a save must never replace a newer version: the
+ * cook's changes go on top of it, or wait.
  *
  * Runs the real repository and relay pool. Every relay connection is sent to a server in
  * this test, and the keys are made for the run.
  */
 class GroceryLoadTest {
+    @get:Rule val limit: Timeout = Timeout.seconds(60)
+
     private enum class Mode { ANSWERS, SILENT, REFUSES, DOWN }
 
     private val urls = RelayConfig.DEFAULTS.map { it.url }
@@ -67,10 +73,11 @@ class GroceryLoadTest {
     /** Per relay, the newest event for each author and d-tag. */
     private val stored = ConcurrentHashMap<String, HashMap<String, JsonObject>>()
     private val server = MockWebServer()
+    private lateinit var client: OkHttpClient
     private lateinit var pool: RelayPool
 
     /** A signer that can be slow, or say no. */
-    private class TestSigner(private val inner: NostrSigner) : NostrSigner by inner {
+    private class TestSigner(val inner: NostrSigner) : NostrSigner by inner {
         @Volatile var slow: CompletableDeferred<Unit>? = null
         @Volatile var encrypting = CompletableDeferred<Unit>()
         @Volatile var deniesSaves = false
@@ -133,11 +140,22 @@ class GroceryLoadTest {
     private fun raw(e: NostrEvent) = Json.parseToJsonElement(ClientMessage.event(e)).jsonArray[1].jsonObject
 
     private fun store(url: String, e: JsonObject) = synchronized(stored) {
+        if (e["kind"]!!.jsonPrimitive.int == 5) {
+            deletions.getOrPut(url) { ArrayList() }.add(e)
+            return@synchronized
+        }
         if (e["kind"]!!.jsonPrimitive.int != 30078) return@synchronized
         val key = "${e.author()}|${e.tag("d")}"
         val relay = stored.getOrPut(url) { HashMap() }
         if ((relay[key]?.at() ?: 0L) < e.at()) relay[key] = e
     }
+
+    /** Deletions each relay holds. They leave the lists themselves alone, as a relay that missed one does. */
+    private val deletions = HashMap<String, MutableList<JsonObject>>()
+
+    /** These say they didn't take an event, though some still store it. */
+    private val refuseEvents: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val storeAnyway: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     /** Relay lists, held by every relay that answers. */
     private val relayLists = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
@@ -146,6 +164,12 @@ class GroceryLoadTest {
 
     private fun onRelay(url: String, filter: JsonObject): List<JsonObject> = synchronized(stored) {
         if (filter["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == 10002 } == true) return relayLists.toList()
+        if (filter["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == 5 } == true) {
+            val wanted = filter["#a"]!!.jsonArray.map { it.jsonPrimitive.content }
+            return deletions[url].orEmpty().filter { e ->
+                e["tags"]!!.jsonArray.any { it.jsonArray[0].jsonPrimitive.content == "a" && it.jsonArray[1].jsonPrimitive.content in wanted }
+            }
+        }
         val ds = filter["#d"]?.jsonArray?.map { it.jsonPrimitive.content }
         val authors = filter["authors"]?.jsonArray?.map { it.jsonPrimitive.content }
         val until = filter["until"]?.jsonPrimitive?.long ?: Long.MAX_VALUE
@@ -168,14 +192,15 @@ class GroceryLoadTest {
                         val m = Json.parseToJsonElement(text).jsonArray
                         when (m[0].jsonPrimitive.content) {
                             "EVENT" -> {
-                                store(url, m[1].jsonObject)
-                                webSocket.send("""["OK",${m[1].jsonObject["id"]},true,""]""")
+                                val took = url !in refuseEvents
+                                if (took || url in storeAnyway) store(url, m[1].jsonObject)
+                                webSocket.send("""["OK",${m[1].jsonObject["id"]},$took,""]""")
                             }
                             "REQ" -> if (relayListsUnanswered && m[2].jsonObject["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == 10002 } == true) {
                                 Unit
                             } else when (modes[url] ?: Mode.ANSWERS) {
                                 Mode.ANSWERS -> {
-                                    onRelay(url, m[2].jsonObject).forEach { webSocket.send("""["EVENT",${m[1]},$it]""") }
+                                    m.drop(2).flatMap { onRelay(url, it.jsonObject) }.forEach { webSocket.send("""["EVENT",${m[1]},$it]""") }
                                     if (m[2].jsonObject["until"] == null || !laterPagesHang) {
                                         webSocket.send("""["EOSE",${m[1]}]""")
                                     }
@@ -201,7 +226,7 @@ class GroceryLoadTest {
 
     private fun connect() = runBlocking {
         pool = RelayPool(null)
-        val client = OkHttpClient.Builder().addInterceptor { c ->
+        client = OkHttpClient.Builder().addInterceptor { c ->
             c.proceed(
                 c.request().newBuilder().url(server.url("/" + c.request().url.host))
                     .removeHeader("Sec-WebSocket-Extensions").build(),
@@ -228,6 +253,22 @@ class GroceryLoadTest {
     private lateinit var repo: GroceryRepository
     @Volatile private var storageFails = false
 
+    /** What the phone keeps for each account. */
+    private val phone = ConcurrentHashMap<String, String>()
+    private val unsent = object : UnsentGroceryStore {
+        override fun read(author: String) = phone[author]
+        override fun write(author: String, text: String?) {
+            if (text == null) phone.remove(author) else phone[author] = text
+        }
+    }
+
+    /** The app is closed and opened again. */
+    private suspend fun reopen() {
+        settle()
+        repo.reset()
+        open()
+    }
+
     private fun open(): GroceryRepository {
         if (!::pool.isInitialized) connect()
         repo = GroceryRepository(
@@ -235,8 +276,10 @@ class GroceryLoadTest {
             userPubkeyProvider = { signedIn.pubkeyHex },
             signerProvider = { signedIn },
             savedOnPhone = { author -> if (storageFails) error("storage") else onPhone.filter { it.pubkey == author } },
+            unsentStore = unsent,
             readTimeouts = OwnRecordReader.Timeouts(connectMs = 1_000, silentMs = 1_500, slowGraceMs = 400, downGraceMs = 100),
         )
+        repo.confirmMs = 1_000
         repos += repo
         return repo
     }
@@ -248,9 +291,15 @@ class GroceryLoadTest {
 
     private suspend fun loaded() {
         withTimeout(20_000) { repo.isLoading.first { !it } }
-        // A load then saves any edit still waiting. Let that finish, or it can save one the test
-        // makes next. Not for long: some tests have a signer that never answers.
-        withTimeoutOrNull(500) { while (scope.coroutineContext.job.children.any { it.isActive }) delay(5) }
+        settle()
+    }
+
+    /**
+     * A load then saves any edit still waiting. Let that finish, or it can save one the test
+     * makes next. Not for long: some tests have a signer that never answers.
+     */
+    private suspend fun settle() {
+        withTimeoutOrNull(700) { while (scope.coroutineContext.job.children.any { it.isActive }) delay(5) }
     }
 
     /** A saved list whose items are [items]. */
@@ -260,7 +309,7 @@ class GroceryLoadTest {
         id: String = "a",
         signer: TestSigner = me,
     ): NostrEvent = GroceryEvents.createListEvent(
-        signer,
+        signer.inner,
         GroceryList(id, "List $id", items.map { GroceryItem(id = it, name = it) }, emptyList(), null, at, at),
     ).also { assertEquals(at, it.created_at) }
 
@@ -269,7 +318,14 @@ class GroceryLoadTest {
     private fun add(text: String, id: String = "a") = repo.addItem(id, GroceryItem(id = text, name = text))
     private fun shown(id: String = "a") = repo.lists.value.firstOrNull { it.id == id }?.items?.map { it.name }
     private fun status() = repo.status.value
-    private fun newer(id: String = "a") = status().newer[id]
+    private fun notice(id: String = "a") = status().notices[id]
+    private suspend fun awaitWhy(why: NotSaved?, id: String = "a") = withTimeout(20_000) {
+        repo.status.first { it.notices[id]?.why == why && (why != null || !repo.isDirty(id)) }
+    }
+    private suspend fun awaitSaved(vararg items: String, id: String = "a") = withTimeout(20_000) {
+        while (repo.isDirty(id) || saved(id) != items.toList()) delay(50)
+    }
+    private suspend fun delete(id: String = "a") = repo.deleteList(id)!!.join()
 
     /** What [url] holds for a list, once it has settled. Null when it isn't there. */
     private suspend fun saved(id: String = "a", signer: TestSigner = me, url: String = urls[0]): List<String>? {
@@ -279,25 +335,11 @@ class GroceryLoadTest {
         return Json.parseToJsonElement(text).jsonObject["items"]!!.jsonArray.map { it.jsonObject["name"]!!.jsonPrimitive.content }
     }
 
-    private suspend fun awaitNewer(test: (GroceryRepository.NewerVersion?) -> Boolean) =
-        withTimeout(10_000) { repo.status.first { test(it.newer["a"]) && "a" !in it.refreshing } }
-
     /** Starts saving, and returns once the signer is waiting for the cook: until `me.slow` completes. */
     private suspend fun startSlowSave(): Deferred<Unit> {
-        // Making the test's lists used the signer too.
         me.encrypting = CompletableDeferred()
         me.slow = CompletableDeferred()
         return scope.async { repo.saveNow("a") }.also { withTimeout(5_000) { me.encrypting.await() } }
-    }
-
-    private fun assertCantChange(id: String = "a") {
-        val before = shown(id)
-        assertFalse("add", add("Soap", id))
-        assertFalse("rename", repo.renameList(id, "x"))
-        assertFalse("note", repo.setNotes(id, "x"))
-        assertFalse("check", repo.setChecked(id, "Milk", true))
-        assertFalse("remove", repo.removeItem(id, "Milk"))
-        assertEquals(before, shown(id))
     }
 
     // ---- loading ------------------------------------------------------------
@@ -399,15 +441,13 @@ class GroceryLoadTest {
     }
 
     @Test
-    fun savedOnThePhone_isShownButNotChangedUntilRelaysAnswer() = runBlocking {
+    fun savedOnThePhone_isShownUntilRelaysAnswer() = runBlocking {
         onPhone += list(1_760_000_000, "Milk")
         save(list(1_760_000_100, "Milk", "Bread"))
         setAll(Mode.SILENT)
         open()
         repo.load()
         withTimeout(1_000) { repo.lists.first { it.isNotEmpty() } }
-        assertTrue("a" in status().refreshing)
-        assertCantChange()
         loaded()
         assertTrue(status().loadFailed)
         assertEquals(listOf("Milk"), shown())
@@ -429,7 +469,11 @@ class GroceryLoadTest {
     fun deletedList_doesNotComeBack() = runBlocking {
         save(list(1_760_000_000, "Milk"))
         open(); load()
-        repo.deleteList("a")
+        delete()
+        assertNull(shown())
+        load()
+        assertNull("the relays still have it", shown())
+        reopen(); load()
         assertNull(shown())
     }
 
@@ -441,12 +485,12 @@ class GroceryLoadTest {
         save(list(1_760_000_100, "Soap", "Rice", id = "b"))
         me.unlocking = CompletableDeferred()
         me.slowUnlock = CompletableDeferred()
-        repo.refreshHoldMs = 200
+        repo.slowLoadMs = 200
         // "b" goes first, so this is stuck before it gets to "a".
         repo.retry("b")
         withTimeout(10_000) { me.unlocking.await() }
-        withTimeout(5_000) { repo.status.first { it.refreshing.isEmpty() } }
-        repo.deleteList("a")
+        withTimeout(5_000) { repo.isLoading.first { !it } }
+        delete()
         assertNull(shown())
 
         me.slowUnlock!!.complete(Unit)
@@ -461,9 +505,11 @@ class GroceryLoadTest {
         open(); load()
         add("Eggs")
         me.deniesDeletes = true
-        repo.deleteList("a")
+        val result = nextResult()
+        delete()
+        assertEquals(WriteResult.DeleteStopped("a", "List a", NotDeleted.REFUSED), result.await())
         assertEquals(listOf("Milk", "Eggs"), shown())
-        withTimeout(5_000) { while (saved() != listOf("Milk", "Eggs")) delay(50) }
+        awaitSaved("Milk", "Eggs")
     }
 
     // ---- locked ---------------------------------------------------------------
@@ -535,82 +581,48 @@ class GroceryLoadTest {
         assertNull("an old copy", shown())
     }
 
-    // ---- refreshing -------------------------------------------------------------
+    // ---- changes and refreshes -----------------------------------------------------
 
     @Test
-    fun duringARefresh_theListStaysButCantBeChanged() = runBlocking {
+    fun duringARefresh_theListCanBeChanged_andGoesOnTopOfTheNewerOne() = runBlocking {
         save(list(1_760_000_000, "Milk"))
         open(); load()
-        setAll(Mode.SILENT)
+        save(list(1_760_000_100, "Milk", "Bread"))
         repo.load()
-        assertEquals(listOf("Milk"), shown())
-        assertCantChange()
-        repo.deleteList("a")
-        assertEquals(listOf("Milk"), shown())
-        loaded()
         assertTrue(add("Eggs"))
-    }
-
-    @Test
-    fun leavingTheScreenDuringARefresh_doesNotSaveYet() = runBlocking {
-        save(list(1_760_000_000, "Milk"))
-        open(); load()
-        add("Eggs")
-        save(list(1_760_000_100, "Milk", "Bread"))
-        setAll(Mode.SILENT)
-        repo.load()
-        me.encrypting = CompletableDeferred()
-        repo.saveNow("a")
-        assertFalse("the signer was asked", me.encrypting.isCompleted)
-        assertEquals(listOf("Milk", "Bread"), saved())
-        assertTrue(repo.isDirty("a"))
-    }
-
-    @Test
-    fun ingredientsAddedDuringARefresh_waitForIt() = runBlocking {
-        save(list(1_760_000_000, "Milk"))
-        open(); load()
-        save(list(1_760_000_100, "Milk", "Bread"))
-        repo.load()
-        repo.addFromRecipes("a", listOf("30023:x:y"), listOf(GroceryItem("e", "Eggs"), GroceryItem("f", "Flour")))
-        withTimeout(10_000) { repo.lists.first { it.firstOrNull()?.items?.size == 4 } }
-        repo.saveNow("a")
-        assertEquals(listOf("Milk", "Bread", "Eggs", "Flour"), saved())
+        repo.addFromRecipes("a", listOf("30023:x:y"), listOf(GroceryItem("e", "Salt"), GroceryItem("f", "Flour")))
+        loaded()
+        awaitSaved("Milk", "Bread", "Eggs", "Salt", "Flour")
         assertEquals(listOf("30023:x:y"), repo.lists.value.single().recipeLinks)
+        assertNull(notice())
     }
 
     @Test
     fun ingredientsThatCantBeAdded_saysSo() = runBlocking {
-        conflict()
-        val result = async(Dispatchers.Default) { repo.writeResults.first { it is WriteResult.NotAdded } }
-        delay(200)
-        repo.addFromRecipes("a", emptyList(), listOf(GroceryItem("e", "Salt")))
-        withTimeout(5_000) { result.await() }
-        assertEquals(listOf("Milk", "Eggs"), shown())
+        open(); load()
+        val result = nextResult()
+        repo.addFromRecipes("gone", emptyList(), listOf(GroceryItem("e", "Salt")))
+        assertEquals(WriteResult.NotAdded("gone"), result.await())
     }
 
     @Test
-    fun signerNeverAnswers_theHoldEnds() = runBlocking {
+    fun signerNeverAnswers_theLoadSaysItFailed_andFinishesLater() = runBlocking {
         save(list(1_760_000_000, "Milk"))
         open(); load()
         save(list(1_760_000_100, "Milk", "Bread"))
         me.slowUnlock = CompletableDeferred()
-        repo.refreshHoldMs = 1_500
+        repo.slowLoadMs = 1_500
         repo.load()
-        assertCantChange()
-        loaded()
+        withTimeout(10_000) { repo.isLoading.first { !it } }
         assertTrue("says it may be out of date", status().loadFailed)
-        me.encrypting = CompletableDeferred()
         assertTrue(add("Eggs"))
-        repo.saveNow("a")
-        assertFalse("the signer was asked to save over a newer one", me.encrypting.isCompleted)
+        val saving = scope.async { repo.saveNow("a") }
+        delay(500)
         assertEquals(listOf("Milk", "Bread"), saved())
-        assertFalse(newer()!!.loaded)
 
         me.slowUnlock!!.complete(Unit)
-        awaitNewer { it?.list != null }
-        repo.keepMine("a")
-        withTimeout(5_000) { while (saved() != listOf("Milk", "Eggs")) delay(50) }
+        saving.await()
+        awaitSaved("Milk", "Bread", "Eggs")
     }
 
     @Test
@@ -626,102 +638,11 @@ class GroceryLoadTest {
         loaded()
         assertEquals(listOf("Milk", "Eggs"), shown())
         assertEquals(listOf("Milk", "Eggs"), saved())
-        assertNull(newer())
+        assertNull(notice())
     }
 
     @Test
-    fun newerVersionArrivesWhileSigning_itIsNotReplaced() = runBlocking {
-        save(list(1_760_000_000, "Milk"))
-        open(); load()
-        add("Eggs")
-        save(list(1_760_000_100, "Milk", "Bread"))
-        val saving = startSlowSave()
-        repo.load()
-        awaitNewer { it?.list != null }
-        me.slow!!.complete(Unit)
-        saving.await()
-        assertEquals(listOf("Milk", "Bread"), saved())
-        assertEquals(listOf("Milk", "Eggs"), shown())
-        assertTrue(repo.isDirty("a"))
-    }
-
-    /** What the app is told about the next save or delete. Listening by the time this returns. */
-    private fun CoroutineScope.nextResult(): Deferred<WriteResult> =
-        async(start = CoroutineStart.UNDISPATCHED) { withTimeout(20_000) { repo.writeResults.first() } }
-
-    @Test
-    fun stoppedSave_saysTheChangesArentSaved() = runBlocking {
-        save(list(1_760_000_000, "Milk"))
-        open(); load()
-        add("Eggs")
-        save(list(1_760_000_100, "Milk", "Bread"))
-        val saving = startSlowSave()
-        repo.load()
-        awaitNewer { it?.list != null }
-        val result = nextResult()
-        me.slow!!.complete(Unit)
-        saving.await()
-        assertEquals(WriteResult.NewerExists("a", "List a"), result.await())
-    }
-
-    /** Starts a delete, and has a newer version arrive while the signer waits for the cook. */
-    private suspend fun CoroutineScope.stoppedDelete(): WriteResult {
-        save(list(1_760_000_100, "Milk", "Bread"))
-        me.slowDelete = CompletableDeferred()
-        val deleting = scope.async { repo.deleteList("a") }
-        withTimeout(5_000) { me.deleting.await() }
-        repo.load()
-        withTimeout(20_000) { repo.isLoading.first { !it } }
-        val result = nextResult()
-        me.slowDelete!!.complete(Unit)
-        deleting.await()
-        return result.await()
-    }
-
-    @Test
-    fun stoppedDelete_saysNothingWasDeleted_andShowsTheNewerOne() = runBlocking {
-        save(list(1_760_000_000, "Milk"))
-        open(); load()
-        assertEquals(WriteResult.DeleteStopped("a", "List a"), stoppedDelete())
-        loaded()
-        assertEquals(listOf("Milk", "Bread"), shown())
-        assertEquals(listOf("Milk", "Bread"), saved())
-        assertNull("there's nothing to choose", newer())
-    }
-
-    @Test
-    fun deleteWhenANewerVersionIsStillLoading_isStoppedBeforeTheSignerIsAsked() = runBlocking {
-        save(list(1_760_000_000, "Milk"))
-        open(); load()
-        save(list(1_760_000_100, "Milk", "Bread"))
-        me.unlocking = CompletableDeferred()
-        me.slowUnlock = CompletableDeferred()
-        repo.refreshHoldMs = 200
-        repo.load()
-        withTimeout(10_000) { me.unlocking.await() }
-        withTimeout(5_000) { repo.status.first { it.refreshing.isEmpty() } }
-        val result = nextResult()
-        repo.deleteList("a")
-        assertEquals(WriteResult.DeleteStopped("a", "List a"), result.await())
-        assertFalse("the signer was asked", me.deleting.isCompleted)
-        me.slowUnlock!!.complete(Unit)
-        withTimeout(10_000) { while (shown() != listOf("Milk", "Bread")) delay(20) }
-    }
-
-    @Test
-    fun stoppedDelete_withAnUnsavedChange_alsoSaysNothingWasDeleted() = runBlocking {
-        save(list(1_760_000_000, "Milk"))
-        open(); load()
-        add("Eggs")
-        assertEquals(WriteResult.DeleteStopped("a", "List a"), stoppedDelete())
-        loaded()
-        assertEquals(listOf("Milk", "Eggs"), shown())
-        assertEquals(listOf("Milk", "Bread"), newer()!!.list!!.items.map { it.name })
-        assertTrue(repo.isDirty("a"))
-    }
-
-    @Test
-    fun editDuringASlowSave_isKeptAndSaved() = runBlocking {
+    fun editDuringASlowSave_isSavedToo() = runBlocking {
         save(list(1_760_000_000, "Milk"))
         open(); load()
         add("Eggs")
@@ -730,79 +651,547 @@ class GroceryLoadTest {
         me.slow!!.complete(Unit)
         saving.await()
         assertEquals(listOf("Milk", "Eggs", "Flour"), shown())
-        repo.saveNow("a")
         assertEquals(listOf("Milk", "Eggs", "Flour"), saved())
-    }
-
-    @Test
-    fun declinedSave_isTriedAgainOnTheNextLoad() = runBlocking {
-        save(list(1_760_000_000, "Milk"))
-        open(); load()
-        add("Eggs")
-        me.deniesSaves = true
-        repo.saveNow("a")
-        assertTrue(repo.isDirty("a"))
-        me.deniesSaves = false
-        load()
-        withTimeout(5_000) { while (saved() != listOf("Milk", "Eggs")) delay(50) }
         assertFalse(repo.isDirty("a"))
     }
 
     // ---- a newer version ----------------------------------------------------------
 
-    /** An unsaved "Eggs" here, and a newer version with "Bread" saved elsewhere. */
-    private suspend fun conflict(locked: Boolean = false): NostrEvent {
+    /** What the app is told about the next save or delete. Listening by the time this returns. */
+    private fun CoroutineScope.nextResult(): Deferred<WriteResult> =
+        async(start = CoroutineStart.UNDISPATCHED) { withTimeout(30_000) { repo.writeResults.first() } }
+
+    @Test
+    fun newerVersionSavedElsewhere_isCheckedForBeforeSigning() = runBlocking {
         save(list(1_760_000_000, "Milk"))
         open(); load()
-        assertTrue(add("Eggs"))
+        // Only one relay has it, and nothing has been loaded since.
+        save(list(1_760_000_100, "Milk", "Bread"), urls[1])
+        add("Eggs")
+        me.encrypting = CompletableDeferred()
+        repo.saveNow("a")
+        assertEquals(listOf("Milk", "Bread", "Eggs"), shown())
+        assertEquals(listOf("Milk", "Bread", "Eggs"), saved())
+        assertFalse(repo.isDirty("a"))
+        load()
+        assertEquals(listOf("Milk", "Bread", "Eggs"), shown())
+    }
+
+    @Test
+    fun newerVersionArrivesWhileSigning_theSignerIsAskedOnceMore() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        add("Eggs")
+        val saving = startSlowSave()
+        save(list(1_760_000_100, "Milk", "Bread"))
+        val first = me.slow!!
+        me.encrypting = CompletableDeferred()
+        me.slow = CompletableDeferred()
+        first.complete(Unit)
+        withTimeout(10_000) { me.encrypting.await() }
+        assertEquals("nothing was sent", listOf("Milk", "Bread"), saved())
+        assertTrue("says why it asks again", notice()!!.signingAgain)
+        assertFalse(status().isUnsaved("a"))
+        me.slow!!.complete(Unit)
+        saving.await()
+        assertEquals(listOf("Milk", "Bread", "Eggs"), saved())
+        assertNull(notice())
+    }
+
+    @Test
+    fun itChangesTwiceWhileSaving_stopsUntilTheCookTriesAgain() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        add("Eggs")
+        val result = nextResult()
+        val saving = startSlowSave()
+        save(list(1_760_000_100, "Milk", "Bread"))
+        val first = me.slow!!
+        me.encrypting = CompletableDeferred()
+        me.slow = CompletableDeferred()
+        first.complete(Unit)
+        withTimeout(10_000) { me.encrypting.await() }
+        save(list(1_760_000_200, "Milk", "Bread", "Rice"))
+        me.slow!!.complete(Unit)
+        saving.await()
+        assertEquals(WriteResult.SaveStopped("a", "List a", NotSaved.CHANGED), result.await())
+        assertEquals(NotSaved.CHANGED, notice()!!.why)
+        assertEquals(listOf("Milk", "Bread", "Rice"), saved())
+        assertTrue(repo.isDirty("a"))
+        repo.retrySave("a")
+        awaitSaved("Milk", "Bread", "Rice", "Eggs")
+        assertNull(notice())
+    }
+
+    @Test
+    fun aNewerVersionThatCantBeUnlocked_stopsTheSave() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
         val newest = list(1_760_000_100, "Milk", "Bread")
         save(newest)
-        if (locked) me.locked += newest.content
-        load()
-        return newest
-    }
-
-    @Test
-    fun unsavedEdit_andANewerVersion_savesNothingUntilTheCookChooses() = runBlocking {
-        conflict()
-        assertEquals(listOf("Milk", "Bread"), newer()!!.list!!.items.map { it.name })
-        assertEquals("theirs stays on screen", listOf("Milk", "Eggs"), shown())
-        assertCantChange()
+        me.locked += newest.content
+        add("Eggs")
+        me.encrypting = CompletableDeferred()
+        val result = nextResult()
         repo.saveNow("a")
-        delay(2_500)
-        assertEquals(listOf("Milk", "Bread"), saved())
-
-        // The version they chose to replace is older than theirs from then on.
-        repo.keepMine("a")
-        withTimeout(5_000) { while (saved() != listOf("Milk", "Eggs")) delay(50) }
+        assertEquals(WriteResult.SaveStopped("a", "List a", NotSaved.LOCKED), result.await())
+        assertEquals(NotSaved.LOCKED, notice()!!.why)
+        assertFalse("the signer was asked to save", me.encrypting.isCompleted)
+        assertEquals(listOf("Milk", "Eggs"), shown())
+        // A load neither asks again nor replaces it.
+        me.asked.clear()
         load()
-        assertEquals(listOf("Milk", "Eggs"), shown())
-        assertNull(newer())
-    }
-
-    @Test
-    fun unsavedEdit_andANewerVersion_useTheNewerOne() = runBlocking {
-        conflict()
-        repo.useNewer("a")
-        assertEquals(listOf("Milk", "Bread"), shown())
-        assertFalse(repo.isDirty("a"))
-        assertTrue(add("Flour"))
-        repo.saveNow("a")
-        assertEquals(listOf("Milk", "Bread", "Flour"), saved())
-    }
-
-    @Test
-    fun unsavedEdit_andALockedNewerVersion_cantBeReplaced() = runBlocking {
-        conflict(locked = true)
-        assertTrue(newer()!!.locked)
-        repo.keepMine("a")
-        repo.useNewer("a")
-        assertEquals(listOf("Milk", "Eggs"), shown())
+        assertTrue(me.asked.isEmpty())
         assertEquals(listOf("Milk", "Bread"), saved())
+        // It still exists when the relay that has it goes quiet.
+        assertEquals(NotSaved.LOCKED, notice()!!.why)
 
         me.locked.clear()
-        load { repo.retry("a") }
-        assertEquals(listOf("Milk", "Bread"), newer()!!.list!!.items.map { it.name })
+        repo.retrySave("a")
+        awaitSaved("Milk", "Bread", "Eggs")
+        assertNull(notice())
+    }
+
+    @Test
+    fun aLockedVersionSeenEarlier_stopsTheSaveEvenWhenNoRelayHasItNow() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        val newest = list(1_760_000_100, "Milk", "Bread")
+        save(newest)
+        me.locked += newest.content
+        add("Eggs")
+        repo.saveNow("a")
+        synchronized(stored) { stored.clear() }
+        repo.saveNow("a")
+        assertEquals(NotSaved.LOCKED, notice()!!.why)
+        assertNull(saved())
+    }
+
+    @Test
+    fun aLoadThatAlreadyHasEveryChange_finishesTheSave_andNamesWhatWasKept() = runBlocking {
+        save(list(1_760_000_000, "Onions", "Milk"))
+        open(); load()
+        setAll(Mode.SILENT)
+        repo.removeItem("a", "Onions")
+        repo.saveNow("a")
+        assertEquals(NotSaved.UNCONFIRMED, notice()!!.why)
+        // Changed there, so it's kept. Nothing is left to save.
+        setAll(Mode.ANSWERS)
+        save(GroceryEvents.createListEvent(me.inner, GroceryList("a", "List a", listOf(GroceryItem("Onions", "Onions", "3"), GroceryItem("Milk", "Milk")), emptyList(), null, 1, 1_760_000_100)))
+        load()
+        assertEquals(listOf("Onions", "Milk"), shown())
+        assertFalse(repo.isDirty("a"))
+        assertEquals(GroceryRepository.Notice(kept = listOf("Onions")), notice())
+        assertEquals("nothing left on the phone", null, phone[me.pubkeyHex])
+        repo.dismissKept("a")
+        assertNull(notice())
+    }
+
+    @Test
+    fun aSaveThatReachedARelay_butWasNotConfirmed_isBuiltOn() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        refuseEvents += urls
+        storeAnyway += urls
+        add("Eggs")
+        val result = nextResult()
+        repo.saveNow("a")
+        assertEquals(WriteResult.SaveStopped("a", "List a", NotSaved.UNCONFIRMED), result.await())
+        assertEquals(listOf("Milk", "Eggs"), saved())
+        assertTrue(repo.isDirty("a"))
+        assertTrue(status().isUnsaved("a"))
+        // Taken off again. Without knowing what it was built on, it would look like it was added there.
+        repo.removeItem("a", "Eggs")
+        refuseEvents.clear()
+        reopen(); load()
+        awaitSaved("Milk")
+        assertEquals(listOf("Milk"), shown())
+    }
+
+    // ---- relays that don't answer ----------------------------------------------------
+
+    @Test
+    fun tooFewRelays_savesNothing_untilOneCanBeAsked() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        setAll(Mode.SILENT)
+        add("Eggs")
+        me.encrypting = CompletableDeferred()
+        repeat(2) {
+            repo.retrySave("a")
+            awaitWhy(NotSaved.UNCONFIRMED)
+            settle()
+            withTimeout(10_000) { repo.status.first { "a" !in it.saving } }
+        }
+        assertFalse("the signer was asked", me.encrypting.isCompleted)
+        assertEquals(listOf("Milk"), saved())
+        setAll(Mode.ANSWERS)
+        load()
+        awaitSaved("Milk", "Eggs")
+    }
+
+    @Test
+    fun oneSilentRelay_stopsTheFirstSave_andIsSkippedAfterTryAgain() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        modes[urls.last()] = Mode.SILENT
+        add("Eggs")
+        repo.saveNow("a")
+        assertEquals(NotSaved.UNCONFIRMED, notice()!!.why)
+        // Never by itself.
+        load()
+        withTimeout(10_000) { repo.status.first { "a" !in it.saving } }
+        assertEquals(listOf("Milk"), saved())
+        repo.retrySave("a")
+        awaitSaved("Milk", "Eggs")
+        add("Flour")
+        repo.saveNow("a")
+        assertEquals(listOf("Milk", "Eggs", "Flour"), saved())
+    }
+
+    @Test
+    fun declinedSave_isNotAskedAgainByItself() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        add("Eggs")
+        me.deniesSaves = true
+        val result = nextResult()
+        repo.saveNow("a")
+        assertEquals(WriteResult.SaveStopped("a", "List a", NotSaved.REFUSED), result.await())
+        me.deniesSaves = false
+        me.encrypting = CompletableDeferred()
+        load()
+        repo.saveNow("a")
+        assertFalse(me.encrypting.isCompleted)
+        assertEquals(NotSaved.REFUSED, notice()!!.why)
+        repo.retrySave("a")
+        awaitSaved("Milk", "Eggs")
+        assertNull(notice())
+    }
+
+    @Test
+    fun declinedSave_isAskedAgainWithTheNextChange() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        add("Eggs")
+        me.deniesSaves = true
+        repo.saveNow("a")
+        me.deniesSaves = false
+        add("Flour")
+        awaitSaved("Milk", "Eggs", "Flour")
+    }
+
+    @Test
+    fun relaysConnectAgain_unsentChangesAreSaved() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        repo.start()
+        setAll(Mode.DOWN)
+        client.dispatcher.cancelAll()
+        withTimeout(10_000) { pool.connectedCount.first { it == 0 } }
+        add("Eggs")
+        repo.saveNow("a")
+        assertEquals(NotSaved.UNCONFIRMED, notice()!!.why)
+        setAll(Mode.ANSWERS)
+        // What the app does when it's back online.
+        pool.reconnectAll()
+        awaitSaved("Milk", "Eggs")
+    }
+
+    // ---- deleting ------------------------------------------------------------------
+
+    private fun deletionDate(url: String = urls[0]) =
+        synchronized(stored) { deletions[url]?.lastOrNull()?.at() }
+
+    @Test
+    fun deleteIsDatedAtTheVersionOnScreen() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        val result = nextResult()
+        delete()
+        assertEquals(WriteResult.Ok("a"), result.await())
+        assertEquals(1_760_000_000L, deletionDate())
+        // So one saved somewhere else meanwhile survives.
+        save(list(1_760_000_100, "Milk", "Bread"))
+        load()
+        assertEquals(listOf("Milk", "Bread"), shown())
+    }
+
+    @Test
+    fun changedElsewhere_nothingIsDeleted_andTheNewerOneIsShown() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        save(list(1_760_000_100, "Milk", "Bread"), urls[1])
+        val result = nextResult()
+        delete()
+        assertEquals(WriteResult.DeleteStopped("a", "List a", NotDeleted.CHANGED), result.await())
+        assertFalse("the signer was asked", me.deleting.isCompleted)
+        assertEquals(listOf("Milk", "Bread"), shown())
+        // Seen now, so it can be.
+        delete()
+        assertNull(shown())
+        assertEquals(1_760_000_100L, deletionDate())
+    }
+
+    @Test
+    fun changedWhileTheSignerWaits_nothingIsDeleted() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        me.slowDelete = CompletableDeferred()
+        val result = nextResult()
+        val deleting = repo.deleteList("a")!!
+        withTimeout(5_000) { me.deleting.await() }
+        assertTrue("a" in status().deleting)
+        save(list(1_760_000_100, "Milk", "Bread"))
+        load()
+        me.slowDelete!!.complete(Unit)
+        deleting.join()
+        assertEquals(WriteResult.DeleteStopped("a", "List a", NotDeleted.CHANGED), result.await())
+        assertEquals(listOf("Milk", "Bread"), shown())
+        assertNull(deletionDate())
+        assertTrue(status().deleting.isEmpty())
+    }
+
+    @Test
+    fun stoppedDelete_withAnEditWaiting_theEditGoesOnTop() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        add("Eggs")
+        save(list(1_760_000_100, "Milk", "Bread"))
+        val result = nextResult()
+        delete()
+        assertEquals(WriteResult.DeleteStopped("a", "List a", NotDeleted.CHANGED), result.await())
+        assertEquals(listOf("Milk", "Bread", "Eggs"), shown())
+        awaitSaved("Milk", "Bread", "Eggs")
+    }
+
+    @Test
+    fun aSaveThatTakesInANewerVersionAfterTheTap_stopsTheDelete() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        refuseEvents += urls
+        add("Eggs")
+        val saving = startSlowSave()
+        save(list(1_760_000_100, "Milk", "Bread"))
+        val result = nextResult()
+        val deleting = repo.deleteList("a")!!
+        me.slow!!.complete(Unit)
+        saving.await()
+        deleting.join()
+        assertEquals(WriteResult.DeleteStopped("a", "List a", NotDeleted.CHANGED), result.await())
+        assertEquals(listOf("Milk", "Bread", "Eggs"), shown())
+    }
+
+    @Test
+    fun aSaveUnderWayAtTheTap_isDeletedToo() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        add("Eggs")
+        val saving = startSlowSave()
+        val deleting = repo.deleteList("a")!!
+        me.slow!!.complete(Unit)
+        saving.await()
+        deleting.join()
+        assertNull(shown())
+        load()
+        assertNull("the save brought it back", shown())
+    }
+
+    @Test
+    fun anUnconfirmedSaveOfOurOwn_isDeletedToo() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        refuseEvents += urls
+        storeAnyway += urls
+        add("Eggs")
+        repo.saveNow("a")
+        assertEquals(listOf("Milk", "Eggs"), saved())
+        refuseEvents.clear()
+        delete()
+        assertNull(shown())
+        load()
+        assertNull("the save brought it back", shown())
+    }
+
+    @Test
+    fun aLockedNewerVersion_nothingIsDeleted() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        val newest = list(1_760_000_100, "Milk", "Bread")
+        save(newest)
+        me.locked += newest.content
+        val result = nextResult()
+        delete()
+        assertEquals(WriteResult.DeleteStopped("a", "List a", NotDeleted.LOCKED), result.await())
+        assertEquals(listOf("Milk"), shown())
+        // Deleting it again asks the signer again. Then there's a version the cook hasn't seen.
+        me.locked.clear()
+        val again = nextResult()
+        delete()
+        assertEquals(WriteResult.DeleteStopped("a", "List a", NotDeleted.CHANGED), again.await())
+        assertEquals(listOf("Milk", "Bread"), shown())
+        assertNull(deletionDate())
+    }
+
+    @Test
+    fun deleteThatCantBeChecked_deletesNothing_andCanBeTriedAgain() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        modes[urls.last()] = Mode.SILENT
+        val result = nextResult()
+        delete()
+        assertEquals(WriteResult.DeleteStopped("a", "List a", NotDeleted.UNCHECKED), result.await())
+        assertEquals(listOf("Milk"), shown())
+        assertNull(deletionDate())
+        delete()
+        assertNull(shown())
+    }
+
+    @Test
+    fun deleteNoRelayTook_staysOnScreen() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        refuseEvents += urls
+        val result = nextResult()
+        delete()
+        assertEquals(WriteResult.DeleteStopped("a", "List a", NotDeleted.UNCONFIRMED), result.await())
+        assertEquals(listOf("Milk"), shown())
+    }
+
+    @Test
+    fun newListNoRelayHas_isDeletedWithoutAskingAnyone() = runBlocking {
+        open(); load()
+        me.deniesSaves = true
+        val id = repo.createList("Party")!!
+        awaitWhy(NotSaved.REFUSED, id)
+        delete(id)
+        assertNull(shown(id))
+        assertFalse(me.deleting.isCompleted)
+        assertNull(phone[me.pubkeyHex])
+    }
+
+    // ---- deleted somewhere else --------------------------------------------------------
+
+    /** The cook's own deletion of a list, from another device. */
+    private suspend fun deletedElsewhere(at: Long, vararg on: String = urls.toTypedArray(), signer: TestSigner = me) {
+        val e = GroceryEvents.createDeletionEvent(signer.inner, "a", createdAt = at)
+        on.forEach { store(it, raw(e)) }
+    }
+
+    @Test
+    fun deletedElsewhere_itGoes_evenWhenOneRelayStillHasIt() = runBlocking {
+        val old = list(1_760_000_000, "Milk")
+        save(old)
+        onPhone += old
+        open(); load()
+        assertEquals(listOf("Milk"), shown())
+        // Only one relay has the deletion, and every one still has the list.
+        deletedElsewhere(1_760_000_050, urls[2])
+        load()
+        assertNull(shown())
+        reopen(); load()
+        assertNull("the phone's copy came back", shown())
+    }
+
+    @Test
+    fun onlyMissing_isNotDeleted_andSavesAsUsual() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        synchronized(stored) { stored.clear() }
+        load()
+        assertEquals(listOf("Milk"), shown())
+        add("Eggs")
+        repo.saveNow("a")
+        assertNull(notice())
+        assertEquals(listOf("Milk", "Eggs"), saved())
+    }
+
+    @Test
+    fun aVersionNewerThanTheDeletion_isNotDeleted() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        deletedElsewhere(1_760_000_050)
+        save(list(1_760_000_100, "Milk", "Bread"))
+        add("Eggs")
+        repo.saveNow("a")
+        assertNull(notice())
+        assertEquals(listOf("Milk", "Bread", "Eggs"), saved())
+    }
+
+    @Test
+    fun someoneElsesDeletion_meansNothing() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        val theirs = someoneElse.signEvent(5, "", listOf(listOf("a", "30078:${me.pubkeyHex}:grocery-a")), 1_760_000_050)
+        urls.forEach { store(it, raw(theirs)) }
+        add("Eggs")
+        repo.saveNow("a")
+        load()
+        assertEquals(listOf("Milk", "Eggs"), saved())
+    }
+
+    /** Deleted elsewhere, with an unsaved "Eggs" here. */
+    private suspend fun deletedWithAnEdit(afterALoad: Boolean) {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        add("Eggs")
+        deletedElsewhere(1_760_000_050)
+        if (afterALoad) load() else repo.saveNow("a")
+        assertEquals(NotSaved.DELETED, notice()!!.why)
+        assertEquals("it stays until the cook chooses", listOf("Milk", "Eggs"), shown())
+    }
+
+    @Test
+    fun deletedWithAnUnsavedEdit_removeIt_publishesNothing() = runBlocking {
+        deletedWithAnEdit(afterALoad = true)
+        me.encrypting = CompletableDeferred()
+        repo.removeDeleted("a")
+        withTimeout(5_000) { repo.lists.first { it.isEmpty() } }
+        delay(2_500)
+        assertFalse(me.encrypting.isCompleted)
+        assertFalse(me.deleting.isCompleted)
+        assertEquals("the relays' old copy", listOf("Milk"), saved())
+        assertEquals(1, deletions[urls[0]]!!.size)
+        assertNull(notice())
+        load()
+        assertNull(shown())
+        reopen(); load()
+        assertNull(shown())
+    }
+
+    @Test
+    fun deletedWithAnUnsavedEdit_keepIt_savesItAfterTheDeletion() = runBlocking {
+        deletedWithAnEdit(afterALoad = false)
+        repo.keepDeleted("a")
+        awaitSaved("Milk", "Eggs")
+        assertNull(notice())
+        // It's dated later, so no device treats it as deleted.
+        reopen(); load()
+        assertEquals(listOf("Milk", "Eggs"), shown())
+        // Deleted again after that is a new question.
+        deletedElsewhere(repo.lists.value.single().updatedAt + 5)
+        add("Flour")
+        repo.saveNow("a")
+        assertEquals(NotSaved.DELETED, notice()!!.why)
+    }
+
+    @Test
+    fun deletedWithAnUnsavedEdit_keepIt_whenItHasTurnedUpAgain() = runBlocking {
+        deletedWithAnEdit(afterALoad = false)
+        save(list(1_760_000_100, "Milk", "Bread"))
+        repo.keepDeleted("a")
+        awaitSaved("Milk", "Bread", "Eggs")
+        assertNull(notice())
+    }
+
+    @Test
+    fun deletedAndRemoved_whenItHasTurnedUpAgain_isNotRemoved() = runBlocking {
+        deletedWithAnEdit(afterALoad = false)
+        save(list(1_760_000_100, "Milk", "Bread"))
+        load()
+        repo.removeDeleted("a")
+        awaitSaved("Milk", "Bread", "Eggs")
+        assertEquals(listOf("Milk", "Bread", "Eggs"), shown())
     }
 
     // ---- accounts -------------------------------------------------------------------
@@ -847,5 +1236,113 @@ class GroceryLoadTest {
         assertTrue(add("Crisps", id))
         repo.saveNow(id)
         assertEquals(listOf("Crisps"), saved(id))
+    }
+
+    // ---- changes that wait on the phone -----------------------------------------------
+
+    @Test
+    fun appClosedBeforeSaving_theChangeIsSavedNextTime() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        setAll(Mode.SILENT)
+        add("Eggs")
+        repo.setChecked("a", "Milk", true)
+        repo.saveNow("a")
+        reopen()
+        // Someone changed it there meanwhile.
+        save(list(1_760_000_100, "Milk", "Bread"))
+        setAll(Mode.ANSWERS)
+        repo.resume()
+        awaitSaved("Milk", "Bread", "Eggs")
+        assertTrue(repo.lists.value.single().items.first().checked)
+        settle()
+        assertNull("nothing is left waiting", phone[me.pubkeyHex])
+    }
+
+    @Test
+    fun restoredChangesAreShown_whenNoRelayAnswers() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        add("Eggs")
+        setAll(Mode.SILENT)
+        refuseEvents += urls
+        reopen(); load()
+        assertEquals(listOf("Milk", "Eggs"), shown())
+        awaitWhy(NotSaved.UNCONFIRMED)
+        // A new list made now doesn't push them out.
+        repo.createList("Party")
+        reopen(); load()
+        assertEquals(listOf("Milk", "Eggs"), shown())
+        assertTrue(repo.lists.value.any { it.title == "Party" })
+    }
+
+    @Test
+    fun newListMadeFirst_doesNotPushOutWhatWasWaiting() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        add("Eggs")
+        reopen()
+        repo.createList("Party")
+        assertEquals(listOf("Milk", "Eggs"), shown())
+    }
+
+    @Test
+    fun declinedSave_isAskedAgainWhenTheAppOpens() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        add("Eggs")
+        me.deniesSaves = true
+        repo.saveNow("a")
+        me.deniesSaves = false
+        reopen()
+        repo.resume()
+        awaitSaved("Milk", "Eggs")
+    }
+
+    @Test
+    fun anotherAccountsChanges_waitForThatAccount() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        setAll(Mode.SILENT)
+        add("Eggs")
+        setAll(Mode.ANSWERS)
+        signedIn = someoneElse
+        someoneElse.encrypting = CompletableDeferred()
+        repo.reset()
+        load()
+        repo.resume()
+        settle()
+        assertTrue(repo.lists.value.isEmpty())
+        assertFalse(someoneElse.encrypting.isCompleted)
+        assertNull(phone[someoneElse.pubkeyHex])
+        assertNull(saved(signer = someoneElse))
+        assertEquals(listOf("Milk"), saved())
+
+        signedIn = me
+        repo.reset()
+        load()
+        awaitSaved("Milk", "Eggs")
+    }
+
+    @Test
+    fun whatWaitsOnThePhoneCantBeRead_theListsStillLoad() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        phone[me.pubkeyHex] = "not it"
+        open(); load()
+        assertEquals(listOf("Milk"), shown())
+        assertTrue(add("Eggs"))
+        awaitSaved("Milk", "Eggs")
+    }
+
+    @Test
+    fun deletedElsewhereWhileTheAppWasClosed_theCookIsAsked() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        add("Eggs")
+        reopen()
+        deletedElsewhere(1_760_000_050)
+        load()
+        assertEquals(NotSaved.DELETED, notice()!!.why)
+        assertEquals(listOf("Milk", "Eggs"), shown())
     }
 }

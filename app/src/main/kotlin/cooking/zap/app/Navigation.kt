@@ -1125,16 +1125,30 @@ fun WispNavHost(
     LaunchedEffect(feedViewModel) {
         feedViewModel.groceryRepo.writeResults.collect { result ->
             val message = when (result) {
-                is cooking.zap.app.repo.GroceryRepository.WriteResult.NoRelays ->
-                    context.getString(R.string.grocery_error_no_relays)
                 is cooking.zap.app.repo.GroceryRepository.WriteResult.SignerMissing ->
                     context.getString(R.string.grocery_error_signer_missing)
-                is cooking.zap.app.repo.GroceryRepository.WriteResult.SignerError ->
-                    context.getString(R.string.grocery_error_signer, result.message)
-                is cooking.zap.app.repo.GroceryRepository.WriteResult.NewerExists ->
-                    context.getString(R.string.grocery_error_save_stopped, result.title)
-                is cooking.zap.app.repo.GroceryRepository.WriteResult.DeleteStopped ->
-                    context.getString(R.string.grocery_error_delete_stopped, result.title)
+                is cooking.zap.app.repo.GroceryRepository.WriteResult.SaveStopped -> when {
+                    // Open on screen, where a notice says why.
+                    navController.currentBackStackEntry?.let { entry ->
+                        entry.destination.route == Routes.GROCERY_LIST &&
+                            entry.arguments?.getString("listId") == result.listId
+                    } == true -> null
+                    result.why == cooking.zap.app.repo.GroceryRepository.NotSaved.REFUSED ->
+                        context.getString(R.string.grocery_error_save_refused, result.title)
+                    else -> context.getString(R.string.grocery_unsaved_one, "“${result.title}”")
+                }
+                is cooking.zap.app.repo.GroceryRepository.WriteResult.DeleteStopped -> when (result.why) {
+                    cooking.zap.app.repo.GroceryRepository.NotDeleted.CHANGED ->
+                        context.getString(R.string.grocery_error_delete_stopped, result.title)
+                    cooking.zap.app.repo.GroceryRepository.NotDeleted.LOCKED ->
+                        context.getString(R.string.grocery_error_delete_locked, result.title)
+                    cooking.zap.app.repo.GroceryRepository.NotDeleted.UNCHECKED ->
+                        context.getString(R.string.grocery_error_delete_unchecked)
+                    cooking.zap.app.repo.GroceryRepository.NotDeleted.REFUSED ->
+                        context.getString(R.string.grocery_error_delete_refused)
+                    cooking.zap.app.repo.GroceryRepository.NotDeleted.UNCONFIRMED ->
+                        context.getString(R.string.grocery_error_delete_unconfirmed)
+                }
                 is cooking.zap.app.repo.GroceryRepository.WriteResult.NotAdded ->
                     context.getString(R.string.grocery_error_not_added)
                 is cooking.zap.app.repo.GroceryRepository.WriteResult.Ok,
@@ -3620,8 +3634,9 @@ fun WispNavHost(
             var showAddToGrocery by remember { mutableStateOf(false) }
             LaunchedEffect(showAddToGrocery) {
                 // Web parity (AddToListModal): hydrate the lists when the sheet
-                // opens and the store hasn't loaded yet.
-                if (showAddToGrocery && feedViewModel.groceryRepo.lists.value.isEmpty()) {
+                // opens and the store hasn't loaded yet. Changes put back from the
+                // phone can be there before that.
+                if (showAddToGrocery && !feedViewModel.groceryRepo.status.value.initialized) {
                     addToGroceryViewModel.load()
                 }
             }
@@ -4050,7 +4065,6 @@ fun WispNavHost(
             GroceryListDetailScreen(
                 viewModel = groceryDetailViewModel,
                 recipeRepo = feedViewModel.recipeRepo,
-                writeResults = feedViewModel.groceryRepo.writeResults,
                 onBack = { navController.popBackStack() },
                 onRecipeClick = { recipeAuthor, recipeDTag ->
                     navController.navigate(Routes.recipe(recipeAuthor, recipeDTag))

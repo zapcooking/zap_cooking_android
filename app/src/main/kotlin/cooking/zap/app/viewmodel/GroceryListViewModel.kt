@@ -32,7 +32,7 @@ class GroceryListViewModel : ViewModel() {
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
     private val _status = MutableStateFlow(GroceryRepository.GroceryStatus())
-    /** How the last load went, and which lists can't be changed. */
+    /** How the last load went, and what isn't saved. */
     val status: StateFlow<GroceryRepository.GroceryStatus> = _status.asStateFlow()
 
     private val _selectedListId = MutableStateFlow<String?>(null)
@@ -50,7 +50,7 @@ class GroceryListViewModel : ViewModel() {
     private var repo: GroceryRepository? = null
     private var canWriteProvider: () -> Boolean = { false }
 
-    /** Publish outcomes (sent-relay count / 0-relay / signer failure) for UI surfacing. */
+    /** Publish outcomes, for UI surfacing. */
     val writeResults: SharedFlow<GroceryRepository.WriteResult>
         get() = requireNotNull(repo).writeResults
 
@@ -92,12 +92,11 @@ class GroceryListViewModel : ViewModel() {
         repo?.retry(listId)
     }
 
-    /** The cook chose between their version of a list and a newer one. */
-    fun keepMine(id: String) { repo?.keepMine(id) }
-    fun useNewer(id: String) { repo?.useNewer(id) }
-
-    /** True while [id] has an edit that isn't saved yet. */
-    fun isDirty(id: String): Boolean = repo?.isDirty(id) == true
+    /** The cook's answers when a list's changes couldn't be saved, or some items were kept. */
+    fun retrySave(id: String) { repo?.retrySave(id) }
+    fun keepDeleted(id: String) { repo?.keepDeleted(id) }
+    fun removeDeleted(id: String) { repo?.removeDeleted(id) }
+    fun dismissKept(id: String) { repo?.dismissKept(id) }
 
     fun openList(id: String) {
         _selectedListId.value = id
@@ -127,7 +126,7 @@ class GroceryListViewModel : ViewModel() {
         return withContext(Dispatchers.Default) { r.createList(title) }
     }
 
-    // These return false for a list that can't be changed now, which stays as it was.
+    // These return false for a list that isn't here.
     fun renameList(id: String, title: String) = repo?.renameList(id, title) == true
     fun setNotes(id: String, notes: String) = repo?.setNotes(id, notes) == true
     fun addItem(id: String, item: GroceryItem) = repo?.addItem(id, item) == true
@@ -135,11 +134,13 @@ class GroceryListViewModel : ViewModel() {
     fun setChecked(id: String, itemId: String, checked: Boolean) = repo?.setChecked(id, itemId, checked) == true
     fun removeItem(id: String, itemId: String) = repo?.removeItem(id, itemId) == true
 
-    /** Add ingredients and link their recipes. Waits for a refresh to finish. */
+    /** Add ingredients and link their recipes. */
     fun addFromRecipes(id: String, recipeATags: List<String>, items: List<GroceryItem>) {
         repo?.addFromRecipes(id, recipeATags, items)
     }
-    fun deleteList(id: String) = launchWrite { it.deleteList(id) }
+
+    /** Deletes the version of the list that's on screen right now. */
+    fun deleteList(id: String) { repo?.deleteList(id) }
 
     /** For suspend repo calls (create/delete/save) off the main thread. */
     private inline fun launchWrite(crossinline block: suspend (GroceryRepository) -> Unit) {

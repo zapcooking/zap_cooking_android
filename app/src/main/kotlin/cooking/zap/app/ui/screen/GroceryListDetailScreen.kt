@@ -52,7 +52,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
@@ -62,20 +61,16 @@ import cooking.zap.app.R
 import cooking.zap.app.nostr.GroceryEvents
 import cooking.zap.app.nostr.GroceryEvents.GroceryItem
 import cooking.zap.app.nostr.RecipeFormats
-import cooking.zap.app.repo.GroceryRepository
 import cooking.zap.app.repo.RecipeRepository
 import cooking.zap.app.ui.component.DeleteGroceryListDialog
 import cooking.zap.app.ui.component.EditGroceryItemDialog
 import cooking.zap.app.ui.component.RenameGroceryListDialog
+import cooking.zap.app.ui.component.GrocerySaveNotice
 import cooking.zap.app.ui.component.GroceryTryAgain
-import cooking.zap.app.ui.component.NewerVersionNotice
 import cooking.zap.app.ui.component.PinnedNotice
 import cooking.zap.app.ui.component.RecordNotice
-import cooking.zap.app.ui.component.dimmed
-import cooking.zap.app.ui.component.groceryHeldText
 import cooking.zap.app.viewmodel.GroceryListViewModel
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
@@ -110,32 +105,20 @@ internal fun groceryCategoryLabel(category: String): String = when (category) {
  * on collapse/blur. Android additions over web (arc spec): per-item edit
  * dialog, resolved recipe-name chips (web shows only a count on the card).
  *
- * The "Saving…" indicator derives from mutations + [writeResults]: any local
- * mutation arms it; the next write result (the debounced publish finishing,
- * however it went) clears it. Failures also surface globally as toasts from
- * Navigation's collector.
+ * While changes wait to be saved it says "Saving…". When they can't be, a notice
+ * above the list says why, and what the cook can do. They can go on changing it.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GroceryListDetailScreen(
     viewModel: GroceryListViewModel,
     recipeRepo: RecipeRepository,
-    writeResults: SharedFlow<GroceryRepository.WriteResult>,
     onBack: () -> Unit,
     onRecipeClick: (author: String, dTag: String) -> Unit,
 ) {
     val list by viewModel.selectedList.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
     val canWrite by viewModel.canWrite.collectAsState()
-
-    var saving by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        // Clear only for THIS list's publish — another list's debounced save
-        // finishing while this screen is open must not flip our indicator.
-        writeResults.collect { result ->
-            if (result.listId == viewModel.selectedListId.value) saving = false
-        }
-    }
 
     var showRename by rememberSaveable { mutableStateOf(false) }
     var showDelete by rememberSaveable { mutableStateOf(false) }
@@ -144,26 +127,8 @@ fun GroceryListDetailScreen(
     val current = list
     val listId = viewModel.selectedListId.collectAsState().value.orEmpty()
     val status by viewModel.status.collectAsState()
-    val newer = status.newer[listId]
-    var showNewer by remember(listId, newer) { mutableStateOf(false) }
-    val shown = newer?.list?.takeIf { showNewer } ?: current
-    val heldNotice = groceryHeldText(status, listId)
-    // While it's refreshing, what changes the list stays in place, dimmed. While there's a
-    // choice to make first, nothing offers to change it.
-    val paused = listId in status.refreshing && newer == null
-    val choosing = newer != null
-    val context = LocalContext.current
-
-    /** Runs [change], and says why when the list was put on hold meanwhile. True when it was made. */
-    fun change(change: () -> Boolean): Boolean {
-        val made = change()
-        // Not when nothing needs saving: no result would arrive to end "Saving…".
-        if (made && viewModel.isDirty(listId)) saving = true
-        if (!made && heldNotice != null) {
-            android.widget.Toast.makeText(context, heldNotice, android.widget.Toast.LENGTH_LONG).show()
-        }
-        return made
-    }
+    val notice = status.notices[listId]
+    val saving = listId in status.saving
     Scaffold(
         topBar = {
             TopAppBar(
@@ -175,17 +140,17 @@ fun GroceryListDetailScreen(
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = shown?.title.orEmpty(),
+                            text = current?.title.orEmpty(),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
-                        if (canWrite && current != null && !choosing) {
-                            IconButton(onClick = { showRename = true }, enabled = !paused) {
+                        if (canWrite && current != null) {
+                            IconButton(onClick = { showRename = true }) {
                                 Icon(
                                     Icons.Outlined.Edit,
                                     contentDescription = stringResource(R.string.grocery_rename_title),
-                                    modifier = Modifier.size(18.dp).dimmed(paused),
+                                    modifier = Modifier.size(18.dp),
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
@@ -193,7 +158,7 @@ fun GroceryListDetailScreen(
                     }
                 },
                 actions = {
-                    if (saving && !choosing) {
+                    if (saving && !status.isUnsaved(listId)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
                             Spacer(Modifier.width(4.dp))
@@ -205,8 +170,8 @@ fun GroceryListDetailScreen(
                             Spacer(Modifier.width(8.dp))
                         }
                     }
-                    if (canWrite && current != null && !choosing) {
-                        IconButton(onClick = { showDelete = true }, enabled = !paused) {
+                    if (canWrite && current != null) {
+                        IconButton(onClick = { showDelete = true }, enabled = listId !in status.deleting) {
                             Icon(Icons.Outlined.Delete, contentDescription = stringResource(R.string.cookbook_action_delete))
                         }
                     }
@@ -214,22 +179,19 @@ fun GroceryListDetailScreen(
             )
         },
         bottomBar = {
-            if (canWrite && current != null && !choosing) {
+            if (canWrite && current != null) {
                 QuickAddBar(
-                    paused = paused,
                     onAdd = { name, qty ->
-                        change {
-                            viewModel.addItem(
-                                current.id,
-                                GroceryItem(
-                                    id = UUID.randomUUID().toString(),
-                                    name = name,
-                                    quantity = qty,
-                                    checked = false,
-                                    addedAt = System.currentTimeMillis() / 1000,
-                                ),
-                            )
-                        }
+                        viewModel.addItem(
+                            current.id,
+                            GroceryItem(
+                                id = UUID.randomUUID().toString(),
+                                name = name,
+                                quantity = qty,
+                                checked = false,
+                                addedAt = System.currentTimeMillis() / 1000,
+                            ),
+                        )
                     },
                 )
             }
@@ -243,7 +205,7 @@ fun GroceryListDetailScreen(
                 contentAlignment = Alignment.Center,
             ) { CircularProgressIndicator(Modifier.size(32.dp), strokeWidth = 2.dp) }
 
-            shown == null -> Box(
+            current == null -> Box(
                 Modifier
                     .fillMaxSize()
                     .padding(padding),
@@ -280,40 +242,29 @@ fun GroceryListDetailScreen(
             ) {
                 val half = maxHeight / 2
                 Column(Modifier.fillMaxSize()) {
-                    PinnedNotice(
-                        maxHeight = half,
-                        showing = newer?.list?.let {
-                            stringResource(if (showNewer) R.string.planner_showing_newer else R.string.planner_showing_mine)
-                        },
-                    ) {
+                    PinnedNotice(maxHeight = half, showing = null) {
                         when {
-                            heldNotice != null && newer?.list != null && !paused && listId !in status.refreshing ->
-                                NewerVersionNotice(
-                                    text = heldNotice,
-                                    canKeepMine = true,
-                                    showingNewer = showNewer,
-                                    onShowNewer = { showNewer = it },
-                                    onKeepMine = { viewModel.keepMine(listId) },
-                                    onUseNewer = { viewModel.useNewer(listId) },
-                                )
-                            heldNotice != null && newer != null && listId !in status.refreshing ->
-                                RecordNotice(heldNotice) { GroceryTryAgain(isLoading) { viewModel.retry(listId) } }
-                            heldNotice != null -> RecordNotice(heldNotice)
+                            notice != null -> GrocerySaveNotice(
+                                notice = notice,
+                                saving = saving,
+                                onTryAgain = { viewModel.retrySave(listId) },
+                                onKeep = { viewModel.keepDeleted(listId) },
+                                onRemove = { viewModel.removeDeleted(listId) },
+                                onDismiss = { viewModel.dismissKept(listId) },
+                            )
                             status.loadFailed -> RecordNotice(stringResource(R.string.grocery_stale_notice)) {
                                 GroceryTryAgain(isLoading) { viewModel.retry(listId) }
                             }
                         }
                     }
                     GroceryListBody(
-                        items = shown.items,
-                        notes = shown.notes,
-                        recipeLinks = shown.recipeLinks,
+                        items = current.items,
+                        notes = current.notes,
+                        recipeLinks = current.recipeLinks,
                         listId = listId,
-                        canWrite = canWrite && !choosing,
-                        paused = paused,
+                        canWrite = canWrite,
                         recipeRepo = recipeRepo,
                         onRecipeClick = onRecipeClick,
-                        change = ::change,
                         onEditItem = { editItemId = it },
                         viewModel = viewModel,
                         modifier = Modifier.weight(1f),
@@ -326,7 +277,10 @@ fun GroceryListDetailScreen(
     if (showRename && current != null) {
         RenameGroceryListDialog(
             currentTitle = current.title,
-            onConfirm = { title -> if (change { viewModel.renameList(current.id, title) }) showRename = false },
+            onConfirm = { title ->
+                viewModel.renameList(current.id, title)
+                showRename = false
+            },
             onDismiss = { showRename = false },
         )
     }
@@ -334,14 +288,9 @@ fun GroceryListDetailScreen(
         DeleteGroceryListDialog(
             title = current.title,
             onConfirm = {
-                // Deleting is refused while it's on hold, so say so instead of leaving.
-                if (heldNotice == null) {
-                    showDelete = false
-                    viewModel.deleteList(current.id)
-                    onBack()
-                } else {
-                    change { false }
-                }
+                showDelete = false
+                viewModel.deleteList(current.id)
+                onBack()
             },
             onDismiss = { showDelete = false },
         )
@@ -350,7 +299,10 @@ fun GroceryListDetailScreen(
         val item = current?.items?.firstOrNull { it.id == id } ?: run { editItemId = null; return }
         EditGroceryItemDialog(
             item = item,
-            onConfirm = { edited -> if (change { viewModel.editItem(current.id, edited) }) editItemId = null },
+            onConfirm = { edited ->
+                viewModel.editItem(current.id, edited)
+                editItemId = null
+            },
             onDismiss = { editItemId = null },
         )
     }
@@ -364,11 +316,8 @@ private fun GroceryListBody(
     notes: String?,
     recipeLinks: List<String>,
     canWrite: Boolean,
-    /** It can be changed again in a moment, so what changes it stays in place, dimmed. */
-    paused: Boolean,
     recipeRepo: RecipeRepository,
     onRecipeClick: (author: String, dTag: String) -> Unit,
-    change: (() -> Boolean) -> Boolean,
     onEditItem: (itemId: String) -> Unit,
     viewModel: GroceryListViewModel,
     modifier: Modifier = Modifier,
@@ -407,8 +356,8 @@ private fun GroceryListBody(
                         modifier = Modifier.weight(1f).padding(bottom = 4.dp),
                     )
                     if (canWrite && checkedCount > 0) {
-                        TextButton(enabled = !paused, onClick = {
-                            change { items.filter { it.checked }.all { viewModel.removeItem(listId, it.id) } }
+                        TextButton(onClick = {
+                            items.filter { it.checked }.forEach { viewModel.removeItem(listId, it.id) }
                         }) { Text(stringResource(R.string.grocery_clear_checked)) }
                     }
                 }
@@ -440,10 +389,9 @@ private fun GroceryListBody(
                 GroceryItemRow(
                     item = item,
                     canWrite = canWrite,
-                    paused = paused,
-                    onToggle = { checked -> change { viewModel.setChecked(listId, item.id, checked) } },
+                    onToggle = { checked -> viewModel.setChecked(listId, item.id, checked) },
                     onEdit = { onEditItem(item.id) },
-                    onRemove = { change { viewModel.removeItem(listId, item.id) } },
+                    onRemove = { viewModel.removeItem(listId, item.id) },
                 )
             }
         }
@@ -453,8 +401,6 @@ private fun GroceryListBody(
                 listId = listId,
                 notes = notes,
                 canWrite = canWrite,
-                paused = paused,
-                change = change,
                 viewModel = viewModel,
             )
         }
@@ -465,7 +411,6 @@ private fun GroceryListBody(
 private fun GroceryItemRow(
     item: GroceryItem,
     canWrite: Boolean,
-    paused: Boolean,
     onToggle: (Boolean) -> Unit,
     onEdit: () -> Unit,
     onRemove: () -> Unit,
@@ -482,7 +427,7 @@ private fun GroceryItemRow(
             onCheckedChange = if (canWrite) onToggle else null,
             // Without a tap action it would shrink, and the row with it.
             modifier = Modifier.size(48.dp),
-            enabled = canWrite && !paused,
+            enabled = canWrite,
         )
         Text(
             text = item.name,
@@ -499,19 +444,19 @@ private fun GroceryItemRow(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         if (canWrite) {
-            IconButton(onClick = onEdit, enabled = !paused) {
+            IconButton(onClick = onEdit) {
                 Icon(
                     Icons.Outlined.Edit,
                     contentDescription = stringResource(R.string.grocery_edit_item_title),
-                    modifier = Modifier.size(18.dp).dimmed(paused),
+                    modifier = Modifier.size(18.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            IconButton(onClick = onRemove, enabled = !paused) {
+            IconButton(onClick = onRemove) {
                 Icon(
                     Icons.Outlined.Close,
                     contentDescription = stringResource(R.string.cookbook_action_delete),
-                    modifier = Modifier.size(18.dp).dimmed(paused),
+                    modifier = Modifier.size(18.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -568,15 +513,12 @@ private fun NotesSection(
     listId: String,
     notes: String?,
     canWrite: Boolean,
-    paused: Boolean,
-    change: (() -> Boolean) -> Boolean,
     viewModel: GroceryListViewModel,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     var buffer by rememberSaveable(listId) { mutableStateOf(notes.orEmpty()) }
-
-    /** False when the note couldn't be saved, so it stays open. */
-    fun commit(): Boolean = buffer == notes.orEmpty() || change { viewModel.setNotes(listId, buffer) }
+    /** As it was when opened. A newer note can arrive from somewhere else meanwhile. */
+    var opened by rememberSaveable(listId) { mutableStateOf(notes.orEmpty()) }
 
     Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -586,11 +528,13 @@ private fun NotesSection(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f),
             )
-            if (canWrite || expanded) TextButton(enabled = !paused, onClick = {
+            if (canWrite || expanded) TextButton(onClick = {
                 if (expanded) {
-                    if (commit()) expanded = false
+                    if (buffer != opened) viewModel.setNotes(listId, buffer)
+                    expanded = false
                 } else {
                     buffer = notes.orEmpty()
+                    opened = buffer
                     expanded = true
                 }
             }) {
@@ -608,7 +552,7 @@ private fun NotesSection(
             OutlinedTextField(
                 value = buffer,
                 onValueChange = { buffer = it },
-                enabled = canWrite && !paused,
+                enabled = canWrite,
                 placeholder = { Text(stringResource(R.string.grocery_notes_hint)) },
                 minLines = 3,
                 modifier = Modifier.fillMaxWidth(),
@@ -624,7 +568,7 @@ private fun NotesSection(
  * name). Text survives config change / process death via rememberSaveable.
  */
 @Composable
-private fun QuickAddBar(paused: Boolean, onAdd: (name: String, quantity: String) -> Boolean) {
+private fun QuickAddBar(onAdd: (name: String, quantity: String) -> Boolean) {
     var name by rememberSaveable { mutableStateOf("") }
     var quantity by rememberSaveable { mutableStateOf("") }
     val nameFocus = remember { FocusRequester() }
@@ -673,7 +617,7 @@ private fun QuickAddBar(paused: Boolean, onAdd: (name: String, quantity: String)
                 keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { submit() }),
                 modifier = Modifier.width(84.dp),
             )
-            IconButton(onClick = ::submit, enabled = name.isNotBlank() && !paused) {
+            IconButton(onClick = ::submit, enabled = name.isNotBlank()) {
                 Icon(Icons.Default.Add, contentDescription = stringResource(R.string.grocery_action_add))
             }
         }
