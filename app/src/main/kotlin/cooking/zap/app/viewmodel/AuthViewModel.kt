@@ -12,6 +12,7 @@ import cooking.zap.app.nostr.wipe
 import cooking.zap.app.repo.AccountInfo
 import cooking.zap.app.repo.KeyBackupPreferences
 import cooking.zap.app.repo.KeyRepository
+import cooking.zap.app.repo.SignUpExit
 import cooking.zap.app.repo.SigningMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -77,7 +78,7 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
     fun signUp(): Boolean {
         return try {
             val keypair = Keys.generate()
-            keyRepo.saveKeypair(keypair)
+            keyRepo.saveGeneratedKeypair(keypair)
             keyRepo.reloadPrefs(keypair.pubkey.toHex())
             // Brand-new key generated on-device → it must be backed up. This is the
             // sole gate for the nudge; login/restore paths never set it.
@@ -290,6 +291,9 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun refreshAfterExternalLogin() {
         keyRepo.refreshAccounts()
+        // Without this, "onboarding complete" was read from and written to the previous
+        // account's file, so a restored account could reopen on the new-account profile step.
+        keyRepo.reloadPrefs(keyRepo.getPubkeyHex())
         // Picks up backup_needed written by GoogleAuthViewModel for a new account.
         keyBackupPrefs.reload(keyRepo.getPubkeyHex())
         _npub.value = keyRepo.getNpub()
@@ -327,21 +331,26 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
      * (caller should navigate to AUTH).
      */
     fun logOut(): Boolean {
-        val currentPubkey = keyRepo.getPubkeyHex()
-        if (currentPubkey != null) {
-            keyRepo.removeAccount(currentPubkey)
-        } else {
-            keyRepo.clearKeypair()
-        }
+        val next = keyRepo.removeActiveAccount()
         _npub.value = null
         _signingMode.value = null
 
         // If other accounts remain, switch to the first one
-        val remaining = keyRepo.getAccountList()
-        if (remaining.isNotEmpty()) {
-            switchAccount(remaining.first().pubkeyHex)
+        if (next != null) {
+            switchAccount(next.pubkeyHex)
             return true
         }
         return false
+    }
+
+    /** Back out of an unfinished sign-up — see [KeyRepository.leaveSignUp] for what is removed. */
+    fun leaveSignUp(): SignUpExit {
+        val exit = keyRepo.leaveSignUp()
+        val active = keyRepo.getPubkeyHex()
+        keyRepo.reloadPrefs(active)
+        keyBackupPrefs.reload(active)
+        _npub.value = keyRepo.getNpub()
+        _signingMode.value = if (active != null) keyRepo.getSigningMode() else null
+        return exit
     }
 }

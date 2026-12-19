@@ -289,7 +289,7 @@ class GoogleAuthViewModel(app: Application) : AndroidViewModel(app) {
             BackupCrypto.encryptNsec(keypair.privkey, key)
         }
         uploadWithRefresh(activity, payload)
-        keyRepo.saveKeypair(keypair)
+        keyRepo.saveGeneratedKeypair(keypair)
         keyRepo.reloadPrefs(keypair.pubkey.toHex())
         // Drive backup above is the convenience floor; the manual reveal is additive.
         // Flag the new key as needing backup so the universal nudge fires once

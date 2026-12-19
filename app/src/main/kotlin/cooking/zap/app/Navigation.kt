@@ -54,6 +54,7 @@ import cooking.zap.app.nostr.RemoteSigner
 import cooking.zap.app.nostr.SignResult
 import cooking.zap.app.nostr.SignerIntentBridge
 import cooking.zap.app.repo.InterfacePreferences
+import cooking.zap.app.repo.SignUpExit
 import cooking.zap.app.repo.SigningMode
 import android.content.Context
 import androidx.compose.runtime.rememberCoroutineScope
@@ -178,6 +179,7 @@ import cooking.zap.app.viewmodel.PowStatus
 import cooking.zap.app.viewmodel.SplashViewModel
 import cooking.zap.app.viewmodel.LiveStreamViewModel
 import cooking.zap.app.viewmodel.WalletViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.CompositionLocalProvider
@@ -505,7 +507,8 @@ fun WispNavHost(
     var noteReviewTarget by remember { mutableStateOf<NostrEvent?>(null) }
     val noteReviewViewModel: cooking.zap.app.viewmodel.NoteReviewViewModel = viewModel()
 
-    val onSwitchAccount: (String) -> Unit = { pubkeyHex ->
+    // Everything that has to stop before the active account changes…
+    val beforeAccountChange: () -> Unit = {
         // End any note-review session BEFORE identity changes — no
         // mixed-identity poll/payment/draft may survive (audit S1).
         noteReviewViewModel.onSheetClosed()
@@ -514,7 +517,9 @@ fun WispNavHost(
         feedViewModel.resetForAccountSwitch()
         walletViewModel.suspendForAccountSwitch()  // disconnect only, preserve credentials
         groupListViewModel.reset()
-        authViewModel.switchAccount(pubkeyHex)
+    }
+    // …and everything that has to load once it has.
+    val afterAccountChange: () -> Unit = {
         feedViewModel.reloadForNewAccount()
         relayViewModel.reload()
         blossomServersViewModel.reload()
@@ -525,6 +530,12 @@ fun WispNavHost(
         navController.navigate(Routes.LOADING) {
             popUpTo(0) { inclusive = true }
         }
+    }
+
+    val onSwitchAccount: (String) -> Unit = { pubkeyHex ->
+        beforeAccountChange()
+        authViewModel.switchAccount(pubkeyHex)
+        afterAccountChange()
     }
 
     val onAddAccount: () -> Unit = {
@@ -5008,9 +5019,40 @@ fun WispNavHost(
         }
 
         composable(Routes.ONBOARDING_PROFILE) {
+            // This screen stays composed while the next one slides in: without the flag a second
+            // Back would leave the account the first one just returned to.
+            var leaving by remember { mutableStateOf(false) }
+            var finishJob by remember { mutableStateOf<Job?>(null) }
             val onBack: () -> Unit = {
-                authViewModel.keyRepo.clearKeypair()
-                navController.popBackStack()
+                if (!leaving) {
+                    leaving = true
+                    finishJob?.cancel()
+                    onboardingViewModel.cancelDiscovery()
+                    beforeAccountChange()
+                    // Sign-up connects the wallet without WalletViewModel, so stop it here.
+                    feedViewModel.sparkRepo.disconnect()
+                    when (authViewModel.leaveSignUp()) {
+                        SignUpExit.OTHER_ACCOUNT -> {
+                            authViewModel.isAddingAccount = false
+                            authViewModel.previousAccountPubkey = null
+                            afterAccountChange()
+                        }
+                        SignUpExit.SIGNED_OUT -> {
+                            authViewModel.isAddingAccount = false
+                            authViewModel.previousAccountPubkey = null
+                            groupListInitKey++
+                            navController.navigate(Routes.SPLASH) {
+                                popUpTo(0) { inclusive = true }
+                            }
+                        }
+                        // The key stays, so offer sign-in over it: Cancel there returns to it.
+                        SignUpExit.KEPT -> {
+                            activeSigner?.let { feedViewModel.setSigner(it) }
+                            groupListInitKey++
+                            onAddAccount()
+                        }
+                    }
+                }
             }
             val scope = rememberCoroutineScope()
             BackHandler(onBack = onBack)
@@ -5020,13 +5062,13 @@ fun WispNavHost(
             OnboardingScreen(
                 viewModel = onboardingViewModel,
                 onContinue = {
-                    scope.launch {
+                    finishJob = scope.launch {
                         if (onboardingViewModel.finishProfile(
                                 feedViewModel.relayPool,
                                 sparkRepo = feedViewModel.sparkRepo,
                                 walletModeRepo = feedViewModel.walletModeRepo,
                                 signer = activeSigner
-                            )) {
+                            ) && !leaving) {
                             // Re-key all per-account state to the new pubkey now, BEFORE
                             // the Topics step publishes its interest set. reloadForNewAccount()
                             // runs clearAll() + switches contactRepo/interestRepo to the
