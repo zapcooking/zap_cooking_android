@@ -1273,8 +1273,6 @@
     <string name="error_no_relays_connected">No relays connected — note was not published</string>
     <string name="error_draft_delete_failed">Couldn\'t clear draft</string>
 
-    <!-- Logout Warning -->
-
     <!-- Wallet -->
     <string name="wallet_connect_title">Zap Cooking is better with zaps!</string>
     <string name="wallet_connect_subtitle">Send and receive Lightning payments, and zap anyone on Nostr.</string>
