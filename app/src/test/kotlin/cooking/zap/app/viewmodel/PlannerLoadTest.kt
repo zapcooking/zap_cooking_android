@@ -26,6 +26,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -489,6 +490,32 @@ class PlannerLoadTest {
     }
 
     @Test
+    fun refreshFindsASaveThatIsJustFinishing_isNotANewerVersion() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val vm = planner()
+        open(vm)
+        val published = CompletableDeferred<Unit>()
+        val finish = java.util.concurrent.CountDownLatch(1)
+        // Runs on the saving thread, after it has published but before the view model knows.
+        val watching = launch(Dispatchers.Unconfined) {
+            vm.writeResults.first()
+            published.complete(Unit)
+            finish.await()
+        }
+        add(vm, "tue", "Soup")
+        val saving = async(Dispatchers.Default) { vm.saveNow() }
+        withTimeout(10_000) { published.await() }
+        refresh(vm)
+        val newer = vm.newerVersions.value[week]
+        finish.countDown()
+        saving.await()
+        watching.join()
+        assertEquals(null, newer)
+        assertFalse(vm.isDirty(week))
+        assertEquals(listOf("Cod", "Soup"), saved())
+    }
+
+    @Test
     fun refreshWaitingOnTheSigner_doesNotStopEditsForever() = runBlocking {
         save(plan(1_760_000_000, me, "mon" to "Cod"))
         val vm = planner()
@@ -500,7 +527,9 @@ class PlannerLoadTest {
         assertTrue(week in vm.staleWeeks.value)
         // The newer version has arrived, so this can't replace it.
         assertTrue(add(vm, "tue", "Soup"))
+        me.encrypting = CompletableDeferred()
         saveNow(vm)
+        assertFalse("the signer was asked for nothing", me.encrypting.isCompleted)
         assertEquals(listOf("Pizza"), saved())
         unlocked.complete(Unit)
         awaitNewer(vm)
@@ -583,6 +612,40 @@ class PlannerLoadTest {
         retry(vm)
         assertEquals(listOf("Cod"), shown(vm))
         assertEquals("first the week on screen", cod.content, me.asked[2])
+    }
+
+    private suspend fun nextWeek(at: Long): NostrEvent {
+        val empty = Schema.createEmptyMealPlan("2026-W30").json
+        val dated = JsonObject(empty + ("createdAt" to JsonPrimitive(at)) + ("updatedAt" to JsonPrimitive(at)))
+        return MealPlanEvents.createPlanEvent(me, Schema.MealPlan(dated)).also(::save)
+    }
+
+    @Test
+    fun declinedAgain_afterTheSignerUnlockedAnother_stillStopsThere() = runBlocking {
+        val cod = plan(1_760_000_000, me, "mon" to "Cod")
+        save(cod)
+        me.locked += cod.content
+        val next = nextWeek(1_760_000_000)
+        val vm = planner()
+        open(vm)
+        assertEquals("one declined, then one unlocked", listOf(cod.content, next.content), me.asked)
+        nextWeek(1_760_000_100)
+        retry(vm)
+        assertEquals(listOf(cod.content, next.content, cod.content), me.asked)
+    }
+
+    @Test
+    fun retry_asksAgainOnlyAboutTheWeekOnScreen() = runBlocking {
+        val cod = plan(1_760_000_000, me, "mon" to "Cod")
+        save(cod)
+        val next = nextWeek(1_760_000_000)
+        me.locked += next.content
+        val vm = planner()
+        open(vm)
+        val asked = me.asked.count { it == next.content }
+        assertEquals(1, asked)
+        retry(vm)
+        assertEquals(asked, me.asked.count { it == next.content })
     }
 
     // ---- an unsaved edit, and a newer version --------------------------------
