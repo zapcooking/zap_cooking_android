@@ -876,6 +876,60 @@ class PlannerLoadTest {
     }
 
     @Test
+    fun evenNewerVersionWhileTheSignerAsks_asksAgain() = runBlocking {
+        val curry = plan(1_760_000_200, me, "mon" to "Curry", "thu" to "Ramen") // before the signer is made to wait
+        val vm = unsavedThenNewer()
+        val approve = CompletableDeferred<Unit>()
+        me.encrypting = CompletableDeferred()
+        me.slow = approve
+        vm.keepMine(week)
+        withTimeout(5_000) { me.encrypting.await() }
+        save(curry)
+        approve.complete(Unit)
+        withTimeout(10_000) { vm.newerVersions.first { dinners(it[week]?.other) == listOf("Curry", "Salad", "Ramen") } }
+        assertEquals("what was signed must not go out", listOf("Curry", "Ramen"), saved())
+    }
+
+    @Test
+    fun relaysGoQuiet_theChoiceIsStillThere() = runBlocking {
+        val vm = unsavedThenNewer()
+        setAll(Mode.SILENT)
+        refresh(vm)
+        assertChoice(awaitNewer(vm))
+        assertEquals(listOf("Soup", "Salad"), shown(vm))
+        vm.keepMine(week)
+        awaitWhy(vm, NotSaved.UNCONFIRMED)
+        assertEquals(listOf("Pizza", "Ramen"), saved())
+        setAll(Mode.ANSWERS)
+        vm.retrySave(week)
+        awaitSaved("Soup", "Salad", "Ramen")
+    }
+
+    /** A version unlocked before isn't unlocked again. Saving is another matter: the signer is asked every time. */
+    @Test
+    fun everySaveNeedsTheSigner_evenOnAVersionItAlreadyUnlocked() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val vm = planner()
+        open(vm)
+        refresh(vm)
+        assertEquals("unlocked once", 1, me.asked.size)
+        for ((day, meal) in listOf("tue" to "Soup", "wed" to "Tacos")) {
+            val before = saved()
+            me.deniesSaves = true
+            assertTrue(add(vm, day, meal))
+            saveNow(vm)
+            awaitWhy(vm, NotSaved.REFUSED)
+            refresh(vm)
+            assertEquals("saved without the signer", before, saved())
+            me.deniesSaves = false
+            me.encrypting = CompletableDeferred()
+            vm.retrySave(week)
+            awaitSaved(*(before + meal).toTypedArray())
+            assertTrue(me.encrypting.isCompleted)
+        }
+    }
+
+    @Test
     fun newerVersionFromANewerApp_canOnlyBeSeenOrUsed() = runBlocking {
         save(plan(1_760_000_000, me, "mon" to "Cod"))
         val vm = planner()
