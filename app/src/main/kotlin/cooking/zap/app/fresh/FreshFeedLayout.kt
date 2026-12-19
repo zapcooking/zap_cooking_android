@@ -41,6 +41,13 @@ object FreshFeedLayout {
         else -> Screen.LIST
     }
 
+    /**
+     * Fresh has something to say: posts, the empty message or the failure
+     * message. The startup loading screen hands over then. Waiting for posts
+     * alone would hold an offline reader there until its 30 s timeout.
+     */
+    fun settled(state: FreshFeedState): Boolean = screen(state) != Screen.LOADING
+
     /** One item of the Fresh list. [key] is unique in the list; [contentType] groups reusable layouts. */
     sealed interface Item {
         val key: String

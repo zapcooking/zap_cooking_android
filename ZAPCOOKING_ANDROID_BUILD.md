@@ -174,7 +174,20 @@ before relying on a number. Rules that hold on Android (Seth, 2026-11-25):
    "new since your last visit" divider, paging spinner, caught-up card,
    recipe row) under the new-posts pill. Port of iOS #206 and #218. The words
    are the iOS app's (`FreshCopyTest`). Flag still **off** — done (#330).
-6. Default-on for new sign-ins.
+6. Default-on for new sign-ins. `FeatureFlags.FRESH_FEED_ENABLED` is **on**;
+   `FeedChoiceStore` (port of iOS `FeedKindStore` + `FeedDefaultMigration`)
+   decides where an account lands:
+   - The choice is per account (`wisp_feed` / `last_feed_type_<pubkey>`). It
+     was one per device, and every account switch erased it.
+   - An account that never picked a feed lands on Fresh. Landing there saves
+     no choice, only the marker `fresh_default_applied_<pubkey>`.
+   - One-time write at first launch, before any sign-in: the active account
+     keeps the device's saved choice; every other account on the device, and
+     an active one with no saved choice, gets `ONLY_FOOD`.
+   - A saved choice that can't be honoured (unknown name, a relay or list
+     that is gone) falls back to OnlyFood, not Fresh.
+   - Removing an account forgets its choice, so adding it again is a new
+     sign-in.
 7. Specials (recipe box, topic spotlights).
 
 **Open items:**
@@ -204,6 +217,8 @@ before relying on a number. Rules that hold on Android (Seth, 2026-11-25):
 
 **Android differences from iOS:**
 
+- The startup loading screen hands over once Fresh has posts, its empty
+  message or its failure message (`FreshFeedLayout.settled`).
 - The Fresh screen: the failure message has a Retry button under the iOS
   words (iOS has the pull only). The pill is the other feeds' new-notes
   button with a visible Close button; unlike that button it shows at the top
@@ -235,9 +250,8 @@ before relying on a number. Rules that hold on Android (Seth, 2026-11-25):
   out (iOS checks for an empty signature).
 - The recipe row takes `FreshPosts.isRecipe` (the tag rule); iOS also
   requires the recipe template in the content. Pool 60, row 12, as iOS.
-- The feed choice is device-wide (`wisp_feed` / `last_feed_type`), as for
-  every other Android feed; iOS stores it per account. The last-visit mark is
-  per account on both.
+- The feed choice and the last-visit mark are per account, as on iOS.
+  Removing an account clears the choice but not the mark (#323).
 - Selecting Fresh closes every shared-pool subscription that feeds a list
   (`FreshFeedSwitch.poolSubscriptionsToClose`), whatever feed was showing;
   only the engagement and profile queries for Fresh's rows use the pool. The
