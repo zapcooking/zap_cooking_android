@@ -62,6 +62,8 @@
     <string name="auth_tagline">投稿をスクロールするための小さなインターフェース</string>
     <string name="auth_hide_key">鍵を隠す</string>
     <string name="auth_show_key">鍵を表示</string>
+    <string name="auth_already_on_phone">このアカウントはすでにこの端末にあるため、切り替えました。</string>
+    <string name="auth_already_on_phone_signer">署名アプリではなく、この端末に保存された鍵でログインしています。</string>
 
     <!-- Buttons -->
     <string name="btn_continue">続ける</string>

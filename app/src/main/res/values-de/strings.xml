@@ -62,6 +62,8 @@
     <string name="auth_tagline">eine kleine Oberfläche zum Scrollen durch Posts</string>
     <string name="auth_hide_key">Schlüssel verbergen</string>
     <string name="auth_show_key">Schlüssel anzeigen</string>
+    <string name="auth_already_on_phone">Dieses Konto ist schon auf diesem Handy, also haben wir dorthin gewechselt.</string>
+    <string name="auth_already_on_phone_signer">Du bist mit dem Schlüssel auf diesem Handy angemeldet, nicht mit deiner Signer-App.</string>
 
     <!-- Buttons -->
     <string name="btn_continue">Weiter</string>

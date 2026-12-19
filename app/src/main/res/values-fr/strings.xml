@@ -62,6 +62,8 @@
     <string name="auth_tagline">une petite interface pour faire défiler les posts</string>
     <string name="auth_hide_key">Masquer la clé</string>
     <string name="auth_show_key">Afficher la clé</string>
+    <string name="auth_already_on_phone">Ce compte est déjà sur ce téléphone, nous l\'avons donc activé.</string>
+    <string name="auth_already_on_phone_signer">Vous êtes connecté avec la clé enregistrée sur ce téléphone, pas avec votre signataire.</string>
 
     <!-- Buttons -->
     <string name="btn_continue">Continuer</string>

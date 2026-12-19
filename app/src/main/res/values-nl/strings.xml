@@ -62,6 +62,8 @@
     <string name="auth_tagline">een kleine interface om door posts te scrollen</string>
     <string name="auth_hide_key">Sleutel verbergen</string>
     <string name="auth_show_key">Sleutel tonen</string>
+    <string name="auth_already_on_phone">Dit account staat al op deze telefoon, dus we zijn ernaar overgeschakeld.</string>
+    <string name="auth_already_on_phone_signer">Je bent ingelogd met de sleutel op deze telefoon, niet met je signer.</string>
 
     <!-- Buttons -->
     <string name="btn_continue">Doorgaan</string>
