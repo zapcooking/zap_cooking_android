@@ -135,9 +135,7 @@
     <string name="btn_next">Siguiente</string>
     <string name="btn_logout">Cerrar Sesión</string>
     <!-- Log-out dialog warnings -->
-    <string name="logout_backup_key">Haz una copia de seguridad de tu clave privada antes de cerrar sesión. Sin ella, no se puede recuperar tu cuenta de Nostr.</string>
     <string name="logout_watch_only">Puedes volver a iniciar sesión con tu npub cuando quieras.</string>
-    <string name="logout_backup_wallet">Haz una copia de seguridad de la frase de recuperación de tu billetera. Sin ella, no se pueden recuperar tus fondos.</string>
     <string name="btn_use_as_feed">Usar como Feed</string>
     <string name="btn_follow_all_members">Seguir a Todos los Miembros</string>
     <string name="btn_copy_list_json">Copiar JSON de Lista</string>
