@@ -686,7 +686,7 @@ class PlannerViewModel : ViewModel() {
         remember()
         scheduleSave(weekId)
         // The phone couldn't be read before, so this edit isn't kept there until it can.
-        if (!restored) viewModelScope.launch(Dispatchers.Default) { restore() }
+        if (!restored) viewModelScope.launch(Dispatchers.Default) { sendUnsaved() }
         true
     }
 

@@ -19,10 +19,13 @@ import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.mealplan.PlanCombine
+import cooking.zap.app.repo.ListVersion
 import cooking.zap.app.repo.PlannerRepository
 import cooking.zap.app.repo.PlannerRepository.NotSaved
 import cooking.zap.app.repo.RelayListRepository
 import cooking.zap.app.repo.UnsentGroceryStore
+import cooking.zap.app.repo.UnsentPlan
+import cooking.zap.app.repo.UnsentPlans
 import cooking.zap.app.repo.deletedEventsForTest
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -1583,6 +1586,23 @@ class PlannerLoadTest {
         assertTrue(add(vm, "fri", "Pie"))
         withTimeoutOrNull(1_500) { while ("Soup" !in shown(vm)) delay(20) }
         assertEquals(listOf("Cod", "Soup", "Tacos", "Pie"), shown(vm))
+    }
+
+    @Test
+    fun phoneCanBeReadAgain_otherWeeksAreSentToo() = runBlocking {
+        val other = PlannerMutations.setSlot(Schema.createEmptyMealPlan("2026-W35"), "mon", "dinner", PlannerMutations.textSlot("Soup"))
+        phone[me.pubkeyHex] = UnsentPlans(listOf(UnsentPlan("2026-W35", other, null, ListVersion.NONE, emptyList()))).encode()
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        phoneUnreadable = true
+        val vm = planner()
+        open(vm)
+        phoneUnreadable = false
+        assertTrue(add(vm, "tue", "Stew"))
+        val sent = withTimeoutOrNull(10_000) {
+            while (synchronized(stored) { "${me.pubkeyHex}|mealplan-2026-W35" !in stored[urls[0]]!! }) delay(50)
+            true
+        }
+        assertEquals(true, sent)
     }
 
     @Test
