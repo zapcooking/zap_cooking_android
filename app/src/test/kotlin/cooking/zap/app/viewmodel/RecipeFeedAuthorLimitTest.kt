@@ -1,0 +1,347 @@
+package cooking.zap.app.viewmodel
+
+import cooking.zap.app.nostr.RecipeParser
+import cooking.zap.app.repo.FinishedPage
+import cooking.zap.app.repo.RecipeFeedSource
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+/** The author limit in the Recipes tab, over a made-up catalog and relays. */
+@OptIn(ExperimentalCoroutinesApi::class)
+class RecipeFeedAuthorLimitTest {
+
+    private val dispatcher = StandardTestDispatcher()
+
+    @Before
+    fun setUp() = Dispatchers.setMain(dispatcher)
+
+    @After
+    fun tearDown() = Dispatchers.resetMain()
+
+    private fun test(body: suspend TestScope.() -> Unit) = runTest(dispatcher, testBody = body)
+
+    private fun cook(number: Int) = "%064x".format(number + 1)
+
+    /** [createdAt] is what pages go by; [publishedAt] is what the list is sorted by. */
+    private data class Entry(val recipe: RecipeParser.Recipe, val createdAt: Long)
+
+    private fun entry(
+        index: Int,
+        author: String,
+        name: String = "Recipe",
+        publishedAt: Long = 1_000_000L - index,
+    ) = Entry(
+        RecipeParser.Recipe(
+            id = "%064x".format(index + 1), author = author, dTag = "r$index", title = name,
+            images = emptyList(), summary = null, publishedAt = publishedAt, hashtags = listOf("zapcooking"),
+            categories = emptyList(),
+            content = RecipeParser.parseContent("## Ingredients\n\n- flour\n\n## Directions\n\n1. Mix."),
+        ),
+        createdAt = 1_000_000L - index,
+    )
+
+    /**
+     * Stands in for `RecipeRepository`: one page at a time, recipes arriving one by
+     * one and oldest first, and the same rules for when a page ends the catalog.
+     */
+    private class Relays(var catalog: List<Entry>, private val scope: CoroutineScope) : RecipeFeedSource {
+        override val recipes = MutableStateFlow<List<RecipeParser.Recipe>>(emptyList())
+        override val isLoading = MutableStateFlow(false)
+        override val isLoadingMore = MutableStateFlow(false)
+        override val isRefreshing = MutableStateFlow(false)
+        override val exhausted = MutableStateFlow(false)
+        override val lastPage = MutableStateFlow(FinishedPage())
+
+        private val fetched = mutableSetOf<Entry>()
+        private var job: Job? = null
+        var pages = 0
+        var window = 50
+        var page = 50
+        /** One relay never answers, so every page waits its full 8 seconds. */
+        var oneRelaySilent = false
+        var offline = false
+        /** A refresh has nobody to ask, so it ends as it starts. */
+        var noRelayAccepts = false
+
+        private suspend fun receive(entries: List<Entry>) {
+            for (entry in entries.reversed()) {
+                delay(5)
+                fetched.add(entry)
+                recipes.value = fetched.map { it.recipe }.sortedByDescending { it.publishedAt }
+            }
+        }
+
+        private fun newest(limit: Int, flag: MutableStateFlow<Boolean>) {
+            job?.cancel()
+            isLoadingMore.value = false
+            exhausted.value = false
+            if (noRelayAccepts) return
+            flag.value = true
+            job = scope.launch {
+                if (!offline) receive(catalog.sortedByDescending { it.createdAt }.take(minOf(limit, window)))
+                delay(2_000)
+                flag.value = false
+            }
+        }
+
+        override fun loadFeed(limit: Int) = newest(limit, isLoading)
+        override fun refresh(limit: Int) = newest(limit, isRefreshing)
+
+        override fun loadMore(pageSize: Int) {
+            if (isLoading.value || isRefreshing.value || isLoadingMore.value || exhausted.value) return
+            pages++
+            isLoadingMore.value = true
+            job = scope.launch {
+                val oldest = fetched.minOf { it.createdAt }
+                val older = if (offline) emptyList() else
+                    catalog.filter { it.createdAt < oldest }.sortedByDescending { it.createdAt }.take(page)
+                receive(older)
+                delay(if (oneRelaySilent || offline) 8_000 else 100)
+                if (older.isEmpty() && !oneRelaySilent && !offline) exhausted.value = true
+                lastPage.value = FinishedPage(lastPage.value.number + 1, older.isNotEmpty())
+                isLoadingMore.value = false
+            }
+        }
+
+        fun delete(recipe: RecipeParser.Recipe) {
+            fetched.removeAll { it.recipe.id == recipe.id }
+            recipes.value = recipes.value.filter { it.id != recipe.id }
+        }
+
+        fun publish(entry: Entry) { catalog = catalog + entry }
+    }
+
+    private fun TestScope.tab(catalog: List<Entry>, setUp: Relays.() -> Unit = {}): Pair<RecipeFeedViewModel, Relays> {
+        val relays = Relays(catalog, this).apply(setUp)
+        val vm = RecipeFeedViewModel()
+        vm.load(relays)
+        return vm to relays
+    }
+
+    private val RecipeFeedViewModel.cards get() = recipes.value
+
+    private fun worst(cards: List<RecipeParser.Recipe>) =
+        cards.chunked(20).map { block -> block.groupingBy { it.author }.eachCount().values.max() }
+
+    private fun archiveHeavy(count: Int) = List(count) { entry(it, if (it % 50 < 23) ARCHIVE else cook(it % 61)) }
+
+    /** The archive's whole batch is newest, and nothing on screen asks for more. */
+    @Test
+    fun archiveBatch_fillsTheFirstBlockFromOlderPages() = test {
+        val (vm, relays) = tab(List(400) { entry(it, if (it < 120) ARCHIVE else cook(it % 37)) })
+        advanceUntilIdle()
+        assertTrue(vm.cards.size >= 20)
+        assertTrue(worst(vm.cards).all { it <= 4 })
+        assertEquals(4, vm.cards.take(20).count { it.author == ARCHIVE })
+        assertEquals(2, relays.pages)
+    }
+
+    /** The end is on screen and the page adds only held recipes: no card appears to ask for the next one. */
+    @Test
+    fun pageOfHeldRecipes_doesNotStallTheFeed() = test {
+        val (vm, relays) = tab(List(300) { entry(it, if (it in 40..189) ARCHIVE else cook(it % 37)) })
+        advanceUntilIdle()
+        val before = vm.cards
+        assertEquals(44, before.size)
+        assertEquals(0, relays.pages)
+        vm.onLastVisible(before.lastIndex)
+        advanceUntilIdle()
+        assertTrue(vm.cards.size > before.size)
+        assertEquals(before, vm.cards.take(before.size))
+        assertTrue(worst(vm.cards).all { it <= 4 })
+    }
+
+    @Test
+    fun mixedBatch_isLeftInOrderAndLoadsNothingExtra() = test {
+        val (vm, relays) = tab(List(200) { entry(it, cook(it % 12)) })
+        advanceUntilIdle()
+        assertEquals(relays.recipes.value, vm.cards)
+        assertEquals(0, relays.pages)
+    }
+
+    private fun everythingOnce(page: Int, silent: Boolean) = test {
+        val all = archiveHeavy(500)
+        val (vm, relays) = tab(all) { this.page = page; oneRelaySilent = silent }
+        advanceUntilIdle()
+        var rounds = 0
+        while (vm.cards.size < 500 && rounds++ < 600) {
+            val before = vm.cards
+            vm.onLastVisible(before.lastIndex)
+            advanceUntilIdle()
+            assertEquals(before, vm.cards.take(before.size))
+        }
+        assertEquals(all.map { it.recipe.id }.toSet(), vm.cards.map { it.id }.toSet())
+        assertEquals(500, vm.cards.size)
+        if (silent) assertFalse(relays.exhausted.value)
+    }
+
+    @Test
+    fun everyRecipeIsShownExactlyOnce_atSeveralPageSizes() {
+        for (page in listOf(1, 5, 7, 20, 50)) everythingOnce(page, silent = false)
+    }
+
+    /** The catalog never reads as finished, and the held recipes still appear. */
+    @Test
+    fun oneSilentRelay_stillShowsEveryRecipe() = everythingOnce(50, silent = true)
+
+    /** Cards appear shortly after they arrive, not when the silent relay is given up on. */
+    @Test
+    fun oneSilentRelay_doesNotHoldUpThePage() = test {
+        val (vm, relays) = tab(List(200) { entry(it, cook(it % 37)) }) { oneRelaySilent = true }
+        advanceUntilIdle()
+        vm.onLastVisible(vm.cards.lastIndex)
+        advanceTimeBy(1_500)
+        runCurrent()
+        assertTrue(relays.isLoadingMore.value)
+        assertEquals(100, vm.cards.size)
+        assertEquals(relays.recipes.value, vm.cards)
+        vm.onLastVisible(-1)
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun smallCatalog_showsEverything() = test {
+        val (vm, relays) = tab(List(9) { entry(it, if (it < 7) ARCHIVE else cook(it)) })
+        advanceUntilIdle()
+        assertEquals(listOf(0, 1, 2, 3, 7, 8, 4, 5, 6).map { "r$it" }, vm.cards.map { it.dTag })
+        assertEquals(1, relays.pages)
+    }
+
+    /** Offline after the first window: shown now, retried on the next scroll, then spread out again. */
+    @Test
+    fun failedPage_releasesTheHeldAndCanBeRetried() = test {
+        val (vm, relays) = tab(List(400) { entry(it, if (it % 4 != 0) ARCHIVE else cook(it % 37)) })
+        advanceTimeBy(1_000)
+        relays.offline = true
+        advanceUntilIdle()
+        val released = vm.cards
+        assertEquals(50, released.size)
+        assertFalse(vm.exhausted.value)
+
+        relays.offline = false
+        val pages = relays.pages
+        vm.onLastVisible(released.lastIndex)
+        advanceUntilIdle()
+        assertTrue(relays.pages > pages)
+        assertTrue(vm.cards.size > 50)
+        assertEquals(released, vm.cards.take(50))
+        assertTrue(worst(vm.cards).drop(3).all { it <= 4 })
+    }
+
+    /** Only one author anywhere: stop after eight pages and show what there is. */
+    @Test
+    fun firstBlockThatCannotBeFilled_stopsAfterEightPages() = test {
+        val (vm, relays) = tab(List(2_000) { entry(it, ARCHIVE) })
+        advanceUntilIdle()
+        assertEquals(RecipeFeedViewModel.OPENING_PAGE_LIMIT, relays.pages)
+        assertEquals(relays.recipes.value, vm.cards)
+        assertEquals(450, vm.cards.size)
+    }
+
+    @Test
+    fun refresh_putsNewRecipesOnTopAndKeepsTheLimit() = test {
+        val (vm, relays) = tab(List(380) { entry(it + 20, cook((it + 20) % 37)) })
+        advanceUntilIdle()
+        repeat(20) { relays.publish(entry(it, if (it < 15) ARCHIVE else cook(it))) }
+        vm.refresh()
+        advanceUntilIdle()
+        assertTrue(vm.cards.take(4).all { it.author == ARCHIVE })
+        assertEquals("r15", vm.cards[4].dTag)
+        assertTrue(worst(vm.cards).all { it <= 4 })
+    }
+
+    /** An older page can hold a recipe with a later `published_at`. It goes after the cards on screen. */
+    @Test
+    fun olderPageThatRanksHigher_doesNotMoveCards() = test {
+        val (vm, _) = tab(List(200) { entry(it, cook(it % 37), publishedAt = if (it == 60) 2_000_000L else 1_000_000L - it) })
+        advanceUntilIdle()
+        val before = vm.cards
+        vm.onLastVisible(before.lastIndex)
+        advanceUntilIdle()
+        assertEquals(before, vm.cards.take(before.size))
+        assertTrue(vm.cards.drop(before.size).any { it.dTag == "r60" })
+        // Pull-to-refresh arranges from the top, where the sort puts it first.
+        vm.onLastVisible(-1)
+        vm.refresh()
+        advanceUntilIdle()
+        assertEquals("r60", vm.cards.first().dTag)
+    }
+
+    @Test
+    fun refreshWithNoRelays_stillArrangesFromTheTop() = test {
+        val (vm, relays) = tab(List(200) { entry(it, cook(it % 37), publishedAt = if (it == 60) 2_000_000L else 1_000_000L - it) })
+        advanceUntilIdle()
+        vm.onLastVisible(vm.cards.lastIndex)
+        advanceUntilIdle()
+        vm.onLastVisible(-1)
+        relays.noRelayAccepts = true
+        vm.refresh()
+        advanceUntilIdle()
+        assertEquals("r60", vm.cards.first().dTag)
+    }
+
+    @Test
+    fun deletedRecipe_leavesAtOnce() = test {
+        val (vm, relays) = tab(List(100) { entry(it, cook(it % 37)) })
+        advanceUntilIdle()
+        val gone = vm.cards[5]
+        relays.delete(gone)
+        runCurrent()
+        assertFalse(gone in vm.cards)
+        assertEquals(49, vm.cards.size)
+    }
+
+    @Test
+    fun sameDisplayName_areTwoAuthors() = test {
+        val (vm, _) = tab(List(60) { entry(it, cook(if (it < 16) it % 2 else 10 + it % 20), name = "Same name") })
+        advanceUntilIdle()
+        val top = vm.cards.take(8).map { it.author }
+        assertEquals(4, top.count { it == cook(0) })
+        assertEquals(4, top.count { it == cook(1) })
+    }
+
+    /** Held recipes mean more is coming, so the grid never reads as empty while there are any. */
+    @Test
+    fun gridIsNeverEmptyWhileRecipesAreHeld() = test {
+        val (vm, relays) = tab(List(60) { entry(it, ARCHIVE) })
+        repeat(400) {
+            advanceTimeBy(10)
+            runCurrent()
+            assertEquals(relays.recipes.value.isEmpty(), vm.cards.isEmpty())
+        }
+        advanceUntilIdle()
+    }
+
+    /** The full list and the paging stay the repository's: nothing is dropped from them. */
+    @Test
+    fun repositoryListIsUntouched() = test {
+        val (vm, relays) = tab(archiveHeavy(400))
+        advanceUntilIdle()
+        assertEquals(50, relays.recipes.value.size)
+        assertTrue(vm.cards.size < 50)
+        assertTrue(relays.recipes.value.containsAll(vm.cards))
+    }
+
+    private companion object {
+        val ARCHIVE = "e".repeat(64)
+    }
+}

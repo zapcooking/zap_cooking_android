@@ -99,14 +99,6 @@ import cooking.zap.app.viewmodel.RecipeTrendState
 import cooking.zap.app.viewmodel.RecipePacksTab
 import cooking.zap.app.viewmodel.RecipePacksViewModel
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.filter
-
-/**
- * Prefetch margin (in grid items) for scroll-end pagination — fire the next
- * page once the last visible tile is within this many items of the end.
- * Sized to ~one row at the widest column count so it triggers a bit early.
- */
-private const val LOAD_MORE_PREFETCH = 6
 
 private enum class RecipesMainTab { RECIPES, PACKS, COOKBOOK }
 
@@ -202,24 +194,23 @@ fun RecipeFeedScreen(
         }
     }
 
-    // Scroll-end pagination: when the last visible tile nears the end of the
-    // grid, fetch the next (older) page. distinctUntilChanged debounces repeat
-    // emissions; loadMore() is gated here on !loadingMore && !exhausted and the
-    // repo is single-flight, so it's safe to fire freely.
+    // Tell the view model how far down the grid is. It loads the next (older)
+    // page near the end, and keeps going while recipes are held back for the
+    // author limit, when no new card appears to move the grid.
     LaunchedEffect(gridState) {
-        snapshotFlow {
-            val info = gridState.layoutInfo
-            val total = info.totalItemsCount
-            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
-            total > 0 && lastVisible >= total - LOAD_MORE_PREFETCH
-        }
-            .distinctUntilChanged()
-            .filter { it }
-            .collect {
-                if (!viewModel.isLoadingMore.value && !viewModel.exhausted.value) {
-                    viewModel.loadMore()
+        try {
+            snapshotFlow {
+                if (mainTab == RecipesMainTab.RECIPES) {
+                    gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                } else {
+                    -1
                 }
             }
+                .distinctUntilChanged()
+                .collect { viewModel.onLastVisible(it) }
+        } finally {
+            viewModel.onLastVisible(-1)
+        }
     }
 
     // Repaint packs from cache whenever the main Packs tab is activated/re-entered.
