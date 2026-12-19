@@ -41,8 +41,7 @@ class EventPersistence(
                     }
                 }
                 try {
-                    val entities = batch.map { it.toEntity() }
-                    box.put(entities)
+                    write(batch)
                 } catch (e: Exception) {
                     Log.w("EventPersistence", "Batch write failed: ${e.message}")
                 }
@@ -56,6 +55,19 @@ class EventPersistence(
         if (event.pubkey == currentUserPubkey) return true
         // Persist notes (kind 1), profiles (kind 0), reactions (kind 7), zap receipts (kind 9735)
         return event.kind in PERSISTED_KINDS
+    }
+
+    /**
+     * Event ids are unique in the box, and one that is already there makes the whole
+     * batch fail. Leave those out, so the new ones are still stored.
+     */
+    private fun write(events: List<NostrEvent>) {
+        WispObjectBox.store.runInTx {
+            val new = events.associateBy { it.id }
+            val stored = box.query(EventEntity_.eventId.oneOf(new.keys.toTypedArray())).build()
+                .use { query -> query.find().mapTo(HashSet()) { it.eventId } }
+            box.put(new.values.filter { it.id !in stored }.map { it.toEntity() })
+        }
     }
 
     fun persistEvent(event: NostrEvent) {
