@@ -235,11 +235,17 @@ class PlannerLoadTest {
 
     private fun bind(vm: PlannerViewModel) = vm.bind(repo, { true }, signedIn.pubkeyHex)
 
-    private suspend fun plan(at: Long, signer: TestSigner = me, vararg meals: Pair<String, String>): NostrEvent {
+    private suspend fun plan(
+        at: Long,
+        signer: TestSigner = me,
+        vararg meals: Pair<String, String>,
+        newerApp: Boolean = false,
+    ): NostrEvent {
         var plan = Schema.createEmptyMealPlan(week)
         for ((day, text) in meals) plan = PlannerMutations.setSlot(plan, day, "dinner", PlannerMutations.textSlot(text))
         // Not stampForPublish: a new plan is stamped with today, which would hide [at].
-        val dated = Schema.MealPlan(JsonObject(plan.json + ("createdAt" to JsonPrimitive(at)) + ("updatedAt" to JsonPrimitive(at))))
+        val dated = Schema.MealPlan(JsonObject(plan.json + ("createdAt" to JsonPrimitive(at)) + ("updatedAt" to JsonPrimitive(at)) +
+            ("schemaVersion" to JsonPrimitive(if (newerApp) 2 else 1))))
         return MealPlanEvents.createPlanEvent(signer, dated).also { assertEquals(at, it.created_at) }
     }
 
@@ -669,6 +675,73 @@ class PlannerLoadTest {
         approve.complete(Unit)
         withTimeout(10_000) { vm.newerVersions.first { dinners(it[week]?.plan) == listOf("Curry") } }
         assertEquals(listOf("Curry"), saved())
+    }
+
+    /** "Soup" was added, and a save was refused because "Pizza" has arrived. */
+    private suspend fun saveRefused(whileReloading: () -> Unit): PlannerViewModel {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val vm = planner()
+        open(vm)
+        assertTrue(add(vm, "tue", "Soup"))
+        save(plan(1_760_000_100, me, "mon" to "Pizza"))
+        repo.fetchMealPlans(listOf(week)) // it has arrived, but isn't on screen
+        whileReloading()
+        saveNow(vm)
+        return vm
+    }
+
+    @Test
+    fun saveRefused_andTheNewerVersionDoesNotLoad_retryLoadsItThenAsks() = runBlocking {
+        val unlocked = CompletableDeferred<Unit>()
+        val vm = saveRefused { me.slowUnlock = unlocked } // the signer never answers
+        vm.refreshHoldMs = 200
+        vm.retry()
+        withTimeout(5_000) { vm.refreshingWeeks.first { week in it } }
+        withTimeout(5_000) { vm.refreshingWeeks.first { week !in it } }
+        val newer = vm.newerVersions.value[week]!!
+        assertFalse(newer.loaded)
+        assertFalse(newer.canKeepMine)
+        // Nothing to choose between yet.
+        vm.keepMine(week)
+        vm.useNewer(week)
+        assertFalse(add(vm, "wed", "Tacos"))
+        assertEquals(listOf("Cod", "Soup"), shown(vm))
+        assertEquals(listOf("Pizza"), saved())
+
+        me.slowUnlock = null
+        vm.retry()
+        assertEquals(listOf("Pizza"), dinners(awaitNewer(vm).plan))
+        assertTrue(vm.newerVersions.value[week]!!.canKeepMine)
+        assertEquals(listOf("Pizza"), saved())
+    }
+
+    @Test
+    fun saveRefused_relaysGoQuiet_theNewerVersionIsStillShown() = runBlocking {
+        val vm = saveRefused { setAll(Mode.SILENT) } // it's already here
+        assertEquals(listOf("Pizza"), dinners(awaitNewer(vm).plan))
+        assertEquals(listOf("Cod", "Soup"), shown(vm))
+        assertEquals(listOf("Pizza"), saved())
+    }
+
+    @Test
+    fun newerVersionFromANewerApp_canOnlyBeSeenOrUsed() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val vm = planner()
+        open(vm)
+        me.deniesSaves = true
+        assertTrue(add(vm, "tue", "Soup"))
+        saveNow(vm)
+        me.deniesSaves = false
+        save(plan(1_760_000_100, me, "mon" to "Pizza", newerApp = true))
+        vm.refresh()
+        val newer = awaitNewer(vm)
+        assertEquals(listOf("Pizza"), dinners(newer.plan))
+        assertFalse(newer.canKeepMine)
+        vm.keepMine(week)
+        assertEquals(listOf("Cod", "Soup"), shown(vm))
+        vm.useNewer(week)
+        withTimeout(10_000) { vm.weeks.first { dinners(PlannerLogic.planOf(it[week])) == listOf("Pizza") } }
+        assertTrue((vm.weeks.value[week] as PlannerWeekState.Loaded).readOnly)
     }
 
     @Test

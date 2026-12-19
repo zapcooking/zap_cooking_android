@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -16,12 +17,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -51,9 +55,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -156,9 +164,11 @@ fun PlannerSection(
     val context = LocalContext.current
     val heldNotice = when {
         refreshing -> stringResource(R.string.planner_refreshing)
-        newer?.locked == true -> stringResource(R.string.planner_newer_locked)
-        newer != null -> stringResource(R.string.planner_newer_exists)
-        else -> null
+        newer == null -> null
+        newer.locked -> stringResource(R.string.planner_newer_locked)
+        !newer.loaded -> stringResource(R.string.planner_newer_not_loaded)
+        !newer.canKeepMine -> stringResource(R.string.planner_newer_from_newer_app)
+        else -> stringResource(R.string.planner_newer_exists)
     }
     /** Runs [change], unless the week was put on hold while an editor was open: then it stays open. */
     fun ifNotHeld(change: () -> Unit) {
@@ -273,15 +283,17 @@ fun PlannerSection(
                         isEmpty = state is PlannerWeekState.Empty,
                         readOnly = state is PlannerWeekState.Loaded && state.readOnly,
                         choosing = newer != null,
+                        paused = refreshing && newer == null && canWrite && PlannerLogic.canMutate(state),
                         editable = editable,
                         notice = {
                             when {
-                                refreshing -> WeekNotice(stringResource(R.string.planner_refreshing))
-                                newer?.locked == true -> WeekNotice(stringResource(R.string.planner_newer_locked)) {
+                                heldNotice != null && (refreshing || newer == null) -> WeekNotice(heldNotice)
+                                heldNotice != null && newer?.plan == null -> WeekNotice(heldNotice) {
                                     RetryButton { viewModel.retry() }
                                 }
-                                newer != null -> NewerVersionNotice(
-                                    newer = newer,
+                                heldNotice != null && newer != null -> NewerVersionNotice(
+                                    text = heldNotice,
+                                    canKeepMine = newer.canKeepMine,
                                     showingNewer = showNewer,
                                     onShowNewer = { showNewer = it },
                                     onKeepMine = { viewModel.keepMine(currentWeekId) },
@@ -291,6 +303,9 @@ fun PlannerSection(
                                     RetryButton { viewModel.retry() }
                                 }
                             }
+                        },
+                        showing = newer?.plan?.let {
+                            stringResource(if (showNewer) R.string.planner_showing_newer else R.string.planner_showing_mine)
                         },
                         isCurrentWeek = isCurrentWeek,
                         recipeRepo = recipeRepo,
@@ -636,9 +651,13 @@ private fun WeekBody(
     readOnly: Boolean,
     /** The cook must pick a version first, so nothing offers to add to this one. */
     choosing: Boolean,
+    /** It can be changed again in a moment, so what adds to it stays in place, dimmed. */
+    paused: Boolean,
     editable: Boolean,
     /** Why the week can't be changed right now, or may be out of date. */
     notice: @Composable () -> Unit,
+    /** Which version this is, when the cook has two to choose from. */
+    showing: String?,
     isCurrentWeek: Boolean,
     recipeRepo: RecipeRepository,
     onSlotTap: (day: String, slot: String) -> Unit,
@@ -663,35 +682,54 @@ private fun WeekBody(
         }
     }
 
-    Column(Modifier.fillMaxSize()) {
-        // Not in the list, which opens scrolled to today.
-        Box(Modifier.padding(horizontal = 12.dp)) { notice() }
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxWidth().weight(1f),
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 96.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            item(key = "header") {
-                Column {
-                    if (readOnly) ReadOnlyBanner()
-                    if (isEmpty) EmptyBanner(onCheffyPlan = onCheffyPlan)
-                    WeekNotesRow(notes = plan.notes, editable = editable, onTap = onWeekNotesTap)
-                }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val half = maxHeight / 2
+        Column(Modifier.fillMaxSize()) {
+            // Not in the list, which opens scrolled to today. With large text on a small screen it
+            // scrolls by itself, so the week keeps at least half.
+            Box(
+                Modifier
+                    .heightIn(max = half)
+                    .padding(horizontal = 12.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) { notice() }
+            if (showing != null) {
+                Text(
+                    showing,
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier
+                        .padding(start = 12.dp, end = 12.dp, bottom = 8.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                )
             }
-            Schema.DAY_KEYS.forEachIndexed { i, dayKey ->
-                item(key = dayKey) {
-                    DayCard(
-                        dayKey = dayKey,
-                        dateLabel = monday.plusDays(i.toLong()).format(DAY_DATE_FMT),
-                        isToday = dayKey == todayKey,
-                        plan = plan,
-                        editable = editable,
-                        readOnly = readOnly || choosing,
-                        recipeRepo = recipeRepo,
-                        onSlotTap = onSlotTap,
-                        onDayNotesTap = onDayNotesTap,
-                    )
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 96.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                item(key = "header") {
+                    Column {
+                        if (readOnly) ReadOnlyBanner()
+                        if (isEmpty) EmptyBanner(onCheffyPlan = onCheffyPlan)
+                        WeekNotesRow(notes = plan.notes, editable = editable, paused = paused, onTap = onWeekNotesTap)
+                    }
+                }
+                Schema.DAY_KEYS.forEachIndexed { i, dayKey ->
+                    item(key = dayKey) {
+                        DayCard(
+                            dayKey = dayKey,
+                            dateLabel = monday.plusDays(i.toLong()).format(DAY_DATE_FMT),
+                            isToday = dayKey == todayKey,
+                            plan = plan,
+                            editable = editable,
+                            readOnly = readOnly || choosing,
+                            paused = paused,
+                            recipeRepo = recipeRepo,
+                            onSlotTap = onSlotTap,
+                            onDayNotesTap = onDayNotesTap,
+                        )
+                    }
                 }
             }
         }
@@ -716,10 +754,11 @@ private fun WeekNotice(text: String, buttons: (@Composable () -> Unit)? = null) 
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         if (buttons != null) {
+            Spacer(Modifier.height(8.dp))
             FlowRow(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                verticalArrangement = Arrangement.Center,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) { buttons() }
         }
     }
@@ -728,24 +767,23 @@ private fun WeekNotice(text: String, buttons: (@Composable () -> Unit)? = null) 
 /** The cook's changes aren't saved, and a newer version exists. Neither choice is preselected. */
 @Composable
 private fun NewerVersionNotice(
-    newer: PlannerViewModel.NewerVersion,
+    text: String,
+    canKeepMine: Boolean,
     showingNewer: Boolean,
     onShowNewer: (Boolean) -> Unit,
     onKeepMine: () -> Unit,
     onUseNewer: () -> Unit,
 ) {
-    WeekNotice(stringResource(R.string.planner_newer_exists)) {
-        if (newer.canKeepMine) {
+    WeekNotice(text) {
+        if (canKeepMine) {
             OutlinedButton(onClick = onKeepMine) { Text(stringResource(R.string.planner_keep_mine)) }
         }
         OutlinedButton(onClick = onUseNewer) { Text(stringResource(R.string.planner_use_newer)) }
-        if (newer.plan != null) {
-            TextButton(onClick = { onShowNewer(!showingNewer) }) {
-                Text(
-                    stringResource(if (showingNewer) R.string.planner_see_mine else R.string.planner_see_newer),
-                    style = MaterialTheme.typography.labelSmall,
-                )
-            }
+        TextButton(onClick = { onShowNewer(!showingNewer) }) {
+            Text(
+                stringResource(if (showingNewer) R.string.planner_see_mine else R.string.planner_see_newer),
+                style = MaterialTheme.typography.labelSmall,
+            )
         }
     }
 }
@@ -797,7 +835,7 @@ private fun EmptyBanner(onCheffyPlan: (() -> Unit)? = null) {
 }
 
 @Composable
-private fun WeekNotesRow(notes: String?, editable: Boolean, onTap: () -> Unit) {
+private fun WeekNotesRow(notes: String?, editable: Boolean, paused: Boolean, onTap: () -> Unit) {
     val text = notes?.takeIf { it.isNotBlank() }
     Row(
         Modifier
@@ -811,12 +849,16 @@ private fun WeekNotesRow(notes: String?, editable: Boolean, onTap: () -> Unit) {
         Spacer(Modifier.width(6.dp))
         Text(
             text = text ?: stringResource(R.string.planner_week_notes_hint),
+            modifier = Modifier.dimmed(paused && text == null),
             style = MaterialTheme.typography.bodyMedium,
             color = if (text != null) MaterialTheme.colorScheme.onSurface
             else MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }
+
+/** Material's opacity for something disabled. */
+private fun Modifier.dimmed(on: Boolean): Modifier = if (on) alpha(0.38f) else this
 
 @Composable
 private fun DayCard(
@@ -826,6 +868,7 @@ private fun DayCard(
     plan: Schema.MealPlan,
     editable: Boolean,
     readOnly: Boolean,
+    paused: Boolean,
     recipeRepo: RecipeRepository,
     onSlotTap: (day: String, slot: String) -> Unit,
     onDayNotesTap: (day: String) -> Unit,
@@ -866,18 +909,20 @@ private fun DayCard(
                     slotKey = slotKey,
                     editable = editable,
                     readOnly = readOnly,
+                    paused = paused,
                     recipeRepo = recipeRepo,
                     onTap = { onSlotTap(dayKey, slotKey) },
                 )
             }
             val dayNotes = plan.day(dayKey)?.stringField("notes")
-            if (dayNotes != null || editable) {
+            if (dayNotes != null || editable || paused) {
                 Spacer(Modifier.height(4.dp))
                 Text(
                     text = dayNotes ?: stringResource(R.string.planner_day_note_add),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
+                        .dimmed(paused && dayNotes == null)
                         .then(if (editable) Modifier.clickable { onDayNotesTap(dayKey) } else Modifier)
                         .padding(vertical = 4.dp),
                 )
@@ -892,6 +937,7 @@ private fun SlotRow(
     slotKey: String,
     editable: Boolean,
     readOnly: Boolean,
+    paused: Boolean,
     recipeRepo: RecipeRepository,
     onTap: () -> Unit,
 ) {
@@ -936,12 +982,13 @@ private fun SlotRow(
                     Icon(
                         Icons.Default.Add,
                         contentDescription = null,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(16.dp).dimmed(paused),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.width(4.dp))
                     Text(
                         stringResource(R.string.planner_slot_add),
+                        modifier = Modifier.dimmed(paused),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

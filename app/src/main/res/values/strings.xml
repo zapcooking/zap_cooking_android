@@ -929,6 +929,10 @@
     <string name="planner_refreshing">Refreshing…</string>
     <string name="planner_newer_exists">Your changes to this week aren\'t saved, because there\'s a newer version. Choose which one to keep. The other will be replaced.</string>
     <string name="planner_newer_locked">A newer version of this week couldn\'t be unlocked, so your changes aren\'t saved. Check your signer and try again.</string>
+    <string name="planner_newer_not_loaded">Your changes to this week aren\'t saved, because there\'s a newer version that couldn\'t be loaded. Check your connection and try again.</string>
+    <string name="planner_newer_from_newer_app">Your changes to this week can\'t be saved, because it was changed in a newer version of Zap Cooking. If you use the newer one, your changes will be lost.</string>
+    <string name="planner_showing_mine">Showing your version</string>
+    <string name="planner_showing_newer">Showing the newer version</string>
     <string name="planner_keep_mine">Keep mine</string>
     <string name="planner_use_newer">Use the newer one</string>
     <string name="planner_see_newer">See the newer one</string>

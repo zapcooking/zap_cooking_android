@@ -55,13 +55,16 @@ class PlannerViewModel : ViewModel() {
 
     /** A newer version exists than the one the cook changed, so their changes aren't saved. */
     data class NewerVersion(
-        /** To show the cook what they'd be choosing. Null when it's locked or still loading. */
+        /** To show the cook what they'd be choosing. Null when it's locked or isn't [loaded]. */
         val plan: Schema.MealPlan?,
         /** It couldn't be unlocked. */
         val locked: Boolean,
         /** Whether the cook may replace it: never one they can't see, or one from a newer app. */
         val canKeepMine: Boolean,
-    )
+    ) {
+        /** False until its load has finished, so there's nothing to choose between yet. */
+        val loaded: Boolean get() = plan != null || locked
+    }
 
     private val _newerVersions = MutableStateFlow<Map<String, NewerVersion>>(emptyMap())
     /** Weeks that can't be saved or changed until the cook chooses: [keepMine] or [useNewer]. */
@@ -367,14 +370,14 @@ class PlannerViewModel : ViewModel() {
     /** The cook chose the newer version, so their unsaved changes are dropped. */
     fun useNewer(weekId: String) {
         synchronized(lock) {
-            if (weekId !in _newerVersions.value) return
+            if (_newerVersions.value[weekId]?.plan == null) return
             forgetNewer(weekId)
             saveJobs.remove(weekId)?.cancel()
             savedEdits[weekId] = edits[weekId] ?: 0
             versions.remove(weekId)
             putWeek(weekId, PlannerWeekState.Loading)
         }
-        viewModelScope.launch(Dispatchers.Default) { loadWeeks(listOf(weekId)) }
+        loadNow(weekId)
     }
 
     // ---- mutations (return false when rejected — overwrite guard) -----------
@@ -568,7 +571,16 @@ class PlannerViewModel : ViewModel() {
         if (hasUnsavedEdit(weekId)) {
             _newerVersions.value += weekId to NewerVersion(plan = null, locked = false, canKeepMine = false)
         }
-        viewModelScope.launch(Dispatchers.Default) { loadWeeks(listOf(weekId), force = true) }
+        loadNow(weekId, force = true)
+    }
+
+    /** Replaces any load under way, which could be waiting for a signer that never answers. */
+    private fun loadNow(weekId: String, force: Boolean = false) {
+        launchLoad {
+            loadWeeks(listOf(weekId), force)
+            // What the replaced load may have been for.
+            loadWeeks(PlannerLogic.neighborhood(_currentWeekId.value))
+        }
     }
 
     private fun saved(weekId: String, edit: Int, plan: Schema.MealPlan) {
