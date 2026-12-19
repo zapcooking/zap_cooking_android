@@ -890,7 +890,7 @@
     <string name="grocery_changes_not_saved">Changes not saved</string>
     <string name="grocery_try_again">Try again</string>
     <string name="grocery_loading">Loading…</string>
-    <string name="grocery_error_not_added">The ingredients weren\'t added, because this list can\'t be changed right now.</string>
+    <string name="grocery_error_not_added">The ingredients weren\'t added.</string>
     <string name="grocery_error_delete_stopped">Nothing was deleted. “%1$s” was changed somewhere else. Check the latest version before you delete it.</string>
     <string name="grocery_error_delete_locked">Nothing was deleted. “%1$s” has a newer version that couldn\'t be unlocked. Check your signer and try again.</string>
     <string name="grocery_error_delete_unchecked">Nothing was deleted, because your lists couldn\'t be checked. Check your connection and try again.</string>
