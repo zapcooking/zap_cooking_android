@@ -203,14 +203,37 @@ class MealPlanCandidatesTest {
                 ),
             ),
         )
+    }
 
-        // A d-tag that itself contains ":" is not a recipe coordinate
-        // (`parts.size == 3` fails). Discovery must reject it as a key so it
-        // cannot occupy a cap slot and then be dropped by candidateFromEvent.
-        val colonInD = event(dTag = "foo:bar")
-        assertNull(MealPlanCandidates.coordinateFromEvent(colonInD))
-        assertNull(MealPlanCandidates.candidateFromEvent(colonInD))
-        assertFalse(MealPlanGeneration.isRecipeCoordinate("30023:$author:foo:bar"))
+    /** Recipes imported from a link use it as their d-tag. Same rule as web since `3f64cebb`. */
+    @Test
+    fun colonInTheDTag_keepsTheWholeDTag() {
+        for (dTag in listOf("pasta:-weeknight", "https://example.com/a:b")) {
+            val a = "30023:$author:$dTag"
+            assertTrue(MealPlanGeneration.isRecipeCoordinate(a))
+            assertEquals(a, MealPlanCandidates.coordinateFromEvent(event(dTag = dTag)))
+            val candidate = MealPlanCandidates.candidateFromEvent(event(dTag = dTag, title = null))!!
+            assertEquals(a, candidate.a)
+            assertEquals("the title falls back to the d-tag", dTag, candidate.title)
+        }
+        assertFalse(MealPlanGeneration.isRecipeCoordinate("30023:$author:"))
+        assertFalse(MealPlanGeneration.isRecipeCoordinate("30023::a:b"))
+    }
+
+    @Test
+    fun saved_incompleteWhenNobodyAnswered_orItTimedOut() = runBlocking {
+        suspend fun search(fetch: suspend (String, () -> Unit) -> NostrEvent?) = MealPlanCandidates.resolveSaved(
+            lists = listOf(cookbookList(coord("a"), coord("b"))),
+            cacheLookup = { _, _, _ -> null },
+            networkFetch = { _, _, dTag, noAnswer -> fetch(dTag, noAnswer) },
+            timeoutMs = 200,
+        )
+        assertFalse("relays answered: they're gone", search { _, _ -> null }.incomplete)
+        assertTrue("nobody answered", search { _, noAnswer -> noAnswer(); null }.incomplete)
+        assertTrue("timed out", search { _, _ -> delay(5_000); null }.incomplete)
+        val some = search { dTag, noAnswer -> if (dTag == "a") event(dTag = dTag) else { noAnswer(); null } }
+        assertEquals(listOf(coord("a")), some.candidates.map { it.a })
+        assertTrue("one of the two", some.incomplete)
     }
 
     @Test
@@ -252,12 +275,13 @@ class MealPlanCandidatesTest {
         val explore = candidate("salad", "Explore")
         val merged = MealPlanCandidates.mergeLoaders(
             listOf(
-                { listOf(mine) },
+                { MealPlanCandidates.Discovery(listOf(mine)) },
                 { error("saved exploded") },
-                { listOf(explore) },
+                { MealPlanCandidates.Discovery(listOf(explore)) },
             ),
         )
-        assertEquals(setOf(mine.a, explore.a), merged.map { it.a }.toSet())
+        assertEquals(setOf(mine.a, explore.a), merged.candidates.map { it.a }.toSet())
+        assertTrue("the one that failed isn't an empty one", merged.incomplete)
     }
 
     // --- saved fill ---
@@ -273,7 +297,7 @@ class MealPlanCandidatesTest {
         val result = MealPlanCandidates.resolveSaved(
             lists = lists,
             cacheLookup = { _, _, _ -> null },
-            networkFetch = { _, _, dTag ->
+            networkFetch = { _, _, dTag, _ ->
                 val now = inFlight.incrementAndGet()
                 maxInFlight.updateAndGet { maxOf(it, now) }
                 networkCalls.incrementAndGet()
@@ -288,8 +312,8 @@ class MealPlanCandidatesTest {
 
         assertEquals(64, networkCalls.get())
         assertTrue("chunk size 8, saw ${maxInFlight.get()} in flight", maxInFlight.get() <= 8)
-        assertEquals(1, result.size)
-        assertEquals("30023:$author:r1", result[0].a)
+        assertEquals(1, result.candidates.size)
+        assertEquals("30023:$author:r1", result.candidates[0].a)
     }
 
     @Test
@@ -299,14 +323,15 @@ class MealPlanCandidatesTest {
         val result = MealPlanCandidates.resolveSaved(
             lists = listOf(cookbookList(a)),
             cacheLookup = { _, _, _ -> event(dTag = "pasta") },
-            networkFetch = { _, _, _ ->
+            networkFetch = { _, _, _, _ ->
                 network++
                 null
             },
         )
         assertEquals(0, network)
-        assertEquals(1, result.size)
-        assertEquals(a, result[0].a)
+        assertEquals(1, result.candidates.size)
+        assertEquals(a, result.candidates[0].a)
+        assertFalse(result.incomplete)
     }
 
     // --- helpers ---

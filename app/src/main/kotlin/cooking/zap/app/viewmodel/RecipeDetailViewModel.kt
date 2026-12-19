@@ -95,12 +95,13 @@ class RecipeDetailViewModel : ViewModel() {
         // Nourish read runs independently (pantry REQ; anonymous OK) — never
         // blocks the recipe, never surfaces an error.
         viewModelScope.launch {
-            val score = runCatching { nourishRepo.fetchScore(author, dTag, hasSigningKey) }.getOrNull()
+            val result = runCatching { nourishRepo.fetchScore(author, dTag, hasSigningKey) }.getOrNull()
             if (loadedKey != key) return@launch // drop stale result on fast navigation
             _nourishUi.value = when {
-                score != null -> NourishUi.Scored(score)
-                hasSigningKey -> NourishUi.NotScored // signing account, no score → offer compute
-                else -> NourishUi.Hidden // READ_ONLY / no key, and no published score
+                result is NourishRepository.ScoreResult.Scored -> NourishUi.Scored(result.score)
+                // Signing account, and pantry says there's no score → offer compute.
+                result == NourishRepository.ScoreResult.NotScored && hasSigningKey -> NourishUi.NotScored
+                else -> NourishUi.Hidden // READ_ONLY / no key, or there may be a score we couldn't load
             }
         }
     }

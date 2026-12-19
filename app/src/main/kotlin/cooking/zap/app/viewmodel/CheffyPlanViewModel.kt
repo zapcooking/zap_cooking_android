@@ -172,7 +172,7 @@ class CheffyPlanViewModel : ViewModel() {
         plan: Schema.MealPlan,
         pubkey: String?,
         signer: NostrSigner?,
-        discover: suspend (MealPlanGeneration.RecipeSource, String) -> List<MealPlanCandidates.Candidate>,
+        discover: suspend (MealPlanGeneration.RecipeSource, String) -> MealPlanCandidates.Discovery,
         request: suspend (
             MealPlanGeneration.MealPlanGenerationRequest,
             NostrSigner,
@@ -191,7 +191,7 @@ class CheffyPlanViewModel : ViewModel() {
         plan: Schema.MealPlan,
         pubkey: String?,
         signer: NostrSigner?,
-        discover: suspend (MealPlanGeneration.RecipeSource, String) -> List<MealPlanCandidates.Candidate>,
+        discover: suspend (MealPlanGeneration.RecipeSource, String) -> MealPlanCandidates.Discovery,
         request: suspend (
             MealPlanGeneration.MealPlanGenerationRequest,
             NostrSigner,
@@ -233,7 +233,7 @@ class CheffyPlanViewModel : ViewModel() {
         val servings = s.servingsText.trim().toIntOrNull()?.takeIf { it > 0 }
         val exclude = MealPlanGeneration.parseExcludeIngredientsInput(s.excludeText)
         val filtered = MealPlanGeneration.filterRecipeCandidates(
-            discovered.map { it.recipe },
+            discovered.candidates.map { it.recipe },
             MealPlanGeneration.FilterCandidatesOptions(
                 maxMinutes = maxMinutes,
                 excludeIngredients = exclude,
@@ -244,12 +244,14 @@ class CheffyPlanViewModel : ViewModel() {
         runCatching {
             Log.i(
                 TAG,
-                "discover source=${s.source.id} before=${discovered.size} afterFilter=${filtered.size}",
+                "discover source=${s.source.id} before=${discovered.candidates.size} " +
+                    "afterFilter=${filtered.size} incomplete=${discovered.incomplete}",
             )
         }
         if (filtered.isEmpty()) {
             applyResult(
-                MealPlanResult.NoCandidates(SlotEligibility.noEligibleRecipesMessage(s.mealSlots)),
+                if (discovered.incomplete) MealPlanResult.Failed(RECIPES_NOT_LOADED_LINE)
+                else MealPlanResult.NoCandidates(SlotEligibility.noEligibleRecipesMessage(s.mealSlots)),
                 s.mealSlots,
                 requested = 0,
             )
@@ -275,7 +277,7 @@ class CheffyPlanViewModel : ViewModel() {
         _state.update { it.copy(phase = Phase.SIGNING, message = "") }
         stopThinking()
 
-        val imagesByA = discovered.associate { it.a to it.image }
+        val imagesByA = discovered.candidates.associate { it.a to it.image }
         val result = try {
             request(generationRequest, signer) {
                 _state.update { cur ->
@@ -457,6 +459,8 @@ class CheffyPlanViewModel : ViewModel() {
         const val APPLY_FAILED_LINE = "Could not add those meals. This week may be read-only."
         const val ALL_OCCUPIED_LINE =
             "Those slots already have meals. Switch to replace, or pick empty days."
+        const val RECIPES_NOT_LOADED_LINE =
+            "Cheffy couldn't load your recipes. Check your connection and try again."
         const val NETWORK_ERROR_FALLBACK =
             "Network error — check your connection and try again."
         private const val THINKING_ROTATE_MS = 2_500L

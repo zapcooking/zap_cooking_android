@@ -5,6 +5,7 @@ import android.util.Log
 import android.util.LruCache
 import cooking.zap.app.fresh.FeedRelay
 import cooking.zap.app.nostr.ClientMessage
+import cooking.zap.app.nostr.Filter
 import cooking.zap.app.repo.DiagnosticLogger
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.RelayMessage
@@ -1061,6 +1062,15 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
         }
         return sent || isNew
     }
+
+    /**
+     * Sends a request, and says whether [url] will get it: now, or once it connects.
+     * [sendToRelayOrEphemeral] answers false for a relay another search is still connecting
+     * to, though the request is queued, so counting with it can miss every relay.
+     */
+    fun askRelay(url: String, subId: String, filters: List<Filter>): Boolean =
+        sendToRelayOrEphemeral(url, ClientMessage.req(subId, filters)) ||
+            activeSubscriptions[url]?.containsKey(subId) == true
 
     private fun cooldownForFailure(httpCode: Int?): Long {
         return if (httpCode != null && httpCode in 400..499) COOLDOWN_REJECTED_MS else COOLDOWN_DOWN_MS

@@ -57,7 +57,7 @@ class CheffyPlanViewModelTest {
             plan = Schema.createEmptyMealPlan(W29),
             pubkey = pk,
             signer = signer,
-            discover = { _, _ -> listOf(discovered("pasta", "Weeknight Pasta", listOf("dinner"))) },
+            discover = { _, _ -> found(discovered("pasta", "Weeknight Pasta", listOf("dinner"))) },
             request = { _, _, onAuth ->
                 phases.add(vm.state.value.phase)
                 assertEquals(CheffyPlanViewModel.Phase.SIGNING, vm.state.value.phase)
@@ -94,7 +94,7 @@ class CheffyPlanViewModelTest {
             signer = signer,
             discover = { _, _ ->
                 discoverCalls++
-                listOf(discovered("steak", "Steak Dinner", listOf("dinner", "beef")))
+                found(discovered("steak", "Steak Dinner", listOf("dinner", "beef")))
             },
             request = { _, _, _ ->
                 network++
@@ -111,6 +111,32 @@ class CheffyPlanViewModelTest {
             SlotEligibility.noEligibleRecipesMessage(listOf("breakfast")),
             vm.state.value.message,
         )
+    }
+
+    /** With some recipes not loaded, finding none that fit proves nothing. With enough, carry on. */
+    @Test
+    fun generate_incompleteSearch_saysNotLoadedOnlyWhenNothingFits() {
+        fun run(vararg recipes: MealPlanCandidates.Candidate) = runBlocking {
+            var asked = 0
+            vm.generateOnce(
+                plan = Schema.createEmptyMealPlan(W29),
+                pubkey = pk,
+                signer = signer,
+                discover = { _, _ -> MealPlanCandidates.Discovery(recipes.toList(), incomplete = true) },
+                request = { _, _, _ -> asked++; MealPlanResult.Ok(listOf(meal("mon", "dinner", "Pasta"))) },
+            )
+            asked
+        }
+
+        vm.setExcludeText("eggs")
+        for (recipes in listOf(emptyArray(), arrayOf(discovered("eggs", "Eggs", listOf("breakfast"))))) {
+            assertEquals(0, run(*recipes))
+            assertEquals(CheffyPlanViewModel.Phase.ERROR, vm.state.value.phase)
+            assertEquals(CheffyPlanViewModel.RECIPES_NOT_LOADED_LINE, vm.state.value.message)
+        }
+        // Try again goes straight from the error.
+        assertEquals(1, run(discovered("pasta", "Weeknight Pasta", listOf("dinner"))))
+        assertEquals(CheffyPlanViewModel.Phase.PREVIEW, vm.state.value.phase)
     }
 
     @Test
@@ -150,7 +176,7 @@ class CheffyPlanViewModelTest {
             plan = Schema.createEmptyMealPlan(W29),
             pubkey = pk,
             signer = signer,
-            discover = { _, _ -> listOf(discovered("pasta", "Weeknight Pasta", listOf("dinner"))) },
+            discover = { _, _ -> found(discovered("pasta", "Weeknight Pasta", listOf("dinner"))) },
             request = { _, _, onAuth ->
                 onAuth?.invoke()
                 MealPlanResult.MembersOnly("Cheffy is available to Cook+ members.")
@@ -253,6 +279,8 @@ class CheffyPlanViewModelTest {
             reason = "because",
             image = null,
         )
+
+    private fun found(vararg recipes: MealPlanCandidates.Candidate) = MealPlanCandidates.Discovery(recipes.toList())
 
     private fun discovered(
         dTag: String,
