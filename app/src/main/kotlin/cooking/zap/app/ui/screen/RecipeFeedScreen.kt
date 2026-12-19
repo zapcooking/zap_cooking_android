@@ -194,22 +194,24 @@ fun RecipeFeedScreen(
         }
     }
 
-    // Tell the view model how far down the grid is. It loads the next (older)
+    // Tell the view model which cards are on screen. It loads the next (older)
     // page near the end, and keeps going while recipes are held back for the
-    // author limit, when no new card appears to move the grid.
+    // author limit, when no new card appears to move the grid. It also leaves
+    // these cards where they are when recipes from a gap arrive.
     LaunchedEffect(gridState) {
         try {
             snapshotFlow {
                 if (mainTab == RecipesMainTab.RECIPES) {
-                    gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                    val visible = gridState.layoutInfo.visibleItemsInfo
+                    (visible.firstOrNull()?.index ?: -1) to (visible.lastOrNull()?.index ?: -1)
                 } else {
-                    -1
+                    -1 to -1
                 }
             }
                 .distinctUntilChanged()
-                .collect { viewModel.onLastVisible(it) }
+                .collect { (first, last) -> viewModel.onVisible(first, last) }
         } finally {
-            viewModel.onLastVisible(-1)
+            viewModel.onVisible(-1, -1)
         }
     }
 

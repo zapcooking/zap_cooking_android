@@ -10,6 +10,7 @@ import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import okhttp3.OkHttpClient
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -36,7 +37,8 @@ internal class FakeRelays : AutoCloseable {
     val events = CopyOnWriteArrayList<Pair<String, NostrEvent>>()
 
     private val server = MockWebServer()
-    val pool: RelayPool
+    var pool: RelayPool
+        private set
 
     init {
         server.dispatcher = object : Dispatcher() {
@@ -50,11 +52,10 @@ internal class FakeRelays : AutoCloseable {
                         if (m[0].jsonPrimitive.content != "REQ") return
                         when (mode(host)) {
                             Mode.ANSWERS -> {
-                                for ((on, event) in events) {
-                                    if ((on == "*" || on == host) && m.drop(2).any { matches(event, it.jsonObject) }) {
-                                        val json = Json.parseToJsonElement(ClientMessage.event(event)).jsonArray[1]
-                                        webSocket.send("""["EVENT",${m[1]},$json]""")
-                                    }
+                                val held = events.filter { (on, _) -> on == "*" || on == host }.map { it.second }
+                                for (event in m.drop(2).flatMap { newest(held, it.jsonObject) }.distinct()) {
+                                    val json = Json.parseToJsonElement(ClientMessage.event(event)).jsonArray[1]
+                                    webSocket.send("""["EVENT",${m[1]},$json]""")
                                 }
                                 webSocket.send("""["EOSE",${m[1]}]""")
                             }
@@ -66,7 +67,17 @@ internal class FakeRelays : AutoCloseable {
             }
         }
         server.start()
-        pool = RelayPool(null)
+        pool = connectedPool()
+    }
+
+    /** The app was closed and opened again: its old connections, and late answers on them, are gone. */
+    fun appRestarted() {
+        pool.updateRelays(emptyList())
+        pool = connectedPool()
+    }
+
+    private fun connectedPool(): RelayPool {
+        val pool = RelayPool(null)
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             chain.proceed(
                 chain.request().newBuilder().url(server.url("/" + chain.request().url.host))
@@ -74,14 +85,23 @@ internal class FakeRelays : AutoCloseable {
             )
         }.build()
         RelayPool::class.java.getDeclaredField("client").apply { isAccessible = true }.set(pool, client)
+        return pool
     }
 
     private fun mode(host: String) = modes[host] ?: all
+
+    /** A filter with a limit gets the newest ones that match. */
+    private fun newest(held: List<NostrEvent>, filter: JsonObject): List<NostrEvent> {
+        val matching = held.filter { matches(it, filter) }
+        val limit = filter["limit"]?.jsonPrimitive?.int ?: return matching
+        return matching.sortedByDescending { it.created_at }.take(limit)
+    }
 
     private fun matches(event: NostrEvent, filter: JsonObject): Boolean {
         fun list(name: String) = filter[name]?.jsonArray?.map { it.jsonPrimitive.content }
         fun tag(name: String) = event.tags.filter { it[0] == name }.map { it[1] }
         return (filter["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == event.kind } ?: true) &&
+            (filter["until"]?.jsonPrimitive?.long?.let { event.created_at <= it } ?: true) &&
             (list("authors")?.contains(event.pubkey) ?: true) &&
             (list("#d")?.any { it in tag("d") } ?: true) &&
             (list("#t")?.any { it in tag("t") } ?: true)

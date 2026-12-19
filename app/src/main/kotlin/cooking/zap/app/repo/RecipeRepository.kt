@@ -16,11 +16,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.CoroutineContext
+import kotlin.time.TimeSource
 
 /**
  * Reads zap.cooking recipes (NIP-23 `kind 30023` tagged `#t zapcooking` /
@@ -49,10 +52,10 @@ import kotlin.coroutines.CoroutineContext
  * persistent live tail is held.
  */
 /**
- * Grace window kept open after a newest-window query reaches EOSE (or times
- * out) — lets a slow aggregator's recent recipes still land before the
+ * Grace window kept open after a tag, author or single-recipe query reaches EOSE
+ * (or times out) — lets a slow aggregator's recent recipes still land before the
  * collector is cancelled. Collection-window only; does NOT affect paging or
- * exhaustion (those live in [RecipeRepository.loadMore]).
+ * exhaustion.
  */
 private const val EOSE_GRACE_MS = 2_000L
 
@@ -65,18 +68,37 @@ interface RecipeFeedSource {
     val exhausted: StateFlow<Boolean>
     val lastPage: StateFlow<FinishedPage>
 
+    /**
+     * The newest page is in, and the gap between it and older recipes is being
+     * fetched. What it finds is added in one go at the end.
+     */
+    val isFilling: StateFlow<Boolean>
+
+    /** How many fills have added recipes. Goes up once those are in [recipes]. */
+    val fills: StateFlow<Int>
+
     fun loadFeed(limit: Int = 100)
     fun refresh(limit: Int = 100)
-    fun loadMore(pageSize: Int = 50)
+    fun loadMore(pageSize: Int = 100)
+}
+
+/** How a page ended. */
+enum class PageEnd {
+    /** Older events came back. They may all be recipes we had. */
+    MOVED,
+    /** The relays that answered have nothing older. */
+    NOTHING_OLDER,
+    /** No relay answered. */
+    FAILED,
 }
 
 /**
  * The last load-more page to finish, whether or not every relay answered.
  * [number] goes up by one each time, so two pages with the same outcome differ.
  */
-data class FinishedPage(val number: Int = 0, val addedRecipes: Boolean = false)
+data class FinishedPage(val number: Int = 0, val end: PageEnd = PageEnd.MOVED)
 
-class RecipeRepository(
+class RecipeRepository internal constructor(
     private val relayPool: RelayPool,
     private val eventRepo: EventRepository,
     private val subManager: SubscriptionManager,
@@ -84,7 +106,18 @@ class RecipeRepository(
     private val processingContext: CoroutineContext = Dispatchers.Default,
     /** Resolves the signed-in user's kind-10002 READ relays for the read union. */
     private val userReadRelaysProvider: () -> List<String> = { emptyList() },
+    private val store: RecipeFeedStore = PhoneRecipeFeedStore(eventRepo, null),
+    private val timeouts: FeedTimeouts = FeedTimeouts(),
+    private val now: () -> Long = { System.currentTimeMillis() / 1000 },
 ) : RecipeFeedSource {
+    internal data class FeedTimeouts(
+        /** How long a page waits for relays that haven't answered. */
+        val newestMs: Long = 10_000,
+        val olderMs: Long = 8_000,
+        /** How long one fill may start new pages for. Whatever is left carries on next time. */
+        val fillMs: Long = 20_000,
+    )
+
     /** Newest event per addressable coordinate ("kind:author:dTag"). */
     private val byCoordinate = LinkedHashMap<String, NostrEvent>()
 
@@ -121,6 +154,25 @@ class RecipeRepository(
     private val _isRefreshing = MutableStateFlow(false)
     /** A pull-to-refresh (newest-window re-pull) is in flight. */
     override val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+
+    private val _isFilling = MutableStateFlow(false)
+    override val isFilling: StateFlow<Boolean> = _isFilling.asStateFlow()
+
+    private val _fills = MutableStateFlow(0)
+    override val fills: StateFlow<Int> = _fills.asStateFlow()
+
+    /**
+     * What has been fetched. Opening a recipe, or painting stored ones, doesn't change
+     * it. Null until the saved coverage has been read. Guarded by [coordMutex], like
+     * the two below.
+     */
+    private var covered: RecipeFeedCoverage? = null
+    /** A fill goes down to here: the oldest recipe stored at launch. */
+    private var fillFloor: Long? = null
+    /** Recipes a fill has found and not added yet. */
+    private val found = ArrayList<NostrEvent>()
+    /** A page couldn't be stored (a full disk), so [covered] mustn't be saved any more. */
+    @Volatile private var storeFailed = false
 
     private var loadJob: Job? = null
     private var loadMoreJob: Job? = null
@@ -212,52 +264,174 @@ class RecipeRepository(
     }
 
     /**
-     * Shared "newest window" query used by [loadFeed] and [refresh]: fan the
-     * feedFilter (no `until`) to [readRelays], collect through the SAME
-     * acceptEvent/emitRecipes path, and — for newest-window completeness — keep
-     * collecting for a short [EOSE_GRACE_MS] grace after EOSE/timeout so a slow
-     * aggregator's recent recipes still land.
+     * The newest page, then a fill if it doesn't reach what we already have. Used by
+     * [loadFeed] and [refresh].
      */
     private fun launchNewestWindowQuery(limit: Int, loadingFlag: MutableStateFlow<Boolean>): Job {
-        val subId = "recipe-feed-${subCounter.getAndIncrement()}"
         loadingFlag.value = true
         return scope.launch(processingContext) {
-            val seenIds = mutableSetOf<String>()
-            val collector = launch {
-                relayPool.relayEvents.collect { relayEvent ->
-                    if (relayEvent.subscriptionId != subId) return@collect
-                    val event = relayEvent.event
-                    if (event.id in seenIds) return@collect
-                    if (RecipeFormats.forEvent(event) == null) return@collect
-                    seenIds.add(event.id)
-                    eventRepo.cacheEvent(event)
-                    eventRepo.requestProfileIfMissing(event.pubkey)
-                    coordMutex.withLock {
-                        if (acceptEvent(event)) emitRecipes()
-                    }
-                }
-            }
-            // One filter per active format (NIP-23 only today); fanned to the
-            // widened union. No `until` — this is the newest window.
-            val filters = RecipeFormats.active.map { it.feedFilter(limit) }
-            val req = ClientMessage.req(subId, filters)
-            var sent = 0
-            for (url in readRelays()) {
-                if (relayPool.sendToRelayOrEphemeral(url, req)) sent++
-            }
+            var gap = false
             try {
-                if (sent > 0) {
-                    subManager.awaitEoseCount(subId, expectedCount = sent, timeoutMs = 8_000)
-                    // Don't hard-cancel the instant EOSE is hit — give a slow
-                    // aggregator's recent recipes a short grace to arrive.
-                    delay(EOSE_GRACE_MS)
-                }
+                val end = fetchPage("recipe-feed", until = null, limit, timeouts.newestMs).end
+                gap = end == PageEnd.MOVED && !finishIfComplete()
+                // Before the loading flag drops, so nothing starts a page in between.
+                if (gap) _isFilling.value = true
             } finally {
-                collector.cancel()
-                subManager.closeSubscription(subId) // closeOnAllRelays — no leaked sub
                 loadingFlag.value = false
             }
+            if (gap) fill(limit)
         }
+    }
+
+    private suspend fun finishIfComplete(): Boolean = coordMutex.withLock {
+        val covered = covered ?: return@withLock false
+        covered.isComplete(fillFloor).also { if (it) save(covered.completed(now())) }
+    }
+
+    private fun save(coverage: RecipeFeedCoverage) {
+        if (coverage == covered) return
+        covered = coverage
+        if (!storeFailed) store.coverage = coverage
+    }
+
+    /**
+     * Fetch what is missing between the newest page and the oldest stored recipe,
+     * newest first. A gap left by an earlier fill is still in [covered], so it is
+     * filled too.
+     */
+    private suspend fun fill(limit: Int) {
+        try {
+            val started = TimeSource.Monotonic.markNow()
+            var pages = 0
+            var end = PageEnd.MOVED
+            while (end == PageEnd.MOVED && !finishIfComplete() &&
+                pages < FILL_PAGE_LIMIT && started.elapsedNow().inWholeMilliseconds < timeouts.fillMs
+            ) {
+                end = fetchPage("recipe-fill", pageCursor(), limit, timeouts.olderMs, filling = true).end
+                pages++
+            }
+            coordMutex.withLock {
+                if (end == PageEnd.NOTHING_OLDER) covered?.let { save(it.completed(now())) }
+                if (found.isNotEmpty()) {
+                    takeFound()
+                    emitRecipes()
+                    _fills.value++
+                }
+            }
+        } finally {
+            _isFilling.value = false
+        }
+    }
+
+    private fun takeFound() {
+        found.forEach(::acceptEvent)
+        found.clear()
+    }
+
+    /**
+     * Where the next page starts: the bottom of what has been fetched without a gap.
+     * Not the oldest recipe held, which may be one opened from a link. That is only
+     * used when no page has ever come back.
+     */
+    private suspend fun pageCursor(): Long? = coordMutex.withLock {
+        restoredCoverage().reached ?: byCoordinate.values.minOfOrNull { it.created_at }
+    }
+
+    /** [covered], read from the phone the first time. Call with [coordMutex] held. */
+    private fun restoredCoverage(stored: List<NostrEvent>? = null): RecipeFeedCoverage =
+        covered ?: run {
+            val oldest = (stored ?: cachedFeedEvents(CACHE_LIMIT)).minOfOrNull { it.created_at }
+            fillFloor = oldest?.let { maxOf(it, store.prunedBefore) }
+            store.coverage.atLaunch(fillFloor, now()).also { covered = it }
+        }
+
+    /** How [fetchPage] ended, and whether every relay said it had sent everything. */
+    private class Page(val end: PageEnd, val everyRelayAnswered: Boolean)
+
+    /**
+     * Fetch one page over the [readRelays] union, store it, and note how far down it
+     * reached. Recipes go into [recipes] as they arrive or, with [filling], wait in
+     * [found].
+     *
+     * Reads each relay's own answer rather than [RelayPool.relayEvents], which leaves
+     * out events already seen anywhere in the app and can drop some in a burst. A
+     * recipe left out here would never be fetched again.
+     */
+    private suspend fun fetchPage(
+        subIdPrefix: String,
+        until: Long?,
+        limit: Int,
+        timeoutMs: Long,
+        filling: Boolean = false,
+    ): Page {
+        val subId = "$subIdPrefix-${subCounter.getAndIncrement()}"
+        val events = LinkedHashMap<String, NostrEvent>()
+        val recipes = ArrayList<NostrEvent>()
+        val finished = HashSet<String>()
+        val answered = HashSet<String>()
+        val filters = RecipeFormats.active.map { it.feedFilter(limit, until) }
+        val answers = relayPool.watchSubscription(subId)
+        var asked = 0
+        var changed = false
+
+        suspend fun take(answer: RelayPool.RelayAnswer) {
+            val event = answer.event
+            if (event == null) {
+                finished += answer.relayUrl
+                if (!answer.refused) answered += answer.relayUrl
+                return
+            }
+            if (events.put(event.id, event) != null || RecipeFormats.forEvent(event) == null) return
+            recipes += event
+            eventRepo.cacheEvent(event)
+            eventRepo.requestProfileIfMissing(event.pubkey)
+            if (!filling) coordMutex.withLock { if (acceptEvent(event)) changed = true }
+        }
+
+        suspend fun emitIfChanged() {
+            if (changed) coordMutex.withLock { emitRecipes() }
+            changed = false
+        }
+
+        try {
+            for (url in readRelays()) if (relayPool.askRelay(url, subId, filters)) asked++
+            withTimeoutOrNull(timeoutMs) {
+                while (finished.size < asked) {
+                    // Emit once per burst: each emit parses and sorts the whole list.
+                    take(answers.tryReceive().getOrNull() ?: run { emitIfChanged(); answers.receive() })
+                }
+            }
+            while (true) take(answers.tryReceive().getOrNull() ?: break)
+        } finally {
+            relayPool.unwatchSubscription(subId)
+            subManager.closeSubscription(subId)
+        }
+
+        if (filling) coordMutex.withLock { found += recipes }
+        // Stored before it counts as fetched, or closing the app in between would lose
+        // these recipes for good.
+        runCatching { store.store(recipes) }.onFailure { storeFailed = true }
+        val reach = pageReach(events.values.map { it.created_at }, until, limit)
+        coordMutex.withLock {
+            if (!filling) {
+                // All of them again: running out of time can interrupt one being added.
+                if (recipes.count(::acceptEvent) > 0 || found.isNotEmpty()) changed = true
+                takeFound()
+            }
+            val covered = restoredCoverage()
+            if (reach != null) {
+                // A recipe dated in the future would make later ones look fetched already.
+                val newest = events.values.map { it.created_at }.filter { it <= now() }.maxOrNull() ?: reach
+                save(covered.plus(top = until ?: newest, bottom = reach))
+            }
+        }
+        emitIfChanged()
+        val end = when {
+            reach != null -> PageEnd.MOVED
+            answered.isEmpty() && events.isEmpty() -> PageEnd.FAILED
+            else -> PageEnd.NOTHING_OLDER
+        }
+        return Page(end, everyRelayAnswered = asked > 0 && answered.size >= asked)
     }
 
     /**
@@ -304,86 +478,31 @@ class RecipeRepository(
     }
 
     /**
-     * Page backwards in time: fetch recipes older than the oldest currently
-     * loaded (`until = oldestCreatedAt - 1`) and append. Single-flight (guarded
-     * by [isLoadingMore]); a no-op once [exhausted] or while no recipes are
-     * loaded yet. New events funnel through the SAME [acceptEvent]/[emitRecipes]
-     * path as [loadFeed], so coordinate/format dedup is identical.
+     * Fetch the next older page, from [pageCursor]. Single-flight, and waits for a
+     * load, refresh or fill. A no-op once [exhausted].
      *
-     * Exhaustion is slow-relay-safe: it flips [exhausted] ONLY when a full EOSE
-     * round (every queried relay replied) added zero new recipes. A timeout
-     * (partial EOSE) with zero new does NOT exhaust — a slow relay may still
-     * hold older recipes — so the next scroll retries.
+     * [exhausted] flips ONLY when every queried relay answered and none had anything
+     * older. After a timeout a slow relay may still hold older recipes, so the next
+     * scroll retries. A page of recipes we already had isn't the end either.
      */
     override fun loadMore(pageSize: Int) {
-        // Don't overlap the initial load (it shares byCoordinate), don't
-        // double-page, and stop once exhausted.
-        if (_isLoading.value || _isRefreshing.value || _isLoadingMore.value || _exhausted.value) return
+        if (_isLoading.value || _isRefreshing.value || _isFilling.value ||
+            _isLoadingMore.value || _exhausted.value
+        ) return
         _isLoadingMore.value = true
         // Snapshot the epoch: if a refresh bumps it mid-flight, this page must
-        // not flip exhausted afterwards (its EOSE round is stale).
+        // not flip exhausted afterwards (its answers are stale).
         val startedEpoch = epoch
-        val subId = "recipe-more-${subCounter.getAndIncrement()}"
         loadMoreJob = scope.launch(processingContext) {
-            // Cursor = the oldest event created_at we hold (NIP-01 `until` is on
-            // the event timestamp, not the display `publishedAt`). Read under the
-            // lock; no data yet → nothing to page from.
-            val oldest = coordMutex.withLock { byCoordinate.values.minOfOrNull { it.created_at } }
-            if (oldest == null) {
-                _isLoadingMore.value = false
-                return@launch
-            }
-            val until = oldest - 1
-            // Under an `until` filter every returned event is older than anything
-            // loaded, so acceptEvent() == true marks a genuinely new coordinate.
-            var newCoordinates = 0
-            val seenIds = mutableSetOf<String>()
-            val collector = launch {
-                relayPool.relayEvents.collect { relayEvent ->
-                    if (relayEvent.subscriptionId != subId) return@collect
-                    val event = relayEvent.event
-                    if (event.id in seenIds) return@collect
-                    if (RecipeFormats.forEvent(event) == null) return@collect
-                    seenIds.add(event.id)
-                    eventRepo.cacheEvent(event)
-                    eventRepo.requestProfileIfMissing(event.pubkey)
-                    coordMutex.withLock {
-                        if (acceptEvent(event)) {
-                            newCoordinates++
-                            emitRecipes()
-                        }
-                    }
-                }
-            }
-            // Page over the SAME widened union as the newest-window query.
-            val filters = RecipeFormats.active.map { it.feedFilter(pageSize, until) }
-            val req = ClientMessage.req(subId, filters)
-            var sent = 0
-            for (url in readRelays()) {
-                if (relayPool.sendToRelayOrEphemeral(url, req)) sent++
-            }
             try {
-                // sent == 0 (no relay accepted) → don't wait the full timeout for
-                // EOSEs that can't arrive; just clean up and let the next scroll
-                // retry. Don't exhaust — we never actually asked.
-                if (sent > 0) {
-                    // NOTE: no grace window here — paging keeps the exact EOSE
-                    // semantics, so exhaustion stays a real full-EOSE signal.
-                    val eoseCount = subManager.awaitEoseCount(subId, expectedCount = sent, timeoutMs = 8_000)
-                    // Full round (all relays EOSE'd) with nothing new ⇒ exhausted.
-                    // Partial (timeout) ⇒ leave the trigger live to retry. The
-                    // epoch guard drops a page invalidated by an interleaved refresh.
-                    if (epoch == startedEpoch && eoseCount >= sent && newCoordinates == 0) {
-                        _exhausted.value = true
-                    }
-                }
+                val cursor = pageCursor() ?: return@launch
+                val page = fetchPage("recipe-more", cursor, pageSize, timeouts.olderMs)
                 // Before isLoadingMore drops, so whoever sees it drop can read this.
                 if (epoch == startedEpoch) {
-                    _lastPage.value = FinishedPage(_lastPage.value.number + 1, newCoordinates > 0)
+                    if (page.end == PageEnd.NOTHING_OLDER && page.everyRelayAnswered) _exhausted.value = true
+                    _lastPage.value = FinishedPage(_lastPage.value.number + 1, page.end)
                 }
             } finally {
-                collector.cancel()
-                subManager.closeSubscription(subId)
                 _isLoadingMore.value = false
             }
         }
@@ -567,11 +686,10 @@ class RecipeRepository(
      * Background **deep fill** for recipe search: page the recipe feed all the
      * way back so old recipes (the "Mai Tai" case) land in ObjectBox and become
      * findable by [searchCachedRecipes]. Runs at most ONCE per process
-     * (single-flight via [catalogPreloaded]) and is bounded — it stops on
-     * genuine exhaustion (a full EOSE round adding nothing new), after two
-     * consecutive empty pages (slow-relay stall), or at [maxPages] — so it can
-     * never run unbounded. Events persist through the normal [cacheEvent] path;
-     * the feed [recipes] flow also fills in as pages land.
+     * (single-flight via [catalogPreloaded]) and is bounded — it stops when there is
+     * nothing older, after two consecutive pages that got nowhere (slow-relay stall),
+     * or at [maxPages] — so it can never run unbounded. The feed [recipes] flow also
+     * fills in as pages land.
      */
     fun preloadCatalog(maxPages: Int = 40, perPage: Int = 100) {
         // Atomic check-and-flip: the first caller wins and launches; any
@@ -579,70 +697,22 @@ class RecipeRepository(
         // the deep fill runs exactly once per process.
         if (!catalogPreloaded.compareAndSet(false, true)) return
         preloadJob = scope.launch(processingContext) {
-            var consecutiveEmpty = 0
+            var stalled = 0
             var pages = 0
-            while (pages < maxPages) {
-                // Cursor = oldest event we hold; null on the first page fetches the
-                // newest window and seeds the cursor. NIP-01 `until` is on the
-                // event timestamp, so page from created_at (not publishedAt).
-                val oldest = coordMutex.withLock { byCoordinate.values.minOfOrNull { it.created_at } }
-                val until = oldest?.minus(1)
-                val result = collectRecipePage(until, perPage)
+            while (pages < maxPages && stalled < 2) {
+                // Both go down from the same place, and what a fill finds belongs
+                // further up the feed.
+                isLoading.first { !it }
+                isRefreshing.first { !it }
+                isFilling.first { !it }
+                // No cursor yet: the newest page.
+                val page = fetchPage("recipe-preload", pageCursor(), perPage, timeouts.olderMs)
                 pages++
-                if (result.newCoordinates == 0) {
-                    // Real exhaustion (full EOSE, nothing new) → stop immediately.
-                    // A timed-out empty page (slow relay) → allow one retry, then stop.
-                    if (result.fullEose || ++consecutiveEmpty >= 2) break
-                } else {
-                    consecutiveEmpty = 0
-                }
+                if (page.end == PageEnd.NOTHING_OLDER && page.everyRelayAnswered) break
+                if (page.end == PageEnd.MOVED) stalled = 0 else stalled++
             }
         }
     }
-
-    /** One backward page for [preloadCatalog]; same accept/emit path as [loadMore]. */
-    private suspend fun collectRecipePage(until: Long?, pageSize: Int): PageResult {
-        val subId = "recipe-preload-${subCounter.getAndIncrement()}"
-        var newCoordinates = 0
-        val seenIds = mutableSetOf<String>()
-        val collector = scope.launch(processingContext) {
-            relayPool.relayEvents.collect { relayEvent ->
-                if (relayEvent.subscriptionId != subId) return@collect
-                val event = relayEvent.event
-                if (event.id in seenIds) return@collect
-                if (RecipeFormats.forEvent(event) == null) return@collect
-                seenIds.add(event.id)
-                eventRepo.cacheEvent(event)
-                eventRepo.requestProfileIfMissing(event.pubkey)
-                coordMutex.withLock {
-                    if (acceptEvent(event)) {
-                        newCoordinates++
-                        emitRecipes()
-                    }
-                }
-            }
-        }
-        val filters = RecipeFormats.active.map { it.feedFilter(pageSize, until) }
-        val req = ClientMessage.req(subId, filters)
-        var sent = 0
-        for (url in readRelays()) {
-            if (relayPool.sendToRelayOrEphemeral(url, req)) sent++
-        }
-        var fullEose = false
-        try {
-            if (sent > 0) {
-                val eoseCount = subManager.awaitEoseCount(subId, expectedCount = sent, timeoutMs = 8_000)
-                fullEose = eoseCount >= sent
-            }
-        } finally {
-            collector.cancel()
-            subManager.closeSubscription(subId)
-        }
-        return PageResult(newCoordinates, fullEose)
-    }
-
-    /** Outcome of one [collectRecipePage]: new coordinates added + full-EOSE flag. */
-    private data class PageResult(val newCoordinates: Int, val fullEose: Boolean)
 
     /**
      * One **author-scoped recipe query and its results**, owned end-to-end: its
@@ -1108,6 +1178,8 @@ class RecipeRepository(
         _isLoadingMore.value = false
         _isRefreshing.value = false
         _exhausted.value = false
+        covered = null
+        found.clear()
         _isTagLoading.value = false
         _isTagLoadingMore.value = false
         _isTagRefreshing.value = false
@@ -1123,13 +1195,10 @@ class RecipeRepository(
      * merges these through the normal acceptEvent/emitRecipes path. Blocking
      * ObjectBox read — call off the main thread. Mirrors [cachedTagEvents].
      */
-    private fun cachedFeedEvents(limit: Int): List<NostrEvent> {
-        val persistence = eventRepo.eventPersistence ?: return emptyList()
-        return RecipeFormats.active
-            .flatMap { persistence.getEventsByKind(it.kind, limit) }
+    private fun cachedFeedEvents(limit: Int): List<NostrEvent> =
+        store.recipes(limit)
             .withoutDeleted().withoutHidden()
             .filter { RecipeFormats.forEvent(it) != null }
-    }
 
     /**
      * Cache-first paint for the main recipe feed (mirrors
@@ -1147,12 +1216,13 @@ class RecipeRepository(
      * so a load/refresh/clear that supersedes this paint stops it mid-merge — a
      * stale paint can't resurrect a cleared feed or fight a newer load.
      */
-    private fun paintFeedFromCache(cacheLimit: Int = 2_000) {
+    private fun paintFeedFromCache(cacheLimit: Int = CACHE_LIMIT) {
         val startedEpoch = epoch
         scope.launch(processingContext) {
             val cached = cachedFeedEvents(cacheLimit)
-            if (cached.isEmpty()) return@launch
             coordMutex.withLock {
+                restoredCoverage(cached)
+                if (cached.isEmpty()) return@withLock
                 var changed = false
                 for (event in cached) {
                     if (epoch != startedEpoch) return@withLock  // superseded mid-merge → bail
@@ -1189,9 +1259,34 @@ class RecipeRepository(
             .mapNotNull { RecipeFormats.forEvent(it)?.parse(it) }
             .sortedByDescending { it.publishedAt }
     }
+
+    internal companion object {
+        /** How many extra pages one load or refresh may fetch. Whatever is left carries on next time. */
+        const val FILL_PAGE_LIMIT = 8
+
+        private const val CACHE_LIMIT = 2_000
+    }
 }
 
-// ---- Pure merge helpers (no Android deps — unit-tested directly) ----------
+// ---- Pure helpers (no Android deps — unit-tested directly) ----------
+
+/**
+ * How far down a page is complete, or null if nothing older came back.
+ *
+ * Each relay sends its own newest [limit], and they stop at different dates. Below the
+ * [limit]-th newest of them all, one relay may have recipes it didn't send. [dates] are
+ * of distinct events, counted before dropping articles that aren't recipes, as the
+ * relays count them.
+ */
+internal fun pageReach(dates: List<Long>, until: Long?, limit: Int): Long? {
+    val newestFirst = dates.sortedDescending()
+    val oldest = newestFirst.lastOrNull() ?: return null
+    val reach = if (newestFirst.size >= limit) newestFirst[limit - 1] else oldest
+    if (until == null) return reach
+    if (oldest >= until && newestFirst.size < limit) return null
+    // A whole page in one second can't be paged through, so step over it.
+    return minOf(reach, until - 1)
+}
 
 /** Addressable coordinate "kind:pubkey:dTag" for a replaceable event (NIP-01). */
 internal fun recipeCoordinate(event: NostrEvent): String {

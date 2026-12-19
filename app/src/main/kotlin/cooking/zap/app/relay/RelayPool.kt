@@ -11,6 +11,7 @@ import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.RelayMessage
 import cooking.zap.app.nostr.RelayMessage.Auth
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -452,7 +453,8 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
         relayJobs[relay.config.url]?.cancel()
         relayJobs[relay.config.url] = parentJob
 
-        scope.launch(parentJob) {
+        // Listening before the caller connects: whatever a relay sends first is lost otherwise.
+        scope.launch(parentJob, start = CoroutineStart.UNDISPATCHED) {
             relay.messages.collect { msg ->
                 when (msg) {
                     is RelayMessage.EventMsg -> {
