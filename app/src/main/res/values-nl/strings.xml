@@ -201,6 +201,24 @@
     <string name="tab_relay">Relay</string>
     <string name="tab_list">Lijst</string>
     <string name="tab_hashtags">Hashtags</string>
+    <!-- Fresh feed. "Fresh" is the feed's name and stays as is, like OnlyFood. Free tier only (FreshCopyTest). -->
+    <string name="tab_fresh">Fresh</string>
+    <plurals name="fresh_new_since_last_visit">
+        <item quantity="one">%d nieuw sinds je laatste bezoek</item>
+        <item quantity="other">%d nieuw sinds je laatste bezoek</item>
+    </plurals>
+    <plurals name="fresh_new_posts">
+        <item quantity="one">%d nieuw bericht</item>
+        <item quantity="other">%d nieuwe berichten</item>
+    </plurals>
+    <string name="fresh_caught_up_title">Je bent helemaal bij</string>
+    <string name="fresh_caught_up_subtitle">Dat is voorlopig al het nieuws.</string>
+    <string name="fresh_recipes_heading">Recepten</string>
+    <string name="fresh_empty_title">Nog niets nieuws</string>
+    <string name="fresh_empty_detail">Trek omlaag om te vernieuwen.</string>
+    <string name="fresh_failure_title">Kon Fresh niet bereiken</string>
+    <string name="fresh_failure_detail">Trek omlaag om het opnieuw te proberen.</string>
+    <string name="fresh_loading">Fresh laden</string>
     <string name="interests">Interesses</string>
     <string name="loading_interest_sets">Interessesets laden…</string>
     <string name="no_interest_sets">Nog geen interessesets. Maak er een hieronder aan, of volg hashtags vanaf hun feed-pagina\'s.</string>

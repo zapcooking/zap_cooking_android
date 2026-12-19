@@ -201,6 +201,22 @@
     <string name="tab_relay">中继</string>
     <string name="tab_list">列表</string>
     <string name="tab_hashtags">话题</string>
+    <!-- Fresh feed. "Fresh" is the feed's name and stays as is, like OnlyFood. Free tier only (FreshCopyTest). -->
+    <string name="tab_fresh">Fresh</string>
+    <plurals name="fresh_new_since_last_visit">
+        <item quantity="other">自上次访问以来有 %d 条新内容</item>
+    </plurals>
+    <plurals name="fresh_new_posts">
+        <item quantity="other">%d 条新帖子</item>
+    </plurals>
+    <string name="fresh_caught_up_title">已全部看完</string>
+    <string name="fresh_caught_up_subtitle">暂时就这些新内容。</string>
+    <string name="fresh_recipes_heading">食谱</string>
+    <string name="fresh_empty_title">暂无新内容</string>
+    <string name="fresh_empty_detail">下拉即可刷新。</string>
+    <string name="fresh_failure_title">无法连接到 Fresh</string>
+    <string name="fresh_failure_detail">下拉即可重试。</string>
+    <string name="fresh_loading">正在加载 Fresh</string>
     <string name="interests">兴趣</string>
     <string name="loading_interest_sets">正在加载兴趣集…</string>
     <string name="no_interest_sets">暂无兴趣集。在下方创建一个，或从动态页面关注话题标签。</string>

@@ -213,7 +213,8 @@ before relying on a number. Rules that hold on Android (Seth, 2026-11-25):
   content filter (All / Notes / Gallery / Polls, Android only) does not apply
   to Fresh: its button is hidden and a stored filter is ignored
   (`FreshFeedSwitch.appliesContentFilter`). No live-now row, as on iOS.
-- Fresh's strings are English only for now (#329).
+- Fresh's strings are translated in all 10 locales (#329). The feed's name stays
+  "Fresh" in each, as OnlyFood does. iOS is English only.
 - `FreshRelayClient.foregrounded()` is called by the controller
   (`FreshFeedController.foregrounded()`, from `FeedViewModel.onAppResume`).
   The client has no lifecycle dependency and does not observe the app's state
