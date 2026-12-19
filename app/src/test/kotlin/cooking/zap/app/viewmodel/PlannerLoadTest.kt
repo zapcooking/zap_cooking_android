@@ -192,10 +192,13 @@ class PlannerLoadTest {
         withTimeout(10_000) { pool.connectedCount.first { it == 0 } }
     }
 
+    /** These three, however many others the app has connected to meanwhile. */
+    private suspend fun allConnected() = withTimeout(10_000) { pool.connectedCount.first { urls.all(pool::isRelayConnected) } }
+
     private suspend fun goOnline() {
         setAll(Mode.ANSWERS)
         pool.reconnectAll()
-        withTimeout(10_000) { pool.connectedCount.first { it == urls.size } }
+        allConnected()
     }
 
     @Before
@@ -1499,7 +1502,7 @@ class PlannerLoadTest {
         save(plan(later(), me, "mon" to "Cod", "thu" to "Pizza"))
         setAll(Mode.SILENT)
         pool.reconnectAll()
-        withTimeout(10_000) { pool.connectedCount.first { it == urls.size } }
+        allConnected()
         delay(3_500) // the try that reconnecting sets off has had no answer
         assertTrue(vm.isDirty(week))
         assertEquals(listOf("Cod", "Pizza"), saved())
