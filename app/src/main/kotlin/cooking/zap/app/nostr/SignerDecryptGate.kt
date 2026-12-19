@@ -13,8 +13,9 @@ package cooking.zap.app.nostr
  *    [SignerCancelledException]) count; other decrypt failures (bad ciphertext,
  *    wrong key) neither increment nor reset the counter;
  *  - one success resets the consecutive-denial count;
- *  - a ciphertext the user already denied is never re-attempted, even before
- *    the gate trips (web's per-ciphertext DECRYPT_DENIED sentinel).
+ *  - a ciphertext the user already denied is not re-attempted, even before
+ *    the gate trips (web's per-ciphertext DECRYPT_DENIED sentinel), unless the
+ *    user taps Retry: `askAgain` in [attempt].
  *
  * [LocalSigner] never prompts, so the gate is inert for local keys (no denials
  * can occur). Thread-safe; one instance per signing session.
@@ -36,6 +37,11 @@ class SignerDecryptGate(
     private var tripped = false
     private val deniedPayloads = HashSet<Int>()
 
+    /** How many prompts were denied, to notice one denied since. */
+    var denials = 0
+        get() = synchronized(lock) { field }
+        private set
+
     val isTripped: Boolean get() = synchronized(lock) { tripped }
 
     /** False when the gate has tripped or this exact ciphertext was already denied. */
@@ -50,6 +56,7 @@ class SignerDecryptGate(
     fun recordDenial(ciphertext: String): Unit = synchronized(lock) {
         if (deniedPayloads.size >= MAX_DENIED_PAYLOADS) deniedPayloads.clear()
         deniedPayloads.add(ciphertext.hashCode())
+        denials++
         consecutiveDenials += 1
         if (consecutiveDenials >= denialThreshold) tripped = true
     }
@@ -67,8 +74,12 @@ class SignerDecryptGate(
      * the denial streak. Non-denial exceptions propagate untouched — they're
      * data problems, not prompt fatigue, and the caller decides what they mean.
      */
-    suspend fun <T : Any> attempt(ciphertext: String, op: suspend () -> T): T? {
-        if (!canAttempt(ciphertext)) return null
+    suspend fun <T : Any> attempt(ciphertext: String, op: suspend () -> T): T? =
+        attempt(ciphertext, askAgain = false, op)
+
+    /** With [askAgain], the user tapped Retry for this one, so earlier denials don't count. */
+    suspend fun <T : Any> attempt(ciphertext: String, askAgain: Boolean, op: suspend () -> T): T? {
+        if (!askAgain && !canAttempt(ciphertext)) return null
         return try {
             op().also { recordSuccess() }
         } catch (e: SignerRejectedException) {

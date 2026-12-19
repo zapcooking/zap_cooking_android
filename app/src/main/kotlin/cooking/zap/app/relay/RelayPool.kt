@@ -239,6 +239,26 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
     private val _eoseSignals = MutableSharedFlow<String>(extraBufferCapacity = 64)
     val eoseSignals: SharedFlow<String> = _eoseSignals
 
+    /** One thing a relay said about a watched subscription. No [event] means it finished, or [refused]. */
+    data class RelayAnswer(val relayUrl: String, val event: NostrEvent?, val refused: Boolean = false)
+
+    private val watched =
+        java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.channels.Channel<RelayAnswer>>()
+
+    /**
+     * Everything each relay says about [subscriptionId], in the order it said it. Unlike
+     * [relayEvents] and [eoseSignals] this names the relay that finished, and it includes
+     * events already seen elsewhere, which are otherwise dropped without a trace. End with
+     * [unwatchSubscription].
+     */
+    fun watchSubscription(subscriptionId: String): kotlinx.coroutines.channels.ReceiveChannel<RelayAnswer> =
+        kotlinx.coroutines.channels.Channel<RelayAnswer>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+            .also { watched[subscriptionId] = it }
+
+    fun unwatchSubscription(subscriptionId: String) {
+        watched.remove(subscriptionId)
+    }
+
     private val _closedSignals = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 64)
     /** Emits (subscriptionId, message) for each relay CLOSED frame. Used by
      *  [AuthedRelayReader] to detect "auth-required" and re-auth + re-send. */
@@ -435,6 +455,7 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
             relay.messages.collect { msg ->
                 when (msg) {
                     is RelayMessage.EventMsg -> {
+                        watched[msg.subscriptionId]?.trySend(RelayAnswer(relay.config.url, msg.event))
                         // Some subscriptions bypass dedup since events may already
                         // have been seen during feed loading
                         val bypassDedup = dedupBypassPrefixes.any {
@@ -484,6 +505,7 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
                         unsupportedCounts.remove(relay.config.url) // Relay works, clear counter
                     }
                     is RelayMessage.Eose -> {
+                        watched[msg.subscriptionId]?.trySend(RelayAnswer(relay.config.url, null))
                         val count   = subEventCounts[msg.subscriptionId]?.get() ?: 0
                         val elapsed = subStartTimes[msg.subscriptionId]?.let { System.currentTimeMillis() - it } ?: -1L
                         Log.d("SUBLOG", "EOSE sub=${msg.subscriptionId} relay=${relay.config.url}: $count events in ${elapsed}ms")
@@ -531,6 +553,7 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
                         }
                     }
                     is RelayMessage.Closed -> {
+                        watched[msg.subscriptionId]?.trySend(RelayAnswer(relay.config.url, null, refused = true))
                         addConsoleEntry(ConsoleLogEntry(
                             relayUrl = relay.config.url,
                             type = ConsoleLogType.NOTICE,

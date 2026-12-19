@@ -374,8 +374,6 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         relayPool = relayPool,
         outboxRouter = outboxRouter,
         eventRepo = eventRepo,
-        subManager = subManager,
-        scope = viewModelScope,
         processingContext = processingDispatcher,
         userReadRelaysProvider = { getUserPubkey()?.let { relayListRepo.getReadRelays(it) } ?: emptyList() },
         userPubkeyProvider = { getUserPubkey() },
