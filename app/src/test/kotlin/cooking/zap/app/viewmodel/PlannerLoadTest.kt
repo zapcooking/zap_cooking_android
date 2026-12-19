@@ -20,6 +20,7 @@ import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.PlannerRepository
 import cooking.zap.app.repo.RelayListRepository
+import cooking.zap.app.repo.deletedEventsForTest
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -227,7 +228,7 @@ class PlannerLoadTest {
     }
 
     private fun plannerRepository() = PlannerRepository(
-        pool, router(), EventRepository(),
+        pool, router(), EventRepository().also { it.deletedEventsRepo = deletedEventsForTest() },
         readTimeouts = OwnRecordReader.Timeouts(connectMs = 1_000, silentMs = 1_500, slowGraceMs = 400, downGraceMs = 100),
         userPubkeyProvider = { signedIn.pubkeyHex },
         signerProvider = { signedIn },
@@ -535,6 +536,26 @@ class PlannerLoadTest {
         awaitNewer(vm)
         assertEquals(listOf("Cod", "Soup"), shown(vm))
         assertEquals(listOf("Pizza"), saved())
+    }
+
+    @Test
+    fun deletedWhileARefreshWaitsOnTheSigner_theWeekDoesNotComeBack() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val vm = planner()
+        open(vm)
+        vm.refreshHoldMs = 200
+        val unlocked = slowRefresh(vm)
+        withTimeout(5_000) { vm.refreshingWeeks.first { it.isEmpty() } }
+        vm.deleteWeek(week)
+        withTimeout(5_000) { vm.weeks.first { it[week] is PlannerWeekState.Empty } }
+        unlocked.complete(Unit)
+        awaitLoad(vm)
+        assertEquals("the deleted plan came back", emptyList<String>(), shown(vm))
+        assertTrue(vm.weeks.value[week] is PlannerWeekState.Empty)
+        assertFalse("says it may be out of date", week in vm.staleWeeks.value)
+        assertTrue(add(vm, "tue", "Soup"))
+        saveNow(vm)
+        assertEquals("the deleted plan was saved again", listOf("Soup"), saved())
     }
 
     /** A refresh that has read the old version and is waiting for it to be unlocked. */
