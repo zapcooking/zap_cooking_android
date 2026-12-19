@@ -49,6 +49,7 @@ import cooking.zap.app.ui.component.GroceryTryAgain
 import cooking.zap.app.ui.component.RecordNotice
 import cooking.zap.app.ui.component.dimmed
 import cooking.zap.app.ui.component.groceryProblemText
+import cooking.zap.app.ui.component.unsavedListsText
 import cooking.zap.app.viewmodel.GroceryListViewModel
 import kotlinx.coroutines.launch
 
@@ -131,7 +132,7 @@ fun GrocerySection(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    if (status.refreshing.isEmpty()) "" else stringResource(R.string.planner_refreshing),
+                    if (!isLoading) "" else stringResource(R.string.planner_refreshing),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
@@ -142,21 +143,24 @@ fun GrocerySection(
                     Text(stringResource(R.string.grocery_new_list))
                 }
             }
-            if (problem != null) {
-                Column(Modifier.padding(horizontal = 16.dp)) {
-                    RecordNotice(problem) { GroceryTryAgain(isLoading) { viewModel.retry() } }
-                }
-            }
+            val unsaved = lists.filter { status.isUnsaved(it.id) }.map { it.title }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 96.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                // Scrolls with the lists: at large text sizes these could fill a small screen.
+                if (problem != null) {
+                    item(key = "problem") {
+                        RecordNotice(problem) { GroceryTryAgain(isLoading) { viewModel.retry() } }
+                    }
+                }
+                if (unsaved.isNotEmpty()) item(key = "unsaved") { RecordNotice(unsavedListsText(unsaved)) }
                 items(lists, key = { it.id }) { list ->
                     GroceryListCard(
                         list = list,
-                        canDelete = !status.isHeld(list.id),
-                        notSaved = list.id in status.newer,
+                        canDelete = list.id !in status.deleting,
+                        notSaved = status.isUnsaved(list.id),
                         onClick = { onOpenList(list.id) },
                         onDelete = { deleteTarget = list.id },
                     )
@@ -182,7 +186,7 @@ fun GrocerySection(
 private fun GroceryListCard(
     list: GroceryList,
     canDelete: Boolean,
-    /** A newer version exists, so the cook has to open it and choose. */
+    /** Its last save failed. Opening it says why. */
     notSaved: Boolean,
     onClick: () -> Unit,
     onDelete: () -> Unit,
@@ -205,7 +209,7 @@ private fun GroceryListCard(
                         text = if (notSaved) stringResource(R.string.grocery_changes_not_saved)
                         else DateUtils.getRelativeTimeSpanString(list.updatedAt * 1000).toString(),
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (notSaved) MaterialTheme.colorScheme.error
+                        color = if (notSaved) MaterialTheme.colorScheme.onSurface
                         else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }

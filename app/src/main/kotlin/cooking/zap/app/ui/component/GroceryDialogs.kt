@@ -1,5 +1,7 @@
 package cooking.zap.app.ui.component
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -46,10 +48,24 @@ fun DeleteGroceryListDialog(title: String, onConfirm: () -> Unit, onDismiss: () 
     )
 }
 
+/** Says why a delete the cook confirmed didn't go through. Scrolls when large text doesn't fit. */
+@Composable
+fun GroceryDeleteStoppedDialog(why: String, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        text = { Text(why, Modifier.verticalScroll(rememberScrollState())) },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.btn_ok)) }
+        },
+    )
+}
+
 /** Rename-list dialog; free entry survives rotation via rememberSaveable. */
 @Composable
 fun RenameGroceryListDialog(currentTitle: String, onConfirm: (String) -> Unit, onDismiss: () -> Unit) {
     var text by rememberSaveable { mutableStateOf(currentTitle) }
+    // A new name can arrive from somewhere else meanwhile. Save without a change leaves it alone.
+    val opened = rememberSaveable { currentTitle }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.grocery_rename_title)) },
@@ -63,7 +79,7 @@ fun RenameGroceryListDialog(currentTitle: String, onConfirm: (String) -> Unit, o
             )
         },
         confirmButton = {
-            TextButton(onClick = { onConfirm(text.trim()) }, enabled = text.isNotBlank()) {
+            TextButton(onClick = { onConfirm(if (text == opened) currentTitle else text.trim()) }, enabled = text.isNotBlank()) {
                 Text(stringResource(R.string.action_save))
             }
         },
@@ -82,6 +98,10 @@ fun EditGroceryItemDialog(item: GroceryItem, onConfirm: (GroceryItem) -> Unit, o
     var name by rememberSaveable { mutableStateOf(item.name) }
     var quantity by rememberSaveable { mutableStateOf(item.quantity) }
     var category by rememberSaveable { mutableStateOf(item.category) }
+    // As it was when opened. Only what the cook changes is saved, in case a newer version arrives meanwhile.
+    val openedName = rememberSaveable { item.name }
+    val openedQuantity = rememberSaveable { item.quantity }
+    val openedCategory = rememberSaveable { item.category }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.grocery_edit_item_title)) },
@@ -132,7 +152,13 @@ fun EditGroceryItemDialog(item: GroceryItem, onConfirm: (GroceryItem) -> Unit, o
         confirmButton = {
             TextButton(
                 onClick = {
-                    onConfirm(item.copy(name = name.trim(), quantity = quantity.trim(), category = category))
+                    onConfirm(
+                        item.copy(
+                            name = if (name == openedName) item.name else name.trim(),
+                            quantity = if (quantity == openedQuantity) item.quantity else quantity.trim(),
+                            category = if (category == openedCategory) item.category else category,
+                        ),
+                    )
                 },
                 enabled = name.isNotBlank(),
             ) {

@@ -58,6 +58,8 @@ import cooking.zap.app.repo.SigningMode
 import android.content.Context
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import cooking.zap.app.ui.component.GroceryDeleteStoppedDialog
+import cooking.zap.app.ui.component.text
 import cooking.zap.app.ui.component.DraftSavedPill
 import cooking.zap.app.ui.component.HapticHelper
 import cooking.zap.app.ui.component.NotifBlipSound
@@ -1122,19 +1124,26 @@ fun WispNavHost(
     // Global surface for grocery publish failures (arc discipline: "sent to 0
     // relays" is a visible state, never silence). Global because the debounced
     // save can complete after the user has already left the grocery screens.
+    // Android cuts a toast at two lines, so why a delete stopped goes in a dialog.
+    var stoppedDeletes by rememberSaveable { mutableStateOf(emptyList<String>()) }
     LaunchedEffect(feedViewModel) {
         feedViewModel.groceryRepo.writeResults.collect { result ->
             val message = when (result) {
-                is cooking.zap.app.repo.GroceryRepository.WriteResult.NoRelays ->
-                    context.getString(R.string.grocery_error_no_relays)
                 is cooking.zap.app.repo.GroceryRepository.WriteResult.SignerMissing ->
                     context.getString(R.string.grocery_error_signer_missing)
-                is cooking.zap.app.repo.GroceryRepository.WriteResult.SignerError ->
-                    context.getString(R.string.grocery_error_signer, result.message)
-                is cooking.zap.app.repo.GroceryRepository.WriteResult.NewerExists ->
-                    context.getString(R.string.grocery_error_save_stopped, result.title)
-                is cooking.zap.app.repo.GroceryRepository.WriteResult.DeleteStopped ->
-                    context.getString(R.string.grocery_error_delete_stopped, result.title)
+                is cooking.zap.app.repo.GroceryRepository.WriteResult.SaveStopped -> {
+                    // When it's open on screen, a notice there already says why.
+                    val open = navController.currentBackStackEntry?.let { entry ->
+                        entry.destination.route == Routes.GROCERY_LIST &&
+                            entry.arguments?.getString("listId") == result.listId
+                    } == true
+                    if (open) null else context.getString(R.string.grocery_unsaved_one, "“${result.title}”")
+                }
+                is cooking.zap.app.repo.GroceryRepository.WriteResult.DeleteStopped -> {
+                    val why = context.getString(result.why.text, result.title)
+                    if (why !in stoppedDeletes) stoppedDeletes = stoppedDeletes + why
+                    null
+                }
                 is cooking.zap.app.repo.GroceryRepository.WriteResult.NotAdded ->
                     context.getString(R.string.grocery_error_not_added)
                 is cooking.zap.app.repo.GroceryRepository.WriteResult.Ok,
@@ -1145,6 +1154,9 @@ fun WispNavHost(
                 android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
             }
         }
+    }
+    stoppedDeletes.firstOrNull()?.let { why ->
+        GroceryDeleteStoppedDialog(why, onDismiss = { stoppedDeletes = stoppedDeletes.drop(1) })
     }
 
     // Global surface for meal-plan publish failures — same discipline as grocery
@@ -3620,8 +3632,9 @@ fun WispNavHost(
             var showAddToGrocery by remember { mutableStateOf(false) }
             LaunchedEffect(showAddToGrocery) {
                 // Web parity (AddToListModal): hydrate the lists when the sheet
-                // opens and the store hasn't loaded yet.
-                if (showAddToGrocery && feedViewModel.groceryRepo.lists.value.isEmpty()) {
+                // opens and the store hasn't loaded yet. Changes put back from the
+                // phone can be there before that.
+                if (showAddToGrocery && !feedViewModel.groceryRepo.status.value.initialized) {
                     addToGroceryViewModel.load()
                 }
             }
@@ -4050,7 +4063,6 @@ fun WispNavHost(
             GroceryListDetailScreen(
                 viewModel = groceryDetailViewModel,
                 recipeRepo = feedViewModel.recipeRepo,
-                writeResults = feedViewModel.groceryRepo.writeResults,
                 onBack = { navController.popBackStack() },
                 onRecipeClick = { recipeAuthor, recipeDTag ->
                     navController.navigate(Routes.recipe(recipeAuthor, recipeDTag))
