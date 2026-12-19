@@ -135,7 +135,9 @@
     <string name="btn_next">Suivant</string>
     <string name="btn_logout">Déconnexion</string>
     <!-- Log-out dialog warnings -->
+    <string name="logout_backup_key">Sauvegardez votre clé privée avant de vous déconnecter. Sans elle, votre compte Nostr ne peut pas être récupéré.</string>
     <string name="logout_watch_only">Vous pouvez vous reconnecter avec votre npub à tout moment.</string>
+    <string name="logout_backup_wallet">Sauvegardez la phrase de récupération de votre portefeuille. Sans elle, vos fonds ne peuvent pas être récupérés.</string>
     <string name="btn_use_as_feed">Utiliser comme Flux</string>
     <string name="btn_follow_all_members">Suivre Tous les Membres</string>
     <string name="btn_copy_list_json">Copier le JSON de la Liste</string>
