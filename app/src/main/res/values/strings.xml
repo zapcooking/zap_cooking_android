@@ -1043,7 +1043,8 @@
     <string name="cheffy_plan_servings">Servings</string>
     <string name="cheffy_plan_servings_hint">Optional</string>
     <string name="cheffy_plan_exclude">Ingredients to avoid</string>
-    <string name="cheffy_plan_exclude_hint">e.g. shellfish, peanuts</string>
+    <string name="cheffy_plan_exclude_hint">e.g. mushrooms, olives</string>
+    <string name="cheffy_plan_exclude_warning">Cheffy can miss things. If you have an allergy, check every recipe yourself.</string>
     <string name="cheffy_plan_notes">Anything else?</string>
     <string name="cheffy_plan_notes_hint">Keep weekdays easy. Give me something nicer Friday and Saturday. Don\'t use chicken more than twice.</string>
     <string name="cheffy_plan_source_legend">Recipe source</string>
