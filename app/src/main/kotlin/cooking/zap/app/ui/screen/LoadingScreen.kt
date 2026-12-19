@@ -37,6 +37,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import cooking.zap.app.R
+import cooking.zap.app.fresh.FreshFeedLayout
+import cooking.zap.app.viewmodel.FeedType
 import cooking.zap.app.viewmodel.FeedViewModel
 import cooking.zap.app.viewmodel.InitLoadingState
 import kotlinx.coroutines.delay
@@ -49,6 +51,10 @@ fun LoadingScreen(
     val initLoadingState by viewModel.initLoadingState.collectAsState()
     val feed by viewModel.feed.collectAsState()
     val initialLoadDone by viewModel.initialLoadDone.collectAsState()
+    val feedType by viewModel.feedType.collectAsState()
+    val freshState by viewModel.freshState.collectAsState()
+    // Fresh draws its own empty and failure messages, so it is ready without posts.
+    val freshSettled = feedType == FeedType.FRESH && FreshFeedLayout.settled(freshState)
 
     var minTimeElapsed by remember { mutableStateOf(false) }
     var timedOut by remember { mutableStateOf(false) }
@@ -88,9 +94,9 @@ fun LoadingScreen(
     // Navigate when ready: require Done + feed content, with a brief settle delay.
     // Early exit: if min time elapsed and we already have 5+ notes, go to feed even
     // before EOSE — notes will continue trickling in via the open subscription.
-    LaunchedEffect(minTimeElapsed, initLoadingState, timedOut, feed.size, initialLoadDone) {
+    LaunchedEffect(minTimeElapsed, initLoadingState, timedOut, feed.size, initialLoadDone, freshSettled) {
         val initDone = initLoadingState == InitLoadingState.Done
-        val feedReady = feed.isNotEmpty()
+        val feedReady = feed.isNotEmpty() || freshSettled
         if (timedOut && feedReady) {
             viewModel.markLoadingComplete()
             onReady()

@@ -25,7 +25,8 @@ import java.io.File
  *
  * The scheduled and private-reply paths live in ComposeViewModel, which needs Android, so
  * they are not driven here. What is pinned instead is where the signal can come from at all:
- * which sources call `announcePublished`, and that the composer's one call into
+ * which sources call `announcePublished`, that a PoW-mined note goes through
+ * [sendSignedNote] too (proof of work is on by default), and that the composer's one call into
  * [sendSignedNote] sits after the scheduled and PoW returns and outside the private path.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -166,10 +167,19 @@ class PublishedEventsTest {
         assertEquals(sortedSetOf("NotePublish.kt", "RecipePublisher.kt"), callers)
         // Drafts, the scheduler client and the private-reply publisher name neither seam.
         for (file in mainDir.walkTopDown().filter { it.isFile && it.extension == "kt" }) {
-            if (file.name in setOf("NotePublish.kt", "RecipePublisher.kt", "ComposeViewModel.kt")) continue
+            if (file.name in setOf("NotePublish.kt", "RecipePublisher.kt", "ComposeViewModel.kt", "PowManager.kt")) continue
             val text = file.readText()
             assertTrue(file.name, !text.contains("sendSignedNote(") && !text.contains("signCacheAndBroadcast("))
         }
+    }
+
+    @Test
+    fun `a PoW-mined note is sent through the same seam, once`() {
+        val pow = File(mainDir, "viewmodel/PowManager.kt").readText()
+        assertEquals(1, Regex("""\bsendSignedNote\(""").findAll(pow).count())
+        // The seam tracks and caches; doing either here as well would do it twice.
+        assertTrue(!pow.contains("eventRepo.addEvent(") && !pow.contains("trackPublish(event"))
+        assertTrue(pow.indexOf("signer.signEvent(") in 1 until pow.indexOf("sendSignedNote("))
     }
 
     @Test
@@ -186,7 +196,7 @@ class PublishedEventsTest {
             "return publishPrivateReply(",       // private reply: gift-wrapped, returns
             "if (inputs.scheduleEnabled) {",     // scheduled: every branch inside returns
             "applyScheduleOptions(scheduleOptions().scheduleOff())",
-            "powManager.submitNote(",            // PoW: mined and sent later by PowManager
+            "powManager.submitNote(",            // PoW: mined later, sent by PowManager through the same seam
             "return -1",
         )) {
             val at = publishNote.indexOf(earlier)

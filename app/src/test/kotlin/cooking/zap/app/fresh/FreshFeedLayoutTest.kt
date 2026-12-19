@@ -71,6 +71,20 @@ class FreshFeedLayoutTest {
     }
 
     @Test
+    fun `the startup screen hands over once Fresh has anything to say, posts or not`() {
+        assertFalse(FreshFeedLayout.settled(FreshFeedState()))
+        assertFalse(FreshFeedLayout.settled(FreshFeedState(isLoading = true)))
+        assertTrue("offline: Fresh's own failure message", FreshFeedLayout.settled(FreshFeedState(hasLoaded = true, loadFailed = true)))
+        assertTrue(FreshFeedLayout.settled(FreshFeedState(hasLoaded = true)))
+        assertTrue(FreshFeedLayout.settled(loaded(listOf(event(10)))))
+
+        val loading = sequenceOf("src/main/kotlin/cooking/zap/app", "app/src/main/kotlin/cooking/zap/app")
+            .map { java.io.File(it, "ui/screen/LoadingScreen.kt") }.first { it.isFile }.readText()
+        assertTrue(loading.contains("val freshSettled = feedType == FeedType.FRESH && FreshFeedLayout.settled(freshState)"))
+        assertTrue(loading.contains("val feedReady = feed.isNotEmpty() || freshSettled"))
+    }
+
+    @Test
     fun `posts show the list, also while a refresh runs or after one failed`() {
         val posts = listOf(event(30), event(20))
         assertEquals(Screen.LIST, FreshFeedLayout.screen(loaded(posts)))

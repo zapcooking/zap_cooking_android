@@ -9,6 +9,7 @@ import cooking.zap.app.nostr.Nip19
 import cooking.zap.app.nostr.hexToByteArray
 import cooking.zap.app.nostr.toHex
 import cooking.zap.app.relay.RelayConfig
+import cooking.zap.app.viewmodel.FeedChoiceStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.Serializable
@@ -40,6 +41,9 @@ class KeyRepository(private val context: Context) {
 
     private var prefs: SharedPreferences =
         context.getSharedPreferences(prefsName(getPubkeyHex()), Context.MODE_PRIVATE)
+
+    /** Removed with the account, so an account added again starts as a new sign-in. */
+    private val feedChoice = FeedChoiceStore(context.getSharedPreferences(FeedChoiceStore.PREFS_NAME, Context.MODE_PRIVATE))
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -178,6 +182,7 @@ class KeyRepository(private val context: Context) {
         }
         editor.apply()
         _accounts.value = accounts
+        feedChoice.forget(pubkeyHex)
     }
 
     fun updateAccountMetadata(pubkeyHex: String, displayName: String?, picture: String?) {
@@ -274,6 +279,7 @@ class KeyRepository(private val context: Context) {
     fun getPubkeyHex(): String? = encPrefs.getString("pubkey", null)
 
     fun clearKeypair() {
+        (loadAccountList().map { it.pubkeyHex } + listOfNotNull(getPubkeyHex())).distinct().forEach(feedChoice::forget)
         encPrefs.edit().clear().apply()
         _accounts.value = emptyList()
     }
