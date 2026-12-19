@@ -11,6 +11,7 @@ import cooking.zap.app.mealplan.PlannerWeekState
 import cooking.zap.app.mealplan.Schema
 import cooking.zap.app.mealplan.Week
 import cooking.zap.app.nostr.LocalSigner
+import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.repo.ListVersion
 import cooking.zap.app.repo.PlannerRepository
 import cooking.zap.app.repo.PlannerRepository.Found
@@ -24,6 +25,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -62,6 +64,8 @@ class PlannerViewModel : ViewModel() {
         private const val REFRESH_HOLD_MS = 20_000L
         /** Enough to know one when it comes back. Each is kept on the phone while there are unsent changes. */
         private const val SENT_KEPT = 10
+        /** After this, a tap on Retry signs the week again: a relay may not want one that old. */
+        private const val SIGNED_KEPT_SECONDS = 600
     }
 
     private val _weeks = MutableStateFlow<Map<String, PlannerWeekState>>(emptyMap())
@@ -144,12 +148,21 @@ class PlannerViewModel : ViewModel() {
     /** A signer may never answer, so a refresh stops edits for this long at most. */
     internal var refreshHoldMs = REFRESH_HOLD_MS
 
+    /**
+     * Waits before sending again when no relay answered or took a save. Relays can be connected
+     * and still too slow, and then no reconnect sets off the next try.
+     */
+    internal var resendMs = listOf(5_000L, 15_000L, 30_000L, 60_000L, 120_000L)
+
     private var loadJob: Job? = null
     private val saveJobs = HashMap<String, Job>()
     private val loadMutex = Mutex()
 
     /** [both] goes on top of [newer]. [aboutEarlier]: it's between the cook's own changes, see [UnsentPlan.earlier]. */
     private class Choice(val newer: Found.Newer, val both: PlanCombine.Combined, val aboutEarlier: Boolean = false)
+
+    /** A save that's signed, made of the week as it was after [edit]. */
+    private class Signed(val event: NostrEvent, val plan: Schema.MealPlan, val edit: Int)
 
     /** What's known about one week, besides what's on screen. Guarded by [lock]. */
     private class WeekRecord {
@@ -167,6 +180,10 @@ class PlannerViewModel : ViewModel() {
         var earlier: UnsentPlan? = null
         /** What the cook has to choose about. */
         var choice: Choice? = null
+        /** The last save signed. Sent again as it is while the week stays the same, so the signer isn't asked again. */
+        var signed: Signed? = null
+        /** The next of [resendMs]. */
+        var resend: Job? = null
         /** The cook tapped Retry: passed to the next save. */
         var tapped = false
         /** The signer said no, so it isn't asked again until the cook does something. */
@@ -557,6 +574,7 @@ class PlannerViewModel : ViewModel() {
     private fun accept(weekId: String, record: WeekRecord, found: Found.Newer, plan: Schema.MealPlan, changed: Boolean) {
         record.shown = found.version
         record.base = found.plan
+        record.signed = null
         // Relays have dropped the older ones for this.
         record.sent = record.sent.filter { it.version.isNewerThan(found.version) }
         record.unchecked = null
@@ -573,6 +591,8 @@ class PlannerViewModel : ViewModel() {
     private fun settled(weekId: String, record: WeekRecord) {
         record.savedEdits = record.edits
         record.sent = emptyList()
+        record.signed = null
+        record.resend?.cancel()
         record.refused = false
         record.tapped = false
         saveJobs.remove(weekId)?.cancel()
@@ -759,8 +779,12 @@ class PlannerViewModel : ViewModel() {
         }
     }
 
-    /** Saves the week's changes. Waits for a save already under way. Edits made meanwhile are saved too. */
-    private suspend fun performSave(weekId: String) {
+    /**
+     * Saves the week's changes. Waits for a save already under way. Edits made meanwhile are
+     * saved too. [resend] is how many of [resendMs] have passed.
+     */
+    private suspend fun performSave(weekId: String, resend: Int = 0) {
+        val job = currentCoroutineContext()[Job]
         val record = synchronized(lock) { records[weekId] } ?: return
         record.writing.withLock {
             val r = repo ?: return
@@ -772,6 +796,8 @@ class PlannerViewModel : ViewModel() {
                 if (records[weekId] !== record || !record.dirty || record.refused || isHeld(weekId)) return
                 startedIn = generation
                 author = boundAccountKey ?: return
+                if (record.resend !== job) record.resend?.cancel()
+                record.resend = null
                 again = record.tapped
                 record.tapped = false
                 record.saving = true
@@ -787,6 +813,13 @@ class PlannerViewModel : ViewModel() {
                     if (startedIn == generation) {
                         _savingWeeks.value -= weekId
                         if (_savingWeeks.value.isEmpty() && saveJobs.isEmpty()) _saving.value = false
+                        // Never after the signer said no, and not while the cook has to choose.
+                        if (record.dirty && _unsaved.value[weekId] == NotSaved.UNCONFIRMED && resend < resendMs.size) {
+                            record.resend = viewModelScope.launch(Dispatchers.Default) {
+                                delay(resendMs[resend])
+                                performSave(weekId, resend + 1)
+                            }
+                        }
                     }
                 }
             }
@@ -830,6 +863,7 @@ class PlannerViewModel : ViewModel() {
             found = null
             val edit: Int
             val plan: Schema.MealPlan
+            val signed: Signed?
             synchronized(lock) {
                 if (gone()) return null
                 val before = _unsaved.value[weekId]
@@ -837,13 +871,17 @@ class PlannerViewModel : ViewModel() {
                 // Everything changed here was already there.
                 if (!record.dirty) return WriteResult.Ok(weekId)
                 edit = record.edits
-                plan = r.stamped(
+                signed = record.signed?.takeIf {
+                    it.edit == edit && it.event.version().isNewerThan(record.shown) &&
+                        !(again && it.event.created_at < System.currentTimeMillis() / 1000 - SIGNED_KEPT_SECONDS)
+                }
+                plan = signed?.plan ?: r.stamped(
                     PlannerLogic.planOf(_weeks.value[weekId]) ?: return null,
                     author,
                     after = maxOf(record.shown.at, record.sent.maxOfOrNull { it.version.at } ?: 0L),
                 )
             }
-            val event = try {
+            val event = signed?.event ?: try {
                 r.sign(signer, plan)
             } catch (e: CancellationException) {
                 throw e
@@ -851,14 +889,15 @@ class PlannerViewModel : ViewModel() {
                 return stop(NotSaved.REFUSED)
             }
             // A signer can take minutes, and one may have been saved somewhere else since.
-            val second = r.check(weekId, author, synchronized(lock) { record.shown }, again)
+            val second = if (signed != null) Found.Same else r.check(weekId, author, synchronized(lock) { record.shown }, again)
             val publish = synchronized(lock) {
                 if (gone()) return null
                 _signingAgain.value -= weekId
                 (second == Found.Same && !r.isBehind(weekId, record.shown)).also {
                     if (it) {
                         // Before it's sent: a relay can take it even if this is the last the app does.
-                        record.sent = (record.sent + SentPlan(event.version(), plan)).takeLast(SENT_KEPT)
+                        if (signed == null) record.sent = (record.sent + SentPlan(event.version(), plan)).takeLast(SENT_KEPT)
+                        record.signed = Signed(event, plan, edit)
                         remember()
                     }
                 }
@@ -997,6 +1036,7 @@ class PlannerViewModel : ViewModel() {
         loadJob = null
         saveJobs.values.forEach { it.cancel() }
         saveJobs.clear()
+        records.values.forEach { it.resend?.cancel() }
         records.clear()
         restored = false
         unchecked = emptySet()

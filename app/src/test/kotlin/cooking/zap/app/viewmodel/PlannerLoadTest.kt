@@ -92,6 +92,8 @@ class PlannerLoadTest {
         @Volatile var slow: CompletableDeferred<Unit>? = null
         @Volatile var encrypting = CompletableDeferred<Unit>()
         @Volatile var deniesSaves = false
+        /** How many times it was asked to approve a save. */
+        val approvals = java.util.concurrent.atomic.AtomicInteger()
         @Volatile var slowUnlock: CompletableDeferred<Unit>? = null
         @Volatile var unlocking = CompletableDeferred<Unit>()
         /** What the cook declines to unlock. */
@@ -103,6 +105,7 @@ class PlannerLoadTest {
         suspend fun readDirectly(ciphertext: String, peerPubkeyHex: String) = inner.nip44Decrypt(ciphertext, peerPubkeyHex)
 
         override suspend fun nip44Encrypt(plaintext: String, peerPubkeyHex: String): String {
+            approvals.incrementAndGet()
             if (deniesSaves) throw SignerCancelledException("no")
             encrypting.complete(Unit)
             slow?.await()
@@ -145,6 +148,9 @@ class PlannerLoadTest {
 
     /** Deletions each relay holds. They leave the plans themselves alone, as a relay that missed one does. */
     private val deletions = HashMap<String, MutableList<JsonObject>>()
+
+    /** The relay each event was sent to. */
+    private val eventsOffered = java.util.concurrent.CopyOnWriteArrayList<String>()
 
     /** These say they didn't take an event, though some still store it. */
     private val refuseEvents: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -202,6 +208,7 @@ class PlannerLoadTest {
                         val m = Json.parseToJsonElement(text).jsonArray
                         when (m[0].jsonPrimitive.content) {
                             "EVENT" -> {
+                                eventsOffered += url
                                 val took = url !in refuseEvents
                                 if (took || url in storeAnyway) store(url, m[1].jsonObject)
                                 if (url !in quietAboutSaves) webSocket.send("""["OK",${m[1].jsonObject["id"]},$took,""]""")
@@ -1435,6 +1442,7 @@ class PlannerLoadTest {
         me.deniesSaves = true
         assertTrue(add(vm, "tue", "Soup"))
         saveNow(vm)
+        vm.resendMs = List(5) { 100L }
         awaitWhy(vm, NotSaved.REFUSED)
         me.deniesSaves = false
         me.encrypting = CompletableDeferred()
@@ -1445,6 +1453,72 @@ class PlannerLoadTest {
         vm.retrySave(week)
         awaitSaved("Cod", "Soup")
         awaitClean(vm)
+    }
+
+    @Test
+    fun relaysConnectButMissTheFirstCheck_itIsSentWithoutReconnecting() = runBlocking {
+        val vm = openThenOffline()
+        vm.resendMs = listOf(500L, 1_000L, 2_000L, 2_000L, 2_000L)
+        assertTrue(add(vm, "tue", "Soup"))
+        saveNow(vm)
+        save(plan(later(), me, "mon" to "Cod", "thu" to "Pizza"))
+        setAll(Mode.SILENT)
+        pool.reconnectAll()
+        withTimeout(10_000) { pool.connectedCount.first { it == urls.size } }
+        delay(3_500) // the try that reconnecting sets off has had no answer
+        assertTrue(vm.isDirty(week))
+        assertEquals(listOf("Cod", "Pizza"), saved())
+        setAll(Mode.ANSWERS)
+        awaitSaved("Cod", "Soup", "Pizza")
+        awaitClean(vm)
+    }
+
+    @Test
+    fun sendingAgain_asksTheSignerOnlyOnce_untilTheWeekChanges() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val newer = plan(later(), me, "mon" to "Cod", "thu" to "Pizza")
+        val vm = planner()
+        open(vm)
+        me.approvals.set(0)
+        refuseEvents += urls
+        vm.resendMs = List(3) { 200L }
+        assertTrue(add(vm, "tue", "Soup"))
+        saveNow(vm)
+        awaitWhy(vm, NotSaved.UNCONFIRMED)
+        delay(3_000)
+        assertTrue("sent again", eventsOffered.count { it == urls[0] } >= 4)
+        goOffline()
+        goOnline()
+        delay(2_500)
+        assertEquals("asked again about the same week", 1, me.approvals.get())
+        // Something else was saved, so the signed one would wipe it.
+        save(newer)
+        refuseEvents.clear()
+        vm.retrySave(week)
+        awaitSaved("Cod", "Soup", "Pizza")
+        assertEquals(2, me.approvals.get())
+    }
+
+    @Test
+    fun sendingAgain_usesWhatWasSigned() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val vm = planner()
+        open(vm)
+        me.approvals.set(0)
+        refuseEvents += urls
+        vm.resendMs = listOf(1_500L)
+        assertTrue(add(vm, "tue", "Soup"))
+        saveNow(vm)
+        awaitWhy(vm, NotSaved.UNCONFIRMED)
+        refuseEvents.clear()
+        awaitSaved("Cod", "Soup")
+        awaitClean(vm)
+        assertEquals(1, me.approvals.get())
+        // An edit needs a new approval.
+        assertTrue(add(vm, "wed", "Tacos"))
+        saveNow(vm)
+        assertEquals(listOf("Cod", "Soup", "Tacos"), saved())
+        assertEquals(2, me.approvals.get())
     }
 
     @Test
@@ -1565,6 +1639,22 @@ class PlannerLoadTest {
         awaitSaved("Cod", "Soup", "Pizza")
         awaitClean(vm)
         assertEquals(listOf("Cod", "Soup", "Pizza"), shown(vm))
+    }
+
+    /** A known limit: the phone can't tell this from a meal that was saved and cleared since. */
+    @Test
+    fun updatedWithAMealThatNeverLeftThePhone_andALaterSaveElsewhere_theLaterOneStays() = runBlocking {
+        onPhone += plan(1_760_000_100, me, "mon" to "Cod", "tue" to "Soup")
+        save(plan(1_760_000_200, me, "mon" to "Cod", "thu" to "Pizza"))
+        val vm = planner()
+        open(vm)
+        delay(1_000)
+        assertEquals(listOf("Cod", "Pizza"), shown(vm))
+        assertFalse(vm.isDirty(week))
+        assertEquals(listOf("Cod", "Pizza"), saved())
+        assertTrue(add(vm, "wed", "Tacos"))
+        saveNow(vm)
+        assertEquals(listOf("Cod", "Tacos", "Pizza"), saved())
     }
 
     @Test
