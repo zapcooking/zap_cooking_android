@@ -403,6 +403,7 @@ class RecipeFeedGapTest {
         assertEquals(listOf(Span(200, 150), Span(100, 80)), coverage.spans)
         assertEquals(150L, coverage.reached)
         assertFalse(coverage.isComplete(80))
+        assertFalse(coverage.isComplete(null))
         coverage = coverage.plus(150, 101)
         assertEquals(2, coverage.spans.size)
         coverage = coverage.plus(101, 90)
