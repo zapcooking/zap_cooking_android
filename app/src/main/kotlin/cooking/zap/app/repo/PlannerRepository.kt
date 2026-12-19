@@ -431,7 +431,13 @@ class PlannerRepository(
                 UnsentPlans.decode(text)
             } catch (e: Exception) {
                 Log.w(TAG, "Unsent changes are damaged", e)
-                UnsentPlans()
+                // Out of the way of new ones, but still on the phone.
+                try {
+                    unsentStore.write("$author.damaged-${System.currentTimeMillis()}", text)
+                    UnsentPlans()
+                } catch (e: Exception) {
+                    null
+                }
             }
         }
     }

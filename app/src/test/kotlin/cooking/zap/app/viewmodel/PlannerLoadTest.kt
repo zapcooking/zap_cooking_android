@@ -278,8 +278,9 @@ class PlannerLoadTest {
 
     /** What the phone keeps for each account. */
     private val phone = ConcurrentHashMap<String, String>()
+    @Volatile private var phoneUnreadable = false
     private val unsent = object : UnsentGroceryStore {
-        override fun read(author: String) = phone[author]
+        override fun read(author: String) = if (phoneUnreadable) error("unreadable") else phone[author]
         override fun write(author: String, text: String?) {
             if (text == null) phone.remove(author) else phone[author] = text
         }
@@ -1463,6 +1464,94 @@ class PlannerLoadTest {
         assertTrue(add(vm, "wed", "Tacos"))
         saveNow(vm)
         assertEquals(listOf("Soup", "Tacos"), saved())
+    }
+
+    // ---- the phone's own storage ---------------------------------------------
+
+    /**
+     * Tuesday became "Soup" offline. After a restart the phone can't read that back, and the
+     * cook changes [day] to [meal], which relays refuse.
+     */
+    private suspend fun changedWhileUnreadable(day: String, meal: String): PlannerViewModel {
+        val old = openThenOffline()
+        assertTrue(add(old, "tue", "Soup"))
+        phoneUnreadable = true
+        val vm = reopen(old)
+        refuseEvents += urls
+        goOnline()
+        open(vm)
+        assertEquals(listOf("Cod"), shown(vm))
+        assertTrue(add(vm, day, meal))
+        saveNow(vm)
+        awaitWhy(vm, NotSaved.UNCONFIRMED)
+        return vm
+    }
+
+    @Test
+    fun phoneCouldNotBeReadAtFirst_changesFromBeforeAndAfterAreKept() = runBlocking {
+        val vm = changedWhileUnreadable("wed", "Tacos")
+        phoneUnreadable = false
+        save(plan(later(), me, "mon" to "Cod", "thu" to "Pizza"))
+        refresh(vm)
+        assertEquals(listOf("Cod", "Soup", "Tacos", "Pizza"), shown(vm))
+        // And after another restart, before anything is sent.
+        val again = reopen(vm)
+        refuseEvents.clear()
+        again.retrySave(week)
+        awaitSaved("Cod", "Soup", "Tacos", "Pizza")
+        awaitClean(again)
+    }
+
+    @Test
+    fun phoneCanBeReadAgain_theNextEditIsEnough() = runBlocking {
+        val vm = changedWhileUnreadable("wed", "Tacos")
+        phoneUnreadable = false
+        assertTrue(add(vm, "fri", "Pie"))
+        withTimeoutOrNull(1_500) { while ("Soup" !in shown(vm)) delay(20) }
+        assertEquals(listOf("Cod", "Soup", "Tacos", "Pie"), shown(vm))
+    }
+
+    @Test
+    fun phoneCouldNotBeReadAtFirst_sameMealChangedSince_asks() = runBlocking {
+        for (keep in listOf(true, false)) {
+            stored.clear(); phone.clear(); refuseEvents.clear()
+            val vm = changedWhileUnreadable("tue", "Stew")
+            phoneUnreadable = false
+            refresh(vm)
+            fun assertAsks(found: PlannerViewModel.NewerVersion) {
+                assertEquals(listOf(PlanCombine.Spot("tue", "dinner")), found.conflicts)
+                assertEquals(listOf("Cod", "Stew"), dinners(found.mine))
+                assertEquals(listOf("Cod", "Soup"), dinners(found.other))
+            }
+            assertAsks(awaitNewer(vm))
+            refresh(vm)
+            assertAsks(awaitNewer(vm))
+            val again = reopen(vm)
+            open(again)
+            assertAsks(awaitNewer(again))
+            assertEquals(listOf("Cod", "Stew"), shown(again))
+            refuseEvents.clear()
+            if (keep) again.keepMine(week) else again.useOther(week)
+            awaitSaved("Cod", if (keep) "Stew" else "Soup")
+            awaitClean(again)
+            again.clear()
+        }
+    }
+
+    @Test
+    fun damagedChangesOnThePhone_areKeptAside_andNewOnesAreStored() = runBlocking {
+        val damaged = """{"weeks":[{"id":"$week","mi"""
+        phone[me.pubkeyHex] = damaged
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        refuseEvents += urls
+        val vm = planner()
+        open(vm)
+        assertTrue(add(vm, "tue", "Soup"))
+        val again = reopen(vm)
+        assertEquals("the damaged text is gone", 1, phone.values.count { it == damaged })
+        open(again)
+        assertEquals(listOf("Cod", "Soup"), shown(again))
+        assertTrue(again.isDirty(week))
     }
 
     // ---- left by an older version of the app --------------------------------

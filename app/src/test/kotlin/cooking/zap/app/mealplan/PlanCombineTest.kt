@@ -178,7 +178,10 @@ class PlanCombineTest {
         val unsent = UnsentPlans(
             listOf(
                 UnsentPlan("2026-W29", plan("$cod,$soup", """"color":"red""""), plan(cod), ListVersion(5, "a"), listOf(SentPlan(ListVersion(6, "b"), plan(soup))), plan(pizza)),
-                UnsentPlan("2026-W30", plan(), null, ListVersion.NONE, emptyList()),
+                UnsentPlan(
+                    "2026-W30", plan(), null, ListVersion.NONE, emptyList(),
+                    earlier = UnsentPlan("2026-W30", plan(soup), plan(cod), ListVersion(5, "a"), emptyList()),
+                ),
             ),
             setOf("x"),
         )

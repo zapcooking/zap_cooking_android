@@ -19,6 +19,11 @@ data class UnsentPlan(
     val sent: List<SentPlan>,
     /** What an older version of the app left here without knowing whether a relay had it. */
     val unchecked: Schema.MealPlan? = null,
+    /**
+     * Changes kept here before that couldn't be read when the week was changed again. Both
+     * changed the same meal or note, so the cook has to choose.
+     */
+    val earlier: UnsentPlan? = null,
 )
 
 /**
@@ -41,40 +46,35 @@ data class UnsentPlans(val weeks: List<UnsentPlan> = emptyList(), val unchecked:
         val versionId: String = "",
         val sent: List<StoredSent> = emptyList(),
         val unchecked: JsonObject? = null,
+        val earlier: StoredWeek? = null,
     )
 
     @Serializable
     private data class StoredSent(val at: Long, val versionId: String, val plan: JsonObject)
 
     fun encode(): String = json.encodeToString(
-        Stored(
-            weeks.map { w ->
-                StoredWeek(
-                    w.weekId, w.mine.json, w.base?.json, w.version.at, w.version.id,
-                    w.sent.map { StoredSent(it.version.at, it.version.id, it.plan.json) },
-                    w.unchecked?.json,
-                )
-            },
-            unchecked,
-        ),
+        Stored(weeks.map(::stored), unchecked),
     )
 
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
 
+        private fun stored(w: UnsentPlan): StoredWeek = StoredWeek(
+            w.weekId, w.mine.json, w.base?.json, w.version.at, w.version.id,
+            w.sent.map { StoredSent(it.version.at, it.version.id, it.plan.json) },
+            w.unchecked?.json,
+            w.earlier?.let(::stored),
+        )
+
+        private fun plan(w: StoredWeek): UnsentPlan = UnsentPlan(
+            w.id, Schema.MealPlan(w.mine), w.base?.let(Schema::MealPlan), ListVersion(w.at, w.versionId),
+            w.sent.map { SentPlan(ListVersion(it.at, it.versionId), Schema.MealPlan(it.plan)) },
+            w.unchecked?.let(Schema::MealPlan),
+            w.earlier?.let(::plan),
+        )
+
         /** Throws when [text] can't be read. */
-        fun decode(text: String): UnsentPlans {
-            val stored = json.decodeFromString<Stored>(text)
-            return UnsentPlans(
-                stored.weeks.map { w ->
-                    UnsentPlan(
-                        w.id, Schema.MealPlan(w.mine), w.base?.let(Schema::MealPlan), ListVersion(w.at, w.versionId),
-                        w.sent.map { SentPlan(ListVersion(it.at, it.versionId), Schema.MealPlan(it.plan)) },
-                        w.unchecked?.let(Schema::MealPlan),
-                    )
-                },
-                stored.unchecked,
-            )
-        }
+        fun decode(text: String): UnsentPlans =
+            json.decodeFromString<Stored>(text).let { UnsentPlans(it.weeks.map(::plan), it.unchecked) }
     }
 }
