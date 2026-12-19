@@ -1132,7 +1132,9 @@ fun WispNavHost(
                 is cooking.zap.app.repo.GroceryRepository.WriteResult.SignerError ->
                     context.getString(R.string.grocery_error_signer, result.message)
                 is cooking.zap.app.repo.GroceryRepository.WriteResult.NewerExists ->
-                    context.getString(R.string.grocery_newer_exists)
+                    context.getString(R.string.grocery_error_save_stopped, result.title)
+                is cooking.zap.app.repo.GroceryRepository.WriteResult.DeleteStopped ->
+                    context.getString(R.string.grocery_error_delete_stopped, result.title)
                 is cooking.zap.app.repo.GroceryRepository.WriteResult.NotAdded ->
                     context.getString(R.string.grocery_error_not_added)
                 is cooking.zap.app.repo.GroceryRepository.WriteResult.Ok,

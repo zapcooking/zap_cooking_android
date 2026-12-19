@@ -17,6 +17,7 @@ import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.GroceryRepository.WriteResult
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -74,6 +75,8 @@ class GroceryLoadTest {
         @Volatile var encrypting = CompletableDeferred<Unit>()
         @Volatile var deniesSaves = false
         @Volatile var deniesDeletes = false
+        @Volatile var slowDelete: CompletableDeferred<Unit>? = null
+        val deleting = CompletableDeferred<Unit>()
         @Volatile var slowUnlock: CompletableDeferred<Unit>? = null
         @Volatile var unlocking = CompletableDeferred<Unit>()
         /** What the cook declines to unlock. */
@@ -85,7 +88,11 @@ class GroceryLoadTest {
         suspend fun readDirectly(ciphertext: String, peerPubkeyHex: String) = inner.nip44Decrypt(ciphertext, peerPubkeyHex)
 
         override suspend fun signEvent(kind: Int, content: String, tags: List<List<String>>, createdAt: Long): NostrEvent {
-            if (kind == 5 && deniesDeletes) throw SignerCancelledException("no")
+            if (kind == 5) {
+                if (deniesDeletes) throw SignerCancelledException("no")
+                deleting.complete(Unit)
+                slowDelete?.await()
+            }
             return inner.signEvent(kind, content, tags, createdAt)
         }
 
@@ -613,6 +620,62 @@ class GroceryLoadTest {
         saving.await()
         assertEquals(listOf("Milk", "Bread"), saved())
         assertEquals(listOf("Milk", "Eggs"), shown())
+        assertTrue(repo.isDirty("a"))
+    }
+
+    /** What the app is told about the next save or delete. Listening by the time this returns. */
+    private fun CoroutineScope.nextResult(): Deferred<WriteResult> =
+        async(start = CoroutineStart.UNDISPATCHED) { withTimeout(20_000) { repo.writeResults.first() } }
+
+    @Test
+    fun stoppedSave_saysTheChangesArentSaved() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        add("Eggs")
+        save(list(1_760_000_100, "Milk", "Bread"))
+        val saving = startSlowSave()
+        repo.load()
+        awaitNewer { it?.list != null }
+        val result = nextResult()
+        me.slow!!.complete(Unit)
+        saving.await()
+        assertEquals(WriteResult.NewerExists("a", "List a"), result.await())
+    }
+
+    /** Starts a delete, and has a newer version arrive while the signer waits for the cook. */
+    private suspend fun CoroutineScope.stoppedDelete(): WriteResult {
+        save(list(1_760_000_100, "Milk", "Bread"))
+        me.slowDelete = CompletableDeferred()
+        val deleting = scope.async { repo.deleteList("a") }
+        withTimeout(5_000) { me.deleting.await() }
+        repo.load()
+        withTimeout(20_000) { repo.isLoading.first { !it } }
+        val result = nextResult()
+        me.slowDelete!!.complete(Unit)
+        deleting.await()
+        return result.await()
+    }
+
+    @Test
+    fun stoppedDelete_saysNothingWasDeleted_andShowsTheNewerOne() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        assertEquals(WriteResult.DeleteStopped("a", "List a"), stoppedDelete())
+        loaded()
+        assertEquals(listOf("Milk", "Bread"), shown())
+        assertEquals(listOf("Milk", "Bread"), saved())
+        assertNull("there's nothing to choose", newer())
+    }
+
+    @Test
+    fun stoppedDelete_withAnUnsavedChange_alsoSaysNothingWasDeleted() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        add("Eggs")
+        assertEquals(WriteResult.DeleteStopped("a", "List a"), stoppedDelete())
+        loaded()
+        assertEquals(listOf("Milk", "Eggs"), shown())
+        assertEquals(listOf("Milk", "Bread"), newer()!!.list!!.items.map { it.name })
         assertTrue(repo.isDirty("a"))
     }
 

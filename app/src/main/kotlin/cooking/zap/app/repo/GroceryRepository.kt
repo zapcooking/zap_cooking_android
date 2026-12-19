@@ -117,8 +117,10 @@ class GroceryRepository(
         data class SignerError(override val listId: String, val message: String) : WriteResult
         /** The list belongs to an account that's no longer signed in, so nothing was published. */
         data class AccountChanged(override val listId: String) : WriteResult
-        /** This phone has received a newer version than the one that was changed, so nothing was published. */
-        data class NewerExists(override val listId: String) : WriteResult
+        /** A save was stopped, because this phone has received a newer version of the list called [title]. */
+        data class NewerExists(override val listId: String, val title: String) : WriteResult
+        /** The same for a delete: the list called [title] is still there. */
+        data class DeleteStopped(override val listId: String, val title: String) : WriteResult
         /** Ingredients from a recipe couldn't be added, because the list can't be changed now. */
         data class NotAdded(override val listId: String) : WriteResult
     }
@@ -535,7 +537,7 @@ class GroceryRepository(
             }
             val signer = signerProvider() ?: return@withLock WriteResult.SignerMissing(id)
             if (signer.pubkeyHex != author) return@withLock WriteResult.AccountChanged(id)
-            if (synchronized(stateLock) { newerExists(id, basedOn) }) return@withLock refused(id, startedIn)
+            if (synchronized(stateLock) { newerExists(id, basedOn) }) return@withLock refused(WriteResult.NewerExists(id, list.title), startedIn)
             val event = try {
                 GroceryEvents.createListEvent(signer, list)
             } catch (e: CancellationException) {
@@ -556,7 +558,7 @@ class GroceryRepository(
                 if (!hasUnsavedEdit(id)) put(list)
                 false
             }
-            if (newerCame) return@withLock refused(id, startedIn)
+            if (newerCame) return@withLock refused(WriteResult.NewerExists(id, list.title), startedIn)
             eventRepo.cacheEvent(event) // persist for cold start
             val count = relayPool.sendToWriteRelaysExcluding(ClientMessage.event(event), WRITE_EXCLUDE)
             if (count > 0) WriteResult.Ok(id, count) else WriteResult.NoRelays(id)
@@ -571,7 +573,8 @@ class GroceryRepository(
     }
 
     /** A write was refused because a newer version has arrived. Loads it, to show it or to ask the cook. */
-    private fun refused(id: String, startedIn: Int): WriteResult {
+    private fun refused(result: WriteResult, startedIn: Int): WriteResult {
+        val id = result.listId
         synchronized(stateLock) {
             if (startedIn != generation) return WriteResult.AccountChanged(id)
             if (hasUnsavedEdit(id) && id !in _status.value.newer) {
@@ -581,7 +584,7 @@ class GroceryRepository(
             // A load under way will get to it.
             if (loadJob?.isActive != true) load(owner)
         }
-        return WriteResult.NewerExists(id)
+        return result
     }
 
     /**
@@ -594,6 +597,7 @@ class GroceryRepository(
             val startedIn: Int
             val basedOn: Long
             val stamp: Long
+            val title: String
             val author: String
             val eventId: String?
             synchronized(stateLock) {
@@ -606,11 +610,12 @@ class GroceryRepository(
                 // Deletion must not be OLDER than the list's last (monotonic) stamp, or
                 // NIP-09's up-to-created_at rule leaves the newest version alive.
                 stamp = stamped(list).updatedAt
+                title = list.title
                 eventId = newestSeen[id]?.id
             }
             val signer = signerProvider() ?: return@withLock WriteResult.SignerMissing(id)
             if (signer.pubkeyHex != author) return@withLock WriteResult.AccountChanged(id)
-            if (synchronized(stateLock) { newerExists(id, basedOn) }) return@withLock refused(id, startedIn)
+            if (synchronized(stateLock) { newerExists(id, basedOn) }) return@withLock refused(WriteResult.DeleteStopped(id, title), startedIn)
             val known = eventId ?: newestPerList(onThisPhone(author))[id]?.id
             val deletion = try {
                 GroceryEvents.createDeletionEvent(signer, id, known, createdAt = stamp)
@@ -630,7 +635,7 @@ class GroceryRepository(
                 removeLocally(id)
                 false
             }
-            if (newerCame) return@withLock refused(id, startedIn)
+            if (newerCame) return@withLock refused(WriteResult.DeleteStopped(id, title), startedIn)
             val count = relayPool.sendToWriteRelaysExcluding(ClientMessage.event(deletion), WRITE_EXCLUDE)
             if (count > 0) WriteResult.Ok(id, count) else WriteResult.NoRelays(id)
         }
