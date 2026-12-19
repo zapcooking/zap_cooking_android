@@ -8,6 +8,12 @@ object Nip51PackFormat : PackFormat {
     const val RECIPE_PACK_TAG = "recipe-pack"
     const val ZAP_COOKING_TAG = "zap-cooking"
 
+    /**
+     * Web's Explore page lists (`explore-hero`, `explore-reads`) are this kind too, and
+     * never packs. Same rule as web's `isExploreCurationDTag`.
+     */
+    const val EXPLORE_LIST_PREFIX = "explore-"
+
     override val kind: Int = RECIPE_PACK_KIND
     override val formatRank: Int = 0
 

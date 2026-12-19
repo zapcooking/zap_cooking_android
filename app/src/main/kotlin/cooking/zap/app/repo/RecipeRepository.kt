@@ -430,7 +430,13 @@ class RecipeRepository(
      * Resolve one recipe event by exact coordinate (kind+author+d) from the same
      * widened recipe read union used by feed/tag queries.
      */
-    suspend fun requestRecipeEventByCoordinate(kind: Int, author: String, dTag: String): NostrEvent? {
+    suspend fun requestRecipeEventByCoordinate(
+        kind: Int,
+        author: String,
+        dTag: String,
+        /** Called when nothing was found and no relay answered, so the recipe may still exist. */
+        onNoAnswer: () -> Unit = {},
+    ): NostrEvent? {
         val normalizedAuthor = author.trim()
         val normalizedDTag = dTag.trim()
         if (normalizedAuthor.isBlank() || normalizedDTag.isBlank()) return null
@@ -464,6 +470,8 @@ class RecipeRepository(
                 limit = 1,
             )
         )
+        val answer = subManager.watchAnswer(scope, subId)
+        var answered = false
         var sent = 0
         for (url in readRelays()) {
             if (relayPool.sendToRelayOrEphemeral(url, req)) sent++
@@ -475,9 +483,12 @@ class RecipeRepository(
             }
         } finally {
             collector.cancel()
+            answered = answer.isCompleted
+            answer.cancel()
             subManager.closeSubscription(subId)
         }
 
+        if (matches.isEmpty() && !answered) onNoAnswer()
         return dedupeNewestPerCoordinate(matches).firstOrNull()
     }
 

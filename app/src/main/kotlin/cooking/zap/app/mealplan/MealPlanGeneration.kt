@@ -262,9 +262,10 @@ object MealPlanGeneration {
 
     fun isMealSlotKey(value: String): Boolean = value in SLOT_SET
 
+    /** The d-tag is everything after the second colon: it may contain more. */
     fun isRecipeCoordinate(a: String): Boolean {
         if (!a.startsWith(RECIPE_KIND_PREFIX)) return false
-        val parts = a.split(":")
+        val parts = a.split(":", limit = 3)
         return parts.size == 3 && parts[1].isNotEmpty() && parts[2].isNotEmpty()
     }
 

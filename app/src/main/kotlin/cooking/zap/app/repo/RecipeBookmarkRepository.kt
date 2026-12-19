@@ -288,7 +288,9 @@ class RecipeBookmarkRepository(
     private val listsByDTag = HashMap<String, NostrEvent>()
 
     private val subCounter = AtomicInteger(0)
-    private var loadJob: Job? = null
+    @Volatile private var loadJob: Job? = null
+    /** Whose lists a relay has answered about. Until then, having none proves nothing. */
+    @Volatile private var answeredFor: String? = null
     private val writeMutex = Mutex()
 
     // Per-d-tag timestamp of the last Unconfirmed relay check (fail-fast window;
@@ -341,6 +343,18 @@ class RecipeBookmarkRepository(
                 _isLoading.value = false
             }
         }
+    }
+
+    /**
+     * Whether [lists] can be trusted for [pubkey]: some are here, or a relay said there
+     * are none. Waits for a load that's running, and starts one if none is.
+     */
+    suspend fun listsKnown(pubkey: String): Boolean {
+        fun known() = _lists.value.isNotEmpty() || answeredFor == pubkey
+        if (known()) return true
+        if (loadJob?.isActive != true) load(pubkey)
+        while (true) (loadJob?.takeIf { it.isActive } ?: break).join()
+        return known()
     }
 
     /**
@@ -643,6 +657,7 @@ class RecipeBookmarkRepository(
         // an account switch.
         loadJob?.cancel()
         loadJob = null
+        answeredFor = null
         synchronized(listsLock) { listsByDTag.clear() }
         lastUnconfirmedCheckMs.clear()
         _isLoading.value = false
@@ -843,6 +858,7 @@ class RecipeBookmarkRepository(
             }
         }
 
+        val answer = subManager.watchAnswer(scope, subId)
         val filter = listFilter(author)
         val req = ClientMessage.req(subId, filter)
         for (url in readRelays()) {
@@ -858,7 +874,9 @@ class RecipeBookmarkRepository(
                 subManager.awaitEoseCount(subId, expectedCount = expectedEose, timeoutMs = 8_000)
                 delay(EOSE_GRACE_MS)
             }
+            if (answer.isCompleted) answeredFor = author
         } finally {
+            answer.cancel()
             collector.cancelAndJoin()
             subManager.closeSubscription(subId)
         }

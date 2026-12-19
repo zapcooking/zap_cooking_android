@@ -3,6 +3,7 @@ package cooking.zap.app.repo
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Nip51
+import cooking.zap.app.nostr.Nip51PackFormat
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.PackFormats
 import cooking.zap.app.nostr.RecipeFormats
@@ -470,7 +471,7 @@ class RecipePackRepository(
     private fun parsePackSummary(event: NostrEvent): RecipePackSummary? {
         if (PackFormats.forEvent(event) == null) return null
         val dTag = event.tags.firstOrNull { it.size >= 2 && it[0] == "d" }?.get(1)?.trim().orEmpty()
-        if (dTag.isBlank()) return null
+        if (dTag.isBlank() || dTag.startsWith(Nip51PackFormat.EXPLORE_LIST_PREFIX)) return null
         val recipeATags = event.tags
             .asSequence()
             .filter { it.size >= 2 && it[0] == "a" }

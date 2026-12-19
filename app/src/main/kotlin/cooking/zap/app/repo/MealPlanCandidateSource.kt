@@ -44,6 +44,8 @@ class MealPlanCandidateSource(
     companion object {
         private const val TAG = "CheffyPlan"
         private const val EOSE_GRACE_MS = 2_000L
+        /** Longer than [RecipeRepository.requestRecipeEventByCoordinate] waits, or one silent relay discards what the others sent. */
+        private const val SAVED_TIMEOUT_MS = 12_000L
     }
 
     private val subCounter = AtomicInteger(0)
@@ -53,26 +55,28 @@ class MealPlanCandidateSource(
      * source-specific caps (explore 150, my-recipes 200). Phase 5 should pass
      * a generous limit and let [MealPlanGeneration.filterRecipeCandidates]
      * cap at 48 — truncating here would feed Cheffy an arbitrary slice.
+     *
+     * A source no relay answered about is incomplete, whatever the device had for it.
      */
     suspend fun collect(
         source: MealPlanGeneration.RecipeSource,
         userPubkey: String,
         limit: Int,
-    ): List<MealPlanCandidates.Candidate> {
-        if (limit <= 0) return emptyList()
+    ): MealPlanCandidates.Discovery {
+        if (limit <= 0) return MealPlanCandidates.Discovery(emptyList())
         val found = when (source) {
             MealPlanGeneration.RecipeSource.MY_RECIPES -> loadMyRecipes(userPubkey)
-            MealPlanGeneration.RecipeSource.SAVED -> loadSaved()
+            MealPlanGeneration.RecipeSource.SAVED -> loadSaved(userPubkey)
             MealPlanGeneration.RecipeSource.EXPLORE -> loadExplore()
             MealPlanGeneration.RecipeSource.ALL -> MealPlanCandidates.mergeLoaders(
                 listOf(
                     { loadMyRecipes(userPubkey) },
-                    { loadSaved() },
+                    { loadSaved(userPubkey) },
                     { loadExplore() },
                 ),
             )
         }
-        return found.take(limit)
+        return found.copy(candidates = found.candidates.take(limit))
     }
 
     /**
@@ -80,9 +84,9 @@ class MealPlanCandidateSource(
      * [userPubkey], limit 200, 8s EOSE + grace). Cache-first from ObjectBox.
      * Does **not** touch [RecipeRepository.loadAuthoredRecipes].
      */
-    private suspend fun loadMyRecipes(userPubkey: String): List<MealPlanCandidates.Candidate> {
+    private suspend fun loadMyRecipes(userPubkey: String): MealPlanCandidates.Discovery {
         val author = userPubkey.trim()
-        if (author.isEmpty()) return emptyList()
+        if (author.isEmpty()) return MealPlanCandidates.Discovery(emptyList())
         return loadWindow(
             cache = {
                 eventRepo.eventPersistence
@@ -104,7 +108,7 @@ class MealPlanCandidateSource(
      * Does **not** read [RecipeRepository.recipes] — that corpus is the live
      * feed window plus paging, not a stable Cheffy set.
      */
-    private suspend fun loadExplore(): List<MealPlanCandidates.Candidate> = loadWindow(
+    private suspend fun loadExplore(): MealPlanCandidates.Discovery = loadWindow(
         cache = {
             eventRepo.eventPersistence
                 ?.getEventsByKind(RecipeParser.RECIPE_KIND, MealPlanCandidates.EXPLORE_LIMIT)
@@ -117,26 +121,29 @@ class MealPlanCandidateSource(
     )
 
     /**
-     * Saved lists currently in memory. Does not call
-     * [RecipeBookmarkRepository.load] — that would cancel an in-flight
-     * cookbook tab query the same way authored load would. Phase 5 can
-     * pass already-loaded lists; login already paints them.
+     * Saved lists currently in memory. With none there, asks
+     * [RecipeBookmarkRepository.listsKnown] whether that's true, which never
+     * cancels an in-flight cookbook tab query. Login already paints them.
      *
      * Cache lookup is [RecipeRepository.findRecipeEventByCoordinate]: the
      * in-memory path already applies [RecipeFormats.forEvent] AND the deleted
      * filter; the ObjectBox fallback applies deleted but not the format gate.
      * We re-apply format + deleted + [HiddenRecipes] on every hit.
      */
-    private suspend fun loadSaved(): List<MealPlanCandidates.Candidate> {
+    private suspend fun loadSaved(userPubkey: String): MealPlanCandidates.Discovery {
+        if (!bookmarkRepo.listsKnown(userPubkey.trim())) {
+            return MealPlanCandidates.Discovery(emptyList(), incomplete = true)
+        }
         return MealPlanCandidates.resolveSaved(
             lists = bookmarkRepo.lists.value,
             cacheLookup = { kind, author, dTag ->
                 recipeRepo.findRecipeEventByCoordinate(kind, author, dTag)
             },
-            networkFetch = { kind, author, dTag ->
-                recipeRepo.requestRecipeEventByCoordinate(kind, author, dTag)
+            networkFetch = { kind, author, dTag, noAnswer ->
+                recipeRepo.requestRecipeEventByCoordinate(kind, author, dTag, noAnswer)
             },
             isUsable = ::isUsable,
+            timeoutMs = SAVED_TIMEOUT_MS,
             onDrop = { a -> Log.w(TAG, "Dropped unresolved saved coordinate $a") },
         )
     }
@@ -147,7 +154,7 @@ class MealPlanCandidateSource(
         subPrefix: String,
         cap: Int,
         authorGuard: String?,
-    ): List<MealPlanCandidates.Candidate> = withContext(processingContext) {
+    ): MealPlanCandidates.Discovery = withContext(processingContext) {
         val byA = LinkedHashMap<String, NostrEvent>()
         fun consider(event: NostrEvent) {
             if (authorGuard != null && event.pubkey != authorGuard) return
@@ -172,6 +179,8 @@ class MealPlanCandidateSource(
                 consider(event)
             }
         }
+        val answer = subManager.watchAnswer(scope, subId)
+        var answered = false
         val req = ClientMessage.req(subId, filters)
         var sent = 0
         for (url in readRelays()) {
@@ -186,14 +195,19 @@ class MealPlanCandidateSource(
                 )
                 delay(EOSE_GRACE_MS)
             }
+            answered = answer.isCompleted
         } finally {
+            answer.cancel()
             collector.cancelAndJoin()
             subManager.closeSubscription(subId)
         }
-        byA.values
-            .sortedByDescending { it.created_at }
-            .take(cap)
-            .mapNotNull { MealPlanCandidates.candidateFromEvent(it) }
+        MealPlanCandidates.Discovery(
+            candidates = byA.values
+                .sortedByDescending { it.created_at }
+                .take(cap)
+                .mapNotNull { MealPlanCandidates.candidateFromEvent(it) },
+            incomplete = !answered,
+        )
     }
 
     /**
