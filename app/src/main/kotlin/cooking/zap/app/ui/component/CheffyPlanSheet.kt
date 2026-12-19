@@ -360,6 +360,8 @@ private fun FormContent(
         onValueChange = onExclude,
         label = { Text(stringResource(R.string.cheffy_plan_exclude)) },
         placeholder = { Text(stringResource(R.string.cheffy_plan_exclude_hint)) },
+        // The filter only matches the words typed, so this must stay visible.
+        supportingText = { Text(stringResource(R.string.cheffy_plan_exclude_warning)) },
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
