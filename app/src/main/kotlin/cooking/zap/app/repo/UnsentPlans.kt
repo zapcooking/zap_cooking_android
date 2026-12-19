@@ -1,0 +1,80 @@
+package cooking.zap.app.repo
+
+import cooking.zap.app.mealplan.Schema
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+
+/** A save of a week that was signed and sent, and that no relay is known to have. */
+data class SentPlan(val version: ListVersion, val plan: Schema.MealPlan)
+
+/** One week with changes that no relay is known to have. */
+data class UnsentPlan(
+    val weekId: String,
+    val mine: Schema.MealPlan,
+    /** The version [mine] was changed from. Null when there was none. */
+    val base: Schema.MealPlan?,
+    val version: ListVersion,
+    val sent: List<SentPlan>,
+    /** What an older version of the app left here without knowing whether a relay had it. */
+    val unchecked: Schema.MealPlan? = null,
+)
+
+/**
+ * What waits on the phone for one account, in an [UnsentGroceryStore] of its own.
+ *
+ * @param unchecked ids of the plans an older version of this app left on the phone. It counted
+ * a save as done even when no relay had taken it, so these may never have been sent.
+ */
+data class UnsentPlans(val weeks: List<UnsentPlan> = emptyList(), val unchecked: Set<String> = emptySet()) {
+
+    @Serializable
+    private data class Stored(val weeks: List<StoredWeek> = emptyList(), val unchecked: Set<String> = emptySet())
+
+    @Serializable
+    private data class StoredWeek(
+        val id: String,
+        val mine: JsonObject,
+        val base: JsonObject? = null,
+        val at: Long = 0,
+        val versionId: String = "",
+        val sent: List<StoredSent> = emptyList(),
+        val unchecked: JsonObject? = null,
+    )
+
+    @Serializable
+    private data class StoredSent(val at: Long, val versionId: String, val plan: JsonObject)
+
+    fun encode(): String = json.encodeToString(
+        Stored(
+            weeks.map { w ->
+                StoredWeek(
+                    w.weekId, w.mine.json, w.base?.json, w.version.at, w.version.id,
+                    w.sent.map { StoredSent(it.version.at, it.version.id, it.plan.json) },
+                    w.unchecked?.json,
+                )
+            },
+            unchecked,
+        ),
+    )
+
+    companion object {
+        private val json = Json { ignoreUnknownKeys = true }
+
+        /** Throws when [text] can't be read. */
+        fun decode(text: String): UnsentPlans {
+            val stored = json.decodeFromString<Stored>(text)
+            return UnsentPlans(
+                stored.weeks.map { w ->
+                    UnsentPlan(
+                        w.id, Schema.MealPlan(w.mine), w.base?.let(Schema::MealPlan), ListVersion(w.at, w.versionId),
+                        w.sent.map { SentPlan(ListVersion(it.at, it.versionId), Schema.MealPlan(it.plan)) },
+                        w.unchecked?.let(Schema::MealPlan),
+                    )
+                },
+                stored.unchecked,
+            )
+        }
+    }
+}
