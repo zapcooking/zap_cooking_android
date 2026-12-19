@@ -877,7 +877,6 @@ class PlannerViewModel : ViewModel() {
                 }
                 plan = signed?.plan ?: r.stamped(
                     PlannerLogic.planOf(_weeks.value[weekId]) ?: return null,
-                    author,
                     after = maxOf(record.shown.at, record.sent.maxOfOrNull { it.version.at } ?: 0L),
                 )
             }

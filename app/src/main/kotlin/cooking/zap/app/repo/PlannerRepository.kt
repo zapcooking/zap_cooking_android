@@ -322,11 +322,11 @@ class PlannerRepository(
      * [plan] dated later than anything known about its week, so relays keep this one. [after]:
      * dates of saves that may have reached a relay.
      */
-    fun stamped(plan: Schema.MealPlan, author: String, after: Long): Schema.MealPlan =
+    fun stamped(plan: Schema.MealPlan, after: Long): Schema.MealPlan =
         PlannerMutations.stampForPublish(
             plan,
             nowSeconds = nowSeconds(),
-            floorSeconds = maxOf(after, newestSeen[plan.week]?.created_at ?: 0L, deletedAt(author, plan.week)),
+            floorSeconds = maxOf(after, newestSeen[plan.week]?.created_at ?: 0L),
         )
 
     /** Throws when the signer refuses, or can't be reached. */

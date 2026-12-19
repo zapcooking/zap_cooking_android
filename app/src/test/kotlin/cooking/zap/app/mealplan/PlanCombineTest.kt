@@ -144,6 +144,12 @@ class PlanCombineTest {
     }
 
     @Test
+    fun fieldsThisAppDoesNotKnow_areKeptWhenOnlyMineHasThem() {
+        val mine = plan(dinner("mon", text("Cod"), """"mood":"a""""), """"color":"red"""")
+        combines(plan(), mine, plan(), mine)
+    }
+
+    @Test
     fun servingsChangedThereAndTheMealHere_asks() {
         val was = plan(dinner("mon", """{"type":"text","text":"Cod","servings":2}"""))
         val newer = plan(dinner("mon", """{"type":"text","text":"Cod","servings":4}"""))

@@ -289,8 +289,15 @@ class PlannerLoadTest {
     /** What the phone keeps for each account. */
     private val phone = ConcurrentHashMap<String, String>()
     @Volatile private var phoneUnreadable = false
+    /** Holds up reading what's kept for [me]. */
+    @Volatile private var slowRead: java.util.concurrent.CountDownLatch? = null
     private val unsent = object : UnsentGroceryStore {
-        override fun read(author: String) = if (phoneUnreadable) error("unreadable") else phone[author]
+        override fun read(author: String): String? {
+            if (phoneUnreadable) error("unreadable")
+            val text = phone[author]
+            slowRead?.takeIf { author == me.pubkeyHex }?.await(10, java.util.concurrent.TimeUnit.SECONDS)
+            return text
+        }
         override fun write(author: String, text: String?) {
             if (text == null) phone.remove(author) else phone[author] = text
         }
@@ -1249,6 +1256,7 @@ class PlannerLoadTest {
     @Test
     fun backOnline_bothAreKept_withoutARefresh() = runBlocking {
         val vm = openThenOffline()
+        vm.resendMs = emptyList() // reconnecting has to be enough
         assertTrue(add(vm, "tue", "Soup"))
         saveNow(vm)
         awaitWhy(vm, NotSaved.UNCONFIRMED)
@@ -1311,6 +1319,30 @@ class PlannerLoadTest {
         bind(vm)
         awaitSaved("Cod", "Soup")
         assertEquals(listOf("Pasta", "Tacos"), saved(someoneElse))
+    }
+
+    @Test
+    fun switchingAccountsWhileThePhoneIsRead_theirChangesDoNotMix() = runBlocking {
+        save(plan(1_760_000_000, someoneElse, "mon" to "Pasta"))
+        val old = openThenOffline()
+        assertTrue(add(old, "tue", "Soup"))
+        val reading = java.util.concurrent.CountDownLatch(1)
+        delay(300) // it has reached the phone
+        old.clear()
+        goOnline()
+        slowRead = reading
+        val vm = planner() // starts reading me's changes
+        delay(300)
+        signedIn = someoneElse
+        bind(vm)
+        reading.countDown()
+        delay(1_000)
+        open(vm)
+        assertEquals(listOf("Pasta"), shown(vm))
+        assertFalse(vm.isDirty(week))
+        delay(1_000)
+        assertEquals(listOf("Pasta"), saved(someoneElse))
+        assertEquals(listOf("Cod"), saved())
     }
 
     @Test
@@ -1479,7 +1511,7 @@ class PlannerLoadTest {
     @Test
     fun sendingAgain_asksTheSignerOnlyOnce_untilTheWeekChanges() = runBlocking {
         save(plan(1_760_000_000, me, "mon" to "Cod"))
-        val newer = plan(later(), me, "mon" to "Cod", "thu" to "Pizza")
+        val newer = plan(1_760_000_100, me, "mon" to "Cod", "thu" to "Pizza")
         val vm = planner()
         open(vm)
         me.approvals.set(0)
@@ -1494,7 +1526,7 @@ class PlannerLoadTest {
         goOnline()
         delay(2_500)
         assertEquals("asked again about the same week", 1, me.approvals.get())
-        // Something else was saved, so the signed one would wipe it.
+        // Something else was saved, though dated before the signed one, so the signed one would wipe it.
         save(newer)
         refuseEvents.clear()
         vm.retrySave(week)
@@ -1582,6 +1614,8 @@ class PlannerLoadTest {
     @Test
     fun phoneCanBeReadAgain_theNextEditIsEnough() = runBlocking {
         val vm = changedWhileUnreadable("wed", "Tacos")
+        vm.resendMs = emptyList()
+        delay(3_000) // whatever connecting and loading set off is over
         phoneUnreadable = false
         assertTrue(add(vm, "fri", "Pie"))
         withTimeoutOrNull(1_500) { while ("Soup" !in shown(vm)) delay(20) }
@@ -1596,6 +1630,8 @@ class PlannerLoadTest {
         phoneUnreadable = true
         val vm = planner()
         open(vm)
+        vm.resendMs = emptyList()
+        delay(3_000) // whatever connecting and loading set off is over
         phoneUnreadable = false
         assertTrue(add(vm, "tue", "Stew"))
         val sent = withTimeoutOrNull(10_000) {
@@ -1712,6 +1748,8 @@ class PlannerLoadTest {
         open(vm)
         assertTrue(add(vm, "wed", "Tacos"))
         saveNow(vm)
+        refresh(vm) // only finds the copy on the phone, which still doesn't mean a relay has it
+        assertTrue(vm.isDirty(week))
         goOnline()
         awaitSaved("Cod", "Soup", "Tacos", "Pizza")
     }
