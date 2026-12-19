@@ -131,6 +131,12 @@ class PlannerLoadTest {
         if ((relay[key]?.at() ?: 0L) < e.at()) relay[key] = e
     }
 
+    /** These say they didn't take an event, though some still store it. */
+    private val refuseEvents: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val storeAnyway: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** These take an event and never say so. */
+    private val quietAboutSaves: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     /** Relay lists, held by every relay that answers. */
     private val relayLists = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
 
@@ -147,6 +153,18 @@ class PlannerLoadTest {
 
     private fun setAll(mode: Mode) = urls.forEach { modes[it] = mode }
 
+    private suspend fun goOffline() {
+        setAll(Mode.DOWN)
+        pool.reconnectAll()
+        withTimeout(10_000) { pool.connectedCount.first { it == 0 } }
+    }
+
+    private suspend fun goOnline() {
+        setAll(Mode.ANSWERS)
+        pool.reconnectAll()
+        withTimeout(10_000) { pool.connectedCount.first { it == urls.size } }
+    }
+
     @Before
     fun up() = runBlocking {
         Dispatchers.setMain(UnconfinedTestDispatcher())
@@ -160,8 +178,9 @@ class PlannerLoadTest {
                         val m = Json.parseToJsonElement(text).jsonArray
                         when (m[0].jsonPrimitive.content) {
                             "EVENT" -> {
-                                store(url, m[1].jsonObject)
-                                webSocket.send("""["OK",${m[1].jsonObject["id"]},true,""]""")
+                                val took = url !in refuseEvents
+                                if (took || url in storeAnyway) store(url, m[1].jsonObject)
+                                if (url !in quietAboutSaves) webSocket.send("""["OK",${m[1].jsonObject["id"]},$took,""]""")
                             }
                             "REQ" -> if (relayListsUnanswered && m[2].jsonObject["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == 10002 } == true) {
                                 Unit
@@ -1041,5 +1060,60 @@ class PlannerLoadTest {
         saveNow(vm)
         assertFalse("the new account was asked to sign it", someoneElse.encrypting.isCompleted)
         assertEquals(listOf("Pizza"), saved(someoneElse))
+    }
+
+    // ---- changes made offline ------------------------------------------------
+
+    /** Seth's steps: a meal added in airplane mode, and another day's saved somewhere else meanwhile. */
+    @Test
+    fun offlineMeal_thenAnotherDaySavedElsewhere_aRefreshKeepsBoth() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val vm = planner()
+        open(vm)
+        goOffline()
+        assertTrue(add(vm, "tue", "Soup"))
+        saveNow(vm)
+        save(plan(System.currentTimeMillis() / 1000 + 60, me, "mon" to "Cod", "thu" to "Pizza"))
+        goOnline()
+        refresh(vm)
+        withTimeoutOrNull(5_000) { while (saved().size < 3) delay(50) }
+        assertEquals("on screen", listOf("Cod", "Soup", "Pizza"), shown(vm))
+        assertEquals("on relays", listOf("Cod", "Soup", "Pizza"), saved())
+    }
+
+    /** The other order: the offline change is the later one. */
+    @Test
+    fun offlineMeal_laterThanAnotherDaySavedElsewhere_aSaveKeepsBoth() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val vm = planner()
+        open(vm)
+        goOffline()
+        assertTrue(add(vm, "tue", "Soup"))
+        saveNow(vm)
+        save(plan(1_760_000_100, me, "mon" to "Cod", "thu" to "Pizza"))
+        goOnline()
+        refresh(vm)
+        assertTrue(add(vm, "wed", "Tacos"))
+        saveNow(vm)
+        withTimeoutOrNull(5_000) { while (saved().size < 4) delay(50) }
+        assertEquals("on screen", listOf("Cod", "Soup", "Tacos", "Pizza"), shown(vm))
+        assertEquals("on relays", listOf("Cod", "Soup", "Tacos", "Pizza"), saved())
+    }
+
+    @Test
+    fun everyRelayRefusesASave_theMealIsNotCountedAsSaved() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val vm = planner()
+        open(vm)
+        refuseEvents += urls
+        assertTrue(add(vm, "tue", "Soup"))
+        saveNow(vm)
+        assertTrue("not saved", vm.isDirty(week))
+        refuseEvents.clear()
+        save(plan(System.currentTimeMillis() / 1000 + 60, me, "mon" to "Cod", "thu" to "Pizza"))
+        refresh(vm)
+        withTimeoutOrNull(5_000) { while (saved().size < 3) delay(50) }
+        assertEquals("on screen", listOf("Cod", "Soup", "Pizza"), shown(vm))
+        assertEquals("on relays", listOf("Cod", "Soup", "Pizza"), saved())
     }
 }
