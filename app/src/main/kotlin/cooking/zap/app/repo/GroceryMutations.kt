@@ -61,6 +61,12 @@ object GroceryMutations {
     /** Web derives these from an item's recipes, so they're wrong once a cook edits it. */
     private val RECALCULATED_FIELDS = setOf("sources", "unit", "normalizedName")
 
+    /** [item] with those fields, and whose it is, as [edited] has them. The rest of its fields stay. */
+    fun withEditedFields(item: GroceryItem, edited: GroceryItem): GroceryItem {
+        val fields = RECALCULATED_FIELDS + "origin"
+        return item.copy(extras = JsonObject(item.extras - fields + edited.extras.filterKeys { it in fields }))
+    }
+
     fun setChecked(list: GroceryList, itemId: String, checked: Boolean): GroceryList =
         list.copy(items = list.items.map { if (it.id == itemId) it.copy(checked = checked) else it })
 
