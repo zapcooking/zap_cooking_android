@@ -143,20 +143,19 @@ fun GrocerySection(
                     Text(stringResource(R.string.grocery_new_list))
                 }
             }
-            if (problem != null) {
-                Column(Modifier.padding(horizontal = 16.dp)) {
-                    RecordNotice(problem) { GroceryTryAgain(isLoading) { viewModel.retry() } }
-                }
-            }
             val unsaved = lists.filter { status.isUnsaved(it.id) }.map { it.title }
-            if (unsaved.isNotEmpty()) {
-                Column(Modifier.padding(horizontal = 16.dp)) { RecordNotice(unsavedListsText(unsaved)) }
-            }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 96.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                // Scrolls with the lists: at large text sizes these could fill a small screen.
+                if (problem != null) {
+                    item(key = "problem") {
+                        RecordNotice(problem) { GroceryTryAgain(isLoading) { viewModel.retry() } }
+                    }
+                }
+                if (unsaved.isNotEmpty()) item(key = "unsaved") { RecordNotice(unsavedListsText(unsaved)) }
                 items(lists, key = { it.id }) { list ->
                     GroceryListCard(
                         list = list,

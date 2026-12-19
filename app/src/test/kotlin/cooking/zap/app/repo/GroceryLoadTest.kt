@@ -74,6 +74,19 @@ class GroceryLoadTest {
     private val stored = ConcurrentHashMap<String, HashMap<String, JsonObject>>()
     private val server = MockWebServer()
     private lateinit var client: OkHttpClient
+
+    /** While set, relays keep their answers to the check before a save or delete until [releaseChecks]. */
+    @Volatile private var holdChecks = false
+    private val heldChecks = java.util.concurrent.LinkedBlockingQueue<() -> Unit>()
+
+    private fun whenReleased(subId: String, answer: () -> Unit) {
+        if (holdChecks && subId.startsWith("grocery-check-")) heldChecks += answer else answer()
+    }
+
+    private fun releaseChecks() {
+        holdChecks = false
+        while (true) (heldChecks.poll() ?: break)()
+    }
     private lateinit var pool: RelayPool
 
     /** A signer that can be slow, or say no. */
@@ -199,7 +212,7 @@ class GroceryLoadTest {
                             "REQ" -> if (relayListsUnanswered && m[2].jsonObject["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == 10002 } == true) {
                                 Unit
                             } else when (modes[url] ?: Mode.ANSWERS) {
-                                Mode.ANSWERS -> {
+                                Mode.ANSWERS -> whenReleased(m[1].jsonPrimitive.content) {
                                     m.drop(2).flatMap { onRelay(url, it.jsonObject) }.forEach { webSocket.send("""["EVENT",${m[1]},$it]""") }
                                     if (m[2].jsonObject["until"] == null || !laterPagesHang) {
                                         webSocket.send("""["EOSE",${m[1]}]""")
@@ -699,6 +712,21 @@ class GroceryLoadTest {
     }
 
     @Test
+    fun aRefreshBringsANewerVersionWhileSigning_whatWasSignedIsNotSent() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        add("Eggs")
+        val saving = startSlowSave()
+        save(list(1_760_000_100, "Milk", "Bread"))
+        repo.load()
+        withTimeout(20_000) { repo.isLoading.first { !it } }
+        me.slow!!.complete(Unit)
+        saving.await()
+        assertEquals(listOf("Milk", "Bread", "Eggs"), saved())
+        assertEquals(listOf("Milk", "Bread", "Eggs"), shown())
+    }
+
+    @Test
     fun itChangesTwiceWhileSaving_stopsUntilTheCookTriesAgain() = runBlocking {
         save(list(1_760_000_000, "Milk"))
         open(); load()
@@ -983,6 +1011,24 @@ class GroceryLoadTest {
     }
 
     @Test
+    fun aRefreshBringsANewerVersionAfterTheTap_nothingIsDeleted() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        holdChecks = true
+        val result = nextResult()
+        val deleting = repo.deleteList("a")!!
+        withTimeout(5_000) { while (heldChecks.size < urls.size) delay(5) }
+        save(list(1_760_000_100, "Milk", "Bread"))
+        repo.load()
+        withTimeout(5_000) { repo.lists.first { it.single().items.size == 2 } }
+        releaseChecks()
+        deleting.join()
+        assertEquals(WriteResult.DeleteStopped("a", "List a", NotDeleted.CHANGED), result.await())
+        assertEquals(listOf("Milk", "Bread"), shown())
+        assertFalse("the signer was asked", me.deleting.isCompleted)
+    }
+
+    @Test
     fun aSaveUnderWayAtTheTap_isDeletedToo() = runBlocking {
         save(list(1_760_000_000, "Milk"))
         open(); load()
@@ -1173,6 +1219,20 @@ class GroceryLoadTest {
         add("Flour")
         repo.saveNow("a")
         assertEquals(NotSaved.DELETED, notice()!!.why)
+    }
+
+    @Test
+    fun keptAfterADeletionFromAClockThatIsAhead_staysKept() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        add("Eggs")
+        deletedElsewhere(System.currentTimeMillis() / 1000 + 600)
+        repo.saveNow("a")
+        assertEquals(NotSaved.DELETED, notice()!!.why)
+        repo.keepDeleted("a")
+        awaitSaved("Milk", "Eggs")
+        reopen(); load()
+        assertEquals(listOf("Milk", "Eggs"), shown())
     }
 
     @Test
