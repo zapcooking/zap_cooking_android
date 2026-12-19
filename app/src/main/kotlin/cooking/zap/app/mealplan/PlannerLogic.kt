@@ -22,8 +22,9 @@ object PlannerLogic {
     )
 
     /**
-     * Weeks to fetch: valid, missing (or force), and NOT dirty (pending save).
-     * Dirty-week guard — web PR9 data-loss race fix.
+     * Weeks to fetch: valid, missing (or force), and not [dirty] — web PR9 data-loss race
+     * fix. A refresh passes none: it must find out if there's a newer version than an
+     * unsaved week, and [cooking.zap.app.viewmodel.PlannerViewModel] then keeps the edit.
      */
     fun fetchTargets(
         weekIds: List<String>,

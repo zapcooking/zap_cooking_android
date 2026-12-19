@@ -82,6 +82,8 @@ class PlannerRepository(
         data class SignerError(override val weekId: String, val message: String) : WriteResult
         /** The plan belongs to an account that's no longer signed in, so nothing was saved. */
         data class AccountChanged(override val weekId: String) : WriteResult
+        /** This phone has received a newer version than the one that was changed, so nothing was saved. */
+        data class NewerExists(override val weekId: String) : WriteResult
     }
 
     private val _writeResults = MutableSharedFlow<WriteResult>(extraBufferCapacity = 16)
@@ -96,8 +98,11 @@ class PlannerRepository(
     /** Replaced by [reset], so a save the last account's signer never answered can't block the next one. */
     @Volatile private var writeMutex = Mutex()
 
-    /** The newest version of each week published this session. */
-    private val published = ConcurrentHashMap<String, NostrEvent>()
+    /** The newest version of each week received or published this session, even if it's locked. */
+    private val newestSeen = ConcurrentHashMap<String, NostrEvent>()
+
+    /** Ids of the versions published this session. */
+    private val ownSaves: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     /** Write relays found by [ownWriteRelays]. Empty when the cook has no relay list. */
     private val foundWriteRelays = ConcurrentHashMap<String, List<String>>()
@@ -115,8 +120,14 @@ class PlannerRepository(
      *
      * Returns a map keyed by weekId. An absent key means relays confirmed there's no plan
      * for that week; a week they didn't answer about is [MealPlanFetchResult.Unavailable].
+     *
+     * [retriedWeek]: the cook tapped Retry on this week, so their signer may be asked for it
+     * again, once, even if they declined before. Another decline ends it.
      */
-    suspend fun fetchMealPlans(weekIds: List<String>): Map<String, MealPlanFetchResult> =
+    suspend fun fetchMealPlans(
+        weekIds: List<String>,
+        retriedWeek: String? = null,
+    ): Map<String, MealPlanFetchResult> =
         withContext(processingContext) {
             val author = userPubkeyProvider()?.trim().orEmpty()
             val signer = signerProvider()
@@ -128,19 +139,30 @@ class PlannerRepository(
             val read = fetchFromRelays(author, weekIds.map { Week.dTagForWeek(it) })
             val fromRelays = read.events.filter(::isWanted)
             fromRelays.forEach { eventRepo.cacheEvent(it) }
+            if (userPubkeyProvider() == author) PlannerLogic.newestPerWeek(fromRelays).forEach(::sawVersion)
             // Looked up after the relays answer, so a save made meanwhile is included.
             val candidates = fromRelays + onThisPhone(author)
             val newest = PlannerLogic.newestPerWeek(candidates)
             val relayIds = fromRelays.mapTo(HashSet()) { it.id }
 
             val out = LinkedHashMap<String, MealPlanFetchResult>()
-            for (weekId in weekIds) {
+            val gate = decryptGate
+            val denialsBefore = gate.denials
+            // The week the cook is waiting for goes first.
+            for (weekId in weekIds.sortedByDescending { it == retriedWeek }) {
                 val event = newest[weekId]
                 if (event == null) {
                     if (!read.complete) out[weekId] = MealPlanFetchResult.Unavailable(weekId)
                     continue
                 }
-                out[weekId] = when (val parsed = MealPlanEvents.decryptPlanEvent(event, weekId, signer, decryptGate)) {
+                if (retriedWeek != null && gate.denials != denialsBefore) {
+                    out[weekId] = MealPlanFetchResult.DecryptFailed(weekId, event, "Declined since Retry")
+                    continue
+                }
+                val parsed = MealPlanEvents.decryptPlanEvent(
+                    event, weekId, signer, gate, askAgain = weekId == retriedWeek,
+                )
+                out[weekId] = when (parsed) {
                     is Schema.MealPlanPayloadResult.Ok -> {
                         // The next save must be dated after the version it replaces.
                         if (userPubkeyProvider() == author) lastPublishStamp.merge(weekId, event.created_at, ::maxOf)
@@ -159,9 +181,26 @@ class PlannerRepository(
     private fun isWanted(event: NostrEvent): Boolean =
         MealPlanEvents.weekIdFrom(event) != null && eventRepo.deletedEventsRepo?.isEventDeleted(event) != true
 
-    /** Saved copies, and ones published this session that may not be stored yet. */
+    /** Saved copies, and ones from this session that may not be stored yet. */
     private fun onThisPhone(author: String): List<NostrEvent> =
-        (savedOnPhone(author) + published.values.filter { it.pubkey == author }).filter(::isWanted)
+        (savedOnPhone(author) + newestSeen.values.filter { it.pubkey == author }).filter(::isWanted)
+
+    private fun sawVersion(weekId: String, event: NostrEvent) {
+        newestSeen.merge(weekId, event) { old, new ->
+            if (PlannerLogic.supersedes(new.created_at, new.id, old.created_at, old.id)) new else old
+        }
+    }
+
+    fun isOwnSave(event: NostrEvent): Boolean = event.id in ownSaves
+
+    /** Whether a version newer than [basedOn] has arrived that wasn't saved here. */
+    private fun newerExists(weekId: String, basedOn: Long?): Boolean {
+        val newest = newestSeen[weekId] ?: return false
+        return basedOn != null && newest.created_at > basedOn && !isOwnSave(newest) && isWanted(newest)
+    }
+
+    private fun lastStamp(weekId: String): Long =
+        maxOf(lastPublishStamp[weekId] ?: 0L, newestSeen[weekId]?.created_at ?: 0L)
 
     private suspend fun fetchFromRelays(author: String, dTags: List<String>): OwnRecords {
         val (own, allKnown) = ownWriteRelays(author)
@@ -211,24 +250,29 @@ class PlannerRepository(
 
     /**
      * Sign + cache + publish [plan] (monotonic stamp), pantry-excluded. With [author],
-     * refuses to save as any other account, before signing and again after.
+     * refuses to save as any other account. With [basedOn], the date of the version that was
+     * changed, refuses to replace a newer one. Both are checked before signing and again after.
      */
-    suspend fun saveMealPlan(plan: Schema.MealPlan, author: String? = null): WriteResult {
+    suspend fun saveMealPlan(plan: Schema.MealPlan, author: String? = null, basedOn: Long? = null): WriteResult {
         val signer = signerProvider() ?: return WriteResult.SignerMissing(plan.week)
         if (author != null && signer.pubkeyHex != author) return WriteResult.AccountChanged(plan.week)
         return writeMutex.withLock {
+            if (newerExists(plan.week, basedOn)) return@withLock WriteResult.NewerExists(plan.week)
             val stamped = PlannerMutations.stampForPublish(
                 plan,
                 nowSeconds = nowSeconds(),
-                floorSeconds = lastPublishStamp[plan.week] ?: 0L,
+                floorSeconds = lastStamp(plan.week),
             )
             try {
                 val event = MealPlanEvents.createPlanEvent(signer, stamped)
                 if (author != null && userPubkeyProvider() != author) {
                     return@withLock WriteResult.AccountChanged(stamped.week)
                 }
+                // One may have arrived while the signer was waiting for the cook.
+                if (newerExists(stamped.week, basedOn)) return@withLock WriteResult.NewerExists(stamped.week)
                 eventRepo.cacheEvent(event)
-                published[stamped.week] = event
+                ownSaves += event.id
+                sawVersion(stamped.week, event)
                 lastPublishStamp[stamped.week] = stamped.updatedAt
                 val count = relayPool.sendToWriteRelaysExcluding(ClientMessage.event(event), WRITE_EXCLUDE)
                 if (count > 0) WriteResult.Ok(stamped.week, count, stamped)
@@ -246,12 +290,18 @@ class PlannerRepository(
      * last publish so NIP-09's up-to-created_at rule doesn't leave the newest
      * plan alive (grocery #174 precedent).
      */
-    suspend fun deleteMealPlan(weekId: String, lastKnownUpdatedAt: Long = 0L, author: String? = null): WriteResult {
+    suspend fun deleteMealPlan(
+        weekId: String,
+        lastKnownUpdatedAt: Long = 0L,
+        author: String? = null,
+        basedOn: Long? = null,
+    ): WriteResult {
         val signer = signerProvider() ?: return WriteResult.SignerMissing(weekId)
         if (author != null && signer.pubkeyHex != author) return WriteResult.AccountChanged(weekId)
         val eventId = latestEventIdFor(signer.pubkeyHex, weekId)
         return writeMutex.withLock {
-            val prior = maxOf(lastKnownUpdatedAt, lastPublishStamp[weekId] ?: 0L)
+            if (newerExists(weekId, basedOn)) return@withLock WriteResult.NewerExists(weekId)
+            val prior = maxOf(lastKnownUpdatedAt, lastStamp(weekId))
             val deleteStamp = maxOf(nowSeconds(), prior + 1)
             try {
                 val deletion = MealPlanEvents.createDeletionEvent(
@@ -260,7 +310,8 @@ class PlannerRepository(
                 if (author != null && userPubkeyProvider() != author) {
                     return@withLock WriteResult.AccountChanged(weekId)
                 }
-                published.remove(weekId)
+                if (newerExists(weekId, basedOn)) return@withLock WriteResult.NewerExists(weekId)
+                newestSeen.remove(weekId)
                 eventRepo.deletedEventsRepo?.markDeletedAddress(
                     KIND,
                     signer.pubkeyHex,
@@ -289,7 +340,8 @@ class PlannerRepository(
     fun reset() {
         decryptGate = SignerDecryptGate()
         lastPublishStamp.clear()
-        published.clear()
+        newestSeen.clear()
+        ownSaves.clear()
         writeMutex = Mutex()
     }
 

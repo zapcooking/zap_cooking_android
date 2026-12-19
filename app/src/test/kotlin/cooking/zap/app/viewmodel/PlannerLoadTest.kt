@@ -84,7 +84,13 @@ class PlannerLoadTest {
         @Volatile var deniesSaves = false
         @Volatile var slowUnlock: CompletableDeferred<Unit>? = null
         @Volatile var unlocking = CompletableDeferred<Unit>()
+        /** What the cook declines to unlock. */
         val locked: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        /** Everything it was asked to unlock. */
+        val asked = java.util.concurrent.CopyOnWriteArrayList<String>()
+
+        /** For the test itself: never slow or refused. */
+        suspend fun readDirectly(ciphertext: String, peerPubkeyHex: String) = inner.nip44Decrypt(ciphertext, peerPubkeyHex)
 
         override suspend fun nip44Encrypt(plaintext: String, peerPubkeyHex: String): String {
             if (deniesSaves) throw SignerCancelledException("no")
@@ -94,6 +100,7 @@ class PlannerLoadTest {
         }
 
         override suspend fun nip44Decrypt(ciphertext: String, peerPubkeyHex: String): String {
+            asked += ciphertext
             if (ciphertext in locked) throw SignerCancelledException("no")
             unlocking.complete(Unit)
             slowUnlock?.await()
@@ -270,8 +277,7 @@ class PlannerLoadTest {
     private suspend fun saved(signer: TestSigner = me, url: String = urls[0]): List<String> {
         delay(300)
         val e = synchronized(stored) { stored[url]?.get("${signer.pubkeyHex}|$dTag") } ?: return emptyList()
-        signer.locked.clear()
-        val text = signer.nip44Decrypt(e["content"]!!.jsonPrimitive.content, signer.pubkeyHex)
+        val text = signer.readDirectly(e["content"]!!.jsonPrimitive.content, signer.pubkeyHex)
         return dinners((Schema.parseMealPlanPayload(text, week) as Schema.MealPlanPayloadResult.Ok).plan)
     }
 
@@ -459,18 +465,41 @@ class PlannerLoadTest {
     }
 
     @Test
-    fun editDuringARefresh_isKept() = runBlocking {
+    fun duringARefresh_theWeekShowsButCantBeChanged() = runBlocking {
         save(plan(1_760_000_000, me, "mon" to "Cod"))
         val vm = planner()
         open(vm)
         setAll(Mode.SILENT)
         vm.refresh()
         delay(300)
+        assertEquals(listOf("Cod"), shown(vm))
+        assertTrue(week in vm.refreshingWeeks.value)
+        assertFalse(add(vm, "tue", "Soup"))
+        // It failed, so editing is back.
+        awaitLoad(vm)
+        assertFalse(week in vm.refreshingWeeks.value)
+        assertTrue(week in vm.staleWeeks.value)
+        assertTrue(add(vm, "tue", "Soup"))
+    }
+
+    @Test
+    fun refreshWaitingOnTheSigner_doesNotStopEditsForever() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val vm = planner()
+        open(vm)
+        vm.refreshHoldMs = 200
+        save(plan(1_760_000_100, me, "mon" to "Pizza"))
+        val unlocked = slowRefresh(vm)
+        withTimeout(5_000) { vm.refreshingWeeks.first { it.isEmpty() } }
+        assertTrue(week in vm.staleWeeks.value)
+        // The newer version has arrived, so this can't replace it.
         assertTrue(add(vm, "tue", "Soup"))
         saveNow(vm)
-        awaitLoad(vm)
+        assertEquals(listOf("Pizza"), saved())
+        unlocked.complete(Unit)
+        awaitNewer(vm)
         assertEquals(listOf("Cod", "Soup"), shown(vm))
-        assertEquals(listOf("Cod", "Soup"), saved())
+        assertEquals(listOf("Pizza"), saved())
     }
 
     /** A refresh that has read the old version and is waiting for it to be unlocked. */
@@ -484,30 +513,220 @@ class PlannerLoadTest {
     }
 
     @Test
-    fun refreshFinishesBeforeAnEditIsSaved_theEditIsKept() = runBlocking {
+    fun staleWeek_retryFindsANewerOne_itIsShownAndNotReplaced() = runBlocking {
         save(plan(1_760_000_000, me, "mon" to "Cod"))
         val vm = planner()
         open(vm)
+        setAll(Mode.SILENT)
+        refresh(vm)
+        assertTrue(week in vm.staleWeeks.value)
+        save(plan(1_760_000_100, me, "mon" to "Pizza"))
+        setAll(Mode.ANSWERS)
         val unlocked = slowRefresh(vm)
-        assertTrue(add(vm, "tue", "Soup"))
+        assertFalse("while the newer week is on its way", add(vm, "tue", "Soup"))
         unlocked.complete(Unit)
         awaitLoad(vm)
-        assertEquals(listOf("Cod", "Soup"), shown(vm))
+        assertEquals(listOf("Pizza"), shown(vm))
+        assertTrue(add(vm, "tue", "Soup"))
         saveNow(vm)
-        assertEquals(listOf("Cod", "Soup"), saved())
+        assertEquals(listOf("Pizza", "Soup"), saved())
+    }
+
+    // ---- a week the cook declined to unlock ----------------------------------
+
+    private suspend fun retry(vm: PlannerViewModel): PlannerWeekState {
+        vm.retry()
+        withTimeoutOrNull(2_000) { vm.loading.first { it } }
+        return awaitLoad(vm)
     }
 
     @Test
-    fun refreshFinishesAfterANewerSave_theSaveIsKept() = runBlocking {
+    fun declinedWeek_onlyRetryAsksAgain_onceEachTime() = runBlocking {
+        val cod = plan(1_760_000_000, me, "mon" to "Cod")
+        save(cod)
+        me.locked += cod.content
+        val vm = planner()
+        assertTrue(open(vm) is PlannerWeekState.DecryptFailed)
+        refresh(vm)
+        assertEquals("a refresh", 1, me.asked.size)
+        // Two declines in a row stop all other asking, but not Retry.
+        repeat(3) {
+            assertTrue(retry(vm) is PlannerWeekState.DecryptFailed)
+            assertEquals("Retry", it + 2, me.asked.size)
+        }
+        refresh(vm)
+        assertEquals("a refresh", 4, me.asked.size)
+        me.locked.clear()
+        retry(vm)
+        assertEquals(listOf("Cod"), shown(vm))
+        assertEquals(5, me.asked.size)
+    }
+
+    @Test
+    fun declinedAgain_theWeeksBesideItAreNotAskedAbout() = runBlocking {
+        val cod = plan(1_760_000_000, me, "mon" to "Cod")
+        save(cod)
+        me.locked += cod.content
+        val vm = planner()
+        assertTrue(open(vm) is PlannerWeekState.DecryptFailed)
+        val next = MealPlanEvents.createPlanEvent(me, Schema.createEmptyMealPlan("2026-W30"))
+        save(next)
+        retry(vm)
+        assertEquals(listOf(cod.content, cod.content), me.asked)
+        me.locked.clear()
+        retry(vm)
+        assertEquals(listOf("Cod"), shown(vm))
+        assertEquals("first the week on screen", cod.content, me.asked[2])
+    }
+
+    // ---- an unsaved edit, and a newer version --------------------------------
+
+    private suspend fun awaitNewer(vm: PlannerViewModel): PlannerViewModel.NewerVersion {
+        withTimeout(10_000) { vm.newerVersions.first { v -> v[week]?.let { it.plan != null || it.locked } == true } }
+        awaitLoad(vm)
+        return vm.newerVersions.value[week]!!
+    }
+
+    /** "Soup" was added to "Cod" but not saved, and a refresh finds "Pizza". */
+    private suspend fun unsavedThenNewer(lock: Boolean = false): PlannerViewModel {
         save(plan(1_760_000_000, me, "mon" to "Cod"))
         val vm = planner()
         open(vm)
-        val unlocked = slowRefresh(vm)
+        me.deniesSaves = true
         assertTrue(add(vm, "tue", "Soup"))
         saveNow(vm)
+        me.deniesSaves = false
+        val newer = plan(1_760_000_100, me, "mon" to "Pizza")
+        if (lock) me.locked += newer.content
+        save(newer)
+        vm.refresh()
+        val found = awaitNewer(vm)
+        assertEquals(lock, found.locked)
+        assertEquals(if (lock) emptyList<String>() else listOf("Pizza"), dinners(found.plan))
+        assertEquals("the cook's version stays", listOf("Cod", "Soup"), shown(vm))
+        return vm
+    }
+
+    @Test
+    fun unsavedEdit_andANewerVersion_nothingIsSavedUntilTheCookChooses() = runBlocking {
+        val vm = unsavedThenNewer()
+        assertFalse(add(vm, "wed", "Tacos"))
+        saveNow(vm)
+        vm.deleteWeek(week)
+        // Leaving and coming back isn't a choice.
+        vm.bind(repo, { true }, signedIn.pubkeyHex, visit = "again")
+        vm.load()
+        awaitNewer(vm)
+        delay(PlannerViewModel.SAVE_DEBOUNCE_MS + 300)
+        assertEquals(listOf("Cod", "Soup"), shown(vm))
+        assertEquals(listOf("Pizza"), saved())
+    }
+
+    @Test
+    fun unsavedEdit_andANewerVersion_keepMine() = runBlocking {
+        val vm = unsavedThenNewer()
+        vm.keepMine(week)
+        withTimeout(5_000) { while (saved() != listOf("Cod", "Soup")) delay(50) }
+        assertTrue(vm.newerVersions.value.isEmpty())
+        assertTrue(add(vm, "wed", "Tacos"))
+        saveNow(vm)
+        assertEquals(listOf("Cod", "Soup", "Tacos"), saved())
+    }
+
+    @Test
+    fun unsavedEdit_andANewerVersion_useTheNewerOne() = runBlocking {
+        val vm = unsavedThenNewer()
+        setAll(Mode.DOWN) // it's already here, so this works offline
+        vm.useNewer(week)
+        withTimeout(10_000) { vm.weeks.first { dinners(PlannerLogic.planOf(it[week])) == listOf("Pizza") } }
+        assertFalse(vm.isDirty(week))
+        assertTrue(vm.newerVersions.value.isEmpty())
+        assertEquals(listOf("Pizza"), saved())
+    }
+
+    @Test
+    fun evenNewerVersionBeforeTheChoiceIsSaved_asksAgain() = runBlocking {
+        val vm = unsavedThenNewer()
+        save(plan(1_760_000_200, me, "mon" to "Curry"))
+        repo.fetchMealPlans(listOf(week)) // it has arrived, but isn't on screen
+        vm.keepMine(week)
+        withTimeout(10_000) { vm.newerVersions.first { dinners(it[week]?.plan) == listOf("Curry") } }
+        assertEquals(listOf("Cod", "Soup"), shown(vm))
+        assertEquals(listOf("Curry"), saved())
+    }
+
+    @Test
+    fun evenNewerVersionWhileTheSignerAsks_asksAgain() = runBlocking {
+        val vm = unsavedThenNewer()
+        val approve = CompletableDeferred<Unit>()
+        me.encrypting = CompletableDeferred()
+        me.slow = approve
+        vm.keepMine(week)
+        withTimeout(5_000) { me.encrypting.await() }
+        me.slow = null
+        save(plan(1_760_000_200, me, "mon" to "Curry"))
+        repo.fetchMealPlans(listOf(week))
+        approve.complete(Unit)
+        withTimeout(10_000) { vm.newerVersions.first { dinners(it[week]?.plan) == listOf("Curry") } }
+        assertEquals(listOf("Curry"), saved())
+    }
+
+    @Test
+    fun unsavedEdit_andANewerLockedVersion_retryUnlocksItThenAsks() = runBlocking {
+        val vm = unsavedThenNewer(lock = true)
+        vm.keepMine(week) // not offered, and refused
+        assertFalse(add(vm, "wed", "Tacos"))
+        saveNow(vm)
+        delay(300)
+        assertEquals(listOf("Cod", "Soup"), shown(vm))
+        assertEquals(listOf("Pizza"), saved())
+        me.locked.clear()
+        vm.refresh() // only Retry asks the signer again
+        delay(1_000)
+        awaitLoad(vm)
+        assertTrue(vm.newerVersions.value[week]!!.locked)
+        vm.retry()
+        withTimeout(10_000) { vm.newerVersions.first { dinners(it[week]?.plan) == listOf("Pizza") } }
+        assertEquals(listOf("Cod", "Soup"), shown(vm))
+        assertEquals(listOf("Pizza"), saved())
+    }
+
+    @Test
+    fun leavingWithAnUnsavedEdit_keepsIt_andLoadsTheRestAgain() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val vm = planner()
+        open(vm)
+        me.deniesSaves = true
+        assertTrue(add(vm, "tue", "Soup"))
+        saveNow(vm)
+        me.deniesSaves = false
+        vm.bind(repo, { true }, signedIn.pubkeyHex, visit = "again")
+        assertEquals(setOf(week), vm.weeks.value.keys)
+        assertEquals(week, vm.currentWeekId.value)
+        vm.load()
+        withTimeout(10_000) { while (saved() != listOf("Cod", "Soup")) delay(50) }
+        assertTrue(vm.newerVersions.value.isEmpty())
+    }
+
+    @Test
+    fun saveFinishesDuringARefresh_theSaveIsKept() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val vm = planner()
+        open(vm)
+        val approve = CompletableDeferred<Unit>()
+        me.encrypting = CompletableDeferred()
+        me.slow = approve
+        assertTrue(add(vm, "tue", "Soup"))
+        val saving = async(Dispatchers.Default) { vm.saveNow() }
+        withTimeout(5_000) { me.encrypting.await() }
+        val unlocked = slowRefresh(vm) // it read the week before the save
+        approve.complete(Unit)
+        saving.await()
         unlocked.complete(Unit)
         awaitLoad(vm)
         assertEquals(listOf("Cod", "Soup"), shown(vm))
+        assertTrue(vm.newerVersions.value.isEmpty())
+        assertEquals(listOf("Cod", "Soup"), saved())
     }
 
     @Test
@@ -619,7 +838,7 @@ class PlannerLoadTest {
         assertEquals(listOf("Cod", "Soup"), shown(vm))
         me.deniesSaves = false
         refresh(vm)
-        assertEquals(listOf("Cod", "Soup"), saved())
+        withTimeout(5_000) { while (saved() != listOf("Cod", "Soup")) delay(50) }
     }
 
     @Test

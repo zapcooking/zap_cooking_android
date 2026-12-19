@@ -1150,6 +1150,8 @@ fun WispNavHost(
                     context.getString(R.string.planner_error_signer_missing)
                 is cooking.zap.app.repo.PlannerRepository.WriteResult.SignerError ->
                     context.getString(R.string.planner_error_signer, result.message)
+                is cooking.zap.app.repo.PlannerRepository.WriteResult.NewerExists ->
+                    context.getString(R.string.planner_newer_exists)
                 is cooking.zap.app.repo.PlannerRepository.WriteResult.Ok,
                 is cooking.zap.app.repo.PlannerRepository.WriteResult.AccountChanged,
                 -> null
@@ -3830,11 +3832,13 @@ fun WispNavHost(
             }
         }
 
-        composable(Routes.RECIPES) {
+        composable(Routes.RECIPES) { visit ->
             val recipeFeedViewModel: RecipeFeedViewModel = viewModel()
             val recipePacksViewModel: RecipePacksViewModel = viewModel()
             val cookbookViewModel: CookbookViewModel = viewModel()
-            val plannerViewModel: cooking.zap.app.viewmodel.PlannerViewModel = viewModel()
+            // Kept while the app is open: it can hold changes that aren't saved yet.
+            val plannerViewModel: cooking.zap.app.viewmodel.PlannerViewModel =
+                viewModel(viewModelStoreOwner = activity)
             val plannerPubkey = feedViewModel.getUserPubkey()
             // DEBUG-only: plant / clean up an undecryptable meal-plan event so
             // the PR 8 DecryptFailed week state can be exercised on-device.
@@ -3880,11 +3884,13 @@ fun WispNavHost(
                     feedViewModel.recipeRepo,
                 ) { feedViewModel.getUserPubkey() }
             }
-            LaunchedEffect(signingMode, plannerPubkey) {
+            // Bound in composition, so the last account's weeks are gone before anything is drawn.
+            remember(signingMode, plannerPubkey, visit.id) {
                 plannerViewModel.bind(
                     feedViewModel.plannerRepo,
                     canWriteProvider = { signingMode != SigningMode.READ_ONLY && feedViewModel.getUserPubkey() != null },
                     accountKey = plannerPubkey,
+                    visit = visit.id,
                 )
             }
             val groceryListViewModel: cooking.zap.app.viewmodel.GroceryListViewModel = viewModel()

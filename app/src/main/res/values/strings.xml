@@ -926,6 +926,13 @@
     <string name="planner_load_failed_title">Couldn\'t load this week\'s plan</string>
     <string name="planner_load_failed_body">Check your connection and try again.</string>
     <string name="planner_stale_notice">This week couldn\'t be refreshed. It may be out of date.</string>
+    <string name="planner_refreshing">Refreshing…</string>
+    <string name="planner_newer_exists">Your changes to this week aren\'t saved, because there\'s a newer version. Choose which one to keep. The other will be replaced.</string>
+    <string name="planner_newer_locked">A newer version of this week couldn\'t be unlocked, so your changes aren\'t saved. Check your signer and try again.</string>
+    <string name="planner_keep_mine">Keep mine</string>
+    <string name="planner_use_newer">Use the newer one</string>
+    <string name="planner_see_newer">See the newer one</string>
+    <string name="planner_see_mine">See mine</string>
     <string name="planner_retry">Retry</string>
     <string name="planner_read_only_banner">This week was created by a newer version of Zap Cooking and is read-only here.</string>
     <string name="planner_week_notes">Week notes</string>
