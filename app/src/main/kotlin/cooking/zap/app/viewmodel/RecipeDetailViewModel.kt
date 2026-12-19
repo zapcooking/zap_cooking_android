@@ -153,13 +153,12 @@ class RecipeDetailViewModel : ViewModel() {
     fun computeNourish(api: ZapCookingApi, signer: NostrSigner?) {
         val event = _event.value ?: return
         val recipe = _recipe.value ?: return
-        val pubkey = signer?.pubkeyHex ?: return // READ_ONLY — no compute
+        if (signer == null) return // READ_ONLY — no compute
         if (_nourishUi.value == NourishUi.Computing) return
         val key = loadedKey
         _nourishUi.value = NourishUi.Computing
         viewModelScope.launch {
             val request = NourishComputeRequest(
-                pubkey = pubkey,
                 eventId = event.id,
                 title = recipe.title ?: "",
                 ingredients = recipe.content.ingredients,
@@ -170,7 +169,7 @@ class RecipeDetailViewModel : ViewModel() {
                 // Byte-exact with the server: SHA-256 over the raw event content (UTF-8), no trim.
                 contentHash = Nip98.sha256Hex(event.content.toByteArray(Charsets.UTF_8)),
             )
-            val result = api.computeNourish(request)
+            val result = api.computeNourish(request, signer)
             if (loadedKey != key) return@launch // navigated to another recipe — drop stale result
             _nourishUi.value = when (result) {
                 is NourishComputeResult.Success -> NourishUi.Scored(result.score)

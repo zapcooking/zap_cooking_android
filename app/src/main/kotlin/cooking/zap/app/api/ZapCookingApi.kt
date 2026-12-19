@@ -169,7 +169,7 @@ class ZapCookingApi(
      * no identity at all (today: `/api/extract-recipe/public`). Any
      * member-gated endpoint belongs on [authedPost]/[authedRaw] — do not add
      * a pubkey-in-body caller here without re-verifying the live server
-     * contract (see [computeNourish] for the one remaining case). Non-2xx throws
+     * contract. Non-2xx throws
      * [ZapCookingApiException] carrying the HTTP code + body, so callers can
      * distinguish 400 (bad URL) / 429 (rate-limited) / 403 (membership).
      */
@@ -280,48 +280,52 @@ class ZapCookingApi(
     }
 
     /**
-     * `POST /api/nourish` — member-gated compute (concern 2.4b). pubkey-in-body
-     * — the server's `requireMembership(body.pubkey)` still trusts the body and
-     * ignores any `Authorization` header (verified against frontend `main` and
-     * production on 2026-09-01). This is now the LAST AI endpoint on that
-     * shape: `/api/zappy`, `/api/zappy/scan` and `/api/extract-recipe` all
-     * moved to NIP-98. When `/api/nourish` follows, swap this to [authedRaw]
-     * exactly as [sendCheffy] did (issue #247). The response carries the
-     * score directly, so we parse it here (no pantry re-read); the server also
-     * publishes to pantry for future viewers. Uses the long-timeout compute
-     * client — LLM scoring + the awaited pantry publish routinely exceed 15s.
+     * `POST /api/nourish` — member-gated compute (concern 2.4b). **NIP-98 with
+     * body-hash binding**: since frontend commit 3ece3896 (2026-10-08) the
+     * server takes the caller from the verified `Authorization` header, answers
+     * 401 without one, and ignores a body `pubkey`, so
+     * [NourishComputeRequest] carries none. Goes through [authedRaw], like
+     * [sendCheffy]: the body is serialized once, and that String is both signed
+     * and sent. The response carries the score directly, so we parse it here
+     * (no pantry re-read); the server also publishes to pantry for future
+     * viewers. Uses the long-timeout compute client — LLM scoring + the awaited
+     * pantry publish routinely exceed 15s.
      * Lenient: ignores audience_scores/promptVersion/createdAt for v1.
      */
-    suspend fun computeNourish(request: NourishComputeRequest): NourishComputeResult =
-        withContext(Dispatchers.IO) {
-            try {
-                val bodyString = json.encodeToString(NourishComputeRequest.serializer(), request)
-                val httpRequest = Request.Builder()
-                    .url("$baseUrl/api/nourish")
-                    .post(bodyString.toRequestBody(jsonMediaType))
-                    .build()
-                HttpClientFactory.getComputeClient().newCall(httpRequest).execute().use { resp ->
-                    val body = resp.body?.string().orEmpty()
-                    if (resp.code == 403) return@withContext NourishComputeResult.MembersOnly
-                    if (!resp.isSuccessful) {
-                        return@withContext NourishComputeResult.Error(
-                            parseError(body) ?: "Couldn't compute the Nourish score (${resp.code})."
-                        )
-                    }
-                    val obj = json.parseToJsonElement(body).jsonObject
-                    val scores = obj["scores"]?.jsonObject
-                        ?: return@withContext NourishComputeResult.Error("No score in the response.")
-                    val score = NourishParser.parseScores(scores, NourishParser.extractImprovements(obj))
-                        ?.copy(macros = NourishParser.parseMacros(obj["macros"]))
-                        ?: return@withContext NourishComputeResult.Error("Couldn't read the Nourish score.")
-                    NourishComputeResult.Success(score)
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                NourishComputeResult.Error("Network error — please try again.")
+    suspend fun computeNourish(request: NourishComputeRequest, signer: NostrSigner): NourishComputeResult {
+        val bodyString = json.encodeToString(NourishComputeRequest.serializer(), request)
+        return try {
+            val resp = authedRaw(
+                method = "POST",
+                url = "$baseUrl/api/nourish",
+                bodyString = bodyString,
+                signer = signer,
+                httpClient = HttpClientFactory.getComputeClient(),
+            )
+            if (resp.code == 403) return NourishComputeResult.MembersOnly
+            if (resp.code == 401) return NourishComputeResult.Error(NOURISH_NOT_SIGNED_MESSAGE)
+            if (resp.code !in 200..299) {
+                return NourishComputeResult.Error(
+                    parseError(resp.body) ?: "Couldn't compute the Nourish score (${resp.code})."
+                )
             }
+            val obj = json.parseToJsonElement(resp.body).jsonObject
+            val scores = obj["scores"]?.jsonObject
+                ?: return NourishComputeResult.Error("No score in the response.")
+            val score = NourishParser.parseScores(scores, NourishParser.extractImprovements(obj))
+                ?.copy(macros = NourishParser.parseMacros(obj["macros"]))
+                ?: return NourishComputeResult.Error("Couldn't read the Nourish score.")
+            NourishComputeResult.Success(score)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: SignerRejectedException) {
+            NourishComputeResult.Error(NOURISH_NOT_SIGNED_MESSAGE)
+        } catch (e: SignerCancelledException) {
+            NourishComputeResult.Error(NOURISH_NOT_SIGNED_MESSAGE)
+        } catch (e: Exception) {
+            NourishComputeResult.Error("Network error — please try again.")
         }
+    }
 
     /**
      * `POST /api/zappy` — Cheffy, the member-gated kitchen-companion chat
@@ -856,6 +860,10 @@ class ZapCookingApi(
         internal const val CHEFFY_AUTH_REJECTED_MESSAGE =
             "Cheffy couldn't verify your key. Check your device clock and try again."
 
+        /** Nourish: the signer declined, or the server rejected the signature (401). */
+        internal const val NOURISH_NOT_SIGNED_MESSAGE =
+            "That didn't go through because it wasn't signed. Try again when you're ready."
+
         /** Companion-scope decoder for the pure response-mapping helpers below. */
         private val lenientJson = Json { ignoreUnknownKeys = true }
 
@@ -1117,14 +1125,14 @@ sealed interface ExtractAuthedResult {
 }
 
 /**
- * `POST /api/nourish` request (concern 2.4b). pubkey is the signed-in user's
- * (membership gate); recipePubkey/recipeDTag/contentHash let the server publish
+ * `POST /api/nourish` request (concern 2.4b). Identity is NOT in the body: the
+ * membership gate reads the signing pubkey from the NIP-98 header
+ * ([ZapCookingApi.computeNourish]). recipePubkey/recipeDTag/contentHash let the server publish
  * the result to pantry for future viewers. contentHash = SHA-256 of the recipe
  * event's raw content (UTF-8), byte-exact with the server.
  */
 @Serializable
 data class NourishComputeRequest(
-    val pubkey: String,
     val eventId: String,
     val title: String,
     val ingredients: List<String>,
