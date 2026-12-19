@@ -201,7 +201,7 @@
         <item quantity="other">%d новых поста</item>
     </plurals>
     <string name="fresh_caught_up_title">Вы всё просмотрели</string>
-    <string name="fresh_caught_up_subtitle">Пока это всё новое.</string>
+    <string name="fresh_caught_up_subtitle">Пока это всё.</string>
     <string name="fresh_recipes_heading">Рецепты</string>
     <string name="fresh_empty_title">Пока ничего нового</string>
     <string name="fresh_empty_detail">Потяните вниз, чтобы обновить.</string>

@@ -212,7 +212,7 @@
         <item quantity="other">%d nieuwe berichten</item>
     </plurals>
     <string name="fresh_caught_up_title">Je bent helemaal bij</string>
-    <string name="fresh_caught_up_subtitle">Dat is voorlopig al het nieuws.</string>
+    <string name="fresh_caught_up_subtitle">Dat is voorlopig alles.</string>
     <string name="fresh_recipes_heading">Recepten</string>
     <string name="fresh_empty_title">Nog niets nieuws</string>
     <string name="fresh_empty_detail">Trek omlaag om te vernieuwen.</string>
