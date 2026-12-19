@@ -175,6 +175,9 @@ class GroceryLoadTest {
 
     @Volatile private var relayListsUnanswered = false
 
+    /** What every relay does once it has been sent a save. */
+    @Volatile private var afterSave: Mode? = null
+
     private fun onRelay(url: String, filter: JsonObject): List<JsonObject> = synchronized(stored) {
         if (filter["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == 10002 } == true) return relayLists.toList()
         if (filter["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == 5 } == true) {
@@ -207,6 +210,7 @@ class GroceryLoadTest {
                             "EVENT" -> {
                                 val took = url !in refuseEvents
                                 if (took || url in storeAnyway) store(url, m[1].jsonObject)
+                                afterSave?.let { setAll(it) }
                                 webSocket.send("""["OK",${m[1].jsonObject["id"]},$took,""]""")
                             }
                             "REQ" -> if (relayListsUnanswered && m[2].jsonObject["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == 10002 } == true) {
@@ -1405,4 +1409,21 @@ class GroceryLoadTest {
         assertEquals(NotSaved.DELETED, notice()!!.why)
         assertEquals(listOf("Milk", "Eggs"), shown())
     }
+
+    private suspend fun relaysStopAfterASave(how: Mode) {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        afterSave = how
+        add("Eggs")
+        repo.saveNow("a")
+        assertEquals("a relay has it", listOf("Milk", "Eggs"), saved())
+        assertFalse("nothing is unsaved", repo.isDirty("a"))
+        assertNull("so nothing says it is", notice())
+    }
+
+    @Test
+    fun `a list that saved says so when relays stop answering right after`() = runBlocking { relaysStopAfterASave(Mode.SILENT) }
+
+    @Test
+    fun `a list that saved says so when relays refuse right after`() = runBlocking { relaysStopAfterASave(Mode.REFUSES) }
 }

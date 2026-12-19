@@ -890,7 +890,7 @@ class GroceryRepository(
                 if (gone()) return null
                 var result: WriteResult? = null
                 if (!takeNewest(id, state, newest) { news, why -> result = stopped(news, why) }) return result
-                // Everything changed here was already there, or is saved now.
+                // Everything changed here was already there.
                 if (!state.dirty) {
                     finished(id, state)
                     return WriteResult.Ok(id)
@@ -947,6 +947,14 @@ class GroceryRepository(
             if (!accepted) return stop(NotSaved.UNCONFIRMED)
             eventRepo.cacheEvent(event) // persist for cold start
             changedMeanwhile = 0
+            // Asking the relays again now could fail, and say a saved list isn't saved.
+            synchronized(stateLock) {
+                if (gone()) return null
+                if (!state.dirty) {
+                    finished(id, state)
+                    return WriteResult.Ok(id)
+                }
+            }
         }
     }
 
