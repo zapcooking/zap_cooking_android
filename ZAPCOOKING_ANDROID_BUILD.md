@@ -190,30 +190,40 @@ before relying on a number. Rules that hold on Android (Seth, 2026-11-25):
      sign-in.
 7. Specials (recipe box, topic spotlights).
 
-**Open items:**
+**Device checks** (2026-12-19, emulator, Android debug build of `74c5e4a`;
+the three marked † used a local-only build of the same commit with Fresh
+pointed at a relay on the Mac, so posts could be published on demand):
 
-- Fresh as the cold-start landing marks initial load done without subscribing
-  a pool feed. Before Fresh becomes a default landing, verify on a device
-  that a new account's profile, notifications and messages still load.
-- Device tests not yet run on the Fresh screen (#330). Each **blocks turning
-  `FeatureFlags.FRESH_FEED_ENABLED` on**:
-  - Tail revive after background: background the app for five minutes,
-    resume, and a new post still reaches the pill without a refresh.
-  - Divider on a second visit: after a restart, "N new since your last
-    visit" shows before the first post already seen, with the right count.
-  - Block removes rows at once: blocking an author from a Fresh row drops
-    their rows without a refresh.
-  - Read-only account: Fresh loads for an account with no signing key (no
-    compose button).
-  - TalkBack labels: the divider reads its count; the pill reads "N new
-    posts" with Close as a separate action; "You're all caught up" and
-    "Recipes" are announced as headings.
+- Passed on the emulator:
+  - Brand-new account landing on Fresh: profile, notifications and messages
+    load. (Message requests loaded; one particular test message was not
+    looked for.)
+  - Update over the previous build with no saved choice: stays on OnlyFood.
+    The update **with** a saved choice ran only in unit tests.
+  - OnlyFood picked, app restarted: still OnlyFood. Two accounts each keep
+    their own feed across switches.
+  - New posts after five minutes in the background †: the pill showed the
+    post sent while away, then "2 new posts" for one sent after, no refresh.
+  - The pill holds posts until tapped †; its Close is a separate action.
+  - Muting an author from a Fresh row ("Mute User") †: all three of their
+    rows were gone at the first look, within three seconds, no refresh.
+  - Divider after a restart: "4 new since your last visit", the right count
+    for the mark, exposed to TalkBack as one phrase.
+  - Read-only account: Fresh loads, no compose button; a new watch-only
+    sign-in lands on Fresh.
+  - Own note with proof of work: in Fresh at once, still there after a
+    restart (#322).
+  - Cold start in airplane mode, no posts of one's own: failure screen with
+    Retry at about 21 s; Retry loads posts once the network is back.
+- Seen on a phone (2026-12-19): Fresh shows after installing this build.
+- Still needs a phone: TalkBack by ear, including whether "You're all caught
+  up" and "Recipes" are announced as headings; new sign-in with Google and
+  with Amber.
 
-  Passed on a device with the flag flipped locally (2026-11-29): Fresh
-  loads; the pill appears for someone else's post without a refresh; tap
-  inserts and scrolls to the top, Close dismisses; an airplane-mode refresh
-  keeps the list; an airplane-mode cold start shows the failure screen and
-  Retry works.
+**Known limit:** starting offline with a post of one's own from the last 14
+days shows just those posts, with no failure message or Retry, because that
+message is only for an empty list. Pull-to-refresh loads the feed once online.
+iOS has the same rule.
 
 **Android differences from iOS:**
 
