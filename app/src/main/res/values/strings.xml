@@ -235,6 +235,10 @@
     <string name="btn_receive">Receive</string>
     <string name="btn_next">Next</string>
     <string name="btn_logout">Logout</string>
+    <!-- Log-out dialog warnings -->
+    <string name="logout_backup_key">Back up your private key before logging out. Without it, your Nostr account cannot be recovered.</string>
+    <string name="logout_watch_only">Sign back in with your npub anytime.</string>
+    <string name="logout_backup_wallet">Back up your wallet recovery phrase. Without it, your funds cannot be recovered.</string>
     <string name="btn_use_as_feed">Use as Feed</string>
     <string name="btn_follow_all_members">Follow All Members</string>
     <string name="btn_copy_list_json">Copy List JSON</string>
@@ -1270,7 +1274,6 @@
     <string name="error_draft_delete_failed">Couldn\'t clear draft</string>
 
     <!-- Logout Warning -->
-    <string name="logout_warning">Make sure you\'ve backed up your private key before logging out. You can find it in Keys settings. Without it, you won\'t be able to recover your account.</string>
 
     <!-- Wallet -->
     <string name="wallet_connect_title">Zap Cooking is better with zaps!</string>
