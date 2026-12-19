@@ -11,7 +11,15 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.UUID
 
-/** Writes to the real event database, so it needs a device. Removes what it adds. */
+/**
+ * Writes to the app's real event database, and removes what it adds.
+ *
+ * **Emulator only, never a phone with a real account.** Gradle's `connectedAndroidTest` runs
+ * on every connected device and normally uninstalls the app afterwards, which deletes the keys
+ * stored there. `adb -s` doesn't limit Gradle. Before running it:
+ * 1. Check that `adb devices` lists only the emulator. If a phone is listed, stop.
+ * 2. Set `ANDROID_SERIAL=emulator-5554` as well.
+ */
 @RunWith(AndroidJUnit4::class)
 class EventPersistenceTest {
     private val added = ArrayList<String>()
