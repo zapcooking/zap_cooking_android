@@ -30,6 +30,8 @@ internal class FakeRelays : AutoCloseable {
     /** What every relay does, unless [modes] says otherwise for that host. */
     @Volatile var all = Mode.ANSWERS
     val modes = ConcurrentHashMap<String, Mode>()
+    /** How long every relay takes to connect. */
+    @Volatile var connectMs = 0L
     /** Host to event. `*` is held by every relay. */
     val events = CopyOnWriteArrayList<Pair<String, NostrEvent>>()
 
@@ -40,6 +42,7 @@ internal class FakeRelays : AutoCloseable {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val host = request.path!!.trim('/')
+                Thread.sleep(connectMs)
                 if (mode(host) == Mode.DOWN) return MockResponse().setResponseCode(503)
                 return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                     override fun onMessage(webSocket: WebSocket, text: String) {

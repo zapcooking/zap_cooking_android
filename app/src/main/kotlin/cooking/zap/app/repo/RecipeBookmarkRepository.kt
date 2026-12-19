@@ -860,9 +860,8 @@ class RecipeBookmarkRepository(
 
         val answer = subManager.watchAnswer(scope, subId)
         val filter = listFilter(author)
-        val req = ClientMessage.req(subId, filter)
         for (url in readRelays()) {
-            if (relayPool.sendToRelayOrEphemeral(url, req)) targetedRelays.add(url)
+            if (relayPool.askRelay(url, subId, listOf(filter))) targetedRelays.add(url)
         }
         // Author-scoped outbox routing — the user's write relays are authoritative
         // for their own self-lists (matches the web's publish target).

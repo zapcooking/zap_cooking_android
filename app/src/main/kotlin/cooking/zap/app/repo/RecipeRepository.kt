@@ -461,20 +461,17 @@ class RecipeRepository(
             }
         }
 
-        val req = ClientMessage.req(
-            subId,
-            cooking.zap.app.nostr.Filter(
-                kinds = listOf(kind),
-                authors = listOf(normalizedAuthor),
-                dTags = listOf(normalizedDTag),
-                limit = 1,
-            )
+        val filter = cooking.zap.app.nostr.Filter(
+            kinds = listOf(kind),
+            authors = listOf(normalizedAuthor),
+            dTags = listOf(normalizedDTag),
+            limit = 1,
         )
         val answer = subManager.watchAnswer(scope, subId)
         var answered = false
         var sent = 0
         for (url in readRelays()) {
-            if (relayPool.sendToRelayOrEphemeral(url, req)) sent++
+            if (relayPool.askRelay(url, subId, listOf(filter))) sent++
         }
         try {
             if (sent > 0) {

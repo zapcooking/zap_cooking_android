@@ -171,6 +171,35 @@ class CouldNotLoadTest {
         assertEquals(listOf("30023:$cook:pasta"), plan(MealPlanGeneration.RecipeSource.SAVED))
     }
 
+    /** Another search has just asked every relay, and none has connected yet. */
+    private fun relaysAreConnecting() {
+        relays.connectMs = 1_000
+        val urls = RelayConfig.ARTICLES_RELAYS + RelayConfig.DEFAULT_INDEXER_RELAYS + RelayConfig.DEFAULTS.map { it.url }
+        for (url in urls.toSet()) relays.pool.sendToRelayOrEphemeral(url, """["REQ","other",{"kinds":[1],"limit":1}]""")
+    }
+
+    @Test
+    fun cheffy_relaysStillConnecting_waitsForRecipes() {
+        relays.events += "*" to recipe("pasta")
+        relaysAreConnecting()
+        assertEquals(listOf("30023:$cook:pasta"), plan(MealPlanGeneration.RecipeSource.EXPLORE))
+    }
+
+    @Test
+    fun cheffy_relaysStillConnecting_waitsForSavedLists() {
+        relaysAreConnecting()
+        plan(MealPlanGeneration.RecipeSource.SAVED)
+        assertEquals("they answered that there are no lists", none, message())
+    }
+
+    @Test
+    fun cheffy_relaysStillConnecting_waitsForASavedRecipe() {
+        bookmarks.applyEvent(savedList("pasta"))
+        relays.events += "*" to recipe("pasta")
+        relaysAreConnecting()
+        assertEquals(listOf("30023:$cook:pasta"), plan(MealPlanGeneration.RecipeSource.SAVED))
+    }
+
     // ---- 3. The Nourish button -----------------------------------------------
 
     private fun nourish(mode: Mode, score: String? = null, canSign: Boolean = true): NourishUi = runBlocking {

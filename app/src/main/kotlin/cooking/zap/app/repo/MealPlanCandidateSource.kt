@@ -3,7 +3,6 @@ package cooking.zap.app.repo
 import android.util.Log
 import cooking.zap.app.mealplan.MealPlanCandidates
 import cooking.zap.app.mealplan.MealPlanGeneration
-import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Nip23RecipeFormat
 import cooking.zap.app.nostr.NostrEvent
@@ -181,10 +180,9 @@ class MealPlanCandidateSource(
         }
         val answer = subManager.watchAnswer(scope, subId)
         var answered = false
-        val req = ClientMessage.req(subId, filters)
         var sent = 0
         for (url in readRelays()) {
-            if (relayPool.sendToRelayOrEphemeral(url, req)) sent++
+            if (relayPool.askRelay(url, subId, filters)) sent++
         }
         try {
             if (sent > 0) {
