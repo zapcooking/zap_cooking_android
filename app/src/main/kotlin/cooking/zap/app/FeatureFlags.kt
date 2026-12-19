@@ -45,9 +45,10 @@ object FeatureFlags {
 
     /**
      * The Fresh feed (`wss://feed.zap.cooking`, build spec §1 "Fresh feed
-     * relay"): the feed picker entry and everything behind it. Off: the
-     * picker has no Fresh entry, a stored Fresh choice falls back to the
-     * default feed, and no socket to the feed relay is ever opened.
+     * relay"): the feed picker entry, the landing feed for new sign-ins
+     * (`FeedChoiceStore`) and everything behind them. Off: the picker has no
+     * Fresh entry, a stored Fresh choice and an account that never picked a
+     * feed land on OnlyFood, and no socket to the feed relay is ever opened.
      */
-    const val FRESH_FEED_ENABLED = false
+    const val FRESH_FEED_ENABLED = true
 }
