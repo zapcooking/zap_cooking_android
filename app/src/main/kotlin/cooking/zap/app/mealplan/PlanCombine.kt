@@ -34,7 +34,7 @@ object PlanCombine {
     /** A field of the week ([day] is null) or of a day, or a meal ([field] is null). */
     private data class Key(val day: String?, val slot: String?, val field: String?) {
         /** Null for a field this app doesn't know. */
-        val spot: Spot? get() = if (field == null || field == NOTES) Spot(day, slot) else null
+        val spot: Spot? get() = if (this.field == null || this.field == NOTES) Spot(day, slot) else null
     }
 
     private const val NOTES = "notes"
@@ -85,7 +85,7 @@ object PlanCombine {
 
         val apply = LinkedHashMap<Key, JsonElement?>()
         val both = LinkedHashMap<Key, JsonElement?>()
-        for (key in here.keys + was.keys) {
+        for (key in here.keys + was.keys + before.flatMap { it.keys }) {
             val (b, m, t) = Triple(was[key], here[key], there[key])
             if (same(m, t)) continue
             val changedThere = !same(t, b)

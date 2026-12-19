@@ -57,7 +57,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.Timeout
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -83,6 +85,9 @@ class PlannerLoadTest {
     private val viewModels = mutableListOf<PlannerViewModel>()
 
     /** A signer that can be slow, or say no. */
+    /** One that waits for something that never comes would stop the whole run. */
+    @get:Rule val timeout: Timeout = Timeout.seconds(60)
+
     private class TestSigner(private val inner: NostrSigner) : NostrSigner by inner {
         @Volatile var slow: CompletableDeferred<Unit>? = null
         @Volatile var encrypting = CompletableDeferred<Unit>()
@@ -147,6 +152,9 @@ class PlannerLoadTest {
     /** These take an event and never say so. */
     private val quietAboutSaves: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
+    /** While set, a load's answers wait here, holding what relays had when they were asked. */
+    @Volatile private var lateAnswers: java.util.concurrent.ConcurrentLinkedQueue<() -> Unit>? = null
+
     /** Relay lists, held by every relay that answers. */
     private val relayLists = java.util.concurrent.CopyOnWriteArrayList<JsonObject>()
 
@@ -202,8 +210,14 @@ class PlannerLoadTest {
                                 Unit
                             } else when (modes[url] ?: Mode.ANSWERS) {
                                 Mode.ANSWERS -> {
-                                    m.drop(2).flatMap { onRelay(url, it.jsonObject) }.forEach { webSocket.send("""["EVENT",${m[1]},$it]""") }
-                                    webSocket.send("""["EOSE",${m[1]}]""")
+                                    val found = m.drop(2).flatMap { onRelay(url, it.jsonObject) }
+                                    val answer = {
+                                        found.forEach { webSocket.send("""["EVENT",${m[1]},$it]""") }
+                                        webSocket.send("""["EOSE",${m[1]}]""")
+                                    }
+                                    val sub = m[1].jsonPrimitive.content
+                                    val late = lateAnswers.takeIf { sub.startsWith("mealplan-") && !sub.startsWith("mealplan-check-") }
+                                    if (late == null) answer() else late.add { answer() }
                                 }
                                 Mode.REFUSES -> webSocket.send("""["CLOSED",${m[1]},"error: try later"]""")
                                 else -> Unit
@@ -518,9 +532,13 @@ class PlannerLoadTest {
         assertTrue("says it may be out of date", week in vm.staleWeeks.value)
         assertTrue(add(vm, "tue", "Soup"))
         saveNow(vm)
-        assertEquals(listOf("Cod", "Soup"), saved())
+        // Nobody can say whether there's a newer one, so this can't replace it.
+        assertEquals(listOf("Cod"), saved())
+        awaitWhy(vm, NotSaved.UNCONFIRMED)
+        assertEquals(listOf("Cod", "Soup"), shown(vm))
         setAll(Mode.ANSWERS)
         refresh(vm)
+        awaitSaved("Cod", "Soup")
         assertFalse(week in vm.staleWeeks.value)
     }
 
@@ -583,16 +601,16 @@ class PlannerLoadTest {
     }
 
     @Test
-    fun deletedWhileARefreshWaitsOnTheSigner_theWeekDoesNotComeBack() = runBlocking {
+    fun deletedWhileARefreshIsSlow_theWeekDoesNotComeBack() = runBlocking {
         save(plan(1_760_000_000, me, "mon" to "Cod"))
         val vm = planner()
         open(vm)
         vm.refreshHoldMs = 200
-        val unlocked = slowRefresh(vm)
+        val arrive = lateRefresh(vm)
         withTimeout(5_000) { vm.refreshingWeeks.first { it.isEmpty() } }
         vm.deleteWeek(week)
         withTimeout(5_000) { vm.weeks.first { it[week] is PlannerWeekState.Empty } }
-        unlocked.complete(Unit)
+        arrive()
         awaitLoad(vm)
         assertEquals("the deleted plan came back", emptyList<String>(), shown(vm))
         assertTrue(vm.weeks.value[week] is PlannerWeekState.Empty)
@@ -600,6 +618,16 @@ class PlannerLoadTest {
         assertTrue(add(vm, "tue", "Soup"))
         saveNow(vm)
         assertEquals("the deleted plan was saved again", listOf("Soup"), saved())
+    }
+
+    /** A refresh whose answers are still on their way. Run what this returns to let them arrive. */
+    private suspend fun lateRefresh(vm: PlannerViewModel): () -> Unit {
+        val late = java.util.concurrent.ConcurrentLinkedQueue<() -> Unit>()
+        lateAnswers = late
+        vm.refresh()
+        withTimeout(10_000) { while (late.size < urls.size) delay(10) }
+        lateAnswers = null
+        return { late.forEach { it() } }
     }
 
     /** A refresh that has read the old version and is waiting for it to be unlocked. */
@@ -831,13 +859,14 @@ class PlannerLoadTest {
         save(plan(1_760_000_000, me, "mon" to "Cod"))
         val vm = planner()
         open(vm)
+        val newer = plan(1_760_000_100, me, "mon" to "Cod", "thu" to "Pizza") // before the signer is made to wait
         val approve = CompletableDeferred<Unit>()
         me.encrypting = CompletableDeferred()
         me.slow = approve
         assertTrue(add(vm, "tue", "Soup"))
         val saving = async(Dispatchers.Default) { vm.saveNow() }
         withTimeout(5_000) { me.encrypting.await() }
-        save(plan(1_760_000_100, me, "mon" to "Cod", "thu" to "Pizza"))
+        save(newer)
         approve.complete(Unit)
         saving.await()
         assertEquals(listOf("Cod", "Soup", "Pizza"), saved())
@@ -919,10 +948,10 @@ class PlannerLoadTest {
         assertTrue(add(vm, "tue", "Soup"))
         val saving = async(Dispatchers.Default) { vm.saveNow() }
         withTimeout(5_000) { me.encrypting.await() }
-        val unlocked = slowRefresh(vm) // it read the week before the save
+        val arrive = lateRefresh(vm) // it read the week before the save
         approve.complete(Unit)
         saving.await()
-        unlocked.complete(Unit)
+        arrive()
         awaitLoad(vm)
         assertEquals(listOf("Cod", "Soup"), shown(vm))
         assertTrue(vm.newerVersions.value.isEmpty())
