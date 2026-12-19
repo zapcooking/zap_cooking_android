@@ -175,7 +175,9 @@ class PlannerRepository(
         }
 
     private fun isWanted(event: NostrEvent): Boolean =
-        MealPlanEvents.weekIdFrom(event) != null && eventRepo.deletedEventsRepo?.isEventDeleted(event) != true
+        MealPlanEvents.weekIdFrom(event) != null && !isDeleted(event)
+
+    fun isDeleted(event: NostrEvent): Boolean = eventRepo.deletedEventsRepo?.isEventDeleted(event) == true
 
     /** Saved copies, and ones from this session that may not be stored yet. */
     private fun onThisPhone(author: String): List<NostrEvent> =

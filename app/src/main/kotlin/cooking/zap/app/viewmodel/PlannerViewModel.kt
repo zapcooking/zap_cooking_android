@@ -295,7 +295,8 @@ class PlannerViewModel : ViewModel() {
     }
 
     /** Put one loaded week on screen, unless what's there is newer. Call with [lock] held. */
-    private fun applyLoaded(weekId: String, result: MealPlanFetchResult?) {
+    private fun applyLoaded(weekId: String, loaded: MealPlanFetchResult?) {
+        val result = withoutDeleted(weekId, loaded)
         val onScreen = _weeks.value[weekId]
             ?.takeIf { it !is PlannerWeekState.Loading && it !is PlannerWeekState.LoadFailed }
         val version = versions[weekId] ?: 0L
@@ -343,6 +344,21 @@ class PlannerViewModel : ViewModel() {
         if (result is MealPlanFetchResult.Ok && result.mayBeOutOfDate) _staleWeeks.value += weekId
         else _staleWeeks.value -= weekId
         putWeek(weekId, PlannerLogic.toWeekState(weekId, result))
+    }
+
+    /**
+     * The cook may have deleted this plan after it was read, while the load waited for their
+     * signer. Then there's no plan, as long as enough relays answered to say so.
+     */
+    private fun withoutDeleted(weekId: String, result: MealPlanFetchResult?): MealPlanFetchResult? {
+        val event = when (result) {
+            is MealPlanFetchResult.Ok -> result.event
+            is MealPlanFetchResult.DecryptFailed -> result.event
+            else -> null
+        }
+        if (event == null || repo?.isDeleted(event) != true) return result
+        val confirmed = result is MealPlanFetchResult.Ok && !result.mayBeOutOfDate
+        return if (confirmed) null else MealPlanFetchResult.Unavailable(weekId)
     }
 
     // ---- a newer version than the one the cook changed ----------------------
