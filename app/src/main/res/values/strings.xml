@@ -961,6 +961,7 @@
     <string name="planner_recipe_picker_browse_cta">Browse recipes to save some</string>
     <string name="planner_recipe_picker_published_empty">You haven\'t published any recipes yet.</string>
     <string name="planner_recipe_picker_create_cta">Create a recipe</string>
+    <string name="planner_error_save_stopped">Your changes to %1$s aren\'t saved, because there\'s a newer version.</string>
     <string name="planner_error_no_relays">Sent to 0 relays — your meal plan change isn\'t published yet</string>
     <string name="planner_error_signer_missing">Can\'t save — this account has no signing key</string>
     <string name="planner_error_signer">Meal plan save failed: %1$s</string>

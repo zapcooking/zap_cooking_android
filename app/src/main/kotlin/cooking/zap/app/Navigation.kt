@@ -1151,7 +1151,10 @@ fun WispNavHost(
                 is cooking.zap.app.repo.PlannerRepository.WriteResult.SignerError ->
                     context.getString(R.string.planner_error_signer, result.message)
                 is cooking.zap.app.repo.PlannerRepository.WriteResult.NewerExists ->
-                    context.getString(R.string.planner_newer_exists)
+                    context.getString(
+                        R.string.planner_error_save_stopped,
+                        cooking.zap.app.mealplan.Week.weekDisplayRange(result.weekId),
+                    )
                 is cooking.zap.app.repo.PlannerRepository.WriteResult.Ok,
                 is cooking.zap.app.repo.PlannerRepository.WriteResult.AccountChanged,
                 -> null
