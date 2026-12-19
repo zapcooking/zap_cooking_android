@@ -77,22 +77,19 @@ class PowManager(
                 )
 
                 val msg = ClientMessage.event(event)
-                var sentCount = if (inboxPubkeys.isNotEmpty()) {
-                    outboxRouter.publishToInbox(msg, inboxPubkeys)
-                } else {
-                    relayPool.sendToWriteRelays(msg)
-                }
-
-                if (sentCount == 0) {
-                    val reconnected = relayPool.ensureWriteRelaysConnected()
-                    if (reconnected > 0) {
-                        sentCount = if (inboxPubkeys.isNotEmpty()) {
+                val sentCount = sendSignedNote(
+                    event = event,
+                    eventRepo = eventRepo,
+                    send = {
+                        if (inboxPubkeys.isNotEmpty()) {
                             outboxRouter.publishToInbox(msg, inboxPubkeys)
                         } else {
                             relayPool.sendToWriteRelays(msg)
                         }
-                    }
-                }
+                    },
+                    reconnect = { relayPool.ensureWriteRelaysConnected() },
+                    trackPublish = relayPool::trackPublish,
+                )
 
                 if (sentCount == 0) {
                     _status.value = PowStatus.Failed("No relays connected")
@@ -101,8 +98,6 @@ class PowManager(
                     return@launch
                 }
 
-                relayPool.trackPublish(event.id, sentCount)
-                eventRepo.addEvent(event)
                 onPublished?.invoke()
 
                 _status.value = PowStatus.Done("Published to $sentCount relay${if (sentCount != 1) "s" else ""}")
