@@ -690,6 +690,25 @@ class GroceryLoadTest {
     }
 
     @Test
+    fun deleteWhenANewerVersionIsStillLoading_isStoppedBeforeTheSignerIsAsked() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        save(list(1_760_000_100, "Milk", "Bread"))
+        me.unlocking = CompletableDeferred()
+        me.slowUnlock = CompletableDeferred()
+        repo.refreshHoldMs = 200
+        repo.load()
+        withTimeout(10_000) { me.unlocking.await() }
+        withTimeout(5_000) { repo.status.first { it.refreshing.isEmpty() } }
+        val result = nextResult()
+        repo.deleteList("a")
+        assertEquals(WriteResult.DeleteStopped("a", "List a"), result.await())
+        assertFalse("the signer was asked", me.deleting.isCompleted)
+        me.slowUnlock!!.complete(Unit)
+        withTimeout(10_000) { while (shown() != listOf("Milk", "Bread")) delay(20) }
+    }
+
+    @Test
     fun stoppedDelete_withAnUnsavedChange_alsoSaysNothingWasDeleted() = runBlocking {
         save(list(1_760_000_000, "Milk"))
         open(); load()
