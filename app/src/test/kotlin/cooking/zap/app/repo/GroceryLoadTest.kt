@@ -231,7 +231,7 @@ class GroceryLoadTest {
     private fun open(): GroceryRepository {
         if (!::pool.isInitialized) connect()
         repo = GroceryRepository(
-            pool, router(), EventRepository(), scope,
+            pool, router(), EventRepository().also { it.deletedEventsRepo = deletedEventsForTest() }, scope,
             userPubkeyProvider = { signedIn.pubkeyHex },
             signerProvider = { signedIn },
             savedOnPhone = { author -> if (storageFails) error("storage") else onPhone.filter { it.pubkey == author } },
@@ -431,6 +431,28 @@ class GroceryLoadTest {
         open(); load()
         repo.deleteList("a")
         assertNull(shown())
+    }
+
+    @Test
+    fun deletedWhileARefreshWaitsOnTheSigner_doesNotComeBack() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        save(list(1_760_000_000, "Soap", id = "b"))
+        open(); load()
+        save(list(1_760_000_100, "Soap", "Rice", id = "b"))
+        me.unlocking = CompletableDeferred()
+        me.slowUnlock = CompletableDeferred()
+        repo.refreshHoldMs = 200
+        // "b" goes first, so this is stuck before it gets to "a".
+        repo.retry("b")
+        withTimeout(10_000) { me.unlocking.await() }
+        withTimeout(5_000) { repo.status.first { it.refreshing.isEmpty() } }
+        repo.deleteList("a")
+        assertNull(shown())
+
+        me.slowUnlock!!.complete(Unit)
+        withTimeout(10_000) { repo.status.first { !it.loadFailed } }
+        assertEquals("the refresh finished", listOf("Soap", "Rice"), shown("b"))
+        assertNull("it came back", shown())
     }
 
     @Test

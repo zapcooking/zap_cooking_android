@@ -393,6 +393,8 @@ class GroceryRepository(
     /** Put one loaded list on screen, unless what's there is newer. Call with [stateLock] held. */
     private fun applyLoaded(id: String, event: NostrEvent, list: GroceryList?) {
         _status.value = _status.value.copy(refreshing = _status.value.refreshing - id)
+        // The cook may have deleted it after it was read, while the load waited for their signer.
+        if (!isWanted(event)) return
         val version = versions[id] ?: 0L
         val isNewer = event.created_at > version
         if (hasUnsavedEdit(id)) {
