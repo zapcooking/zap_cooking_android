@@ -67,6 +67,9 @@
     <!-- Continue-with-Nostr bottom sheet -->/
     <string name="nostr_sheet_title">Continue with Nostr</string>
     <string name="nostr_sheet_body">Enter your existing key, or create a new account. Your key never leaves the device.</string>
+    <!-- Pop-ups, cut at two lines: a sign-in for an account this phone already has. -->
+    <string name="auth_already_on_phone">This account is already on this phone, so we switched to it.</string>
+    <string name="auth_already_on_phone_signer">Signed in with the key saved on this phone. To use a signer, log out first.</string>
     <string name="nostr_sheet_create">Create new account</string>
     <string name="nostr_sheet_creating">Creating…</string>
 

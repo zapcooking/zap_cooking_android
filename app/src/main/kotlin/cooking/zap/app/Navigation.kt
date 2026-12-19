@@ -151,6 +151,7 @@ import cooking.zap.app.viewmodel.RecipeTagFeedViewModel
 import cooking.zap.app.viewmodel.OnlyFoodFeedViewModel
 import cooking.zap.app.viewmodel.CheffyViewModel
 import cooking.zap.app.viewmodel.AboutViewModel
+import cooking.zap.app.viewmodel.AlreadyOnPhone
 import cooking.zap.app.viewmodel.SousChefViewModel
 import cooking.zap.app.viewmodel.AuthViewModel
 import cooking.zap.app.viewmodel.ComposeViewModel
@@ -536,6 +537,16 @@ fun WispNavHost(
         beforeAccountChange()
         authViewModel.switchAccount(pubkeyHex)
         afterAccountChange()
+    }
+
+    LaunchedEffect(Unit) {
+        authViewModel.alreadyOnPhone.collect { kept ->
+            val message = when (kept) {
+                AlreadyOnPhone.SWITCHED -> R.string.auth_already_on_phone
+                AlreadyOnPhone.KEY_USED_INSTEAD_OF_SIGNER -> R.string.auth_already_on_phone_signer
+            }
+            Toast.makeText(context, context.getString(message), Toast.LENGTH_LONG).show()
+        }
     }
 
     val onAddAccount: () -> Unit = {
