@@ -19,7 +19,9 @@ data class OwnRecords(
  * be all of them. Port of web's `ownRecords.ts`: a relay that times out, refuses or can't
  * be reached has not said "there is nothing".
  *
- * For exact d-tags only. It asks for one page, which a few known records always fit in.
+ * [read] asks for one page, which a few known records always fit in. [readAll] is for when
+ * the records aren't known beforehand: relays cap how much they send at once, so it reads
+ * each one page by page, all the way back.
  */
 class OwnRecordReader(
     private val relayPool: RelayPool,
@@ -43,7 +45,45 @@ class OwnRecordReader(
         val found: Boolean = false,
     )
 
+    /** How far back one relay has been read. Same steps as web's `readAll`. */
+    private class Pages {
+        private val seen = HashSet<String>()
+        private var largest = 0
+        private var size = 0
+        private var oldest = Long.MAX_VALUE
+        private var foundNew = false
+        private var count = 0
+
+        fun take(event: NostrEvent) {
+            size++
+            oldest = minOf(oldest, event.created_at)
+            if (seen.add(event.id)) foundNew = true
+        }
+
+        /** The page has ended. Returns where the next one starts, or null when that was the last. */
+        fun next(): Long? {
+            // A smaller page than the relay is able to send is its last.
+            if (size == 0 || size < largest) return null
+            largest = size
+            // Ask for the oldest second again, since a page can end partway through it.
+            // When that brings nothing new, move past it.
+            val until = if (foundNew) oldest else oldest - 1
+            size = 0
+            oldest = Long.MAX_VALUE
+            foundNew = false
+            count++
+            return until
+        }
+
+        val tooMany get() = count >= MAX_PAGES
+    }
+
     companion object {
+        /** Asked for per page. Relays may send fewer. */
+        private const val PAGE_SIZE = 500
+        /** Far more than anyone should have: stops a relay that ignores `until`. */
+        private const val MAX_PAGES = 100
+
         private val subCounter = AtomicInteger(0)
 
         /** Refuse these records, so having none proves nothing. nostr.wine takes them from paying members. */
@@ -92,6 +132,24 @@ class OwnRecordReader(
         filter: Filter,
         counted: List<String>,
         also: List<String> = emptyList(),
+    ): OwnRecords = read(subIdPrefix, author, filter, counted, also, paged = false)
+
+    /** Every record matching [filter], however many pages each relay sends them in. */
+    suspend fun readAll(
+        subIdPrefix: String,
+        author: String,
+        filter: Filter,
+        counted: List<String>,
+        also: List<String> = emptyList(),
+    ): OwnRecords = read(subIdPrefix, author, filter.copy(limit = PAGE_SIZE), counted, also, paged = true)
+
+    private suspend fun read(
+        subIdPrefix: String,
+        author: String,
+        filter: Filter,
+        counted: List<String>,
+        also: List<String>,
+        paged: Boolean,
     ): OwnRecords {
         val reads = LinkedHashMap<String, RelayRead>()
         val names = HashSet<String>()
@@ -106,14 +164,32 @@ class OwnRecordReader(
             val pending = HashSet<String>()
             /** When each relay last sent something, or connected. */
             val heard = HashMap<String, Long>()
+            val pages = HashMap<String, Pages>()
+
+            /** Asks for the relay's next page. False when it has none, or can't be asked. */
+            fun askForMore(url: String): Boolean {
+                val page = pages.getOrPut(url) { Pages() }
+                val until = page.next()
+                if (until == null) {
+                    reads[url]?.let { reads[url] = it.copy(done = true) }
+                    return false
+                }
+                return !page.tooMany &&
+                    relayPool.sendToRelayOrEphemeral(url, ClientMessage.req(subId, filter.copy(until = until)), skipBadCheck = true)
+            }
+
             fun take(answer: RelayPool.RelayAnswer) {
                 heard[answer.relayUrl] = now()
                 val read = reads[answer.relayUrl]
                 val event = answer.event
                 if (event == null) {
+                    if (paged && !answer.refused && askForMore(answer.relayUrl)) return
                     pending.remove(answer.relayUrl)
-                    if (read != null && !answer.refused) reads[answer.relayUrl] = read.copy(done = true)
-                } else if (event.pubkey == author && event.kind in filter.kinds.orEmpty() && event.verifySignature()) {
+                    if (!paged && read != null && !answer.refused) reads[answer.relayUrl] = read.copy(done = true)
+                    return
+                }
+                if (paged) pages.getOrPut(answer.relayUrl) { Pages() }.take(event)
+                if (event.pubkey == author && event.kind in filter.kinds.orEmpty() && event.verifySignature()) {
                     if (read != null) reads[answer.relayUrl] = read.copy(found = true)
                     if (isNewer(event, newest[dTag(event)])) newest[dTag(event)] = event
                 }

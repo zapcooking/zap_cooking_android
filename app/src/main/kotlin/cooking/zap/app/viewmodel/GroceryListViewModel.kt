@@ -31,6 +31,10 @@ class GroceryListViewModel : ViewModel() {
     private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
+    private val _status = MutableStateFlow(GroceryRepository.GroceryStatus())
+    /** How the last load went, and which lists can't be changed. */
+    val status: StateFlow<GroceryRepository.GroceryStatus> = _status.asStateFlow()
+
     private val _selectedListId = MutableStateFlow<String?>(null)
     val selectedListId: StateFlow<String?> = _selectedListId.asStateFlow()
 
@@ -73,6 +77,7 @@ class GroceryListViewModel : ViewModel() {
             }
         }
         viewModelScope.launch { repo.isLoading.collect { _isLoading.value = it } }
+        viewModelScope.launch { repo.status.collect { _status.value = it } }
     }
 
     /** (Re)load for the current account; refreshes [canWrite]. */
@@ -80,6 +85,19 @@ class GroceryListViewModel : ViewModel() {
         _canWrite.value = canWriteProvider()
         repo?.load()
     }
+
+    /** The cook tapped Try again: also ask their signer again, for [listId] or every locked list. */
+    fun retry(listId: String? = null) {
+        _canWrite.value = canWriteProvider()
+        repo?.retry(listId)
+    }
+
+    /** The cook chose between their version of a list and a newer one. */
+    fun keepMine(id: String) { repo?.keepMine(id) }
+    fun useNewer(id: String) { repo?.useNewer(id) }
+
+    /** True while [id] has an edit that isn't saved yet. */
+    fun isDirty(id: String): Boolean = repo?.isDirty(id) == true
 
     fun openList(id: String) {
         _selectedListId.value = id
@@ -108,24 +126,24 @@ class GroceryListViewModel : ViewModel() {
         val r = repo ?: return null
         return withContext(Dispatchers.Default) { r.createList(title) }
     }
-    fun renameList(id: String, title: String) = launchSync { it.renameList(id, title) }
-    fun setNotes(id: String, notes: String) = launchSync { it.setNotes(id, notes) }
-    fun addItem(id: String, item: GroceryItem) = launchSync { it.addItem(id, item) }
-    fun editItem(id: String, item: GroceryItem) = launchSync { it.editItem(id, item) }
-    fun setChecked(id: String, itemId: String, checked: Boolean) = launchSync { it.setChecked(id, itemId, checked) }
-    fun removeItem(id: String, itemId: String) = launchSync { it.removeItem(id, itemId) }
-    fun addRecipeLink(id: String, recipeATag: String) = launchSync { it.addRecipeLink(id, recipeATag) }
+
+    // These return false for a list that can't be changed now, which stays as it was.
+    fun renameList(id: String, title: String) = repo?.renameList(id, title) == true
+    fun setNotes(id: String, notes: String) = repo?.setNotes(id, notes) == true
+    fun addItem(id: String, item: GroceryItem) = repo?.addItem(id, item) == true
+    fun editItem(id: String, item: GroceryItem) = repo?.editItem(id, item) == true
+    fun setChecked(id: String, itemId: String, checked: Boolean) = repo?.setChecked(id, itemId, checked) == true
+    fun removeItem(id: String, itemId: String) = repo?.removeItem(id, itemId) == true
+
+    /** Add ingredients and link their recipes. Waits for a refresh to finish. */
+    fun addFromRecipes(id: String, recipeATags: List<String>, items: List<GroceryItem>) {
+        repo?.addFromRecipes(id, recipeATags, items)
+    }
     fun deleteList(id: String) = launchWrite { it.deleteList(id) }
 
     /** For suspend repo calls (create/delete/save) off the main thread. */
     private inline fun launchWrite(crossinline block: suspend (GroceryRepository) -> Unit) {
         val r = repo ?: return
         viewModelScope.launch(Dispatchers.Default) { block(r) }
-    }
-
-    /** For synchronous repo mutators (optimistic state update, debounced publish). */
-    private inline fun launchSync(crossinline block: (GroceryRepository) -> Unit) {
-        val r = repo ?: return
-        block(r)
     }
 }
