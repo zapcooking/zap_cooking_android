@@ -209,7 +209,7 @@ private fun GroceryListCard(
                         text = if (notSaved) stringResource(R.string.grocery_changes_not_saved)
                         else DateUtils.getRelativeTimeSpanString(list.updatedAt * 1000).toString(),
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (notSaved) MaterialTheme.colorScheme.error
+                        color = if (notSaved) MaterialTheme.colorScheme.onSurface
                         else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }

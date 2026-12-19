@@ -1,5 +1,7 @@
 package cooking.zap.app.ui.component
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -42,6 +44,18 @@ fun DeleteGroceryListDialog(title: String, onConfirm: () -> Unit, onDismiss: () 
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
+        },
+    )
+}
+
+/** Says why a delete the cook confirmed didn't go through. Scrolls when large text doesn't fit. */
+@Composable
+fun GroceryDeleteStoppedDialog(why: String, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        text = { Text(why, Modifier.verticalScroll(rememberScrollState())) },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.btn_ok)) }
         },
     )
 }

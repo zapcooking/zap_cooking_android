@@ -7,6 +7,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
 import cooking.zap.app.R
 import cooking.zap.app.repo.GroceryRepository.GroceryStatus
+import cooking.zap.app.repo.GroceryRepository.NotDeleted
 import cooking.zap.app.repo.GroceryRepository.NotSaved
 import cooking.zap.app.repo.GroceryRepository.Notice
 
@@ -47,6 +48,16 @@ private val NotSaved.text: Int
         NotSaved.REFUSED -> R.string.grocery_save_refused
         NotSaved.CHANGED -> R.string.grocery_save_changed
         NotSaved.DELETED -> R.string.grocery_save_deleted
+    }
+
+/** For [GroceryDeleteStoppedDialog]. Format it with the list's name, which only some of these use. */
+val NotDeleted.text: Int
+    get() = when (this) {
+        NotDeleted.CHANGED -> R.string.grocery_error_delete_stopped
+        NotDeleted.LOCKED -> R.string.grocery_error_delete_locked
+        NotDeleted.UNCHECKED -> R.string.grocery_error_delete_unchecked
+        NotDeleted.REFUSED -> R.string.grocery_error_delete_refused
+        NotDeleted.UNCONFIRMED -> R.string.grocery_error_delete_unconfirmed
     }
 
 /** What to say about one list's last save, and what the cook can do. */
