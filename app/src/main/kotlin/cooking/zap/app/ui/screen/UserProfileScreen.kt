@@ -105,7 +105,9 @@ import cooking.zap.app.R
 import cooking.zap.app.nostr.FollowSet
 import cooking.zap.app.nostr.Nip02
 import cooking.zap.app.nostr.Nip10
+import cooking.zap.app.nostr.Nip68
 import cooking.zap.app.nostr.Nip69
+import cooking.zap.app.nostr.Nip71
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.ProfileData
 import cooking.zap.app.relay.RelayConfig
@@ -1002,11 +1004,7 @@ fun UserProfileScreen(
                                 horizontalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 for (event in row) {
-                                    val firstMedia = remember(event.id) {
-                                        val img = cooking.zap.app.nostr.Nip68.parseImetaEntries(event).firstOrNull()
-                                        val vid = cooking.zap.app.nostr.Nip71.parseVideoMeta(event).firstOrNull()
-                                        Triple(img?.url ?: vid?.thumbnailUrl, vid != null && img == null, event)
-                                    }
+                                    val firstMedia = remember(event.id) { profileGalleryTile(event) }
                                     Box(
                                         modifier = Modifier
                                             .weight(1f)
@@ -1015,9 +1013,9 @@ fun UserProfileScreen(
                                             .clip(RoundedCornerShape(4.dp))
                                             .clickable { onNoteClick(event) }
                                     ) {
-                                        if (firstMedia.first != null) {
+                                        if (firstMedia.imageUrl != null) {
                                             coil3.compose.AsyncImage(
-                                                model = firstMedia.first,
+                                                model = firstMedia.imageUrl,
                                                 contentDescription = null,
                                                 contentScale = androidx.compose.ui.layout.ContentScale.Crop,
                                                 modifier = Modifier.fillMaxSize()
@@ -1030,7 +1028,7 @@ fun UserProfileScreen(
                                             )
                                         }
                                         // Play icon overlay for video posts
-                                        if (firstMedia.second) {
+                                        if (firstMedia.isVideo) {
                                             Box(
                                                 modifier = Modifier
                                                     .align(Alignment.Center)
@@ -2231,6 +2229,20 @@ private fun EmptyTabContent(message: String) {
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
+}
+
+internal data class ProfileGalleryTile(val imageUrl: String?, val isVideo: Boolean)
+
+/**
+ * The gallery tile of a picture or video post. A video shows the uploader's picture, or its own
+ * first frame when there is none, and always says it is a video: the frame may not load.
+ */
+internal fun profileGalleryTile(event: NostrEvent): ProfileGalleryTile {
+    if (event.kind == Nip71.KIND_VIDEO_HORIZONTAL || event.kind == Nip71.KIND_VIDEO_VERTICAL) {
+        val video = Nip71.parseVideoMeta(event).firstOrNull()
+        return ProfileGalleryTile(video?.thumbnailUrl ?: video?.url, isVideo = true)
+    }
+    return ProfileGalleryTile(Nip68.parseImetaEntries(event).firstOrNull()?.url, isVideo = false)
 }
 
 private enum class MediaType { IMAGE, VIDEO }
