@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.9.0]
+
+⚠️ Before you update — Connect to the internet, open your meal planner and check that your latest changes also show on zap.cooking. A meal added offline in an older version can be lost. Then open Keys from the menu and save your private key somewhere safe. We can't recover it for you.
+
+🔑 Your key stays put — Pressing Back while creating an account could delete every private key on the phone. Signing in to an account already on the phone with its public key or a signer app could delete its key too. Both are fixed.
+
+🔐 A clearer backup PIN — The PIN for your Google Drive backup is now called your Zap Cooking backup PIN, and new ones are 6 to 8 digits. Shorter PINs you already have still work. The app now tells you when a backup couldn't be loaded instead of blaming your PIN, and "Forgot backup PIN?" lists the other ways back in.
+
+📅 A planner that keeps your changes — Meals you add offline stay on your phone and are sent when you reconnect. Changes from two devices are combined, and you choose only when both changed the same meal or note. A week that couldn't load no longer looks empty.
+
+🛒 Safer grocery lists — Unsaved changes survive closing the app, changes from two devices are combined, and the list tells you when something hasn't been saved.
+
+🌱 Fresh — A new feed of food and drink posts, with a marker showing what's new since your last visit. New sign-ins start here. If you're already signed in, pick it from the feed menu.
+
+📺 Live Video — Live streams now have their own feed instead of a strip above every other one, and you can keep watching in a small window while you use the rest of the app.
+
+⚡ Zap instead — When an invoice in a post has expired or was already paid, you can zap the author the same amount.
+
+🧑‍🍳 Cheffy and Nourish — Asking for a Nourish score works again. Cheffy tells you when it couldn't load your recipes, and reminds you to check every recipe yourself if you have an allergy.
+
+🛠️ Plus: "Delete Relay Backup" now deletes only wallet backups, not your grocery lists and meal plans, and the sign-in screen no longer downloads whole videos as background photos.
+
+
 ## [1.8.0]
 
 💵 USD balance — The built-in wallet can now hold a dollar balance (USDB) alongside your sats. It's opt-in: nothing converts until you turn USD mode on, the two balances are never added together, and history shows each conversion in the currency it produced.
