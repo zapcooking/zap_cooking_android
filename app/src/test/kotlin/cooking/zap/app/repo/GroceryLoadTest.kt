@@ -1605,6 +1605,64 @@ class GroceryLoadTest {
         assertEquals(listOf("Milk", "Eggs"), shown())
     }
 
+    /**
+     * Flour's amount is changed and Oats are ticked, but not saved. After a restart the phone
+     * can't read that back, and web has saved a newer version meanwhile.
+     */
+    private suspend fun webSavedWhileUnreadable() {
+        save(webList(1_760_000_000, "w1", webItem("Flour", "2 cups"), webItem("Oats", "1 cup")))
+        open(); load()
+        refuseEvents += urls
+        repo.setChecked("a", "Oats", true)
+        editAmount("1 bag")
+        phoneUnreadable = true
+        reopen()
+        save(webList(1_760_000_100, "w2", webItem("Flour", "3 cups"), webItem("Oats", "1 cup"), webItem("Salt", "1 tsp")))
+        load()
+        assertEquals(listOf("Flour", "Oats", "Salt"), shown())
+    }
+
+    private fun editAmount(quantity: String) =
+        repo.editItem("a", repo.lists.value.single().items.first { it.name == "Flour" }.copy(quantity = quantity))
+
+    /** The phone can be read again, and everything is saved. */
+    private suspend fun readableAgain(): JsonObject {
+        phoneUnreadable = false
+        refuseEvents.clear()
+        repo.resume()
+        withTimeout(20_000) { while (repo.isDirty("a") || !savedPayload().item("Oats")["checked"].toString().toBoolean()) delay(50) }
+        return savedPayload()
+    }
+
+    private fun assertNewestWebFields(saved: JsonObject, amount: String) {
+        assertEquals("\"w2\"", saved["sourceWeekId"].toString())
+        assertEquals("""{"from":"w2"}""", saved["future"].toString())
+        assertEquals(Json.parseToJsonElement(webItem("Salt", "1 tsp")), saved.item("Salt"))
+        assertTrue("sources" in saved.item("Oats"))
+        val flour = saved.item("Flour")
+        assertEquals("\"$amount\"", flour["quantity"].toString())
+        assertEquals("\"manual\"", flour["origin"].toString())
+        assertEquals("web's newest", "\"3 cups\"", flour["future"].toString())
+        assertTrue("the cook's own, so web must not add it up again", typedIn.none { it in flour })
+    }
+
+    @Test
+    fun phoneCouldNotBeReadAtFirst_webSavedMeanwhile_itsFieldsAndTheUnsentEditsAreKept() = runBlocking {
+        webSavedWhileUnreadable()
+        assertNewestWebFields(readableAgain(), amount = "1 bag")
+    }
+
+    @Test
+    fun phoneCouldNotBeReadAtFirst_webSavedMeanwhile_theLatestEditStays() = runBlocking {
+        webSavedWhileUnreadable()
+        editAmount("2 bags")
+        add("Jam")
+        val saved = readableAgain()
+        assertNewestWebFields(saved, amount = "2 bags")
+        saved.item("Jam")
+        Unit
+    }
+
     @Test
     fun damagedChangesOnThePhone_areKeptAside_andNewOnesAreStored() = runBlocking {
         save(list(1_760_000_000, "Milk"))
