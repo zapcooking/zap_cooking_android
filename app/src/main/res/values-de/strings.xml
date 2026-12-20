@@ -203,6 +203,24 @@
     <string name="tab_relay">Relay</string>
     <string name="tab_list">Liste</string>
     <string name="tab_hashtags">Hashtags</string>
+    <!-- Fresh feed. "Fresh" is the feed's name and stays as is, like OnlyFood. Free tier only (FreshCopyTest). -->
+    <string name="tab_fresh">Fresh</string>
+    <plurals name="fresh_new_since_last_visit">
+        <item quantity="one">%d neu seit deinem letzten Besuch</item>
+        <item quantity="other">%d neu seit deinem letzten Besuch</item>
+    </plurals>
+    <plurals name="fresh_new_posts">
+        <item quantity="one">%d neuer Beitrag</item>
+        <item quantity="other">%d neue Beiträge</item>
+    </plurals>
+    <string name="fresh_caught_up_title">Du bist auf dem neuesten Stand</string>
+    <string name="fresh_caught_up_subtitle">Das war erst mal alles Neue.</string>
+    <string name="fresh_recipes_heading">Rezepte</string>
+    <string name="fresh_empty_title">Noch nichts Neues</string>
+    <string name="fresh_empty_detail">Zum Aktualisieren nach unten ziehen.</string>
+    <string name="fresh_failure_title">Fresh ist nicht erreichbar</string>
+    <string name="fresh_failure_detail">Nach unten ziehen, um es erneut zu versuchen.</string>
+    <string name="fresh_loading">Fresh wird geladen</string>
     <string name="interests">Interessen</string>
     <string name="loading_interest_sets">Interest-Sets werden geladen…</string>
     <string name="no_interest_sets">Noch keine Interest-Sets. Erstelle eines unten, oder folge Hashtags von deren Feed-Seiten.</string>
