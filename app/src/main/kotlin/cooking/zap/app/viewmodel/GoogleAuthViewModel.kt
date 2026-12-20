@@ -6,11 +6,13 @@ import androidx.activity.ComponentActivity
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import cooking.zap.app.auth.BackupCrypto
+import cooking.zap.app.auth.BackupPinProblem
 import cooking.zap.app.auth.DriveAuthorizationExpiredException
 import cooking.zap.app.auth.DriveBackupService
 import cooking.zap.app.auth.GoogleSignInException
 import cooking.zap.app.auth.GoogleSignInManager
 import cooking.zap.app.auth.claimsSignInFailed
+import cooking.zap.app.auth.tryBackups
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.Nip19
 import cooking.zap.app.nostr.toHex
@@ -50,8 +52,9 @@ private const val TAG = "GoogleAuth"
  *      (`wisp_bk_<uuid>.bin`); the npub is recovered by decrypting.
  *   3. Branch on what we find:
  *        - Files exist → prompt for the user's PIN, try to decrypt each file,
- *          and show the recovered accounts in the chooser. Files that fail to
- *          decrypt are treated as belonging to a different (or wrong) PIN.
+ *          and show the recovered accounts in the chooser. A file that fails
+ *          to download says nothing about the PIN, so it is reported apart
+ *          from one that downloads and doesn't open (see [tryBackups]).
  *        - No files → walk the user through setting a new PIN (enter, then
  *          confirm) and create their first account.
  *   4. From the chooser the user can restore one of the listed accounts or
@@ -78,12 +81,17 @@ class GoogleAuthViewModel(app: Application) : AndroidViewModel(app) {
         object CheckingDrive : State()
 
         /** Backups were found; the user must enter their existing PIN. */
-        data class EnterPinForRestore(val attemptFailed: Boolean = false) : State()
+        data class EnterPinForRestore(val problem: BackupPinProblem? = null) : State()
 
         /** No backups found; walk the user through choosing a new PIN. */
         data class SetupPin(val step: SetupStep, val mismatch: Boolean = false) : State()
 
-        data class Choose(val backups: List<BackupSummary>) : State()
+        /** @param someMissing other backups didn't load, so an account may be missing. */
+        data class Choose(
+            val backups: List<BackupSummary>,
+            val someMissing: Boolean = false
+        ) : State()
+
         object Working : State()
         data class Done(val isNewAccount: Boolean) : State()
 
@@ -108,6 +116,9 @@ class GoogleAuthViewModel(app: Application) : AndroidViewModel(app) {
     private var pendingAccessToken: String? = null
     private var pendingBackupKey: ByteArray? = null
     private var pendingFiles: List<DriveBackupService.BackupFile> = emptyList()
+
+    /** Encrypted backups already downloaded, so another try fetches only the rest. */
+    private val pendingPayloads = mutableMapOf<String, String>()
     private var pendingSetupFirstPin: String? = null
     private var signInManager: GoogleSignInManager? = null
     private var profileFetchJob: Job? = null
@@ -130,6 +141,7 @@ class GoogleAuthViewModel(app: Application) : AndroidViewModel(app) {
                 _state.value = State.CheckingDrive
                 val files = listBackupsWithRefresh(activity)
                 pendingFiles = files
+                pendingPayloads.clear()
                 Log.d(TAG, "listBackups returned ${files.size} file(s)")
 
                 _state.value = if (files.isEmpty()) {
@@ -172,55 +184,77 @@ class GoogleAuthViewModel(app: Application) : AndroidViewModel(app) {
     fun submitRestorePin(pin: String, activity: ComponentActivity) {
         if (!BackupCrypto.isValidPin(pin)) return
         val sub = pendingSub ?: return
+        openBackups(activity) { BackupCrypto.deriveBackupKey(sub, pin) }
+    }
+
+    /** From the chooser: loads the backups that failed, with the PIN already entered. */
+    fun retryMissingBackups(activity: ComponentActivity) {
+        val key = pendingBackupKey ?: return
+        openBackups(activity) { key }
+    }
+
+    /** From the chooser: someone's other account may use a different PIN. */
+    fun tryAnotherPin() {
+        if (_state.value !is State.Choose) return
+        profileFetchJob?.cancel()
+        pendingBackupKey = null
+        _state.value = State.EnterPinForRestore()
+    }
+
+    private fun openBackups(activity: ComponentActivity, deriveKey: () -> ByteArray) {
         val files = pendingFiles
         if (files.isEmpty()) return
         _state.value = State.Working
         viewModelScope.launch {
             try {
-                val key = withContext(Dispatchers.Default) { BackupCrypto.deriveBackupKey(sub, pin) }
+                val key = withContext(Dispatchers.Default) { deriveKey() }
 
-                val summaries = files.mapNotNull { file ->
-                    try {
-                        val payload = downloadWithRefresh(activity, file.fileId)
-                        val nsec = withContext(Dispatchers.Default) {
-                            BackupCrypto.decryptNsec(payload, key)
+                val result = tryBackups(
+                    fileIds = files.map { it.fileId },
+                    load = { fileId ->
+                        pendingPayloads[fileId]
+                            ?: downloadWithRefresh(activity, fileId).also { pendingPayloads[fileId] = it }
+                    },
+                    open = { fileId, payload ->
+                        withContext(Dispatchers.Default) {
+                            val pubkey = Keys.xOnlyPubkey(BackupCrypto.decryptNsec(payload, key))
+                            BackupSummary(
+                                fileId = fileId,
+                                npub = Nip19.npubEncode(pubkey),
+                                pubkeyHex = pubkey.toHex()
+                            )
                         }
-                        val pubkey = Keys.xOnlyPubkey(nsec)
-                        val npub = Nip19.npubEncode(pubkey)
-                        BackupSummary(
-                            fileId = file.fileId,
-                            npub = npub,
-                            pubkeyHex = pubkey.toHex()
-                        )
-                    } catch (e: Exception) {
-                        Log.d(TAG, "decrypt failed for ${file.name} (likely wrong PIN or unrelated file)", e)
-                        null
                     }
-                }.distinctBy { it.npub }
+                )
+                Log.d(TAG, "PIN tried: ${result.opened.size} opened, ${result.notOpened} didn't, ${result.notLoaded} not loaded")
 
-                if (summaries.isEmpty()) {
-                    _state.value = State.EnterPinForRestore(attemptFailed = true)
+                val problem = result.problem
+                if (problem != null) {
+                    _state.value = State.EnterPinForRestore(problem)
                     return@launch
                 }
 
+                val summaries = result.opened.distinctBy { it.npub }
                 pendingBackupKey = key
-                _state.value = State.Choose(summaries)
+                _state.value = State.Choose(summaries, someMissing = result.someMissing)
                 fetchProfilesInBackground(summaries.map { it.pubkeyHex })
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.w(TAG, "submitRestorePin failed", e)
+                Log.w(TAG, "openBackups failed", e)
                 _state.value = State.Error(e.message ?: "Failed to check PIN.")
             }
         }
     }
 
     fun submitSetupPinEntry(pin: String) {
-        if (!BackupCrypto.isValidPin(pin)) return
+        if (!BackupCrypto.isValidNewPin(pin)) return
         pendingSetupFirstPin = pin
         _state.value = State.SetupPin(step = SetupStep.Confirm)
     }
 
     fun submitSetupPinConfirm(pin: String, activity: ComponentActivity) {
-        if (!BackupCrypto.isValidPin(pin)) return
+        if (!BackupCrypto.isValidNewPin(pin)) return
         val first = pendingSetupFirstPin
         if (first == null || first != pin) {
             pendingSetupFirstPin = null
@@ -254,7 +288,7 @@ class GoogleAuthViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = State.Working
         viewModelScope.launch {
             try {
-                val payload = driveService.downloadBackup(accessToken, fileId)
+                val payload = pendingPayloads[fileId] ?: driveService.downloadBackup(accessToken, fileId)
                 val nsec = withContext(Dispatchers.Default) { BackupCrypto.decryptNsec(payload, key) }
                 val keypair = Keys.fromPrivkey(nsec)
                 keyRepo.saveKeypair(keypair)
@@ -268,7 +302,8 @@ class GoogleAuthViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Called from the Choose screen when the user wants to add another account
-     *  to a Google login that already has backups. PIN is already known. */
+     *  to a Google login that already has backups. It reuses the PIN just entered,
+     *  even a short one: a second PIN here would be one more to remember. */
     fun createAnotherAccount(activity: ComponentActivity) {
         if (pendingBackupKey == null) return
         _state.value = State.Working
@@ -289,7 +324,7 @@ class GoogleAuthViewModel(app: Application) : AndroidViewModel(app) {
             BackupCrypto.encryptNsec(keypair.privkey, key)
         }
         uploadWithRefresh(activity, payload)
-        keyRepo.saveKeypair(keypair)
+        keyRepo.saveGeneratedKeypair(keypair)
         keyRepo.reloadPrefs(keypair.pubkey.toHex())
         // Drive backup above is the convenience floor; the manual reveal is additive.
         // Flag the new key as needing backup so the universal nudge fires once
@@ -305,6 +340,7 @@ class GoogleAuthViewModel(app: Application) : AndroidViewModel(app) {
         pendingBackupKey = null
         pendingAccessToken = null
         pendingFiles = emptyList()
+        pendingPayloads.clear()
         pendingSetupFirstPin = null
         signInManager = null
         _state.value = State.Idle
@@ -497,7 +533,7 @@ class GoogleAuthViewModel(app: Application) : AndroidViewModel(app) {
                 )
             } else backup
         }
-        _state.value = State.Choose(updated)
+        _state.value = current.copy(backups = updated)
     }
 
     override fun onCleared() {
@@ -507,6 +543,7 @@ class GoogleAuthViewModel(app: Application) : AndroidViewModel(app) {
         pendingBackupKey = null
         pendingAccessToken = null
         pendingFiles = emptyList()
+        pendingPayloads.clear()
         pendingSetupFirstPin = null
         signInManager = null
     }

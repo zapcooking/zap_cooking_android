@@ -34,6 +34,7 @@ import android.util.Log
 import cooking.zap.app.repo.WalletTransaction
 import cooking.zap.app.repo.ZapSender
 import cooking.zap.app.relay.RelayPool
+import cooking.zap.app.relay.deleteWalletBackups
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -2226,73 +2227,15 @@ class WalletViewModel(
         _deleteBackupStatus.value = DeleteBackupStatus.InProgress
         viewModelScope.launch {
             try {
-                val t0 = System.currentTimeMillis()
-                // Query relays for ALL backup events from this author
-                val pubkey = signer.pubkeyHex
-                val ts = System.currentTimeMillis()
-                val subId = "delete-backup-$ts"
-                val filter = Nip78.backupFilter(pubkey)
+                val deleted = deleteWalletBackups(relayPool, signer)
 
-                val seenEventIds = mutableSetOf<String>()
-                val events = mutableListOf<NostrEvent>()
-                var eoseCount = 0
-                val relayCount = relayPool.getReadRelayUrls().size
-                val minEose = (relayCount * 2 + 2) / 3 // 2/3 majority
-                val collectJob = launch {
-                    relayPool.relayEvents.collect { relayEvent: RelayEvent ->
-                        if (relayEvent.subscriptionId == subId && seenEventIds.add(relayEvent.event.id)) {
-                            Log.d("WalletBackup", "delete: event d=${Nip78.extractDTag(relayEvent.event)} from=${relayEvent.relayUrl} +${System.currentTimeMillis() - t0}ms")
-                            events.add(relayEvent.event)
-                        }
-                    }
-                }
-                val eoseJob = launch {
-                    relayPool.eoseSignals.collect { id ->
-                        if (id == subId) {
-                            eoseCount++
-                            Log.d("WalletBackup", "delete: EOSE $eoseCount/$relayCount +${System.currentTimeMillis() - t0}ms")
-                        }
-                    }
-                }
-                yield()
-                relayPool.sendToReadRelays(ClientMessage.req(subId, filter))
-                Log.d("WalletBackup", "delete: REQ sent to $relayCount read relays (need $minEose EOSE)")
-
-                withTimeoutOrNull(8_000) {
-                    while (eoseCount < relayCount) {
-                        delay(200)
-                        if (eoseCount >= minEose) break
-                    }
-                }
-                val tQuery = System.currentTimeMillis()
-                Log.d("WalletBackup", "delete: query done EOSE=$eoseCount/$relayCount events=${events.size} (deduped) took ${tQuery - t0}ms")
-                collectJob.cancel()
-                eoseJob.cancel()
-                relayPool.closeOnAllRelays(subId)
-
-                // Tombstone every unique d-tag found (skip already-deleted ones)
-                val dTags = events
-                    .filter { !Nip78.isDeletedBackup(it) }
-                    .mapNotNull { Nip78.extractDTag(it) }
-                    .distinct()
-
-                if (dTags.isEmpty()) {
-                    Log.d("WalletBackup", "delete: no active backups to delete (total ${System.currentTimeMillis() - t0}ms)")
+                if (deleted.backups == 0) {
                     _deleteBackupStatus.value = DeleteBackupStatus.Success
                     _relayBackupStatuses.value = emptyList()
                     return@launch
                 }
 
-                var totalSent = 0
-                for (dTag in dTags) {
-                    val tombstone = withContext(Dispatchers.Default) {
-                        Nip78.createDeleteEventForDTag(signer, dTag)
-                    }
-                    totalSent += relayPool.sendToAllRelays(ClientMessage.event(tombstone))
-                }
-                Log.d("WalletBackup", "delete: sent ${dTags.size} tombstones to $totalSent relay slots (total ${System.currentTimeMillis() - t0}ms)")
-
-                if (totalSent > 0) {
+                if (deleted.sent > 0) {
                     _deleteBackupStatus.value = DeleteBackupStatus.Success
                     // Allow relays time to index tombstones, then refresh statuses
                     delay(3_000)

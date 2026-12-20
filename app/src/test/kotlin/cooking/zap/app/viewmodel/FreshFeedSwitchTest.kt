@@ -222,8 +222,7 @@ class FreshFeedSwitchTest {
         val keys = File(mainDir, "repo/KeyRepository.kt").readText()
         val remove = keys.substring(keys.indexOf("fun removeAccount("), keys.indexOf("fun updateAccountMetadata("))
         assertTrue(remove.contains("feedChoice.forget(pubkeyHex)"))
-        val clear = keys.substring(keys.indexOf("fun clearKeypair()"), keys.indexOf("fun isLoggedIn()"))
-        assertTrue(clear.indexOf("feedChoice::forget") in 1 until clear.indexOf("encPrefs.edit().clear()"))
+        assertFalse("accounts are only removed one at a time", keys.contains(".clear()"))
     }
 
     @Test

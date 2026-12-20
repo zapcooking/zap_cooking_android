@@ -386,6 +386,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         userReadRelaysProvider = { getUserPubkey()?.let { relayListRepo.getReadRelays(it) } ?: emptyList() },
         userPubkeyProvider = { getUserPubkey() },
         signerProvider = { signer },
+        unsentStore = cooking.zap.app.repo.EncryptedUnsentGroceryStore(app, file = "wisp_unsent_planner"),
     )
 
     /**

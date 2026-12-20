@@ -100,4 +100,7 @@ object Week {
         }
         return "Week ${parsed.week} ($range)"
     }
+
+    /** Only the dates of [weekDisplayRange]. */
+    fun weekDates(weekId: String): String = weekDisplayRange(weekId).substringAfter('(').removeSuffix(")")
 }

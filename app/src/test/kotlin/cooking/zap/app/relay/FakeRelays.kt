@@ -36,6 +36,9 @@ internal class FakeRelays : AutoCloseable {
     /** Host to event. `*` is held by every relay. */
     val events = CopyOnWriteArrayList<Pair<String, NostrEvent>>()
 
+    /** Host to event, for everything the app published. */
+    val published = CopyOnWriteArrayList<Pair<String, NostrEvent>>()
+
     private val server = MockWebServer()
     var pool: RelayPool
         private set
@@ -49,6 +52,7 @@ internal class FakeRelays : AutoCloseable {
                 return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         val m = Json.parseToJsonElement(text).jsonArray
+                        if (m[0].jsonPrimitive.content == "EVENT") published += host to NostrEvent.fromJson(m[1].toString())
                         if (m[0].jsonPrimitive.content != "REQ") return
                         when (mode(host)) {
                             Mode.ANSWERS -> {
