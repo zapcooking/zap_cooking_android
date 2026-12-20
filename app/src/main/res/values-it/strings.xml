@@ -62,6 +62,8 @@
     <string name="auth_tagline">una piccola interfaccia per scorrere i post</string>
     <string name="auth_hide_key">Nascondi chiave</string>
     <string name="auth_show_key">Mostra chiave</string>
+    <string name="auth_already_on_phone">Questo account è già su questo telefono, quindi siamo passati a quello.</string>
+    <string name="auth_already_on_phone_signer">Accesso con la chiave salvata sul telefono, non con il signer.</string>
 
     <!-- Buttons -->
     <string name="btn_continue">Continua</string>
@@ -203,6 +205,24 @@
     <string name="tab_relay">Relay</string>
     <string name="tab_list">Lista</string>
     <string name="tab_hashtags">Hashtag</string>
+    <!-- Fresh feed. "Fresh" is the feed's name and stays as is, like OnlyFood. Free tier only (FreshCopyTest). -->
+    <string name="tab_fresh">Fresh</string>
+    <plurals name="fresh_new_since_last_visit">
+        <item quantity="one">%d nuovo dalla tua ultima visita</item>
+        <item quantity="other">%d nuovi dalla tua ultima visita</item>
+    </plurals>
+    <plurals name="fresh_new_posts">
+        <item quantity="one">%d nuovo post</item>
+        <item quantity="other">%d nuovi post</item>
+    </plurals>
+    <string name="fresh_caught_up_title">Sei in pari</string>
+    <string name="fresh_caught_up_subtitle">Per ora le novità sono tutte qui.</string>
+    <string name="fresh_recipes_heading">Ricette</string>
+    <string name="fresh_empty_title">Ancora niente di nuovo</string>
+    <string name="fresh_empty_detail">Trascina verso il basso per aggiornare.</string>
+    <string name="fresh_failure_title">Impossibile raggiungere Fresh</string>
+    <string name="fresh_failure_detail">Trascina verso il basso per riprovare.</string>
+    <string name="fresh_loading">Caricamento di Fresh</string>
     <string name="interests">Interessi</string>
     <string name="loading_interest_sets">Caricamento insiemi di interessi…</string>
     <string name="no_interest_sets">Ancora nessun insieme di interessi. Creane uno qui sotto, o segui hashtag dalle loro pagine feed.</string>

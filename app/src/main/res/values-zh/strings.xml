@@ -62,6 +62,8 @@
     <string name="auth_tagline">滚动帖子的轻量界面</string>
     <string name="auth_hide_key">隐藏密钥</string>
     <string name="auth_show_key">显示密钥</string>
+    <string name="auth_already_on_phone">此账户已在这部手机上，因此已切换到该账户。</string>
+    <string name="auth_already_on_phone_signer">你已使用保存在这部手机上的密钥登录，而不是签名应用。</string>
 
     <!-- Buttons -->
     <string name="btn_continue">继续</string>
@@ -203,6 +205,22 @@
     <string name="tab_relay">中继</string>
     <string name="tab_list">列表</string>
     <string name="tab_hashtags">话题</string>
+    <!-- Fresh feed. "Fresh" is the feed's name and stays as is, like OnlyFood. Free tier only (FreshCopyTest). -->
+    <string name="tab_fresh">Fresh</string>
+    <plurals name="fresh_new_since_last_visit">
+        <item quantity="other">自上次访问以来有 %d 条新内容</item>
+    </plurals>
+    <plurals name="fresh_new_posts">
+        <item quantity="other">%d 条新帖子</item>
+    </plurals>
+    <string name="fresh_caught_up_title">已全部看完</string>
+    <string name="fresh_caught_up_subtitle">暂时就这些新内容。</string>
+    <string name="fresh_recipes_heading">食谱</string>
+    <string name="fresh_empty_title">暂无新内容</string>
+    <string name="fresh_empty_detail">下拉即可刷新。</string>
+    <string name="fresh_failure_title">无法连接到 Fresh</string>
+    <string name="fresh_failure_detail">下拉即可重试。</string>
+    <string name="fresh_loading">正在加载 Fresh</string>
     <string name="interests">兴趣</string>
     <string name="loading_interest_sets">正在加载兴趣集…</string>
     <string name="no_interest_sets">暂无兴趣集。在下方创建一个，或从动态页面关注话题标签。</string>

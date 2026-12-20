@@ -4,15 +4,28 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cooking.zap.app.mealplan.MealPlanFetchResult
 import cooking.zap.app.mealplan.MealPlanGeneration
+import cooking.zap.app.mealplan.PlanCombine
 import cooking.zap.app.mealplan.PlannerLogic
 import cooking.zap.app.mealplan.PlannerMutations
 import cooking.zap.app.mealplan.PlannerWeekState
 import cooking.zap.app.mealplan.Schema
 import cooking.zap.app.mealplan.Week
+import cooking.zap.app.nostr.LocalSigner
+import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.repo.ListVersion
 import cooking.zap.app.repo.PlannerRepository
+import cooking.zap.app.repo.PlannerRepository.Found
+import cooking.zap.app.repo.PlannerRepository.NotSaved
+import cooking.zap.app.repo.PlannerRepository.WriteResult
+import cooking.zap.app.repo.SentPlan
+import cooking.zap.app.repo.UnsentPlan
+import cooking.zap.app.repo.UnsentPlans
+import cooking.zap.app.repo.version
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -34,16 +47,25 @@ import kotlinx.serialization.json.JsonObject
  * Sealed week states ([PlannerWeekState]) are the investigation's new-pattern
  * flag — Loading | LoadFailed | Empty | Loaded(plan, readOnly) | DecryptFailed.
  *
- * A save replaces the whole week, so: a week that didn't load can't be changed, a newer
- * version the cook hasn't seen is never replaced unless they choose to ([newerVersions]), a
- * save that finishes late never puts its older plan back over a newer edit, and
- * nothing started for one account is applied to the next ([generation]).
+ * A save replaces the whole week, so a week that didn't load can't be changed, and every save
+ * first asks relays for a newer version. The cook's changes go on top of it ([PlanCombine]).
+ * They only choose where both sides changed the same meal or note ([newerVersions]).
+ *
+ * A change is saved once a relay says it has it, and not before. Until then it stays on
+ * screen whatever a load brings, waits on the phone ([PlannerRepository.keepUnsent]), and is
+ * tried again when relays connect or the app opens. [unsaved] says why it isn't saved.
+ *
+ * Nothing started for one account is applied to the next ([generation]).
  */
 class PlannerViewModel : ViewModel() {
 
     companion object {
         const val SAVE_DEBOUNCE_MS = 2_000L
         private const val REFRESH_HOLD_MS = 20_000L
+        /** Enough to know one when it comes back. Each is kept on the phone while there are unsent changes. */
+        private const val SENT_KEPT = 10
+        /** After this, a tap on Retry signs the week again: a relay may not want one that old. */
+        private const val SIGNED_KEPT_SECONDS = 600
     }
 
     private val _weeks = MutableStateFlow<Map<String, PlannerWeekState>>(emptyMap())
@@ -53,26 +75,41 @@ class PlannerViewModel : ViewModel() {
     /** Weeks on screen whose last load didn't reach enough relays, so they may be out of date. */
     val staleWeeks: StateFlow<Set<String>> = _staleWeeks.asStateFlow()
 
-    /** A newer version exists than the one the cook changed, so their changes aren't saved. */
+    /** The cook's changes to a week can't go on top of a newer version without them. */
     data class NewerVersion(
-        /** To show the cook what they'd be choosing. Null when it's locked or isn't [loaded]. */
-        val plan: Schema.MealPlan?,
-        /** It couldn't be unlocked. */
-        val locked: Boolean,
-        /** Whether the cook may replace it: never one they can't see, or one from a newer app. */
-        val canKeepMine: Boolean,
+        /** The week as each choice would leave it. [mine] is null when it can't be chosen. */
+        val mine: Schema.MealPlan? = null,
+        /** Null when it couldn't be unlocked. */
+        val other: Schema.MealPlan? = null,
+        /** What was changed on both sides. Empty when the newer one can't be changed here at all. */
+        val conflicts: List<PlanCombine.Spot> = emptyList(),
     ) {
-        /** False until its load has finished, so there's nothing to choose between yet. */
-        val loaded: Boolean get() = plan != null || locked
+        val locked: Boolean get() = other == null
+        /** Never over one they can't see, or one from a newer app. */
+        val canKeepMine: Boolean get() = mine != null
     }
 
     private val _newerVersions = MutableStateFlow<Map<String, NewerVersion>>(emptyMap())
-    /** Weeks that can't be saved or changed until the cook chooses: [keepMine] or [useNewer]. */
+    /** Weeks that can't be saved or changed until the cook chooses: [keepMine] or [useOther]. */
     val newerVersions: StateFlow<Map<String, NewerVersion>> = _newerVersions.asStateFlow()
+
+    private val _unsaved = MutableStateFlow<Map<String, NotSaved>>(emptyMap())
+    /** Weeks whose last save failed, so their changes are only here. Not those in [newerVersions]. */
+    val unsaved: StateFlow<Map<String, NotSaved>> = _unsaved.asStateFlow()
+
+    private val _savingWeeks = MutableStateFlow<Set<String>>(emptySet())
+    val savingWeeks: StateFlow<Set<String>> = _savingWeeks.asStateFlow()
+
+    private val _signingAgain = MutableStateFlow<Set<String>>(emptySet())
+    /** Weeks that changed during a save, so the signer is asking about it again. */
+    val signingAgain: StateFlow<Set<String>> = _signingAgain.asStateFlow()
 
     private val _refreshingWeeks = MutableStateFlow<Set<String>>(emptySet())
     /** Weeks on screen being loaded again. They can't be changed until that finishes. */
     val refreshingWeeks: StateFlow<Set<String>> = _refreshingWeeks.asStateFlow()
+
+    /** The week the planner is showing right now, if it's open. A pop-up about it would say it twice. */
+    @Volatile var weekOnScreen: String? = null
 
     private val _currentWeekId = MutableStateFlow(Week.currentWeekId())
     val currentWeekId: StateFlow<String> = _currentWeekId.asStateFlow()
@@ -97,7 +134,8 @@ class PlannerViewModel : ViewModel() {
 
     private var repo: PlannerRepository? = null
     private var canWriteProvider: () -> Boolean = { false }
-    private var bound = false
+    /** The one [watching] listens to. */
+    private var watched: PlannerRepository? = null
     /** Last [bind] account key — identity change clears timers + sealed weeks. */
     private var boundAccountKey: String? = null
     /** Last [bind] write capability — READ_ONLY→signing must refetch/decrypt. */
@@ -105,26 +143,67 @@ class PlannerViewModel : ViewModel() {
     private var hasBoundIdentity = false
     private var boundVisit: String? = null
     private var reloadOnLoad = false
+    private var watching: Job? = null
 
     /** A signer may never answer, so a refresh stops edits for this long at most. */
     internal var refreshHoldMs = REFRESH_HOLD_MS
+
+    /**
+     * Waits before sending again when no relay answered or took a save. Relays can be connected
+     * and still too slow, and then no reconnect sets off the next try.
+     */
+    internal var resendMs = listOf(5_000L, 15_000L, 30_000L, 60_000L, 120_000L)
 
     private var loadJob: Job? = null
     private val saveJobs = HashMap<String, Job>()
     private val loadMutex = Mutex()
 
+    /** [both] goes on top of [newer]. [aboutEarlier]: it's between the cook's own changes, see [UnsentPlan.earlier]. */
+    private class Choice(val newer: Found.Newer, val both: PlanCombine.Combined, val aboutEarlier: Boolean = false)
+
+    /** A save that's signed, made of the week as it was after [edit]. */
+    private class Signed(val event: NostrEvent, val plan: Schema.MealPlan, val edit: Int)
+
+    /** What's known about one week, besides what's on screen. Guarded by [lock]. */
+    private class WeekRecord {
+        /** Edits made here, and how many of them relays have. */
+        var edits = 0
+        var savedEdits = 0
+        /** The version the week on screen is built on, and what it held. The cook's changes are the difference. */
+        var shown = ListVersion.NONE
+        var base: Schema.MealPlan? = null
+        /** Saves sent since then. One can reach a relay even when it looked like it failed. */
+        var sent = emptyList<SentPlan>()
+        /** Left here by an older version of the app, which didn't know whether a relay had it. */
+        var unchecked: Schema.MealPlan? = null
+        /** See [UnsentPlan.earlier]. */
+        var earlier: UnsentPlan? = null
+        /** What the cook has to choose about. */
+        var choice: Choice? = null
+        /** The last save signed. Sent again as it is while the week stays the same, so the signer isn't asked again. */
+        var signed: Signed? = null
+        /** The next of [resendMs]. */
+        var resend: Job? = null
+        /** The cook tapped Retry: passed to the next save. */
+        var tapped = false
+        /** The signer said no, so it isn't asked again until the cook does something. */
+        var refused = false
+        var saving = false
+        /** One save or delete at a time; the next one waits, then saves the latest plan. */
+        val writing = Mutex()
+
+        /** An edit that no finished save included. */
+        val dirty get() = edits > savedEdits
+    }
+
     /** Guards the week map together with everything below. Never held while suspended. */
     private val lock = Any()
-    /** Edits made to each week, and how many of them the last finished save included. */
-    private val edits = HashMap<String, Int>()
-    private val savedEdits = HashMap<String, Int>()
-    /** Date (seconds) of the version of each week on screen. */
-    private val versions = HashMap<String, Long>()
-    /** Dates of the [newerVersions]. */
-    private val newerDates = HashMap<String, Long>()
-    /** One save or delete at a time per week; the next one waits, then saves the latest plan. */
-    private val writeLocks = HashMap<String, Mutex>()
-    private var savesRunning = 0
+    private val records = HashMap<String, WeekRecord>()
+    /** This account's unsent changes have been read from the phone. */
+    private var restored = false
+    private val restoring = Mutex()
+    /** See [cooking.zap.app.repo.UnsentPlans.unchecked]. */
+    private var unchecked = emptySet<String>()
     /** Goes up in [clear], so work for the last account is dropped. */
     private var generation = 0
 
@@ -132,7 +211,7 @@ class PlannerViewModel : ViewModel() {
      * How many times [scheduleSave] has been invoked on this instance.
      * Load-bearing for Cheffy apply: seven meals must increment this once,
      * not seven times. Debounce coalescing would hide a loop of [setSlot]
-     * if tests only counted [PlannerRepository.saveMealPlan] after 2s.
+     * if tests only counted saves after 2s.
      */
     internal var scheduledSaveCount: Int = 0
         private set
@@ -143,12 +222,13 @@ class PlannerViewModel : ViewModel() {
     /**
      * Bind the active [PlannerRepository]. Pass [accountKey] (active pubkey or
      * null when logged out) so logout / account switch clears state without
-     * wiping on every Recipes-tab re-entry. Write-capability flips (e.g.
+     * wiping on every Recipes-tab re-entry. What's unsaved stays on the phone for
+     * that account, and is sent when it's bound again. Write-capability flips (e.g.
      * READ_ONLY → signing) also clear so [load] refetches instead of treating
      * prior Empty/Loaded weeks as already loaded.
      *
      * This outlives the planner screen, so that leaving it can't drop changes that aren't
-     * saved. A new [visit] loads every other week again.
+     * saved. A new [visit] loads every other week again; null when it isn't for the screen.
      */
     fun bind(
         repo: PlannerRepository,
@@ -162,17 +242,26 @@ class PlannerViewModel : ViewModel() {
         if (identityChanged) {
             clear()
         }
-        if (visit != boundVisit) {
+        if (visit != null && visit != boundVisit) {
             boundVisit = visit
             startVisit()
         }
+        val isNew = !hasBoundIdentity || identityChanged
         hasBoundIdentity = true
-        boundAccountKey = accountKey
+        synchronized(lock) {
+            boundAccountKey = accountKey
+            this.repo = repo
+        }
         boundCanWrite = canWriteNow
-        this.repo = repo
         this.canWriteProvider = canWriteProvider
         _canWrite.value = canWriteNow
-        bound = true
+        if (repo !== watched) {
+            watched = repo
+            watching?.cancel()
+            watching = viewModelScope.launch(Dispatchers.Default) { repo.reconnected().collect { sendUnsaved() } }
+        }
+        // From before the app was last closed, or this account last signed out.
+        if (isNew && canWriteNow) viewModelScope.launch(Dispatchers.Default) { sendUnsaved() }
     }
 
     private fun startVisit() = synchronized(lock) {
@@ -200,25 +289,21 @@ class PlannerViewModel : ViewModel() {
 
     /**
      * Force-refetch neighborhood. The weeks stay on screen, but can't be changed meanwhile.
-     * Unsaved edits are saved afterwards, once it's known whether there's a newer version.
+     * Unsaved edits are saved afterwards, on top of any newer version.
      */
     fun refresh() = refresh(retriedWeek = null)
 
-    /** The cook tapped Retry: [refresh], and ask their signer again for this week if they declined. */
+    /** The cook tapped Retry on a week that didn't load: also asks their signer again for it if they declined. */
     fun retry() = refresh(retriedWeek = _currentWeekId.value)
 
     private fun refresh(retriedWeek: String?) {
-        val load = launchLoad {
+        synchronized(lock) { records.values.forEach { it.refused = false } }
+        launchLoad {
             loadWeeks(
                 PlannerLogic.neighborhood(retriedWeek ?: _currentWeekId.value),
                 force = true,
                 retriedWeek = retriedWeek,
             )
-        }
-        // On its own, so that leaving this week can't cancel a save halfway.
-        viewModelScope.launch(Dispatchers.Default) {
-            load.join()
-            flushPendingSaves()
         }
     }
 
@@ -240,6 +325,8 @@ class PlannerViewModel : ViewModel() {
         retriedWeek: String? = null,
     ) {
         val r = repo ?: return
+        // Or a load would put an older version where the cook's own changes belong.
+        restore()
         loadMutex.withLock {
             val startedIn: Int
             val refreshing: Set<String>
@@ -297,53 +384,77 @@ class PlannerViewModel : ViewModel() {
     /** Put one loaded week on screen, unless what's there is newer. Call with [lock] held. */
     private fun applyLoaded(weekId: String, loaded: MealPlanFetchResult?) {
         val result = withoutDeleted(weekId, loaded)
-        val onScreen = _weeks.value[weekId]
-            ?.takeIf { it !is PlannerWeekState.Loading && it !is PlannerWeekState.LoadFailed }
-        val version = versions[weekId] ?: 0L
+        val record = recordOf(weekId)
         val event = when (result) {
             is MealPlanFetchResult.Ok -> result.event
             is MealPlanFetchResult.DecryptFailed -> result.event
             else -> null
         }
-        val fetched = event?.created_at ?: 0L
-        if (hasUnsavedEdit(weekId)) {
-            // The cook's version stays. With a newer one, what happens next is their choice.
+        val version = event?.version() ?: ListVersion.NONE
+        if (record.dirty) {
+            // The cook's changes stay, and go on top of a newer one. A save under way does that itself.
             if (result is MealPlanFetchResult.Unavailable) {
                 _staleWeeks.value += weekId
                 return
             }
             _staleWeeks.value -= weekId
-            if (event != null && fetched > version && repo?.isOwnSave(event) != true) {
-                newerDates[weekId] = fetched
-                _newerVersions.value += weekId to NewerVersion(
-                    plan = (result as? MealPlanFetchResult.Ok)?.plan,
-                    locked = result is MealPlanFetchResult.DecryptFailed,
-                    canKeepMine = result is MealPlanFetchResult.Ok && !result.readOnly,
-                )
-            } else {
-                forgetNewer(weekId)
+            if (record.saving) return
+            // Only the phone has this one, and it's a save no relay confirmed. That doesn't make it saved.
+            if (result is MealPlanFetchResult.Ok && !result.onRelay && record.sent.any { it.version == version }) return
+            when {
+                !version.isNewerThan(record.shown) -> {
+                    forgetNewer(weekId)
+                    addEarlier(weekId, record)
+                }
+                result is MealPlanFetchResult.Ok ->
+                    takeNewest(weekId, record, Found.Newer(result.plan, result.readOnly, version))
+                else -> takeNewest(weekId, record, Found.Locked(version))
             }
             return
         }
         forgetNewer(weekId)
+        val onScreen = _weeks.value[weekId]
+            ?.takeIf { it !is PlannerWeekState.Loading && it !is PlannerWeekState.LoadFailed }
         if (onScreen != null) {
             // Relays didn't answer, or the same version couldn't be unlocked this time.
             if (result is MealPlanFetchResult.Unavailable ||
-                (result is MealPlanFetchResult.DecryptFailed && onScreen is PlannerWeekState.Loaded && fetched == version)
+                (result is MealPlanFetchResult.DecryptFailed && onScreen is PlannerWeekState.Loaded && version == record.shown)
             ) {
                 _staleWeeks.value += weekId
                 return
             }
             // An older version, or none, after a save made here.
-            if (fetched < version) {
+            if (record.shown.isNewerThan(version)) {
                 _staleWeeks.value -= weekId
                 return
             }
         }
-        versions[weekId] = fetched
+        record.shown = version
+        record.base = (result as? MealPlanFetchResult.Ok)?.plan
+        record.sent = emptyList()
+        record.unchecked = null
         if (result is MealPlanFetchResult.Ok && result.mayBeOutOfDate) _staleWeeks.value += weekId
         else _staleWeeks.value -= weekId
         putWeek(weekId, PlannerLogic.toWeekState(weekId, result))
+        if (result is MealPlanFetchResult.Ok && result.event.id in unchecked) applyUnchecked(weekId, record, result)
+    }
+
+    /**
+     * An older version of the app may have shown this as saved when no relay had taken it.
+     * Unless one has it now, all of it counts as unsent. Call with [lock] held.
+     */
+    private fun applyUnchecked(weekId: String, record: WeekRecord, result: MealPlanFetchResult.Ok) {
+        if (!result.onRelay && !result.readOnly) {
+            record.sent = listOf(SentPlan(record.shown, result.plan))
+            record.unchecked = result.plan
+            record.shown = ListVersion.NONE
+            record.base = null
+            // Relays didn't all answer, so that isn't known yet.
+            if (result.mayBeOutOfDate) return
+            record.edits++
+        }
+        unchecked = unchecked - result.event.id
+        remember()
     }
 
     /**
@@ -363,9 +474,11 @@ class PlannerViewModel : ViewModel() {
 
     // ---- a newer version than the one the cook changed ----------------------
 
+    private fun recordOf(weekId: String) = records.getOrPut(weekId) { WeekRecord() }
+
     /** Call with [lock] held. */
     private fun forgetNewer(weekId: String) {
-        newerDates.remove(weekId)
+        records[weekId]?.choice = null
         _newerVersions.value -= weekId
     }
 
@@ -373,27 +486,153 @@ class PlannerViewModel : ViewModel() {
     private fun isHeld(weekId: String): Boolean =
         weekId in _refreshingWeeks.value || weekId in _newerVersions.value
 
-    /** The cook chose to replace the newer version with theirs. */
-    fun keepMine(weekId: String) {
-        synchronized(lock) {
-            if (_newerVersions.value[weekId]?.canKeepMine != true) return
-            versions[weekId] = newerDates[weekId] ?: return
-            forgetNewer(weekId)
+    /**
+     * Take in what relays have now. False when the cook's changes can't go on top of it, and so
+     * can't be saved: [unsaved] or [newerVersions] says why. Call with [lock] held.
+     */
+    private fun takeNewest(weekId: String, record: WeekRecord, found: Found): Boolean {
+        when (found) {
+            Found.Unavailable -> {
+                _unsaved.value += weekId to NotSaved.UNCONFIRMED
+                return false
+            }
+            is Found.Locked -> {
+                hold(weekId, NewerVersion())
+                return false
+            }
+            Found.Same -> Unit
+            is Found.Newer -> if (found.deleted || found.version.isNewerThan(record.shown)) {
+                val mine = PlannerLogic.planOf(_weeks.value[weekId]) ?: return false
+                if (found.readOnly) {
+                    record.choice = null
+                    hold(weekId, NewerVersion(other = found.plan))
+                    return false
+                }
+                val combined = PlanCombine.combine(
+                    // What an older app left here was deleted with the rest, whether or not a relay ever had it.
+                    base = record.unchecked?.takeIf { found.deleted } ?: record.base ?: Schema.createEmptyMealPlan(weekId),
+                    mine = mine,
+                    newer = found.plan,
+                    sent = record.sent.map { it.plan },
+                )
+                if (combined.conflicts.isNotEmpty()) {
+                    record.choice = Choice(found, combined)
+                    hold(weekId, NewerVersion(combined.mine, combined.newer, combined.conflicts))
+                    return false
+                }
+                accept(weekId, record, found, combined.mine, combined.mineChanged)
+            }
         }
-        viewModelScope.launch(Dispatchers.Default) { performSave(weekId) }
+        forgetNewer(weekId)
+        return addEarlier(weekId, record)
     }
 
-    /** The cook chose the newer version, so their unsaved changes are dropped. */
-    fun useNewer(weekId: String) {
-        synchronized(lock) {
-            if (_newerVersions.value[weekId]?.plan == null) return
-            forgetNewer(weekId)
-            saveJobs.remove(weekId)?.cancel()
-            savedEdits[weekId] = edits[weekId] ?: 0
-            versions.remove(weekId)
-            putWeek(weekId, PlannerWeekState.Loading)
+    /**
+     * Put [WeekRecord.earlier] on top of the week on screen. False when the cook has to choose
+     * first. Call with [lock] held.
+     */
+    private fun addEarlier(weekId: String, record: WeekRecord): Boolean {
+        val earlier = record.earlier ?: return true
+        val later = PlannerLogic.planOf(_weeks.value[weekId]) ?: return false
+        // Unsaved until these are too, even if nothing else is.
+        record.edits++
+        val combined = PlanCombine.combine(
+            base = earlier.base ?: Schema.createEmptyMealPlan(weekId),
+            mine = earlier.mine,
+            newer = later,
+            sent = earlier.sent.map { it.plan },
+        )
+        if (combined.conflicts.isNotEmpty()) {
+            // What's on screen is what the cook sees as theirs.
+            val both = PlanCombine.Combined(combined.newer, combined.mine, combined.conflicts, mineChanged = true, newerChanged = true)
+            val base = Found.Newer(record.base ?: Schema.createEmptyMealPlan(weekId), readOnly = false, record.shown)
+            record.choice = Choice(base, both, aboutEarlier = true)
+            hold(weekId, NewerVersion(both.mine, both.newer, both.conflicts))
+            return false
         }
-        loadNow(weekId)
+        tookEarlier(record)
+        putWeek(weekId, PlannerWeekState.Loaded(combined.mine, readOnly = false))
+        remember()
+        return true
+    }
+
+    /** Its changes are in the week on screen now. Call with [lock] held. */
+    private fun tookEarlier(record: WeekRecord) {
+        val earlier = record.earlier ?: return
+        record.earlier = null
+        record.sent = (earlier.sent.filter { it.version.isNewerThan(record.shown) } + record.sent).takeLast(SENT_KEPT)
+    }
+
+    /** Call with [lock] held. */
+    private fun hold(weekId: String, newer: NewerVersion) {
+        _unsaved.value -= weekId
+        _signingAgain.value -= weekId
+        _newerVersions.value += weekId to newer
+    }
+
+    /** The week on screen is now [plan], built on [found]. Call with [lock] held. */
+    private fun accept(weekId: String, record: WeekRecord, found: Found.Newer, plan: Schema.MealPlan, changed: Boolean) {
+        record.shown = found.version
+        record.base = found.plan
+        record.signed = null
+        // Relays have dropped the older ones for this.
+        record.sent = record.sent.filter { it.version.isNewerThan(found.version) }
+        record.unchecked = null
+        forgetNewer(weekId)
+        if (!changed) settled(weekId, record)
+        putWeek(
+            weekId,
+            if (found.deleted && !changed) PlannerWeekState.Empty(plan) else PlannerWeekState.Loaded(plan, found.readOnly),
+        )
+        remember()
+    }
+
+    /** Everything here is saved. Call with [lock] held. */
+    private fun settled(weekId: String, record: WeekRecord) {
+        record.savedEdits = record.edits
+        record.sent = emptyList()
+        record.signed = null
+        record.resend?.cancel()
+        record.refused = false
+        record.tapped = false
+        saveJobs.remove(weekId)?.cancel()
+        _unsaved.value -= weekId
+        _signingAgain.value -= weekId
+    }
+
+    /** The cook chose their own version of what both sides changed. The rest of both is kept. */
+    fun keepMine(weekId: String) = choose(weekId) { newer, both -> accept(weekId, recordOf(weekId), newer, both.mine, both.mineChanged) }
+
+    /** The cook chose the other version of what both sides changed. The rest of both is kept. */
+    fun useOther(weekId: String) {
+        synchronized(lock) {
+            val other = _newerVersions.value[weekId]?.other ?: return
+            // From a newer app, so none of the cook's changes can go on it.
+            val record = recordOf(weekId)
+            if (record.choice == null) {
+                forgetNewer(weekId)
+                settled(weekId, record)
+                // Read again with its version, which this doesn't have.
+                record.shown = ListVersion.NONE
+                record.base = null
+                record.earlier = null
+                putWeek(weekId, PlannerWeekState.Loaded(other, readOnly = true))
+                remember()
+                return
+            }
+        }
+        choose(weekId) { newer, both -> accept(weekId, recordOf(weekId), newer, both.newer, both.newerChanged) }
+    }
+
+    private fun choose(weekId: String, then: (Found.Newer, PlanCombine.Combined) -> Unit) {
+        synchronized(lock) {
+            val record = records[weekId] ?: return
+            val choice = record.choice ?: return
+            record.refused = false
+            if (choice.aboutEarlier) tookEarlier(record)
+            then(choice.newer, choice.both)
+        }
+        viewModelScope.launch(Dispatchers.Default) { performSave(weekId) }
     }
 
     // ---- mutations (return false when rejected — overwrite guard) -----------
@@ -441,14 +680,23 @@ class PlannerViewModel : ViewModel() {
         val transformed = transform(plan)
         if (transformed.json == plan.json) return false
         putWeek(weekId, PlannerLogic.afterMutation(transformed))
-        edits[weekId] = (edits[weekId] ?: 0) + 1
+        val record = recordOf(weekId)
+        record.edits++
+        record.refused = false
+        remember()
         scheduleSave(weekId)
+        // The phone couldn't be read before, so this edit isn't kept there until it can.
+        if (!restored) viewModelScope.launch(Dispatchers.Default) { sendUnsaved() }
         true
     }
 
-    /** Refused for a week that didn't load, or may be newer: nobody has seen what would be deleted. */
+    /**
+     * Refused for a week that didn't load, or may be newer: nobody has seen what would be
+     * deleted. The week stays until a relay has the deletion.
+     */
     fun deleteWeek(weekId: String) {
         val startedIn: Int
+        val record: WeekRecord
         synchronized(lock) {
             if (isHeld(weekId)) return
             when (_weeks.value[weekId]) {
@@ -456,47 +704,64 @@ class PlannerViewModel : ViewModel() {
                 else -> Unit
             }
             startedIn = generation
+            record = recordOf(weekId)
             saveJobs.remove(weekId)?.cancel()
         }
         viewModelScope.launch(Dispatchers.Default) {
             // Waits for a save already under way — otherwise it could land after the
             // delete and bring the plan back on relays.
-            writeLock(weekId).withLock {
-                val r = repo ?: return@launch
-                val priorUpdated: Long
-                val author: String?
-                val version: Long
-                synchronized(lock) {
-                    if (startedIn != generation) return@launch
-                    version = versions[weekId] ?: 0L
-                    priorUpdated = maxOf(PlannerLogic.planOf(_weeks.value[weekId])?.updatedAt ?: 0L, version)
-                    author = boundAccountKey
-                }
-                val result = r.deleteMealPlan(weekId, priorUpdated, author, basedOn = version)
-                synchronized(lock) {
-                    if (startedIn != generation) return@launch
-                    when (result) {
-                        is PlannerRepository.WriteResult.Ok,
-                        is PlannerRepository.WriteResult.NoRelays,
-                        -> {
-                            // Even NoRelays: local reset (web resets after service call;
-                            // surface NoRelays via writeResults).
-                            saveJobs.remove(weekId)?.cancel()
-                            savedEdits[weekId] = edits[weekId] ?: 0
-                            putWeek(weekId, PlannerWeekState.Empty(Schema.createEmptyMealPlan(weekId)))
-                            _error.value = if (result is PlannerRepository.WriteResult.NoRelays) {
-                                "Meal plan delete reached 0 relays"
-                            } else null
-                        }
-                        is PlannerRepository.WriteResult.SignerMissing ->
-                            _error.value = "Cannot delete — no signer"
-                        is PlannerRepository.WriteResult.SignerError ->
-                            _error.value = result.message
-                        is PlannerRepository.WriteResult.AccountChanged -> Unit
-                        is PlannerRepository.WriteResult.NewerExists -> lookAtNewer(weekId)
-                    }
-                }
+            record.writing.withLock { deleteNow(weekId, record, startedIn) }
+        }
+    }
+
+    private suspend fun deleteNow(weekId: String, record: WeekRecord, startedIn: Int) {
+        val r = repo ?: return
+        val author: String
+        val shown: ListVersion
+        val edit: Int
+        synchronized(lock) {
+            if (startedIn != generation) return
+            author = boundAccountKey ?: return
+            shown = record.shown
+            edit = record.edits
+        }
+        val signer = r.signerFor(author) ?: return r.report(WriteResult.SignerMissing(weekId))
+        val found = r.check(weekId, author, shown, again = false)
+        val sent = synchronized(lock) {
+            if (startedIn != generation) return
+            if (found != Found.Same) {
+                // Show the cook what they'd be deleting, or why it isn't known.
+                if (record.dirty) takeNewest(weekId, record, found)
+                else if (found is Found.Newer) accept(weekId, record, found, found.plan, changed = false)
+                _error.value = "Meal plan not deleted"
+                return
             }
+            record.sent.maxOfOrNull { it.version.at } ?: 0L
+        }
+        val deletedAt = try {
+            r.deleteMealPlan(weekId, signer, shown, after = sent)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
+        synchronized(lock) {
+            if (startedIn != generation) return
+            if (deletedAt == null) {
+                _error.value = "Meal plan not deleted"
+                return
+            }
+            val empty = Schema.createEmptyMealPlan(weekId)
+            record.shown = ListVersion(deletedAt, "")
+            record.base = empty
+            record.sent = emptyList()
+            // One made since the cook confirmed isn't part of what they deleted.
+            if (record.edits == edit) {
+                settled(weekId, record)
+                putWeek(weekId, PlannerWeekState.Empty(empty))
+            }
+            remember()
+            _error.value = null
         }
     }
 
@@ -514,114 +779,253 @@ class PlannerViewModel : ViewModel() {
         }
     }
 
-    private fun writeLock(weekId: String): Mutex =
-        synchronized(lock) { writeLocks.getOrPut(weekId) { Mutex() } }
-
-    /** An edit to [weekId] that no finished save included. Call with [lock] held. */
-    private fun hasUnsavedEdit(weekId: String): Boolean =
-        (edits[weekId] ?: 0) > (savedEdits[weekId] ?: 0)
-
-    /** Saves the week as it is now. Waits for a save already under way. */
-    private suspend fun performSave(weekId: String) {
-        writeLock(weekId).withLock {
+    /**
+     * Saves the week's changes. Waits for a save already under way. Edits made meanwhile are
+     * saved too. [resend] is how many of [resendMs] have passed.
+     */
+    private suspend fun performSave(weekId: String, resend: Int = 0) {
+        val job = currentCoroutineContext()[Job]
+        val record = synchronized(lock) { records[weekId] } ?: return
+        record.writing.withLock {
             val r = repo ?: return
             val startedIn: Int
-            val edit: Int
-            val author: String?
-            val version: Long
-            val plan: Schema.MealPlan
+            val author: String
+            val again: Boolean
             synchronized(lock) {
-                val state = _weeks.value[weekId]
                 // A held week is saved, or not, once the refresh or the cook has decided.
-                if (!hasUnsavedEdit(weekId) || isHeld(weekId)) return
-                if (state !is PlannerWeekState.Loaded || state.readOnly) return
+                if (records[weekId] !== record || !record.dirty || record.refused || isHeld(weekId)) return
                 startedIn = generation
-                edit = edits[weekId] ?: 0
-                author = boundAccountKey
-                version = versions[weekId] ?: 0L
-                plan = state.plan
-                savesRunning++
+                author = boundAccountKey ?: return
+                if (record.resend !== job) record.resend?.cancel()
+                record.resend = null
+                again = record.tapped
+                record.tapped = false
+                record.saving = true
+                _savingWeeks.value += weekId
                 _saving.value = true
             }
-            var result: PlannerRepository.WriteResult? = null
+            var result: WriteResult? = null
             try {
-                result = r.saveMealPlan(plan, author, basedOn = version)
+                result = publishEdits(r, weekId, record, startedIn, author, again)
             } finally {
                 synchronized(lock) {
+                    record.saving = false
                     if (startedIn == generation) {
-                        savesRunning--
-                        if (savesRunning == 0 && saveJobs.isEmpty()) _saving.value = false
-                        result?.let { afterSave(weekId, edit, it) }
+                        _savingWeeks.value -= weekId
+                        if (_savingWeeks.value.isEmpty() && saveJobs.isEmpty()) _saving.value = false
+                        // Never after the signer said no, and not while the cook has to choose.
+                        if (record.dirty && _unsaved.value[weekId] == NotSaved.UNCONFIRMED && resend < resendMs.size) {
+                            record.resend = viewModelScope.launch(Dispatchers.Default) {
+                                delay(resendMs[resend])
+                                performSave(weekId, resend + 1)
+                            }
+                        }
                     }
                 }
             }
+            result?.let(r::report)
         }
     }
 
-    /** Call with [lock] held, and only for the account that saved. */
-    private fun afterSave(weekId: String, edit: Int, result: PlannerRepository.WriteResult) {
-        when (result) {
-            is PlannerRepository.WriteResult.Ok -> {
-                saved(weekId, edit, result.plan)
+    /** Null when there's nothing to tell the cook. */
+    private suspend fun publishEdits(
+        r: PlannerRepository,
+        weekId: String,
+        record: WeekRecord,
+        startedIn: Int,
+        author: String,
+        again: Boolean,
+    ): WriteResult? {
+        /** Call with [lock] held. */
+        fun gone() = startedIn != generation || records[weekId] !== record
+
+        /** Call with [lock] held. Says so only when that's news, or they asked. */
+        fun stopped(before: NotSaved?): WriteResult? {
+            val why = _unsaved.value[weekId]
+            return if (again || why == null || why != before) WriteResult.SaveStopped(weekId, why) else null
+        }
+
+        fun stop(why: NotSaved): WriteResult? = synchronized(lock) {
+            if (gone()) return null
+            val before = _unsaved.value[weekId]
+            record.refused = why == NotSaved.REFUSED
+            _signingAgain.value -= weekId
+            _unsaved.value += weekId to why
+            stopped(before)
+        }
+
+        var found: Found? = null
+        var changedMeanwhile = 0
+        while (true) {
+            val signer = r.signerFor(author)
+                ?: return if (synchronized(lock) { gone() }) null else WriteResult.AccountChanged(weekId)
+            val newest = found ?: r.check(weekId, author, synchronized(lock) { record.shown }, again)
+            found = null
+            val edit: Int
+            val plan: Schema.MealPlan
+            val signed: Signed?
+            synchronized(lock) {
+                if (gone()) return null
+                val before = _unsaved.value[weekId]
+                if (!takeNewest(weekId, record, newest)) return stopped(before)
+                // Everything changed here was already there.
+                if (!record.dirty) return WriteResult.Ok(weekId)
+                edit = record.edits
+                signed = record.signed?.takeIf {
+                    it.edit == edit && it.event.version().isNewerThan(record.shown) &&
+                        !(again && it.event.created_at < System.currentTimeMillis() / 1000 - SIGNED_KEPT_SECONDS)
+                }
+                plan = signed?.plan ?: r.stamped(
+                    PlannerLogic.planOf(_weeks.value[weekId]) ?: return null,
+                    after = maxOf(record.shown.at, record.sent.maxOfOrNull { it.version.at } ?: 0L),
+                )
+            }
+            val event = signed?.event ?: try {
+                r.sign(signer, plan)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return stop(NotSaved.REFUSED)
+            }
+            // A signer can take minutes, and one may have been saved somewhere else since.
+            val second = if (signed != null) Found.Same else r.check(weekId, author, synchronized(lock) { record.shown }, again)
+            val publish = synchronized(lock) {
+                if (gone()) return null
+                _signingAgain.value -= weekId
+                (second == Found.Same && !r.isBehind(weekId, record.shown)).also {
+                    if (it) {
+                        // Before it's sent: a relay can take it even if this is the last the app does.
+                        if (signed == null) record.sent = (record.sent + SentPlan(event.version(), plan)).takeLast(SENT_KEPT)
+                        record.signed = Signed(event, plan, edit)
+                        remember()
+                    }
+                }
+            }
+            if (!publish) {
+                // Drop what was signed and start from the newer one, but only once.
+                if (second is Found.Newer || second == Found.Same) {
+                    if (++changedMeanwhile == 2) return stop(NotSaved.CHANGED)
+                    if (second is Found.Newer && signer !is LocalSigner) {
+                        synchronized(lock) { if (!gone()) _signingAgain.value += weekId }
+                    }
+                }
+                found = second.takeIf { it != Found.Same }
+                continue
+            }
+            if (!r.publish(event, plan)) return stop(NotSaved.UNCONFIRMED)
+            changedMeanwhile = 0
+            synchronized(lock) {
+                // Sent for an account that has signed out since: the phone still holds it as unsent, and will find it.
+                if (gone()) return null
+                record.savedEdits = edit
+                record.shown = event.version()
+                record.base = plan
+                record.sent = emptyList()
+                record.unchecked = null
+                _staleWeeks.value -= weekId
                 _lastSaved.value = System.currentTimeMillis()
                 _error.value = null
+                if (!record.dirty) {
+                    settled(weekId, record)
+                    // Show the saved stamps, but never over an edit made while this was saving.
+                    putWeek(weekId, PlannerWeekState.Loaded(plan, readOnly = false))
+                    remember()
+                    return WriteResult.Ok(weekId)
+                }
+                remember()
             }
-            is PlannerRepository.WriteResult.NoRelays -> {
-                saved(weekId, edit, result.plan)
-                _error.value = "Meal plan save reached 0 relays"
-            }
-            is PlannerRepository.WriteResult.SignerMissing ->
-                _error.value = "Cannot save — no signer"
-            is PlannerRepository.WriteResult.SignerError ->
-                _error.value = result.message
-            is PlannerRepository.WriteResult.AccountChanged -> Unit
-            is PlannerRepository.WriteResult.NewerExists -> lookAtNewer(weekId)
         }
     }
 
-    /**
-     * A write was refused because a newer version has arrived. Loads it, to show it or to ask
-     * the cook. Call with [lock] held.
-     */
-    private fun lookAtNewer(weekId: String) {
-        if (hasUnsavedEdit(weekId)) {
-            _newerVersions.value += weekId to NewerVersion(plan = null, locked = false, canKeepMine = false)
+    /** The cook tapped Retry on a week whose changes weren't saved. */
+    fun retrySave(weekId: String) {
+        synchronized(lock) {
+            val record = records[weekId] ?: return
+            record.tapped = true
+            record.refused = false
+            saveJobs.remove(weekId)?.cancel()
         }
-        loadNow(weekId, force = true)
-    }
-
-    /** Replaces any load under way, which could be waiting for a signer that never answers. */
-    private fun loadNow(weekId: String, force: Boolean = false) {
-        launchLoad {
-            loadWeeks(listOf(weekId), force)
-            // What the replaced load may have been for.
-            loadWeeks(PlannerLogic.neighborhood(_currentWeekId.value))
-        }
-    }
-
-    private fun saved(weekId: String, edit: Int, plan: Schema.MealPlan) {
-        savedEdits[weekId] = edit
-        versions[weekId] = maxOf(versions[weekId] ?: 0L, plan.updatedAt)
-        forgetNewer(weekId)
-        // Show the saved stamps, but never over an edit made while this was saving.
-        if (!hasUnsavedEdit(weekId)) putWeek(weekId, PlannerWeekState.Loaded(plan, readOnly = false))
+        viewModelScope.launch(Dispatchers.Default) { performSave(weekId) }
     }
 
     /** Flush all pending debounced saves immediately. */
-    suspend fun saveNow() = flushPendingSaves()
-
-    /** Also tries again for edits whose last save failed. */
-    private suspend fun flushPendingSaves() {
-        val ids = synchronized(lock) {
+    suspend fun saveNow() {
+        synchronized(lock) {
             saveJobs.values.forEach { it.cancel() }
             saveJobs.clear()
-            edits.keys.filter(::hasUnsavedEdit)
         }
-        for (id in ids) performSave(id)
+        sendUnsaved()
+    }
+
+    /**
+     * Also tries again for edits whose last save failed, each on its own: one signer prompt
+     * can't hold up the rest. Edits about to be saved are left to that.
+     */
+    private suspend fun sendUnsaved() {
+        restore()
+        val ids = synchronized(lock) { records.filterValues { it.dirty }.keys.filter { it !in saveJobs } }
+        coroutineScope { for (id in ids) launch { performSave(id) } }
     }
 
     /** True while [weekId] has an edit that isn't saved yet. */
     fun isDirty(weekId: String): Boolean = synchronized(lock) { hasUnsavedEdit(weekId) }
+
+    /** An edit to [weekId] that no finished save included. Call with [lock] held. */
+    private fun hasUnsavedEdit(weekId: String): Boolean = records[weekId]?.dirty == true
+
+    // ---- changes waiting on the phone ----------------------------------------
+
+    /** Keep what's unsent on the phone, as it is now. Call with [lock] held, after every change to it. */
+    private fun remember() {
+        val author = boundAccountKey ?: return
+        // Or it would replace what hasn't been read yet.
+        if (!restored) return
+        val weeks = records.filterValues { it.dirty }.mapNotNull { (id, record) ->
+            PlannerLogic.planOf(_weeks.value[id])?.let {
+                UnsentPlan(id, it, record.base, record.shown, record.sent, record.unchecked, record.earlier)
+            }
+        }
+        repo?.keepUnsent(author, UnsentPlans(weeks, unchecked))
+    }
+
+    /** Puts back the changes that were unsent when the app closed, or when this account signed out. */
+    private suspend fun restore() {
+        restoring.withLock {
+            val r = repo ?: return
+            val startedIn: Int
+            val author: String
+            synchronized(lock) {
+                if (restored) return
+                startedIn = generation
+                author = boundAccountKey ?: return
+            }
+            val unsent = r.readUnsent(author) ?: return
+            synchronized(lock) {
+                if (startedIn != generation) return
+                restored = true
+                unchecked = unsent.unchecked
+                for (week in unsent.weeks) {
+                    val changed = records[week.weekId]?.takeIf { it.dirty }
+                    if (changed != null) {
+                        // Changed while the phone couldn't be read: both are the cook's.
+                        changed.earlier = week
+                        if (changed.choice == null) addEarlier(week.weekId, changed)
+                        continue
+                    }
+                    records[week.weekId] = WeekRecord().apply {
+                        edits = 1
+                        shown = week.version
+                        base = week.base
+                        sent = week.sent
+                        this.unchecked = week.unchecked
+                        earlier = week.earlier
+                    }
+                    putWeek(week.weekId, PlannerLogic.afterMutation(week.mine))
+                }
+                remember()
+            }
+        }
+    }
 
     // ---- logout -------------------------------------------------------------
 
@@ -631,16 +1035,17 @@ class PlannerViewModel : ViewModel() {
         loadJob = null
         saveJobs.values.forEach { it.cancel() }
         saveJobs.clear()
-        edits.clear()
-        savedEdits.clear()
-        versions.clear()
-        newerDates.clear()
-        writeLocks.clear()
-        savesRunning = 0
+        records.values.forEach { it.resend?.cancel() }
+        records.clear()
+        restored = false
+        unchecked = emptySet()
         repo?.reset()
         _weeks.value = emptyMap()
         _staleWeeks.value = emptySet()
         _newerVersions.value = emptyMap()
+        _unsaved.value = emptyMap()
+        _savingWeeks.value = emptySet()
+        _signingAgain.value = emptySet()
         _refreshingWeeks.value = emptySet()
         _currentWeekId.value = Week.currentWeekId()
         _loading.value = false
@@ -649,7 +1054,9 @@ class PlannerViewModel : ViewModel() {
         _saving.value = false
         _lastSaved.value = null
         _canWrite.value = canWriteProvider()
-        // Keep hasBoundIdentity / boundAccountKey / boundCanWrite — bind() owns identity tracking.
+        // Or work still under way could put this account's unsent changes back on screen.
+        boundAccountKey = null
+        // Keep hasBoundIdentity / boundCanWrite — bind() owns identity tracking.
     }
 
     /** Call with [lock] held. */
@@ -659,6 +1066,13 @@ class PlannerViewModel : ViewModel() {
 
     private fun launchLoad(block: suspend () -> Unit): Job {
         loadJob?.cancel()
-        return viewModelScope.launch(Dispatchers.Default) { block() }.also { loadJob = it }
+        val load = viewModelScope.launch(Dispatchers.Default) { block() }
+        loadJob = load
+        // On its own, so that leaving this week can't cancel a save halfway.
+        viewModelScope.launch(Dispatchers.Default) {
+            load.join()
+            sendUnsaved()
+        }
+        return load
     }
 }

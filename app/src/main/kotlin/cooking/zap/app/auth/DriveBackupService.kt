@@ -3,7 +3,10 @@ package cooking.zap.app.auth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
@@ -36,7 +39,8 @@ class DriveAuthorizationExpiredException(
  * decrypting the file with the user's PIN-derived key.
  */
 class DriveBackupService(
-    private val httpClient: OkHttpClient = OkHttpClient()
+    private val httpClient: OkHttpClient = OkHttpClient(),
+    private val filesUrl: String = "https://www.googleapis.com/drive/v3/files"
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -51,13 +55,29 @@ class DriveBackupService(
 
     data class BackupFile(val fileId: String, val name: String)
 
+    /**
+     * Every backup in the folder, across pages. A reply we can't read is an
+     * error: an empty list means "no backup here", which starts a new account.
+     */
     suspend fun listBackups(accessToken: String): List<BackupFile> = withContext(Dispatchers.IO) {
+        val backups = mutableListOf<BackupFile>()
+        var pageToken: String? = null
+        do {
+            val (files, next) = listPage(accessToken, pageToken)
+            backups += files
+            pageToken = next
+        } while (pageToken != null)
+        backups
+    }
+
+    private fun listPage(accessToken: String, pageToken: String?): Pair<List<BackupFile>, String?> {
         val nameQuery = "name contains '$BACKUP_PREFIX'"
-        val url = "https://www.googleapis.com/drive/v3/files" +
+        val url = filesUrl +
             "?spaces=appDataFolder" +
             "&q=" + java.net.URLEncoder.encode(nameQuery, "UTF-8") +
-            "&fields=files(id,name,modifiedTime)" +
-            "&pageSize=100"
+            "&fields=nextPageToken,files(id,name,modifiedTime)" +
+            "&pageSize=100" +
+            (pageToken?.let { "&pageToken=" + java.net.URLEncoder.encode(it, "UTF-8") } ?: "")
 
         val req = Request.Builder()
             .url(url)
@@ -65,28 +85,32 @@ class DriveBackupService(
             .get()
             .build()
 
-        httpClient.newCall(req).execute().use { response ->
+        return httpClient.newCall(req).execute().use { response ->
             throwIfExpired(accessToken, response, "list")
             if (!response.isSuccessful) {
                 throw IOException("Drive list failed: ${response.code} ${response.message}")
             }
-            val body = response.body?.string() ?: return@withContext emptyList()
-            val root = json.parseToJsonElement(body) as? JsonObject ?: return@withContext emptyList()
-            val files = root["files"]?.jsonArray ?: return@withContext emptyList()
+            val root = try {
+                json.parseToJsonElement(response.body?.string().orEmpty()) as? JsonObject
+            } catch (e: SerializationException) {
+                null
+            } ?: throw IOException("Drive list failed: unreadable reply")
+            // A readable reply without `files` is an empty folder.
+            val files = root["files"]?.jsonArray ?: JsonArray(emptyList())
             files.mapNotNull { element ->
                 val obj = element as? JsonObject ?: return@mapNotNull null
                 val id = obj["id"]?.jsonPrimitive?.content ?: return@mapNotNull null
                 val name = obj["name"]?.jsonPrimitive?.content ?: return@mapNotNull null
                 if (!name.startsWith(BACKUP_PREFIX) || !name.endsWith(BACKUP_SUFFIX)) return@mapNotNull null
                 BackupFile(id, name)
-            }
+            } to root["nextPageToken"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() && it != pageToken }
         }
     }
 
     suspend fun downloadBackup(accessToken: String, fileId: String): String =
         withContext(Dispatchers.IO) {
             val req = Request.Builder()
-                .url("https://www.googleapis.com/drive/v3/files/$fileId?alt=media")
+                .url("$filesUrl/$fileId?alt=media")
                 .header("Authorization", "Bearer $accessToken")
                 .get()
                 .build()

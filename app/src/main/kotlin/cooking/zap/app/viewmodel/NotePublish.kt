@@ -5,7 +5,7 @@ import cooking.zap.app.repo.EventRepository
 
 /**
  * Send a signed public note and, only if a relay took it, record it: the last step of the
- * composer's immediate publish. Returns the number of relays sent to; 0 means nothing was
+ * composer's immediate publish and of a PoW-mined note ([PowManager]). Returns the number of relays sent to; 0 means nothing was
  * sent and nothing was recorded.
  *
  * [send] is tried once; if no relay was reachable, [reconnect] is asked to bring the write
@@ -13,8 +13,8 @@ import cooking.zap.app.repo.EventRepository
  * appears without waiting for the relay echo) and is announced on
  * [EventRepository.publishedEvents].
  *
- * Scheduled posts, private replies and PoW-mined notes never come through here: the composer
- * returns on each of those before this call.
+ * Scheduled posts and private replies never come through here: the composer returns on each
+ * of those before this call.
  */
 internal suspend fun sendSignedNote(
     event: NostrEvent,

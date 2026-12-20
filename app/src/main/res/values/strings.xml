@@ -67,6 +67,9 @@
     <!-- Continue-with-Nostr bottom sheet -->/
     <string name="nostr_sheet_title">Continue with Nostr</string>
     <string name="nostr_sheet_body">Enter your existing key, or create a new account. Your key never leaves the device.</string>
+    <!-- Pop-ups, cut at two lines: a sign-in for an account this phone already has. -->
+    <string name="auth_already_on_phone">This account is already on this phone, so we switched to it.</string>
+    <string name="auth_already_on_phone_signer">You\'re signed in with the key saved on this phone, not your signer.</string>
     <string name="nostr_sheet_create">Create new account</string>
     <string name="nostr_sheet_creating">Creating…</string>
 
@@ -97,18 +100,56 @@
          provider's own text stays underneath it, unchanged. -->
     <string name="google_auth_error_headline">Google sign-in didn\'t go through.</string>
 
-    <!-- Recovery PIN -->
-    <string name="pin_setup_title">Set a recovery PIN</string>
-    <string name="pin_setup_body">Pick a 4–8 digit PIN. You\'ll need it to restore your account on a new device.</string>
-    <string name="pin_setup_warning">If you forget this PIN, your Nostr key is lost forever — there is no reset.</string>
-    <string name="pin_confirm_title">Confirm your PIN</string>
-    <string name="pin_confirm_body">Enter your PIN again to make sure you remember it.</string>
-    <string name="pin_mismatch">PINs didn\'t match. Try again.</string>
-    <string name="pin_restore_title">Enter your recovery PIN</string>
-    <string name="pin_restore_body">This is the PIN you set when you first signed in to Zap Cooking with this Google account.</string>
-    <string name="pin_restore_incorrect">Incorrect PIN. Try again.</string>
-    <string name="pin_placeholder">PIN</string>
-    <string name="pin_too_short">Use 4–8 digits</string>
+    <!-- Zap Cooking backup PIN: locks the private key backup in Google Drive -->
+    <string name="pin_setup_title">Create your Zap Cooking backup PIN</string>
+    <string name="pin_setup_body">We didn\'t find a backup in this Google account, so you\'re creating a new account. Already have one? Go back and choose another Google account, or sign in with your private key. If you have more than one Google account, your backup may be in the other one\'s Google Drive.</string>
+    <string name="pin_setup_use">You\'ll need this PIN and your Google account to restore your account on another device. It\'s separate from your Google password and your phone\'s PIN.</string>
+    <string name="pin_setup_warning">We can\'t see or reset this PIN. If you forget it, you\'ll need your saved private key or another way you\'ve already set up to sign in. Without one, your account can\'t be recovered.</string>
+    <string name="pin_setup_save_key">After this, save your private key somewhere safe. You can find it in Keys.</string>
+    <string name="pin_confirm_title">Enter your backup PIN again</string>
+    <string name="pin_confirm_body">Save this PIN somewhere you\'ll find it later, such as a password manager.</string>
+    <string name="pin_mismatch">The PINs didn\'t match. Choose your PIN again.</string>
+    <string name="pin_label">Backup PIN</string>
+    <string name="pin_new_hint">Use 6–8 digits</string>
+    <string name="pin_restore_hint">Use 4–8 digits</string>
+    <string name="pin_restore_title">Enter your Zap Cooking backup PIN</string>
+    <string name="pin_restore_body">This is the PIN you chose in Zap Cooking when you first used Google to back up your account. It isn\'t your Google password, your phone\'s PIN or your Google Password Manager PIN.</string>
+    <string name="pin_restore_did_not_open">That PIN didn\'t open a backup. Check it and try again. If you have more than one Google account, your backup may be in the other one\'s Google Drive.</string>
+    <string name="pin_restore_none_loaded">We couldn\'t load your backup, so your PIN hasn\'t been checked. Check your connection and try again.</string>
+    <string name="pin_restore_some_not_loaded">We couldn\'t load all your backups, so we can\'t tell if this PIN is right. Check your connection and try again.</string>
+    <string name="pin_restore_forgot">Forgot backup PIN?</string>
+    <string name="google_auth_some_missing">Some backups couldn\'t be loaded, so an account may be missing.</string>
+    <string name="google_auth_try_again">Try again</string>
+    <string name="google_auth_other_pin_note">Don\'t see an account? It may use a different backup PIN.</string>
+    <string name="google_auth_try_another_pin">Try another PIN</string>
+
+    <!-- "Forgot your backup PIN?" and "Start a new account?" -->
+    <string name="forgot_pin_title">Forgot your backup PIN?</string>
+    <string name="forgot_pin_intro">Zap Cooking can\'t see your PIN or your private key, so we can\'t reset the PIN or open your backup. Changing your Google password or Google Password Manager PIN won\'t change it either.</string>
+    <string name="forgot_pin_ways">You can still get in if you have one of these:</string>
+    <string name="forgot_pin_key_title">Your private key</string>
+    <string name="forgot_pin_key_body">It starts with nsec1 or ncryptsec1. Look in your password manager, or for a file whose name starts with \"zapcooking-keys\" or \"zapcooking-encrypted-key\". A key that starts with ncryptsec1 also needs the password you chose for it.</string>
+    <string name="forgot_pin_signer_title">A signer app</string>
+    <string name="forgot_pin_signer_body">If your key is in an app such as Amber, use that app to sign in.</string>
+    <string name="forgot_pin_passkey_title">A passkey for zap.cooking</string>
+    <string name="forgot_pin_passkey_body">If you set one up for this account, sign in on the website with it. Then open Settings &gt; Security and save your private key.</string>
+    <string name="forgot_pin_device_title">A device that\'s still signed in</string>
+    <string name="forgot_pin_device_body">Don\'t log out or remove Zap Cooking there. In the app, open Keys and save your private key. On zap.cooking, open Settings &gt; Security. Then use that key here.</string>
+    <string name="forgot_pin_icloud">An iCloud backup made on iPhone can\'t be opened here. Use your private key instead.</string>
+    <string name="forgot_pin_other_way">Sign in another way</string>
+    <string name="forgot_pin_two_accounts_title">More than one Google account?</string>
+    <string name="forgot_pin_two_accounts_body">Your backup may be in the other one\'s Google Drive. Go back and choose that account.</string>
+    <string name="forgot_pin_none_title">None of these?</string>
+    <string name="forgot_pin_none_body">Then your PIN is the only way back into this account. There\'s no limit on tries here. If you can\'t remember it, we can\'t recover the account, and neither can anyone else at Zap Cooking.</string>
+    <string name="forgot_pin_keep_backup">Keep your backup in case you remember the PIN. Don\'t delete Zap Cooking\'s hidden app data from Google Drive, because that deletes the backup.</string>
+    <string name="forgot_pin_cook_plus_title">Have Cook+ on the old account?</string>
+    <string name="forgot_pin_cook_plus_body">Email support@zap.cooking to stop a card renewal, or to move the membership to a new account once. You\'ll need to show that you paid. Never send your private key or PIN. We won\'t ask for them.</string>
+    <string name="forgot_pin_new_account">Start a new account</string>
+    <string name="new_account_title">Start a new account?</string>
+    <string name="new_account_body">This is a separate account. Your recipes, followers, messages and Cook+ membership stay with the old one. So does your Zap Cooking wallet, unless you saved its recovery phrase. Your old backup won\'t be changed. If you remember the PIN later, you can still restore it.</string>
+    <string name="new_account_cook_plus">Have Cook+ on the old account? Email support@zap.cooking to stop a card renewal, or to move the membership to the new account once. You\'ll need to show that you paid. Never send your private key or PIN. We won\'t ask for them.</string>
+    <string name="new_account_create">Create new account</string>
+    <string name="new_account_go_back">Go back</string>
     <string name="btn_unlock">Unlock</string>
     <string name="splash_people_online">%d people online now</string>
     <string name="online_now">Online Now</string>
@@ -961,14 +1002,24 @@
     <string name="planner_load_failed_body">Check your connection and try again.</string>
     <string name="planner_stale_notice">This week couldn\'t be refreshed. It may be out of date.</string>
     <string name="planner_refreshing">Refreshing…</string>
-    <string name="planner_newer_exists">Your changes to this week aren\'t saved, because there\'s a newer version. Choose which one to keep. The other will be replaced.</string>
+    <string name="planner_conflict_meal">%1$s was changed here and somewhere else, so your changes to this week aren\'t saved yet. Choose which version to keep. All other changes will be kept.</string>
+    <string name="planner_conflict_notes">%1$s were changed here and somewhere else, so your changes to this week aren\'t saved yet. Choose which version to keep. All other changes will be kept.</string>
+    <string name="planner_conflict_many">These were changed here and somewhere else: %1$s. Your changes to this week aren\'t saved yet. Choose one version for all of them. All other changes will be kept.</string>
+    <string name="planner_conflict_meal_name">%1$s %2$s</string>
+    <string name="planner_save_unconfirmed">Your changes to this week aren\'t saved yet. Check your connection and try again.</string>
+    <string name="planner_save_refused">Your signer didn\'t approve this save, so your changes to this week aren\'t saved. Check your signer and try again.</string>
+    <string name="planner_save_changed">This week changed somewhere else while it was saving, so your changes aren\'t saved yet. Try again.</string>
+    <string name="planner_signing_again">This week changed somewhere else, so your signer will ask you to approve this save again.</string>
+    <string name="planner_change_not_saved">This change isn\'t saved. Close this to see why.</string>
     <string name="planner_newer_locked">A newer version of this week couldn\'t be unlocked, so your changes aren\'t saved. Check your signer and try again.</string>
-    <string name="planner_newer_not_loaded">Your changes to this week aren\'t saved, because there\'s a newer version that couldn\'t be loaded. Check your connection and signer, then try again.</string>
     <string name="planner_newer_from_newer_app">Your changes to this week can\'t be saved, because it was changed in a newer version of Zap Cooking. If you use the newer one, your changes will be lost.</string>
     <string name="planner_showing_mine">Showing your version</string>
     <string name="planner_showing_newer">Showing the newer version</string>
+    <string name="planner_showing_other">Showing the other version</string>
     <string name="planner_keep_mine">Keep mine</string>
     <string name="planner_use_newer">Use the newer one</string>
+    <string name="planner_use_other">Use the other version</string>
+    <string name="planner_see_other">See the other version</string>
     <string name="planner_see_newer">See the newer one</string>
     <string name="planner_see_mine">See mine</string>
     <string name="planner_retry">Retry</string>
@@ -995,10 +1046,8 @@
     <string name="planner_recipe_picker_browse_cta">Browse recipes to save some</string>
     <string name="planner_recipe_picker_published_empty">You haven\'t published any recipes yet.</string>
     <string name="planner_recipe_picker_create_cta">Create a recipe</string>
-    <string name="planner_error_save_stopped">Your changes to %1$s aren\'t saved, because there\'s a newer version.</string>
-    <string name="planner_error_no_relays">Sent to 0 relays — your meal plan change isn\'t published yet</string>
+    <string name="planner_error_save_stopped">%1$s has unsaved changes. Open the planner to see why.</string>
     <string name="planner_error_signer_missing">Can\'t save — this account has no signing key</string>
-    <string name="planner_error_signer">Meal plan save failed: %1$s</string>
     <string name="planner_meal_breakfast">Breakfast</string>
     <string name="planner_meal_lunch">Lunch</string>
     <string name="planner_meal_dinner">Dinner</string>

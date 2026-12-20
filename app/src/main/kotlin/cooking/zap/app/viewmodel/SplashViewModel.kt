@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -34,11 +35,6 @@ private const val NOTES_PER_ROUND = 300                   // notes requested per
 private const val ROUND_TIMEOUT_MS = 4_000L               // time budget per pagination round
 private const val AUTHOR_CHECK_TIMEOUT_MS = 10_000L
 private const val MAX_PHOTOS_PER_AUTHOR = 3               // cap so one prolific poster can't flood the grid
-
-private val IMAGE_URL_REGEX = Regex(
-    """https?://\S+\.(?:jpg|jpeg|png)(?:[?#]\S*)?""",
-    RegexOption.IGNORE_CASE
-)
 
 private val RELAY_URLS = listOf(
     "wss://nos.lol",
@@ -114,26 +110,11 @@ class SplashViewModel(app: Application) : AndroidViewModel(app) {
                                 val createdAt = event["created_at"]?.jsonPrimitive?.longOrNull ?: return
                                 val content = event["content"]?.jsonPrimitive?.content ?: ""
 
-                                // Also check imeta tags for image URLs
-                                val tagUrls = (event["tags"] as? JsonArray)
-                                    ?.mapNotNull { tag ->
-                                        val t = tag as? JsonArray ?: return@mapNotNull null
-                                        val key = t.getOrNull(0)?.jsonPrimitive?.content
-                                        if (key == "imeta" || key == "image") {
-                                            t.drop(1).mapNotNull { v ->
-                                                val s = v.jsonPrimitive.content
-                                                if (s.startsWith("url ")) s.removePrefix("url ")
-                                                else if (IMAGE_URL_REGEX.containsMatchIn(s)) s
-                                                else null
-                                            }.firstOrNull()
-                                        } else null
-                                    } ?: emptyList()
+                                val tags = (event["tags"] as? JsonArray).orEmpty().mapNotNull { tag ->
+                                    (tag as? JsonArray)?.map { (it as? JsonPrimitive)?.content.orEmpty() }
+                                }
 
-                                val contentUrls = IMAGE_URL_REGEX.findAll(content)
-                                    .map { it.value }
-                                    .toList()
-
-                                (tagUrls + contentUrls).forEach { url ->
+                                splashPhotoUrls(tags, content).forEach { url ->
                                     noteEvents.trySend(Candidate(url, pubkey) to createdAt)
                                 }
                             }
@@ -302,10 +283,8 @@ class SplashViewModel(app: Application) : AndroidViewModel(app) {
         return seen.toList()
     }
 
-    private fun loadCache(prefs: android.content.SharedPreferences): List<String> {
-        val raw = prefs.getString(PREF_URLS, null) ?: return emptyList()
-        return raw.split("\n").filter { it.isNotBlank() }
-    }
+    private fun loadCache(prefs: android.content.SharedPreferences): List<String> =
+        splashPhotosFromCache(prefs.getString(PREF_URLS, null))
 
     private fun saveCache(prefs: android.content.SharedPreferences, urls: List<String>) {
         prefs.edit()
