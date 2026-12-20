@@ -407,20 +407,21 @@ class GroceryRepository(
     private fun restore(author: String) {
         synchronized(stateLock) { if (restored || owner != author) return }
         val unsent = synchronized(storeLock) {
-            synchronized(stateLock) { unsentToWrite[author] } ?: try {
-                unsentStore.read(author)?.let(UnsentList::decode).orEmpty()
-            } catch (e: Exception) {
-                Log.w("Grocery", "Couldn't read unsent changes", e)
-                emptyList()
-            }
-        }
+            synchronized(stateLock) { unsentToWrite[author] } ?: readUnsent(author)
+        } ?: return // Tried again at the next load, edit or reconnect. Until then nothing replaces it.
         synchronized(stateLock) {
             if (restored || owner != author) return
             restored = true
             for (u in unsent) {
-                if (u.mine.id in states) continue
-                states[u.mine.id] = ListState().apply {
-                    edits = 1
+                val state = stateOf(u.mine.id)
+                val current = currentById(u.mine.id)
+                if (current != null) {
+                    // It loaded, and may have been changed, while the phone couldn't be read.
+                    addStored(state, current, u)
+                    continue
+                }
+                state.apply {
+                    edits++
                     shown = u.version
                     base = u.base
                     sent = u.sent
@@ -429,8 +430,49 @@ class GroceryRepository(
                 }
                 put(u.mine)
             }
+            remember()
             show()
         }
+    }
+
+    /** Null when it can't be read right now. That doesn't mean nothing is unsent. Call with [storeLock] held. */
+    private fun readUnsent(author: String): List<UnsentList>? {
+        val text = try {
+            unsentStore.read(author) ?: return emptyList()
+        } catch (e: Exception) {
+            Log.w("Grocery", "Couldn't read unsent changes", e)
+            return null
+        }
+        return try {
+            UnsentList.decode(text)
+        } catch (e: Exception) {
+            Log.w("Grocery", "Unsent changes are damaged", e)
+            // Out of the way of new ones, but still on the phone.
+            try {
+                unsentStore.write("$author.damaged-${System.currentTimeMillis()}", text)
+                emptyList()
+            } catch (e: Exception) {
+                null
+            }
+        }
+    }
+
+    /**
+     * Puts the changes in [stored] together with [current], the list on screen. Where both
+     * changed the same thing, the change on screen is the later one, so it stays. Call with
+     * [stateLock] held.
+     */
+    private fun addStored(state: ListState, current: GroceryList, stored: UnsentList) {
+        // The last version that both were changed from.
+        val base = GroceryCombine.baseFor(state.shown.id, state.base ?: current, stored.base, stored.sent)
+        val combined = GroceryCombine.combine(base, mine = current, newer = stored.mine)
+        state.keptAfter = maxOf(state.keptAfter, stored.keptAfter)
+        state.sent = (stored.sent.filter { it.version.isNewerThan(state.shown) } + state.sent).takeLast(SENT_KEPT)
+        if (combined.list.copy(updatedAt = current.updatedAt) == current) return
+        state.keptItems += stored.keptItems + combined.kept
+        state.edits++
+        state.merges++
+        put(combined.list)
     }
 
     /** Tries unsent changes again whenever one of the cook's relays connects. Call once. */
@@ -733,6 +775,8 @@ class GroceryRepository(
         if (_status.value.notices[id]?.kept.orEmpty().isNotEmpty()) setNotice(id, null) else show()
         remember()
         saver.schedule(id)
+        // The phone couldn't be read before, so this edit isn't kept there until it can.
+        if (!restored) resume()
         true
     }
 
