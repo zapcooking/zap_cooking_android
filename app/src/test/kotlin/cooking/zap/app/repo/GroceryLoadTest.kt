@@ -272,8 +272,9 @@ class GroceryLoadTest {
 
     /** What the phone keeps for each account. */
     private val phone = ConcurrentHashMap<String, String>()
+    @Volatile private var phoneUnreadable = false
     private val unsent = object : UnsentGroceryStore {
-        override fun read(author: String) = phone[author]
+        override fun read(author: String) = if (phoneUnreadable) error("unreadable") else phone[author]
         override fun write(author: String, text: String?) {
             if (text == null) phone.remove(author) else phone[author] = text
         }
@@ -1438,6 +1439,109 @@ class GroceryLoadTest {
         assertEquals(listOf("Milk"), shown())
         assertTrue(add("Eggs"))
         awaitSaved("Milk", "Eggs")
+    }
+
+    /** "Eggs" was added but not saved. After a restart the phone can't read that back, and relays take no saves. */
+    private suspend fun unreadableAfterRestart() {
+        save(list(1_760_000_000, "Milk", "Bread"))
+        open(); load()
+        refuseEvents += urls
+        add("Eggs")
+        phoneUnreadable = true
+        reopen(); load()
+        assertEquals(listOf("Milk", "Bread"), shown())
+    }
+
+    @Test
+    fun phoneCouldNotBeReadAtFirst_changesFromBeforeAndAfterAreKept() = runBlocking {
+        unreadableAfterRestart()
+        assertTrue(add("Jam"))
+        repo.removeItem("a", "Bread")
+        repo.saveNow("a")
+        assertTrue("what was waiting is still there", "Eggs" in phone[me.pubkeyHex]!!)
+        phoneUnreadable = false
+        load()
+        assertEquals(setOf("Milk", "Eggs", "Jam"), shown()!!.toSet())
+        // And after another restart, before anything is sent.
+        reopen(); load()
+        assertEquals(setOf("Milk", "Eggs", "Jam"), shown()!!.toSet())
+        refuseEvents.clear()
+        repo.retrySave("a")
+        withTimeout(20_000) { while (repo.isDirty("a")) delay(50) }
+        assertEquals(setOf("Milk", "Eggs", "Jam"), saved()!!.toSet())
+    }
+
+    @Test
+    fun phoneCanBeReadAgain_theNextEditIsEnough() = runBlocking {
+        unreadableAfterRestart()
+        phoneUnreadable = false
+        refuseEvents.clear()
+        assertTrue(add("Jam"))
+        withTimeout(20_000) { while (repo.isDirty("a") || saved()!!.toSet() != setOf("Milk", "Bread", "Eggs", "Jam")) delay(50) }
+    }
+
+    @Test
+    fun phoneCanBeReadAgain_aListThatWasNotChangedGetsItsStoredChanges() = runBlocking {
+        unreadableAfterRestart()
+        phoneUnreadable = false
+        refuseEvents.clear()
+        repo.resume()
+        withTimeout(20_000) { while (repo.isDirty("a") || saved()!!.toSet() != setOf("Milk", "Bread", "Eggs")) delay(50) }
+        settle()
+        assertNull("nothing is left waiting", phone[me.pubkeyHex])
+    }
+
+    @Test
+    fun phoneCouldNotBeReadAtFirst_theLaterChangeToTheSameItemStays() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        refuseEvents += urls
+        repo.editItem("a", GroceryItem(id = "Milk", name = "Oat milk"))
+        repo.renameList("a", "Before")
+        phoneUnreadable = true
+        reopen(); load()
+        repo.editItem("a", GroceryItem(id = "Milk", name = "Soy milk"))
+        phoneUnreadable = false
+        load()
+        assertEquals(listOf("Soy milk"), shown())
+        assertEquals("Before", repo.lists.value.single().title)
+    }
+
+    @Test
+    fun phoneCanBeReadAgain_whileOffline_bothChangesAreOnThePhone() = runBlocking {
+        unreadableAfterRestart()
+        setAll(Mode.REFUSES)
+        assertTrue(add("Jam"))
+        phoneUnreadable = false
+        load()
+        settle()
+        val stored = phone[me.pubkeyHex]!!
+        assertTrue(stored, "Eggs" in stored && "Jam" in stored)
+    }
+
+    @Test
+    fun phoneCouldNotBeReadAtFirst_anItemRemovedElsewhereSinceStaysRemoved() = runBlocking {
+        unreadableAfterRestart()
+        save(list(1_760_000_100, "Milk"))
+        load()
+        assertEquals(listOf("Milk"), shown())
+        phoneUnreadable = false
+        load()
+        assertEquals(listOf("Milk", "Eggs"), shown())
+    }
+
+    @Test
+    fun damagedChangesOnThePhone_areKeptAside_andNewOnesAreStored() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        phone[me.pubkeyHex] = "not it"
+        open(); load()
+        refuseEvents += urls
+        assertTrue(add("Eggs"))
+        reopen()
+        assertEquals("the damaged text is gone", 1, phone.values.count { it == "not it" })
+        load()
+        assertEquals(listOf("Milk", "Eggs"), shown())
+        assertTrue(repo.isDirty("a"))
     }
 
     @Test

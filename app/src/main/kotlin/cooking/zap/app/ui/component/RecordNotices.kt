@@ -85,24 +85,35 @@ fun RecordNotice(text: String, buttons: (@Composable () -> Unit)? = null) {
     }
 }
 
-/** The cook's changes aren't saved, and a newer version exists. Neither choice is preselected. */
+/**
+ * The cook's changes aren't saved, and another version exists. Neither choice is preselected.
+ * Without [canKeepMine] the other one is from a newer app, which the text calls the newer one.
+ */
 @Composable
 fun NewerVersionNotice(
     text: String,
     canKeepMine: Boolean,
-    showingNewer: Boolean,
-    onShowNewer: (Boolean) -> Unit,
+    showingOther: Boolean,
+    onShowOther: (Boolean) -> Unit,
     onKeepMine: () -> Unit,
-    onUseNewer: () -> Unit,
+    onUseOther: () -> Unit,
 ) {
     RecordNotice(text) {
         if (canKeepMine) {
             OutlinedButton(onClick = onKeepMine) { Text(stringResource(R.string.planner_keep_mine)) }
         }
-        OutlinedButton(onClick = onUseNewer) { Text(stringResource(R.string.planner_use_newer)) }
-        TextButton(onClick = { onShowNewer(!showingNewer) }) {
+        OutlinedButton(onClick = onUseOther) {
+            Text(stringResource(if (canKeepMine) R.string.planner_use_other else R.string.planner_use_newer))
+        }
+        TextButton(onClick = { onShowOther(!showingOther) }) {
             Text(
-                stringResource(if (showingNewer) R.string.planner_see_mine else R.string.planner_see_newer),
+                stringResource(
+                    when {
+                        showingOther -> R.string.planner_see_mine
+                        canKeepMine -> R.string.planner_see_other
+                        else -> R.string.planner_see_newer
+                    },
+                ),
                 style = MaterialTheme.typography.labelSmall,
             )
         }

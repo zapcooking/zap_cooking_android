@@ -29,6 +29,17 @@ data class ComposerMedia(
 )
 
 /**
+ * Whether the composer draws [url]'s slot as a video. The link's ending decides until the type is
+ * known: a pasted link's type is read in the background, which can take a while or fail.
+ */
+fun isVideoSlot(url: String, media: List<ComposerMedia>): Boolean {
+    val mimeType = media.firstOrNull { it.url == url }?.mimeType
+    if (mimeType != null) return mimeType.startsWith("video/")
+    val path = url.substringBefore('?').substringBefore('#')
+    return path.substringAfterLast('.', "").lowercase() in videoExtensions
+}
+
+/**
  * What the note says on the wire — also what Preview shows, so the review
  * window previews the note that will go out rather than the half the editor
  * was showing.

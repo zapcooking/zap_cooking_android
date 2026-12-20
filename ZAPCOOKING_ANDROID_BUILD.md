@@ -238,7 +238,8 @@ iOS has the same rule.
   content filter (All / Notes / Gallery / Polls, Android only) does not apply
   to Fresh: its button is hidden and a stored filter is ignored
   (`FreshFeedSwitch.appliesContentFilter`). No live-now row, as on iOS.
-- Fresh's strings are English only for now (#329).
+- Fresh's strings are translated in all 10 locales (#329). The feed's name stays
+  "Fresh" in each, as OnlyFood does. iOS is English only.
 - `FreshRelayClient.foregrounded()` is called by the controller
   (`FreshFeedController.foregrounded()`, from `FeedViewModel.onAppResume`).
   The client has no lifecycle dependency and does not observe the app's state
@@ -962,6 +963,17 @@ rejects at upload and Zapstore cannot install as an update. So:
 **Machine note.** On an 8 GB machine an R8 release build and a running
 Android emulator will not coexist — the Gradle daemon gets killed
 mid-build ("daemon disappeared unexpectedly"). Run them one at a time.
+
+### Backup PIN rules
+- New PINs are 6 to 8 digits (`BackupCrypto.isValidNewPin`). Restoring takes
+  4 to 8 (`isValidPin`), because older backups use shorter PINs. "Create
+  another account" reuses the PIN just entered, even a short one.
+- Only `BackupPinProblem.DidNotOpen` may say the PIN didn't work: every
+  backup downloaded and none opened. A failed download says nothing about
+  the PIN.
+- The PIN can't be reset. "Forgot backup PIN?" (`BackupPinHelp.kt`) lists the
+  other ways in and never changes or deletes a backup.
+- This text is English only for now.
 
 ### Contributor note
 Google sign-in only works for builds signed by a cert registered in the

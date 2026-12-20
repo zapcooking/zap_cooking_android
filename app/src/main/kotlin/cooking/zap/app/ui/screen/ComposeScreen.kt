@@ -165,6 +165,7 @@ import cooking.zap.app.ui.component.ProfilePicture
 import cooking.zap.app.ui.component.RetryingAsyncImage
 import cooking.zap.app.ui.component.RichContent
 import cooking.zap.app.ui.component.composeNoteContent
+import cooking.zap.app.ui.component.isVideoSlot
 import cooking.zap.app.ui.component.parseImetaTags
 import cooking.zap.app.ui.component.detectEmojiAutocomplete
 import cooking.zap.app.ui.component.insertEmojiShortcode
@@ -509,7 +510,7 @@ fun ComposeScreen(
                         countdownSeconds = countdownSeconds,
                         savedAltUrls = altTexts.keys,
                         isImageUpload = { viewModel.isImageUpload(it) },
-                        isVideoUpload = { viewModel.isVideoUpload(it) },
+                        isVideoUpload = { isVideoSlot(it, composerMedia) },
                         onEditAlt = { altEditorUrl = it },
                         onPickMedia = {
                             photoPickerLauncher.launch(
@@ -993,7 +994,7 @@ fun ComposeScreen(
                     if (!galleryMode && uploadedUrls.isNotEmpty()) {
                         AttachmentThumbStrip(
                             urls = uploadedUrls,
-                            isVideoUpload = { viewModel.isVideoUpload(it) },
+                            isVideoUpload = { isVideoSlot(it, composerMedia) },
                             savedAltUrls = altTexts.keys,
                             onEditAlt = { altEditorUrl = it },
                             onRemove = { viewModel.removeMediaUrl(it) },
@@ -1989,6 +1990,7 @@ private fun GalleryComposeSection(
                         RetryingAsyncImage(
                             url = pageUrl,
                             contentDescription = "Uploaded media ${page + 1}",
+                            isVideo = isVideoUpload(pageUrl),
                             modifier = Modifier.fillMaxSize()
                         )
                         if (isVideoUpload(pageUrl)) {
@@ -2289,6 +2291,7 @@ private fun AttachmentThumbStrip(
                 RetryingAsyncImage(
                     url = url,
                     contentDescription = null,
+                    isVideo = isVideoUpload(url),
                     modifier = Modifier
                         .size(thumbSide)
                         .clip(RoundedCornerShape(12.dp))

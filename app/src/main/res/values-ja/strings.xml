@@ -62,6 +62,8 @@
     <string name="auth_tagline">投稿をスクロールするための小さなインターフェース</string>
     <string name="auth_hide_key">鍵を隠す</string>
     <string name="auth_show_key">鍵を表示</string>
+    <string name="auth_already_on_phone">このアカウントはすでにこの端末にあるため、切り替えました。</string>
+    <string name="auth_already_on_phone_signer">署名アプリではなく、この端末に保存された鍵でログインしています。</string>
 
     <!-- Buttons -->
     <string name="btn_continue">続ける</string>
@@ -201,6 +203,22 @@
     <string name="tab_relay">リレー</string>
     <string name="tab_list">リスト</string>
     <string name="tab_hashtags">ハッシュタグ</string>
+    <!-- Fresh feed. "Fresh" is the feed's name and stays as is, like OnlyFood. Free tier only (FreshCopyTest). -->
+    <string name="tab_fresh">Fresh</string>
+    <plurals name="fresh_new_since_last_visit">
+        <item quantity="other">前回の訪問以降の新着 %d件</item>
+    </plurals>
+    <plurals name="fresh_new_posts">
+        <item quantity="other">新しい投稿 %d件</item>
+    </plurals>
+    <string name="fresh_caught_up_title">すべて確認しました</string>
+    <string name="fresh_caught_up_subtitle">新着は以上です。</string>
+    <string name="fresh_recipes_heading">レシピ</string>
+    <string name="fresh_empty_title">まだ新着はありません</string>
+    <string name="fresh_empty_detail">下に引っ張って更新してください。</string>
+    <string name="fresh_failure_title">Freshに接続できませんでした</string>
+    <string name="fresh_failure_detail">下に引っ張って再試行してください。</string>
+    <string name="fresh_loading">Freshを読み込み中</string>
     <string name="interests">関心</string>
     <string name="loading_interest_sets">関心セットを読み込み中…</string>
     <string name="no_interest_sets">関心セットがありません。下記で作成するか、フィードページからハッシュタグをフォローしてください。</string>
