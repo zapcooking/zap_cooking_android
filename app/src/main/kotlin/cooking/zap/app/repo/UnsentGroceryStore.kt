@@ -23,15 +23,18 @@ interface UnsentGroceryStore {
     fun write(author: String, text: String?)
 }
 
-/** Encrypted with a key that never leaves this phone, in a file per account. */
-class EncryptedUnsentGroceryStore(private val context: Context) : UnsentGroceryStore {
+/** Encrypted with a key that never leaves this phone, in a file per account. The planner keeps its own with another [file]. */
+class EncryptedUnsentGroceryStore(
+    private val context: Context,
+    private val file: String = "wisp_unsent_grocery",
+) : UnsentGroceryStore {
 
     private val opened = ConcurrentHashMap<String, SharedPreferences>()
 
     private fun prefs(author: String) = opened.getOrPut(author) {
         EncryptedSharedPreferences.create(
             context,
-            "wisp_unsent_grocery_$author",
+            "${file}_$author",
             MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,

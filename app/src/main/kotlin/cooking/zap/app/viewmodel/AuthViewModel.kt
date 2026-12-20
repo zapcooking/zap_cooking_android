@@ -12,12 +12,40 @@ import cooking.zap.app.nostr.wipe
 import cooking.zap.app.repo.AccountInfo
 import cooking.zap.app.repo.KeyBackupPreferences
 import cooking.zap.app.repo.KeyRepository
+import cooking.zap.app.repo.SignUpExit
 import cooking.zap.app.repo.SigningMode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/** Why a sign-in kept the account that was already on the phone. */
+enum class AlreadyOnPhone {
+    /** A public key was entered for an account that is here with its key or signer. */
+    SWITCHED,
+
+    /** A signer was used for an account whose private key is here. */
+    KEY_USED_INSTEAD_OF_SIGNER
+}
+
+/** Which kind of public key [input] is, as its error message names it, or null for anything else. */
+internal fun publicKeyKind(input: String): String? = when {
+    input.startsWith("npub1") -> "npub"
+    input.startsWith("nprofile1") -> "nprofile"
+    input.length == 64 && input.all { it in '0'..'9' || it in 'a'..'f' } -> "pubkey"
+    else -> null
+}
+
+/** The hex public key in an npub, nprofile or hex [input]. Throws if it doesn't decode. */
+internal fun publicKeyFrom(input: String): String = when (publicKeyKind(input)) {
+    "npub" -> Nip19.npubDecode(input).toHex()
+    "nprofile" -> Nip19.nprofileDecode(input).pubkey
+    "pubkey" -> input
+    else -> throw IllegalArgumentException("not a public key")
+}
 
 class AuthViewModel(app: Application) : AndroidViewModel(app) {
     val keyRepo = KeyRepository(app)
@@ -59,6 +87,10 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
 
     val accountsFlow: StateFlow<List<AccountInfo>> = keyRepo.accountsFlow
 
+    private val _alreadyOnPhone = MutableSharedFlow<AlreadyOnPhone>(extraBufferCapacity = 1)
+    /** A sign-in found its account already here and switched to it instead of replacing it. */
+    val alreadyOnPhone: SharedFlow<AlreadyOnPhone> = _alreadyOnPhone
+
     var isAddingAccount: Boolean = false
     var previousAccountPubkey: String? = null
 
@@ -77,7 +109,7 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
     fun signUp(): Boolean {
         return try {
             val keypair = Keys.generate()
-            keyRepo.saveKeypair(keypair)
+            keyRepo.saveGeneratedKeypair(keypair)
             keyRepo.reloadPrefs(keypair.pubkey.toHex())
             // Brand-new key generated on-device → it must be backed up. This is the
             // sole gate for the nudge; login/restore paths never set it.
@@ -110,9 +142,7 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
                 _pendingNcryptsec.value = input
                 false
             }
-            input.startsWith("npub1") -> loginWithNpub(input)
-            input.startsWith("nprofile1") -> loginWithNprofile(input)
-            input.length == 64 && input.all { it in '0'..'9' || it in 'a'..'f' } -> loginWithPubkeyHex(input)
+            publicKeyKind(input) != null -> loginWithPublicKey(input)
             else -> {
                 _error.value = "Invalid key format — enter an nsec, ncryptsec, or npub"
                 false
@@ -220,67 +250,37 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
         _error.value = null
     }
 
-    private fun loginWithNpub(npub: String): Boolean {
+    private fun loginWithPublicKey(input: String): Boolean {
         return try {
-            val pubkey = Nip19.npubDecode(npub)
-            val pubkeyHex = pubkey.toHex()
-            keyRepo.savePubkeyReadOnly(pubkeyHex)
-            keyRepo.reloadPrefs(pubkeyHex)
-            keyBackupPrefs.reload(pubkeyHex)
-            _npub.value = Nip19.npubEncode(pubkey)
-            _signingMode.value = SigningMode.READ_ONLY
+            val pubkeyHex = publicKeyFrom(input)
+            val added = keyRepo.savePubkeyReadOnly(pubkeyHex)
+            onPublicKeyLogin(pubkeyHex)
             _nsecInput.value = ""
-            _error.value = null
+            if (!added) _alreadyOnPhone.tryEmit(AlreadyOnPhone.SWITCHED)
             true
         } catch (e: Exception) {
-            _error.value = "Invalid npub: ${e.message}"
-            false
-        }
-    }
-
-    private fun loginWithNprofile(nprofile: String): Boolean {
-        return try {
-            val profile = Nip19.nprofileDecode(nprofile)
-            keyRepo.savePubkeyReadOnly(profile.pubkey)
-            keyRepo.reloadPrefs(profile.pubkey)
-            keyBackupPrefs.reload(profile.pubkey)
-            _npub.value = Nip19.npubEncode(profile.pubkey.hexToByteArray())
-            _signingMode.value = SigningMode.READ_ONLY
-            _nsecInput.value = ""
-            _error.value = null
-            true
-        } catch (e: Exception) {
-            _error.value = "Invalid nprofile: ${e.message}"
-            false
-        }
-    }
-
-    private fun loginWithPubkeyHex(hex: String): Boolean {
-        return try {
-            keyRepo.savePubkeyReadOnly(hex)
-            keyRepo.reloadPrefs(hex)
-            keyBackupPrefs.reload(hex)
-            _npub.value = Nip19.npubEncode(hex.hexToByteArray())
-            _signingMode.value = SigningMode.READ_ONLY
-            _nsecInput.value = ""
-            _error.value = null
-            true
-        } catch (e: Exception) {
-            _error.value = "Invalid pubkey: ${e.message}"
+            _error.value = "Invalid ${publicKeyKind(input)}: ${e.message}"
             false
         }
     }
 
     fun loginWithSigner(pubkeyHex: String, signerPackage: String?) {
         try {
-            keyRepo.savePubkeyOnly(pubkeyHex, signerPackage)
-            keyRepo.reloadPrefs(pubkeyHex)
-            _npub.value = Nip19.npubEncode(pubkeyHex.hexToByteArray())
-            _signingMode.value = SigningMode.REMOTE
-            _error.value = null
+            val added = keyRepo.savePubkeyOnly(pubkeyHex, signerPackage)
+            onPublicKeyLogin(pubkeyHex)
+            if (!added) _alreadyOnPhone.tryEmit(AlreadyOnPhone.KEY_USED_INSTEAD_OF_SIGNER)
         } catch (e: Exception) {
             _error.value = "Signer login failed: ${e.message}"
         }
+    }
+
+    /** The account may have been on the phone already, so its signing mode is read back, not assumed. */
+    private fun onPublicKeyLogin(pubkeyHex: String) {
+        keyRepo.reloadPrefs(pubkeyHex)
+        keyBackupPrefs.reload(pubkeyHex)
+        _npub.value = Nip19.npubEncode(pubkeyHex.hexToByteArray())
+        _signingMode.value = keyRepo.getSigningMode()
+        _error.value = null
     }
 
     /**
@@ -290,6 +290,9 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun refreshAfterExternalLogin() {
         keyRepo.refreshAccounts()
+        // Without this, "onboarding complete" was read from and written to the previous
+        // account's file, so a restored account could reopen on the new-account profile step.
+        keyRepo.reloadPrefs(keyRepo.getPubkeyHex())
         // Picks up backup_needed written by GoogleAuthViewModel for a new account.
         keyBackupPrefs.reload(keyRepo.getPubkeyHex())
         _npub.value = keyRepo.getNpub()
@@ -327,21 +330,26 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
      * (caller should navigate to AUTH).
      */
     fun logOut(): Boolean {
-        val currentPubkey = keyRepo.getPubkeyHex()
-        if (currentPubkey != null) {
-            keyRepo.removeAccount(currentPubkey)
-        } else {
-            keyRepo.clearKeypair()
-        }
+        val next = keyRepo.removeActiveAccount()
         _npub.value = null
         _signingMode.value = null
 
         // If other accounts remain, switch to the first one
-        val remaining = keyRepo.getAccountList()
-        if (remaining.isNotEmpty()) {
-            switchAccount(remaining.first().pubkeyHex)
+        if (next != null) {
+            switchAccount(next.pubkeyHex)
             return true
         }
         return false
+    }
+
+    /** Back out of an unfinished sign-up — see [KeyRepository.leaveSignUp] for what is removed. */
+    fun leaveSignUp(): SignUpExit {
+        val exit = keyRepo.leaveSignUp()
+        val active = keyRepo.getPubkeyHex()
+        keyRepo.reloadPrefs(active)
+        keyBackupPrefs.reload(active)
+        _npub.value = keyRepo.getNpub()
+        _signingMode.value = if (active != null) keyRepo.getSigningMode() else null
+        return exit
     }
 }

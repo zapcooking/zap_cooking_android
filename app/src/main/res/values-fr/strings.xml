@@ -62,6 +62,8 @@
     <string name="auth_tagline">une petite interface pour faire défiler les posts</string>
     <string name="auth_hide_key">Masquer la clé</string>
     <string name="auth_show_key">Afficher la clé</string>
+    <string name="auth_already_on_phone">Ce compte est déjà sur ce téléphone, nous l\'avons donc activé.</string>
+    <string name="auth_already_on_phone_signer">Connecté avec la clé de ce téléphone, pas avec votre signataire.</string>
 
     <!-- Buttons -->
     <string name="btn_continue">Continuer</string>
@@ -201,6 +203,24 @@
     <string name="tab_relay">Relais</string>
     <string name="tab_list">Liste</string>
     <string name="tab_hashtags">Hashtags</string>
+    <!-- Fresh feed. "Fresh" is the feed's name and stays as is, like OnlyFood. Free tier only (FreshCopyTest). -->
+    <string name="tab_fresh">Fresh</string>
+    <plurals name="fresh_new_since_last_visit">
+        <item quantity="one">%d nouveauté depuis votre dernière visite</item>
+        <item quantity="other">%d nouveautés depuis votre dernière visite</item>
+    </plurals>
+    <plurals name="fresh_new_posts">
+        <item quantity="one">%d nouvelle publication</item>
+        <item quantity="other">%d nouvelles publications</item>
+    </plurals>
+    <string name="fresh_caught_up_title">Vous êtes à jour</string>
+    <string name="fresh_caught_up_subtitle">C\'est tout pour le moment.</string>
+    <string name="fresh_recipes_heading">Recettes</string>
+    <string name="fresh_empty_title">Rien de nouveau pour l\'instant</string>
+    <string name="fresh_empty_detail">Tirez vers le bas pour actualiser.</string>
+    <string name="fresh_failure_title">Impossible de joindre Fresh</string>
+    <string name="fresh_failure_detail">Tirez vers le bas pour réessayer.</string>
+    <string name="fresh_loading">Chargement de Fresh</string>
     <string name="interests">Intérêts</string>
     <string name="loading_interest_sets">Chargement des centres d\'intérêt…</string>
     <string name="no_interest_sets">Pas encore de centres d\'intérêt. Créez-en un ci-dessous, ou suivez des hashtags depuis leurs pages de flux.</string>

@@ -31,8 +31,11 @@ import cooking.zap.app.repo.KeyRepository
 import cooking.zap.app.repo.SparkRepository
 import cooking.zap.app.repo.WalletMode
 import cooking.zap.app.repo.WalletModeRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -92,6 +95,11 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
     val selectedPubkeys: StateFlow<Set<String>> = _selectedPubkeys
 
     private var suggestionsJob: Job? = null
+    private var discoveryJob: Job? = null
+    private var uploadJob: Job? = null
+
+    /** The account the profile form was filled in for. */
+    private var formPubkey: String? = null
 
     companion object {
         private const val TAG = "OnboardingSuggestions"
@@ -152,7 +160,10 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
 
     fun uploadImage(contentResolver: ContentResolver, uri: Uri, signer: NostrSigner? = null) {
         _error.value = null // An earlier refusal isn't about this one.
-        viewModelScope.launch {
+        // The upload is signed with the new key, so it counts as publishing: Back keeps the key.
+        keyRepo.keepSignUpKey()
+        uploadJob?.cancel()
+        uploadJob = viewModelScope.launch {
             try {
                 _uploading.value = "Uploading..."
                 val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
@@ -160,8 +171,11 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                 val mimeType = contentResolver.getType(uri) ?: "application/octet-stream"
                 val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin"
                 val url = blossomRepo.uploadMedia(bytes, mimeType, ext, signer)
+                currentCoroutineContext().ensureActive()
                 _picture.value = url
                 _uploading.value = null
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _error.value = uploadErrorText(getApplication(), e)
                 _uploading.value = null
@@ -186,6 +200,17 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
         keyRepo.reloadPrefs(pubHex)
         blossomRepo.reload(pubHex)
 
+        // One account's name, bio and photo must not be filled in for the next. Same account
+        // (the screen was recreated): keep what was typed.
+        if (formPubkey != pubHex) {
+            formPubkey = pubHex
+            uploadJob?.cancel()
+            _uploading.value = null
+            _name.value = ""
+            _about.value = ""
+            _picture.value = ""
+        }
+
         // Reload wallet repos so mnemonic + mode are stored under the correct pubkey prefs
         walletModeRepo?.reload(pubHex)
 
@@ -201,7 +226,8 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        viewModelScope.launch {
+        discoveryJob?.cancel()
+        discoveryJob = viewModelScope.launch {
             val relays = RelayProber.discoverAndSelect(
                 keypair = keypair,
                 onPhase = { phase -> _phase.value = phase },
@@ -221,6 +247,19 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+    }
+
+    /**
+     * Stop the work [startDiscovery] began, and any photo upload. Discovery ends by connecting
+     * the new account's wallet, which must not happen once another account is active.
+     */
+    fun cancelDiscovery() {
+        discoveryJob?.cancel()
+        discoveryJob = null
+        uploadJob?.cancel()
+        uploadJob = null
+        _uploading.value = null
+        _probingUrl.value = null
     }
 
     /**
@@ -247,6 +286,9 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
         return try {
             _publishing.value = true
 
+            // From here on the account exists outside this phone (a lightning address, a relay
+            // list, a profile), so Back must no longer remove its key.
+            keyRepo.keepSignUpKey()
             keyRepo.saveRelays(relays)
             relayPool.updateRelays(relays)
 
@@ -271,8 +313,13 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                                 }
                             }
                         }
+                        // The wallet calls above return failures instead of throwing, so check
+                        // here: after Back, walletModeRepo belongs to another account.
+                        currentCoroutineContext().ensureActive()
                         walletModeRepo?.setMode(WalletMode.SPARK)
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "Wallet setup failed: ${e.message}")
                 }
@@ -326,6 +373,9 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
 
             _publishing.value = false
             true
+        } catch (e: CancellationException) {
+            _publishing.value = false
+            throw e
         } catch (e: Exception) {
             _error.value = "Failed: ${e.message}"
             _publishing.value = false
