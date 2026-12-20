@@ -55,6 +55,8 @@
     <string name="auth_tagline">небольшой интерфейс для прокрутки постов</string>
     <string name="auth_hide_key">Скрыть ключ</string>
     <string name="auth_show_key">Показать ключ</string>
+    <string name="auth_already_on_phone">Этот аккаунт уже есть на телефоне, мы переключились на него.</string>
+    <string name="auth_already_on_phone_signer">Вход с ключом на телефоне, а не через приложение для подписи.</string>
     <string name="btn_continue">Продолжить</string>
     <string name="btn_lets_go">Поехали</string>
     <string name="btn_save_profile">Сохранить профиль</string>
@@ -186,6 +188,28 @@
     <string name="tab_relay">Рилэй</string>
     <string name="tab_list">Список</string>
     <string name="tab_hashtags">Хештеги</string>
+    <!-- Fresh feed. "Fresh" is the feed's name and stays as is, like OnlyFood. Free tier only (FreshCopyTest). -->
+    <string name="tab_fresh">Fresh</string>
+    <plurals name="fresh_new_since_last_visit">
+        <item quantity="one">%d новый с вашего последнего визита</item>
+        <item quantity="few">%d новых с вашего последнего визита</item>
+        <item quantity="many">%d новых с вашего последнего визита</item>
+        <item quantity="other">%d новых с вашего последнего визита</item>
+    </plurals>
+    <plurals name="fresh_new_posts">
+        <item quantity="one">%d новый пост</item>
+        <item quantity="few">%d новых поста</item>
+        <item quantity="many">%d новых постов</item>
+        <item quantity="other">%d новых поста</item>
+    </plurals>
+    <string name="fresh_caught_up_title">Вы всё просмотрели</string>
+    <string name="fresh_caught_up_subtitle">Пока это всё.</string>
+    <string name="fresh_recipes_heading">Рецепты</string>
+    <string name="fresh_empty_title">Пока ничего нового</string>
+    <string name="fresh_empty_detail">Потяните вниз, чтобы обновить.</string>
+    <string name="fresh_failure_title">Не удалось подключиться к Fresh</string>
+    <string name="fresh_failure_detail">Потяните вниз, чтобы повторить.</string>
+    <string name="fresh_loading">Загрузка Fresh</string>
     <string name="interests">Интересы</string>
     <string name="loading_interest_sets">Загрузка наборов интересов…</string>
     <string name="no_interest_sets">Пока нет наборов интересов. Создайте один ниже или подпишитесь на хештеги со страниц лент.</string>

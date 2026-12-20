@@ -15,11 +15,11 @@ import javax.crypto.spec.SecretKeySpec
  *   1. The Google ID token's `sub` claim — stable per Google account, used
  *      only to derive a per-account salt. By itself it is not a secret; we
  *      assume Google can see the user's `sub`.
- *   2. A 4–8 digit numeric PIN the user sets at first sign-in. PBKDF2 with
- *      600k iterations stretches it. ~26 bits of raw PIN entropy is not
- *      enough on its own, but combined with Drive access control and the
- *      slow KDF an attacker needs ~weeks of compute *after* compromising
- *      the Google account.
+ *   2. A numeric PIN the user sets at first sign-in: 6–8 digits for new PINs,
+ *      4–8 for ones already in use. PBKDF2 with 600k iterations slows guessing,
+ *      but a PIN this short is not strong protection by itself: someone with a
+ *      copy of the file can guess offline, without a lockout. Access to the
+ *      Google account is the main protection.
  *
  * The encrypted payload is NIP-44 v2 over the hex-encoded nsec, with the
  * PBKDF2 output in place of the usual ECDH conversation key.
@@ -29,8 +29,12 @@ object BackupCrypto {
     private const val PBKDF2_ITERATIONS = 600_000
     private const val KEY_BITS = 256
 
+    /** An existing PIN. Older backups use 4 and 5 digits and must keep opening. */
     fun isValidPin(pin: String): Boolean =
         pin.length in 4..8 && pin.all { it.isDigit() }
+
+    /** A PIN being chosen now. */
+    fun isValidNewPin(pin: String): Boolean = isValidPin(pin) && pin.length >= 6
 
     fun deriveBackupKey(sub: String, pin: String): ByteArray {
         require(sub.isNotEmpty()) { "Google sub claim must not be empty" }

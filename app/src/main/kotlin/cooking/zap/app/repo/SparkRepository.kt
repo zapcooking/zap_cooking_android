@@ -1,6 +1,7 @@
 package cooking.zap.app.repo
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
@@ -50,6 +51,24 @@ import cooking.zap.app.nostr.Keys
 import java.io.File
 import java.math.BigInteger
 import java.security.SecureRandom
+
+private const val KEY_MNEMONIC = "spark_mnemonic"
+private const val KEY_SEED_ACKED = "seed_backup_acked"
+
+/** Save [mnemonic] over whatever is stored. The backup ack was for the old phrase, so it goes too. */
+internal fun storePhrase(prefs: SharedPreferences, mnemonic: String) {
+    prefs.edit()
+        .putString(KEY_MNEMONIC, mnemonic)
+        .remove(KEY_SEED_ACKED)
+        .apply()
+}
+
+/**
+ * The phrase stored in [prefs], or if there is none, the one from [derive], which is then saved.
+ * A stored phrase may be the only copy of a wallet's money, so a default never replaces it.
+ */
+internal fun storedOrDefaultPhrase(prefs: SharedPreferences, derive: () -> String): String =
+    prefs.getString(KEY_MNEMONIC, null) ?: derive().also { storePhrase(prefs, it) }
 
 class SparkRepository(
     private val context: Context,
@@ -181,7 +200,7 @@ class SparkRepository(
 
     // --- Mnemonic management ---
 
-    fun hasMnemonic(): Boolean = encPrefs.getString("spark_mnemonic", null) != null
+    fun hasMnemonic(): Boolean = encPrefs.getString(KEY_MNEMONIC, null) != null
 
     override fun hasConnection(): Boolean = hasMnemonic()
 
@@ -202,14 +221,14 @@ class SparkRepository(
      * ack flag false so the "default wallet is secured by your key" welcome
      * banner can render, and Android should match. The user can dismiss the
      * banner by tapping it / acknowledging in the seed-view page.
+     *
+     * Never replaces a phrase already stored for this account: it returns that one instead.
+     * A caller that means to replace it calls [clearMnemonic] first.
      */
-    fun generateDefaultFromPrivkey(privkey: ByteArray): String {
-        val wordlist = requireWordlist()
-        val entropy = Keys.deriveSparkEntropy(privkey)
-        val mnemonic = entropyToMnemonic(entropy, wordlist)
-        saveMnemonic(mnemonic)
-        return mnemonic
-    }
+    fun generateDefaultFromPrivkey(privkey: ByteArray): String =
+        storedOrDefaultPhrase(encPrefs) {
+            entropyToMnemonic(Keys.deriveSparkEntropy(privkey), requireWordlist())
+        }
 
     private fun requireWordlist(): List<String> {
         val wordlist = BIP39_WORDS
@@ -284,19 +303,14 @@ class SparkRepository(
      * the new seed. Mirrors iOS `SparkWallet.saveMnemonic` which clears
      * the equivalent `spark_seed_acked_<pubkey>` UserDefaults key.
      */
-    fun saveMnemonic(mnemonic: String) {
-        encPrefs.edit()
-            .putString("spark_mnemonic", mnemonic)
-            .remove("seed_backup_acked")
-            .apply()
-    }
+    fun saveMnemonic(mnemonic: String) = storePhrase(encPrefs, mnemonic)
 
-    fun getMnemonic(): String? = encPrefs.getString("spark_mnemonic", null)
+    fun getMnemonic(): String? = encPrefs.getString(KEY_MNEMONIC, null)
 
     fun clearMnemonic() {
         encPrefs.edit()
-            .remove("spark_mnemonic")
-            .remove("seed_backup_acked")
+            .remove(KEY_MNEMONIC)
+            .remove(KEY_SEED_ACKED)
             .apply()
         _balance.value = null
         _stableBalance.value = StableBalanceState()
@@ -317,7 +331,7 @@ class SparkRepository(
      * banner over a non-default restored wallet on iOS; mirror fix here).
      */
     fun isDefaultWallet(privkey: ByteArray): Boolean {
-        val current = encPrefs.getString("spark_mnemonic", null) ?: return false
+        val current = encPrefs.getString(KEY_MNEMONIC, null) ?: return false
         val wordlist = BIP39_WORDS
         if (wordlist.size < 2048) return false
         val derived = entropyToMnemonic(Keys.deriveSparkEntropy(privkey), wordlist)
@@ -328,10 +342,10 @@ class SparkRepository(
         mnemonic.trim().lowercase().replace(Regex("\\s+"), " ")
 
     fun isSeedBackupAcknowledged(): Boolean =
-        encPrefs.getBoolean("seed_backup_acked", false)
+        encPrefs.getBoolean(KEY_SEED_ACKED, false)
 
     fun setSeedBackupAcknowledged(acked: Boolean) {
-        encPrefs.edit().putBoolean("seed_backup_acked", acked).apply()
+        encPrefs.edit().putBoolean(KEY_SEED_ACKED, acked).apply()
     }
 
     // --- SDK lifecycle ---

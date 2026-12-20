@@ -140,6 +140,8 @@ sealed class MealPlanFetchResult {
         val event: NostrEvent,
         /** The phone's copy, when relays didn't answer: there may be a newer one. */
         val mayBeOutOfDate: Boolean = false,
+        /** False when only the phone is known to have this version. */
+        val onRelay: Boolean = true,
     ) : MealPlanFetchResult()
 
     /** Not found, but not enough relays answered to know. Never treat this as an empty week. */
