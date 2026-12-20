@@ -121,7 +121,7 @@ class KeyRepository internal constructor(
 
     fun getActivePubkey(): String? = encPrefs.getString("active_pubkey", null)
 
-    fun addAccount(pubkeyHex: String, signingMode: SigningMode, privkeyHex: String? = null, signerPackage: String? = null) {
+    private fun addAccount(pubkeyHex: String, signingMode: SigningMode, privkeyHex: String? = null, signerPackage: String? = null) {
         val accounts = loadAccountList().toMutableList()
         // Remove existing entry for this pubkey (re-login scenario)
         accounts.removeAll { it.pubkeyHex == pubkeyHex }
@@ -332,23 +332,57 @@ class KeyRepository internal constructor(
         return Keys.Keypair(privHex.hexToByteArray(), pubHex.hexToByteArray())
     }
 
-    fun savePubkeyOnly(pubkeyHex: String, signerPackage: String?) {
+    /**
+     * Sign in with a signer app. If this account's private key is already on the phone, switches
+     * to it with its key and returns false: a sign-in never deletes a stored key. To move to a
+     * signer, the account is logged out first.
+     */
+    fun savePubkeyOnly(pubkeyHex: String, signerPackage: String?): Boolean {
+        if (switchToStoredKey(pubkeyHex)) return false
+        // A signer that doesn't name itself must not cost the account the one it already uses.
+        val signer = signerPackage ?: encPrefs.getString("signer_package_$pubkeyHex", null)
         encPrefs.edit()
             .putString("pubkey", pubkeyHex)
             .putString("signing_mode", SigningMode.REMOTE.name)
-            .putString("signer_package", signerPackage)
+            .putString("signer_package", signer)
             .remove("privkey")
             .apply()
-        addAccount(pubkeyHex, SigningMode.REMOTE, signerPackage = signerPackage)
+        addAccount(pubkeyHex, SigningMode.REMOTE, signerPackage = signer)
+        return true
     }
 
-    fun savePubkeyReadOnly(pubkeyHex: String) {
+    /**
+     * Sign in watch-only. If the account is already on the phone with its private key or a
+     * signer, switches to it as it is and returns false.
+     */
+    fun savePubkeyReadOnly(pubkeyHex: String): Boolean {
+        if (switchToStoredKey(pubkeyHex)) return false
+        if (loadAccountList().any { it.pubkeyHex == pubkeyHex && it.signingMode == SigningMode.REMOTE }) {
+            switchToAccount(pubkeyHex)
+            return false
+        }
         encPrefs.edit()
             .putString("pubkey", pubkeyHex)
             .putString("signing_mode", SigningMode.READ_ONLY.name)
             .remove("privkey")
             .apply()
         addAccount(pubkeyHex, SigningMode.READ_ONLY)
+        return true
+    }
+
+    /** Make [pubkeyHex] active with the private key stored for it; false if there is none. */
+    private fun switchToStoredKey(pubkeyHex: String): Boolean {
+        val privkey = encPrefs.getString("privkey_$pubkeyHex", null)
+            ?: encPrefs.getString("privkey", null).takeIf { getPubkeyHex() == pubkeyHex }
+            ?: return false
+        val listed = loadAccountList().any { it.pubkeyHex == pubkeyHex && it.signingMode == SigningMode.LOCAL }
+        if (listed && encPrefs.contains("privkey_$pubkeyHex")) {
+            switchToAccount(pubkeyHex)
+        } else {
+            // The key is here but the account list lost track of it: list it again.
+            saveKeypair(Keys.Keypair(privkey.hexToByteArray(), pubkeyHex.hexToByteArray()))
+        }
+        return true
     }
 
     fun getSigningMode(): SigningMode {

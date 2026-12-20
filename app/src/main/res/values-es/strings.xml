@@ -62,6 +62,8 @@
     <string name="auth_tagline">una pequeña interfaz para desplazarte por publicaciones</string>
     <string name="auth_hide_key">Ocultar clave</string>
     <string name="auth_show_key">Mostrar clave</string>
+    <string name="auth_already_on_phone">Esta cuenta ya está en este teléfono, así que cambiamos a ella.</string>
+    <string name="auth_already_on_phone_signer">Iniciaste sesión con la clave guardada en este teléfono, no con tu firmador.</string>
 
     <!-- Buttons -->
     <string name="btn_continue">Continuar</string>

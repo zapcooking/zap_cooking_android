@@ -1,10 +1,13 @@
 package cooking.zap.app.repo
 
 import cooking.zap.app.nostr.Keys
+import cooking.zap.app.nostr.Nip19
+import cooking.zap.app.nostr.hexToByteArray
 import cooking.zap.app.nostr.toHex
 import cooking.zap.app.viewmodel.FakeSharedPreferences
 import cooking.zap.app.viewmodel.FeedChoiceStore
 import cooking.zap.app.viewmodel.FeedType
+import cooking.zap.app.viewmodel.publicKeyFrom
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -315,6 +318,152 @@ class KeyRepositoryAccountsTest {
 
         assertKept(created)
         assertKept(other)
+    }
+
+    // --- Signing in to an account that is already here ---
+
+    private fun assertPublicKeyKeepsTheStoredKey(encode: (String) -> String) {
+        val stored = importKey()
+        val other = importKey()
+
+        assertFalse(repo.savePubkeyReadOnly(publicKeyFrom(encode(stored.hex))))
+
+        assertKept(stored)
+        assertKept(other)
+        assertActive(stored)
+        reopen()
+        assertActive(stored)
+    }
+
+    @Test
+    fun `an npub keeps the stored key`() =
+        assertPublicKeyKeepsTheStoredKey { Nip19.npubEncode(it.hexToByteArray()) }
+
+    @Test
+    fun `an nprofile keeps the stored key`() =
+        assertPublicKeyKeepsTheStoredKey { Nip19.nprofileEncode(it) }
+
+    @Test
+    fun `a hex public key keeps the stored key`() = assertPublicKeyKeepsTheStoredKey { it }
+
+    @Test
+    fun `an npub for the active account keeps its key`() {
+        val active = importKey()
+
+        assertFalse(repo.savePubkeyReadOnly(active.hex))
+
+        assertKept(active)
+        assertActive(active)
+    }
+
+    @Test
+    fun `a signer keeps the stored key`() {
+        val stored = importKey()
+        importKey()
+
+        assertFalse(repo.savePubkeyOnly(stored.hex, "com.example.signer"))
+
+        assertKept(stored)
+        assertActive(stored)
+        assertNull(store.values["signer_package_${stored.hex}"])
+    }
+
+    @Test
+    fun `an npub keeps a signer account on its signer`() {
+        addSigner()
+        importKey()
+
+        assertFalse(repo.savePubkeyReadOnly(signer))
+
+        assertEquals(signer, repo.getPubkeyHex())
+        assertEquals(SigningMode.REMOTE, repo.getSigningMode())
+        assertEquals("com.example.signer", repo.getSignerPackage())
+        assertEquals("com.example.signer", store.values["signer_package_$signer"])
+        assertEquals(SigningMode.REMOTE, open().getAccountList().first { it.pubkeyHex == signer }.signingMode)
+    }
+
+    @Test
+    fun `a stored key missing from the account list is listed again`() {
+        val stored = importKey()
+        val other = importKey()
+        val kept = store.values["accounts"] as String
+        store.edit().putString("accounts", "[]").apply()
+        reopen()
+
+        assertFalse(repo.savePubkeyReadOnly(stored.hex))
+
+        assertKept(stored)
+        assertActive(stored)
+        assertTrue(stored.hex in kept)
+        assertEquals(other.privkey.toHex(), storedKey(other.hex))
+    }
+
+    @Test
+    fun `a new npub is added as watch-only beside the others`() {
+        val stored = importKey()
+
+        assertTrue(repo.savePubkeyReadOnly(watched))
+
+        assertKept(stored)
+        assertEquals(watched, repo.getPubkeyHex())
+        assertEquals(SigningMode.READ_ONLY, repo.getSigningMode())
+        assertNull(repo.getKeypair())
+    }
+
+    @Test
+    fun `a new signer account is added beside the others`() {
+        val stored = importKey()
+
+        assertTrue(repo.savePubkeyOnly(signer, "com.example.signer"))
+
+        assertKept(stored)
+        assertEquals(signer, repo.getPubkeyHex())
+        assertEquals(SigningMode.REMOTE, repo.getSigningMode())
+        assertEquals("com.example.signer", repo.getSignerPackage())
+    }
+
+    @Test
+    fun `a signer upgrades a watch-only account`() {
+        addWatchOnly()
+
+        assertTrue(repo.savePubkeyOnly(watched, "com.example.signer"))
+
+        assertEquals(SigningMode.REMOTE, repo.getSigningMode())
+        assertEquals("com.example.signer", repo.getSignerPackage())
+        assertEquals(listOf(watched), accounts())
+    }
+
+    @Test
+    fun `a signer that doesn't name itself keeps the one already used`() {
+        addSigner()
+
+        assertTrue(repo.savePubkeyOnly(signer, null))
+
+        assertEquals("com.example.signer", repo.getSignerPackage())
+        assertEquals("com.example.signer", store.values["signer_package_$signer"])
+    }
+
+    @Test
+    fun `an nsec upgrades a watch-only account`() {
+        val keypair = Keys.generate()
+        repo.savePubkeyReadOnly(keypair.hex)
+
+        repo.saveKeypair(keypair)
+
+        assertKept(keypair)
+        assertActive(keypair)
+        assertEquals(listOf(keypair.hex), accounts())
+    }
+
+    @Test
+    fun `logging out first lets a signer take over the account`() {
+        val stored = importKey()
+        repo.removeActiveAccount()
+
+        assertTrue(repo.savePubkeyOnly(stored.hex, "com.example.signer"))
+
+        assertEquals(SigningMode.REMOTE, repo.getSigningMode())
+        assertNull(storedKey(stored.hex))
     }
 
     // --- Logging out ---
