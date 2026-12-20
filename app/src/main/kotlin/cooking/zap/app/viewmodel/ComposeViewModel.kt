@@ -619,14 +619,6 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     }
 
     /**
-     * True when [url] is a KNOWN video upload (GIFs transcoded to MP4
-     * included). Null mime — a pasted link whose metadata fetch hasn't
-     * finished (or failed) — is unknown, not video.
-     */
-    fun isVideoUpload(url: String): Boolean =
-        _uploadedMediaMeta[url]?.mimeType?.startsWith("video/") == true
-
-    /**
      * Convert a pasted bare URL into an attachment slot: the pasted
      * occurrence leaves the editor text, and the URL joins the ordered
      * slots. The same URL may occupy more than one slot — pasting a link

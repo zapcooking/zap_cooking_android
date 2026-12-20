@@ -62,6 +62,8 @@
     <string name="auth_tagline">una piccola interfaccia per scorrere i post</string>
     <string name="auth_hide_key">Nascondi chiave</string>
     <string name="auth_show_key">Mostra chiave</string>
+    <string name="auth_already_on_phone">Questo account è già su questo telefono, quindi siamo passati a quello.</string>
+    <string name="auth_already_on_phone_signer">Accesso con la chiave salvata sul telefono, non con il signer.</string>
 
     <!-- Buttons -->
     <string name="btn_continue">Continua</string>

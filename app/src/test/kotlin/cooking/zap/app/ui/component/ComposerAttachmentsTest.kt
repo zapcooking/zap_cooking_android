@@ -1,7 +1,9 @@
 package cooking.zap.app.ui.component
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -288,5 +290,22 @@ class ComposerAttachmentsTest {
     fun `blank collapses to null`() {
         assertNull(sanitizeAltText("   "))
         assertNull(sanitizeAltText(""))
+    }
+
+    @Test
+    fun `a pasted video link is a video slot before its type is known`() {
+        val url = "https://h.example/abc.mp4"
+        assertTrue(isVideoSlot(url, listOf(ComposerMedia(url))))
+        assertTrue(isVideoSlot("$url?x=1.jpg", emptyList()))
+        assertFalse(isVideoSlot("https://h.example/abc.jpg", listOf(ComposerMedia("https://h.example/abc.jpg"))))
+        assertFalse(isVideoSlot("https://h.example/abc", emptyList()))
+    }
+
+    @Test
+    fun `a slot's known type decides over the link's ending`() {
+        val noEnding = "https://h.example/abc"
+        assertTrue(isVideoSlot(noEnding, listOf(ComposerMedia(noEnding, mimeType = "video/mp4"))))
+        val mislabelled = "https://h.example/abc.mp4"
+        assertFalse(isVideoSlot(mislabelled, listOf(ComposerMedia(mislabelled, mimeType = "image/jpeg"))))
     }
 }

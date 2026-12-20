@@ -85,17 +85,6 @@ internal object FreshFeedSwitch {
         engagementSubIds: Collection<String>,
     ): List<String> = (listOf(feedSubId, relayFeedSubId) + FIXED_FEED_SUB_IDS + engagementSubIds).distinct()
 
-    /**
-     * The feed to land on at startup. [savedName] is the stored choice, or
-     * null when the user never picked one. A stored Fresh is honoured only
-     * while the flag is on; an unknown name is no choice.
-     */
-    fun landing(savedName: String?, freshEnabled: Boolean, default: FeedType): FeedType {
-        val saved = savedName?.let { name -> FeedType.entries.firstOrNull { it.name == name } } ?: return default
-        if (saved == FeedType.FRESH && !freshEnabled) return default
-        return saved
-    }
-
     /** May [type] be selected at all? */
     fun selectable(type: FeedType, freshEnabled: Boolean): Boolean = type != FeedType.FRESH || freshEnabled
 }

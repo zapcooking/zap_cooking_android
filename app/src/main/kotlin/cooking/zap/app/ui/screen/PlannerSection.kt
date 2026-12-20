@@ -39,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -63,6 +65,7 @@ import cooking.zap.app.R
 import cooking.zap.app.api.ZapCookingApi
 import cooking.zap.app.cheffy.Cheffy
 import cooking.zap.app.mealplan.GroceryGeneration
+import cooking.zap.app.mealplan.PlanCombine
 import cooking.zap.app.mealplan.PlannerLogic
 import cooking.zap.app.mealplan.PlannerMutations
 import cooking.zap.app.mealplan.PlannerWeekState
@@ -74,6 +77,7 @@ import cooking.zap.app.nostr.GroceryEvents
 import cooking.zap.app.nostr.RecipeFormats
 import cooking.zap.app.repo.CookbookCovers
 import cooking.zap.app.repo.MealPlanCandidateSource
+import cooking.zap.app.repo.PlannerRepository
 import cooking.zap.app.repo.RecipeRepository
 import cooking.zap.app.ui.component.CheffyIcon
 import cooking.zap.app.ui.component.CheffyPlanSheet
@@ -145,6 +149,9 @@ fun PlannerSection(
     val staleWeeks by viewModel.staleWeeks.collectAsState()
     val refreshingWeeks by viewModel.refreshingWeeks.collectAsState()
     val newerVersions by viewModel.newerVersions.collectAsState()
+    val unsaved by viewModel.unsaved.collectAsState()
+    val savingWeeks by viewModel.savingWeeks.collectAsState()
+    val signingAgain by viewModel.signingAgain.collectAsState()
     val canWrite by viewModel.canWrite.collectAsState()
     val canSign = LocalCanSign.current
     val cheffyVm: CheffyPlanViewModel = viewModel()
@@ -154,22 +161,28 @@ fun PlannerSection(
     val plan = PlannerLogic.planOf(state)
     val refreshing = currentWeekId in refreshingWeeks
     val newer = newerVersions[currentWeekId]
-    var showNewer by remember(currentWeekId, newer) { mutableStateOf(false) }
+    var showOther by remember(currentWeekId, newer) { mutableStateOf(false) }
+    DisposableEffect(currentWeekId) {
+        viewModel.weekOnScreen = currentWeekId
+        onDispose { viewModel.weekOnScreen = null }
+    }
     val editable = canWrite && PlannerLogic.canMutate(state) && !refreshing && newer == null
     val context = LocalContext.current
     val heldNotice = when {
         refreshing -> stringResource(R.string.planner_refreshing)
         newer == null -> null
         newer.locked -> stringResource(R.string.planner_newer_locked)
-        !newer.loaded -> stringResource(R.string.planner_newer_not_loaded)
         !newer.canKeepMine -> stringResource(R.string.planner_newer_from_newer_app)
-        else -> stringResource(R.string.planner_newer_exists)
+        else -> conflictText(newer.conflicts)
     }
+    // Android cuts a toast at two lines, so this one only says where to look.
+    val heldToast = stringResource(if (refreshing) R.string.planner_refreshing else R.string.planner_change_not_saved)
     /** Runs [change], unless the week was put on hold while an editor was open: then it stays open. */
     fun ifNotHeld(change: () -> Unit) {
         if (heldNotice == null) change()
-        else android.widget.Toast.makeText(context, heldNotice, android.widget.Toast.LENGTH_LONG).show()
+        else android.widget.Toast.makeText(context, heldToast, android.widget.Toast.LENGTH_LONG).show()
     }
+    val unsavedWhy = unsaved[currentWeekId]
     val isCurrentWeek = currentWeekId == Week.currentWeekId()
 
     // Editing targets survive rotation / process death; the in-progress text
@@ -274,7 +287,8 @@ fun PlannerSection(
                 plan != null ->
                     WeekBody(
                         weekId = currentWeekId,
-                        plan = newer?.plan?.takeIf { showNewer } ?: plan,
+                        // Each choice as it would leave the week, with what's kept from both.
+                        plan = (if (showOther) newer?.other else newer?.mine) ?: plan,
                         isEmpty = state is PlannerWeekState.Empty,
                         readOnly = state is PlannerWeekState.Loaded && state.readOnly,
                         choosing = newer != null,
@@ -283,24 +297,37 @@ fun PlannerSection(
                         notice = {
                             when {
                                 heldNotice != null && (refreshing || newer == null) -> RecordNotice(heldNotice)
-                                heldNotice != null && newer?.plan == null -> RecordNotice(heldNotice) {
+                                heldNotice != null && newer?.locked == true -> RecordNotice(heldNotice) {
                                     TextButton(onClick = { viewModel.retry() }) { Text(stringResource(R.string.planner_retry)) }
                                 }
                                 heldNotice != null && newer != null -> NewerVersionNotice(
                                     text = heldNotice,
                                     canKeepMine = newer.canKeepMine,
-                                    showingNewer = showNewer,
-                                    onShowNewer = { showNewer = it },
+                                    showingOther = showOther,
+                                    onShowOther = { showOther = it },
                                     onKeepMine = { viewModel.keepMine(currentWeekId) },
-                                    onUseNewer = { viewModel.useNewer(currentWeekId) },
+                                    onUseOther = { viewModel.useOther(currentWeekId) },
                                 )
+                                currentWeekId in signingAgain -> RecordNotice(stringResource(R.string.planner_signing_again))
+                                unsavedWhy != null -> RecordNotice(stringResource(unsavedWhy.text)) {
+                                    val busy = currentWeekId in savingWeeks
+                                    TextButton(onClick = { viewModel.retrySave(currentWeekId) }, enabled = !busy) {
+                                        Text(stringResource(if (busy) R.string.planner_saving else R.string.planner_retry))
+                                    }
+                                }
                                 currentWeekId in staleWeeks -> RecordNotice(stringResource(R.string.planner_stale_notice)) {
                                     TextButton(onClick = { viewModel.retry() }) { Text(stringResource(R.string.planner_retry)) }
                                 }
                             }
                         },
-                        showing = newer?.plan?.let {
-                            stringResource(if (showNewer) R.string.planner_showing_newer else R.string.planner_showing_mine)
+                        showing = newer?.takeIf { !it.locked }?.let {
+                            stringResource(
+                                when {
+                                    !showOther -> R.string.planner_showing_mine
+                                    it.canKeepMine -> R.string.planner_showing_other
+                                    else -> R.string.planner_showing_newer
+                                },
+                            )
                         },
                         isCurrentWeek = isCurrentWeek,
                         recipeRepo = recipeRepo,
@@ -489,6 +516,36 @@ fun PlannerSection(
                 onDismiss = { notesTarget = null },
             )
         }
+    }
+}
+
+private val PlannerRepository.NotSaved.text: Int
+    get() = when (this) {
+        PlannerRepository.NotSaved.UNCONFIRMED -> R.string.planner_save_unconfirmed
+        PlannerRepository.NotSaved.REFUSED -> R.string.planner_save_refused
+        PlannerRepository.NotSaved.CHANGED -> R.string.planner_save_changed
+    }
+
+/** Names everything that was changed on both sides, so the cook knows what they're choosing. */
+@Composable
+private fun conflictText(conflicts: List<PlanCombine.Spot>): String {
+    val names = conflicts.map { spot ->
+        val day = spot.day
+        val slot = spot.slot
+        when {
+            day == null -> stringResource(R.string.planner_week_notes)
+            slot == null -> stringResource(R.string.planner_day_notes_title, dayLabel(day))
+            else -> stringResource(
+                R.string.planner_conflict_meal_name,
+                dayLabel(day),
+                slotLabel(slot).lowercase(LocalConfiguration.current.locales[0]),
+            )
+        }
+    }
+    return when {
+        conflicts.size > 1 -> stringResource(R.string.planner_conflict_many, names.joinToString(", "))
+        conflicts.single().slot == null -> stringResource(R.string.planner_conflict_notes, names[0])
+        else -> stringResource(R.string.planner_conflict_meal, names[0])
     }
 }
 

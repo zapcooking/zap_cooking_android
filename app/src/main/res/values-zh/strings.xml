@@ -62,6 +62,8 @@
     <string name="auth_tagline">滚动帖子的轻量界面</string>
     <string name="auth_hide_key">隐藏密钥</string>
     <string name="auth_show_key">显示密钥</string>
+    <string name="auth_already_on_phone">此账户已在这部手机上，因此已切换到该账户。</string>
+    <string name="auth_already_on_phone_signer">你已使用保存在这部手机上的密钥登录，而不是签名应用。</string>
 
     <!-- Buttons -->
     <string name="btn_continue">继续</string>

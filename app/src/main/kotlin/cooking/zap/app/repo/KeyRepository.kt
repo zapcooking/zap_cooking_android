@@ -9,6 +9,7 @@ import cooking.zap.app.nostr.Nip19
 import cooking.zap.app.nostr.hexToByteArray
 import cooking.zap.app.nostr.toHex
 import cooking.zap.app.relay.RelayConfig
+import cooking.zap.app.viewmodel.FeedChoiceStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.Serializable
@@ -25,21 +26,35 @@ data class AccountInfo(
     val picture: String? = null
 )
 
-class KeyRepository(private val context: Context) {
-    private val masterKey = MasterKey.Builder(context)
-        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-        .build()
+/** Where leaving an unfinished sign-up left the phone. See [KeyRepository.leaveSignUp]. */
+enum class SignUpExit {
+    /** Another account on the phone is active again. */
+    OTHER_ACCOUNT,
 
-    private val encPrefs: SharedPreferences = EncryptedSharedPreferences.create(
-        context,
-        "wisp_keys",
-        masterKey,
-        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+    /** The new key was the only account and is gone; nobody is signed in. */
+    SIGNED_OUT,
+
+    /** The account is the only one and its key was kept, so it is still the active account. */
+    KEPT
+}
+
+/**
+ * Every account's private key lives in [encPrefs]. Nothing here clears that store as a whole:
+ * a key is only ever removed by account, in [removeAccount].
+ */
+class KeyRepository internal constructor(
+    private val encPrefs: SharedPreferences,
+    private val openPrefs: (String) -> SharedPreferences
+) {
+    constructor(context: Context) : this(
+        openKeyStore(context),
+        { name -> context.getSharedPreferences(name, Context.MODE_PRIVATE) }
     )
 
-    private var prefs: SharedPreferences =
-        context.getSharedPreferences(prefsName(getPubkeyHex()), Context.MODE_PRIVATE)
+    private var prefs: SharedPreferences = openPrefs(prefsName(getPubkeyHex()))
+
+    /** Removed with the account, so an account added again starts as a new sign-in. */
+    private val feedChoice = FeedChoiceStore(openPrefs(FeedChoiceStore.PREFS_NAME))
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -106,7 +121,7 @@ class KeyRepository(private val context: Context) {
 
     fun getActivePubkey(): String? = encPrefs.getString("active_pubkey", null)
 
-    fun addAccount(pubkeyHex: String, signingMode: SigningMode, privkeyHex: String? = null, signerPackage: String? = null) {
+    private fun addAccount(pubkeyHex: String, signingMode: SigningMode, privkeyHex: String? = null, signerPackage: String? = null) {
         val accounts = loadAccountList().toMutableList()
         // Remove existing entry for this pubkey (re-login scenario)
         accounts.removeAll { it.pubkeyHex == pubkeyHex }
@@ -126,6 +141,9 @@ class KeyRepository(private val context: Context) {
         } else {
             editor.remove("signer_package_$pubkeyHex")
         }
+        // Signing in with this key means it is no longer just the one a sign-up generated.
+        // saveGeneratedKeypair records it again afterwards.
+        if (encPrefs.getString(SIGN_UP_PUBKEY, null) == pubkeyHex) editor.forgetSignUp()
         editor.apply()
         _accounts.value = accounts
     }
@@ -139,6 +157,8 @@ class KeyRepository(private val context: Context) {
             .putString("pubkey", pubkeyHex)
             .putString("active_pubkey", pubkeyHex)
             .putString("signing_mode", account.signingMode.name)
+            // Moving between accounts ends any sign-up, so a later Back can't remove its key.
+            .forgetSignUp()
 
         when (account.signingMode) {
             SigningMode.LOCAL -> {
@@ -168,6 +188,7 @@ class KeyRepository(private val context: Context) {
 
         editor.remove("privkey_$pubkeyHex")
         editor.remove("signer_package_$pubkeyHex")
+        if (encPrefs.getString(SIGN_UP_PUBKEY, null) == pubkeyHex) editor.forgetSignUp()
 
         // If removing the active account, clear legacy keys
         if (getPubkeyHex() == pubkeyHex) {
@@ -178,7 +199,75 @@ class KeyRepository(private val context: Context) {
         }
         editor.apply()
         _accounts.value = accounts
+        feedChoice.forget(pubkeyHex)
     }
+
+    /**
+     * Log out the active account and return the account to switch to, or null if none is left.
+     * With no active account there is nothing to remove, and no key is touched.
+     */
+    fun removeActiveAccount(): AccountInfo? {
+        getPubkeyHex()?.let { removeAccount(it) }
+        refreshAccounts()
+        return _accounts.value.firstOrNull()
+    }
+
+    // --- Unfinished sign-up ---
+
+    /**
+     * Save a key this device just generated for a new account. Records, next to the key, that it
+     * came from a sign-up and which account was active before. [leaveSignUp] relies on that
+     * record, so it holds after the app is killed. The key is written first: without the record
+     * it is simply kept.
+     */
+    fun saveGeneratedKeypair(keypair: Keys.Keypair) {
+        val previous = getPubkeyHex()
+        saveKeypair(keypair)
+        encPrefs.edit()
+            .forgetSignUp()
+            .putString(SIGN_UP_PUBKEY, keypair.pubkey.toHex())
+            .putString(SIGN_UP_PREVIOUS, previous)
+            .apply()
+    }
+
+    /**
+     * Keep the active key from now on, even if its onboarding is never finished. Called before
+     * the sign-up publishes, uploads or registers anything under the key.
+     */
+    fun keepSignUpKey() {
+        encPrefs.edit().putBoolean(SIGN_UP_KEPT, true).apply()
+    }
+
+    /**
+     * Back out of the profile step. Removes the active key only if this device generated it in
+     * the sign-up now being left, nothing has been published with it, and its onboarding isn't
+     * finished; any other account that ends up on that step keeps its key. Then returns to the
+     * account that was active before, or to a remaining one if that is no longer known.
+     */
+    fun leaveSignUp(): SignUpExit {
+        val leaving = getPubkeyHex()
+        val fromSignUp = leaving != null && encPrefs.getString(SIGN_UP_PUBKEY, null) == leaving
+        val discard = fromSignUp &&
+            !encPrefs.getBoolean(SIGN_UP_KEPT, false) &&
+            !hasFinishedOnboarding(leaving!!)
+        val previous = if (fromSignUp) encPrefs.getString(SIGN_UP_PREVIOUS, null) else null
+
+        val others = loadAccountList().filter { it.pubkeyHex != leaving }
+        val next = others.find { it.pubkeyHex == previous } ?: others.firstOrNull()
+
+        // Switch first: if the app dies in between, the new key is still there and simply kept.
+        if (next != null) switchToAccount(next.pubkeyHex)
+        if (discard) removeAccount(leaving!!)
+        refreshAccounts()
+        return when {
+            next != null -> SignUpExit.OTHER_ACCOUNT
+            leaving == null || discard -> SignUpExit.SIGNED_OUT
+            else -> SignUpExit.KEPT
+        }
+    }
+
+    private fun SharedPreferences.Editor.forgetSignUp(): SharedPreferences.Editor =
+        remove(SIGN_UP_PUBKEY).remove(SIGN_UP_PREVIOUS).remove(SIGN_UP_KEPT)
 
     fun updateAccountMetadata(pubkeyHex: String, displayName: String?, picture: String?) {
         val accounts = loadAccountList().toMutableList()
@@ -243,23 +332,57 @@ class KeyRepository(private val context: Context) {
         return Keys.Keypair(privHex.hexToByteArray(), pubHex.hexToByteArray())
     }
 
-    fun savePubkeyOnly(pubkeyHex: String, signerPackage: String?) {
+    /**
+     * Sign in with a signer app. If this account's private key is already on the phone, switches
+     * to it with its key and returns false: a sign-in never deletes a stored key. To move to a
+     * signer, the account is logged out first.
+     */
+    fun savePubkeyOnly(pubkeyHex: String, signerPackage: String?): Boolean {
+        if (switchToStoredKey(pubkeyHex)) return false
+        // A signer that doesn't name itself must not cost the account the one it already uses.
+        val signer = signerPackage ?: encPrefs.getString("signer_package_$pubkeyHex", null)
         encPrefs.edit()
             .putString("pubkey", pubkeyHex)
             .putString("signing_mode", SigningMode.REMOTE.name)
-            .putString("signer_package", signerPackage)
+            .putString("signer_package", signer)
             .remove("privkey")
             .apply()
-        addAccount(pubkeyHex, SigningMode.REMOTE, signerPackage = signerPackage)
+        addAccount(pubkeyHex, SigningMode.REMOTE, signerPackage = signer)
+        return true
     }
 
-    fun savePubkeyReadOnly(pubkeyHex: String) {
+    /**
+     * Sign in watch-only. If the account is already on the phone with its private key or a
+     * signer, switches to it as it is and returns false.
+     */
+    fun savePubkeyReadOnly(pubkeyHex: String): Boolean {
+        if (switchToStoredKey(pubkeyHex)) return false
+        if (loadAccountList().any { it.pubkeyHex == pubkeyHex && it.signingMode == SigningMode.REMOTE }) {
+            switchToAccount(pubkeyHex)
+            return false
+        }
         encPrefs.edit()
             .putString("pubkey", pubkeyHex)
             .putString("signing_mode", SigningMode.READ_ONLY.name)
             .remove("privkey")
             .apply()
         addAccount(pubkeyHex, SigningMode.READ_ONLY)
+        return true
+    }
+
+    /** Make [pubkeyHex] active with the private key stored for it; false if there is none. */
+    private fun switchToStoredKey(pubkeyHex: String): Boolean {
+        val privkey = encPrefs.getString("privkey_$pubkeyHex", null)
+            ?: encPrefs.getString("privkey", null).takeIf { getPubkeyHex() == pubkeyHex }
+            ?: return false
+        val listed = loadAccountList().any { it.pubkeyHex == pubkeyHex && it.signingMode == SigningMode.LOCAL }
+        if (listed && encPrefs.contains("privkey_$pubkeyHex")) {
+            switchToAccount(pubkeyHex)
+        } else {
+            // The key is here but the account list lost track of it: list it again.
+            saveKeypair(Keys.Keypair(privkey.hexToByteArray(), pubkeyHex.hexToByteArray()))
+        }
+        return true
     }
 
     fun getSigningMode(): SigningMode {
@@ -273,11 +396,6 @@ class KeyRepository(private val context: Context) {
 
     fun getPubkeyHex(): String? = encPrefs.getString("pubkey", null)
 
-    fun clearKeypair() {
-        encPrefs.edit().clear().apply()
-        _accounts.value = emptyList()
-    }
-
     fun isLoggedIn(): Boolean = encPrefs.getString("pubkey", null) != null
 
     fun hasKeypair(): Boolean = encPrefs.getString("privkey", null) != null
@@ -289,7 +407,7 @@ class KeyRepository(private val context: Context) {
 
     fun reloadPrefs(pubkeyHex: String?) {
         prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
-        prefs = context.getSharedPreferences(prefsName(pubkeyHex), Context.MODE_PRIVATE)
+        prefs = openPrefs(prefsName(pubkeyHex))
         prefs.registerOnSharedPreferenceChangeListener(prefsListener)
         _relays.value = loadRelays()
         _dmRelays.value = loadDmRelays()
@@ -355,18 +473,36 @@ class KeyRepository(private val context: Context) {
         // Migration for existing users who had the app before onboarding was added:
         // They'll have contacts data saved from previous sessions. New key users won't.
         val pubkeyHex = getPubkeyHex() ?: return false
-        val contactPrefs = context.getSharedPreferences("wisp_contacts_$pubkeyHex", Context.MODE_PRIVATE)
-        if (contactPrefs.contains("follows")) {
+        if (hasStoredFollows(pubkeyHex)) {
             markOnboardingComplete()
             return true
         }
         return false
     }
 
+    /** [isOnboardingComplete] for a named account, read from its own file and without writing. */
+    private fun hasFinishedOnboarding(pubkeyHex: String): Boolean =
+        openPrefs(prefsName(pubkeyHex)).getBoolean("onboarding_done", false) || hasStoredFollows(pubkeyHex)
+
+    private fun hasStoredFollows(pubkeyHex: String): Boolean =
+        openPrefs("wisp_contacts_$pubkeyHex").contains("follows")
+
     fun markOnboardingComplete() =
         prefs.edit().putBoolean("onboarding_done", true).apply()
 
     companion object {
+        private const val SIGN_UP_PUBKEY = "sign_up_pubkey"
+        private const val SIGN_UP_PREVIOUS = "sign_up_previous_pubkey"
+        private const val SIGN_UP_KEPT = "sign_up_key_kept"
+
+        private fun openKeyStore(context: Context): SharedPreferences = EncryptedSharedPreferences.create(
+            context,
+            "wisp_keys",
+            MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+
         private fun prefsName(pubkeyHex: String?): String =
             if (pubkeyHex != null) "wisp_prefs_$pubkeyHex" else "wisp_prefs"
     }

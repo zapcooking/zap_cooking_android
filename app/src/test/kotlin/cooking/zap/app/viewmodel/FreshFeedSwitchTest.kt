@@ -158,21 +158,6 @@ class FreshFeedSwitchTest {
     // Kind plumbing (iOS `kindPlumbing`, `shipsOn`)
 
     @Test
-    fun `Fresh is stored as FRESH and restored only while the flag is on`() {
-        assertEquals("FRESH", FeedType.FRESH.name)
-        assertEquals(FeedType.FRESH, FreshFeedSwitch.landing("FRESH", freshEnabled = true, default = FeedType.ONLY_FOOD))
-        assertEquals(FeedType.ONLY_FOOD, FreshFeedSwitch.landing("FRESH", freshEnabled = false, default = FeedType.ONLY_FOOD))
-        // Every other stored choice is untouched by the flag; no choice and an unknown name are the default.
-        for (type in FeedType.entries - FeedType.FRESH) {
-            for (enabled in listOf(true, false)) {
-                assertEquals(type, FreshFeedSwitch.landing(type.name, enabled, default = FeedType.ONLY_FOOD))
-            }
-        }
-        assertEquals(FeedType.ONLY_FOOD, FreshFeedSwitch.landing(null, freshEnabled = true, default = FeedType.ONLY_FOOD))
-        assertEquals(FeedType.ONLY_FOOD, FreshFeedSwitch.landing("GONE", freshEnabled = true, default = FeedType.ONLY_FOOD))
-    }
-
-    @Test
     fun `Fresh cannot be selected while the flag is off`() {
         assertFalse(FreshFeedSwitch.selectable(FeedType.FRESH, freshEnabled = false))
         assertTrue(FreshFeedSwitch.selectable(FeedType.FRESH, freshEnabled = true))
@@ -192,9 +177,58 @@ class FreshFeedSwitchTest {
     }
 
     @Test
-    fun `ships off`() {
-        assertFalse(FeatureFlags.FRESH_FEED_ENABLED)
-        // The default landing feed is unchanged; Fresh as the default for new sign-ins is a later step.
-        assertTrue(manager.contains("FreshFeedSwitch.landing(savedName, FeatureFlags.FRESH_FEED_ENABLED, default = FeedType.ONLY_FOOD)"))
+    fun `ships on, without a login to the feed relay`() {
+        assertTrue(FeatureFlags.FRESH_FEED_ENABLED)
+        assertFalse(FeatureFlags.FEED_RELAY_LOGIN_ENABLED)
+    }
+
+    @Test
+    fun `the author feed counts as closed whenever nothing subscribes it`() {
+        // A relay-backed landing (OnlyFood) opens no author feed, and neither does
+        // resubscribeFeed while a relay-backed feed or Live Video shows. The next
+        // author feed picked must subscribe, or Follows shows only stored posts.
+        val subscribe = body("fun subscribeFeed()")
+        val landing = subscribe.substring(subscribe.indexOf("if (isRelayBackedFeed(landing)) {"), subscribe.indexOf("// Author / List landing"))
+        assertTrue(landing.contains("mainFeedSuspended = true"))
+        val resubscribe = body("fun resubscribeFeed()")
+        for (branch in listOf("FeedType.RELAY, FeedType.TRENDING, FeedType.ONLY_FOOD, FeedType.FRESH -> {", "FeedType.LIVE_VIDEO -> {")) {
+            val at = resubscribe.indexOf(branch)
+            assertTrue(branch, at > 0)
+            assertTrue(branch, resubscribe.substring(at, resubscribe.indexOf("return", at)).contains("mainFeedSuspended = true"))
+        }
+    }
+
+    // The feed choice: the rules are in FeedChoiceStoreTest, the wiring is here.
+
+    @Test
+    fun `the landing feed and every pick are the signed-in account's`() {
+        assertTrue(body("private fun resolveInitialFeedType()").contains("feedChoice.landing(keyRepo.getPubkeyHex())"))
+        assertFalse("landing on a feed saves no choice", body("private fun resolveInitialFeedType()").contains("persistFeedSelection("))
+        val persist = body("private fun persistFeedSelection(")
+        assertTrue(persist.contains("val pubkey = keyRepo.getPubkeyHex() ?: return"))
+        assertTrue(persist.contains("feedChoice.save(pubkey,"))
+        assertTrue(body("fun setFeedType(type: FeedType)").contains("persistFeedSelection(type)"))
+        // An account switch keeps what each account picked.
+        val reset = body("fun reset()")
+        assertTrue(reset.contains("hasResolvedInitialFeed = false"))
+        for (erases in listOf("prefs.edit()", "feedChoice.")) assertFalse(erases, reset.contains(erases))
+    }
+
+    @Test
+    fun `the one-time write runs when the app opens, and a removed account is forgotten`() {
+        val vm = File(mainDir, "viewmodel/FeedViewModel.kt").readText()
+        val migrate = vm.indexOf("migrate(accounts = keyRepo.getAccountList().map { it.pubkeyHex }, activePubkey = keyRepo.getPubkeyHex())")
+        assertTrue("before the manager that resolves the landing feed", migrate in 1 until vm.indexOf("val feedSub: FeedSubscriptionManager"))
+        val keys = File(mainDir, "repo/KeyRepository.kt").readText()
+        val remove = keys.substring(keys.indexOf("fun removeAccount("), keys.indexOf("fun updateAccountMetadata("))
+        assertTrue(remove.contains("feedChoice.forget(pubkeyHex)"))
+        assertFalse("accounts are only removed one at a time", keys.contains(".clear()"))
+    }
+
+    @Test
+    fun `OnlyFood stays in the picker`() {
+        val screen = File(mainDir, "ui/screen/FeedScreen.kt").readText()
+        val menu = screen.substring(screen.indexOf("expanded = showFeedTypeDropdown"))
+        assertTrue(menu.indexOf("viewModel.setFeedType(FeedType.ONLY_FOOD)") in 1 until menu.indexOf("viewModel.setFeedType(FeedType.FRESH)"))
     }
 }
