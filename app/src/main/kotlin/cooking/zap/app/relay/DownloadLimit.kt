@@ -14,6 +14,9 @@ import java.io.IOException
  */
 const val MAX_IMAGE_DOWNLOAD_BYTES = 32L * 1024 * 1024
 
+/** The file is over the limit, so asking again can't help. */
+class DownloadTooLargeException(maxBytes: Long) : IOException("Download is larger than $maxBytes bytes")
+
 /**
  * This client with a cap on every response: going over it fails the read like a dropped
  * connection. Bytes are counted as they arrive, because the size header can be missing or wrong;
@@ -26,14 +29,14 @@ fun OkHttpClient.withDownloadLimit(maxBytes: Long = MAX_IMAGE_DOWNLOAD_BYTES): O
         val body = response.body ?: return@addInterceptor response
         if (body.contentLength() > maxBytes) {
             response.close()
-            throw IOException("Download is larger than $maxBytes bytes")
+            throw DownloadTooLargeException(maxBytes)
         }
         val counted = object : ForwardingSource(body.source()) {
             private var total = 0L
             override fun read(sink: Buffer, byteCount: Long): Long {
                 val read = super.read(sink, byteCount)
                 if (read > 0) total += read
-                if (total > maxBytes) throw IOException("Download is larger than $maxBytes bytes")
+                if (total > maxBytes) throw DownloadTooLargeException(maxBytes)
                 return read
             }
         }

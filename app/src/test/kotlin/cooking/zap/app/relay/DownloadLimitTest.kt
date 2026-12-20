@@ -12,7 +12,6 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
-import java.io.IOException
 
 class DownloadLimitTest {
     private val server = MockWebServer()
@@ -34,7 +33,7 @@ class DownloadLimitTest {
         limited.get().use { response ->
             assertEquals(-1L, response.body!!.contentLength())
             val held = Buffer()
-            assertThrows(IOException::class.java) { held.writeAll(response.body!!.source()) }
+            assertThrows(DownloadTooLargeException::class.java) { held.writeAll(response.body!!.source()) }
             assertTrue("held ${held.size}", held.size <= MAX_IMAGE_DOWNLOAD_BYTES)
             assertTrue("held ${held.size}", held.size > MAX_IMAGE_DOWNLOAD_BYTES - mb)
         }
@@ -42,7 +41,7 @@ class DownloadLimitTest {
 
     @Test fun `a large file that states its size is refused before its body is read`() {
         server.enqueue(MockResponse().setHeader("Content-Length", 250_295_962L))
-        assertThrows(IOException::class.java) { limited.get() }
+        assertThrows(DownloadTooLargeException::class.java) { limited.get() }
     }
 
     @Test fun `a normal large photo still loads`() {
@@ -57,7 +56,7 @@ class DownloadLimitTest {
         server.enqueue(MockResponse().setChunkedBody(Buffer().write(bytes(1000)), 100))
         server.enqueue(MockResponse().setChunkedBody(Buffer().write(bytes(1001)), 100))
         small.get().use { assertEquals(1000, it.body!!.bytes().size) }
-        small.get().use { r -> assertThrows(IOException::class.java) { r.body!!.bytes() } }
+        small.get().use { r -> assertThrows(DownloadTooLargeException::class.java) { r.body!!.bytes() } }
     }
 
     @Test fun `the client it came from stays unlimited`() {

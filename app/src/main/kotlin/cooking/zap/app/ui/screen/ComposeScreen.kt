@@ -1989,6 +1989,7 @@ private fun GalleryComposeSection(
                         RetryingAsyncImage(
                             url = pageUrl,
                             contentDescription = "Uploaded media ${page + 1}",
+                            isVideo = isVideoUpload(pageUrl),
                             modifier = Modifier.fillMaxSize()
                         )
                         if (isVideoUpload(pageUrl)) {
@@ -2289,6 +2290,7 @@ private fun AttachmentThumbStrip(
                 RetryingAsyncImage(
                     url = url,
                     contentDescription = null,
+                    isVideo = isVideoUpload(url),
                     modifier = Modifier
                         .size(thumbSide)
                         .clip(RoundedCornerShape(12.dp))

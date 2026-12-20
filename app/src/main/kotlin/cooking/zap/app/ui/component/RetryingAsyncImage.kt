@@ -1,5 +1,6 @@
 package cooking.zap.app.ui.component
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material.icons.Icons
@@ -20,7 +21,20 @@ import androidx.compose.ui.res.stringResource
 import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
 import cooking.zap.app.R
+import cooking.zap.app.relay.DownloadTooLargeException
 import kotlinx.coroutines.delay
+
+internal enum class ThumbnailOutcome { RETRY, PLAIN, FAILED }
+
+/** What to show after [error], on the given [attempt] (0 is the first). */
+internal fun thumbnailOutcome(error: Throwable, isVideo: Boolean, attempt: Int, maxAttempts: Int): ThumbnailOutcome {
+    val tooLarge = generateSequence(error) { it.cause }.take(10).any { it is DownloadTooLargeException }
+    return when {
+        !tooLarge && attempt < maxAttempts -> ThumbnailOutcome.RETRY
+        isVideo -> ThumbnailOutcome.PLAIN
+        else -> ThumbnailOutcome.FAILED
+    }
+}
 
 /**
  * Thumbnail that survives the just-uploaded 404 window.
@@ -31,6 +45,10 @@ import kotlinx.coroutines.delay
  * show a visible failure — the URL is in the draft either way and will be
  * appended at publish, so a silently blank cell is a note about to ship a
  * link nobody checked.
+ *
+ * An uploaded video ([isVideo]) is different: its still is made from the video file, and not having
+ * one says nothing about the upload. It becomes a plain tile, so the caller's video badge is all
+ * that shows.
  */
 @Composable
 fun RetryingAsyncImage(
@@ -38,20 +56,26 @@ fun RetryingAsyncImage(
     contentDescription: String?,
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
+    isVideo: Boolean = false,
     maxAttempts: Int = 3
 ) {
     var attempt by remember(url) { mutableIntStateOf(0) }
-    var failed by remember(url) { mutableStateOf(false) }
+    var error by remember(url) { mutableStateOf<Throwable?>(null) }
+    val outcome = error?.let { thumbnailOutcome(it, isVideo, attempt, maxAttempts) }
 
-    LaunchedEffect(url, failed) {
-        if (failed && attempt < maxAttempts) {
+    LaunchedEffect(url, outcome) {
+        if (outcome == ThumbnailOutcome.RETRY) {
             delay(400L * (attempt + 1))
             attempt += 1
-            failed = false
+            error = null
         }
     }
 
-    if (attempt >= maxAttempts && failed) {
+    if (outcome == ThumbnailOutcome.PLAIN) {
+        Box(modifier = modifier.background(MaterialTheme.colorScheme.surfaceVariant))
+        return
+    }
+    if (outcome == ThumbnailOutcome.FAILED) {
         Box(modifier = modifier, contentAlignment = Alignment.Center) {
             Icon(
                 imageVector = Icons.Outlined.BrokenImage,
@@ -72,7 +96,7 @@ fun RetryingAsyncImage(
         contentScale = contentScale,
         modifier = modifier,
         onState = { state ->
-            failed = state is AsyncImagePainter.State.Error
+            error = (state as? AsyncImagePainter.State.Error)?.result?.throwable
         }
     )
 }
