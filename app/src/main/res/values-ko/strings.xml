@@ -203,6 +203,22 @@
     <string name="tab_relay">릴레이</string>
     <string name="tab_list">리스트</string>
     <string name="tab_hashtags">해시태그</string>
+    <!-- Fresh feed. "Fresh" is the feed's name and stays as is, like OnlyFood. Free tier only (FreshCopyTest). -->
+    <string name="tab_fresh">Fresh</string>
+    <plurals name="fresh_new_since_last_visit">
+        <item quantity="other">지난 방문 이후 새 게시물 %d개</item>
+    </plurals>
+    <plurals name="fresh_new_posts">
+        <item quantity="other">새 게시물 %d개</item>
+    </plurals>
+    <string name="fresh_caught_up_title">모두 확인했습니다</string>
+    <string name="fresh_caught_up_subtitle">지금은 새 소식이 여기까지입니다.</string>
+    <string name="fresh_recipes_heading">레시피</string>
+    <string name="fresh_empty_title">아직 새 소식이 없습니다</string>
+    <string name="fresh_empty_detail">아래로 당겨 새로고침하세요.</string>
+    <string name="fresh_failure_title">Fresh에 연결할 수 없습니다</string>
+    <string name="fresh_failure_detail">아래로 당겨 다시 시도하세요.</string>
+    <string name="fresh_loading">Fresh 불러오는 중</string>
     <string name="interests">관심사</string>
     <string name="loading_interest_sets">관심사 세트 로딩 중…</string>
     <string name="no_interest_sets">아직 관심사 세트가 없습니다. 아래에서 만들거나 피드 페이지에서 해시태그를 팔로우하세요.</string>

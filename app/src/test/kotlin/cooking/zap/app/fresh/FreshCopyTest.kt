@@ -142,4 +142,48 @@ class FreshCopyTest {
             }
         }
     }
+
+    /** Each locale the app ships, with the plural quantities its language uses for whole numbers. */
+    private val quantities = mapOf(
+        "de" to setOf("one", "other"), "es" to setOf("one", "other"), "fr" to setOf("one", "other"),
+        "it" to setOf("one", "other"), "nl" to setOf("one", "other"), "pt" to setOf("one", "other"),
+        "ru" to setOf("one", "few", "many", "other"),
+        "ja" to setOf("other"), "ko" to setOf("other"), "zh" to setOf("other"),
+    )
+
+    private fun localeXml(locale: String) = File(appDir, "src/main/res/values-$locale/strings.xml").readText()
+
+    @Test
+    fun `every locale has every Fresh string, with its own plural forms`() {
+        val shipped = File(appDir, "src/main/res").listFiles { f -> File(f, "strings.xml").isFile }!!
+            .map { it.name }.filter { it != "values" }.map { it.removePrefix("values-") }.toSet()
+        assertEquals("a new locale needs its plural forms listed here", shipped, quantities.keys)
+
+        val name = Regex("""<(?:string|plurals) name="(fresh_\w+|tab_fresh)">""")
+        val expected = name.findAll(stringsXml).map { it.groupValues[1] }.toList().sorted()
+        assertEquals(11, expected.size)
+        for ((locale, forms) in quantities) {
+            val xml = localeXml(locale)
+            assertEquals(locale, expected, name.findAll(xml).map { it.groupValues[1] }.toList().sorted())
+            for (plurals in Regex("""<plurals name="fresh_\w+">(.*?)</plurals>""", RegexOption.DOT_MATCHES_ALL).findAll(xml)) {
+                val items = Regex("""<item quantity="(\w+)">(.*?)</item>""").findAll(plurals.groupValues[1])
+                    .associate { it.groupValues[1] to it.groupValues[2] }
+                assertEquals(locale, forms, items.keys)
+                // "one" is also 0 in French and 21 in Russian, so the number is never written out.
+                for (text in items.values) assertEquals("$locale: $text", 1, Regex("%d").findAll(text).count())
+            }
+        }
+    }
+
+    @Test
+    fun `the feed keeps its name in every locale`() {
+        for (locale in quantities.keys) {
+            val xml = localeXml(locale)
+            assertTrue(locale, xml.contains("""<string name="tab_fresh">Fresh</string>"""))
+            for (key in listOf("fresh_failure_title", "fresh_loading")) {
+                val text = Regex("""<string name="$key">(.*?)</string>""").find(xml)!!.groupValues[1]
+                assertTrue("$locale $key: $text", text.contains("Fresh"))
+            }
+        }
+    }
 }
