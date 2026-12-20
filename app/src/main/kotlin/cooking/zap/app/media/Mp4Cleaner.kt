@@ -331,10 +331,17 @@ object Mp4Cleaner {
         return false
     }
 
-    private fun containsCoordinates(b: ByteArray): Boolean = (0..b.size - 13).any { at ->
-        (b[at] == '+'.code.toByte() || b[at] == '-'.code.toByte()) &&
-            b[at + 1] in DIGITS && b[at + 2] in DIGITS &&
-            COORDINATES.matchesAt(b.text(at, 40), 0)
+    /** A plain loop: `any` makes an object for every byte, and a video has millions. */
+    private fun containsCoordinates(b: ByteArray): Boolean {
+        for (at in 0..b.size - 13) {
+            if ((b[at] == '+'.code.toByte() || b[at] == '-'.code.toByte()) &&
+                b[at + 1] in DIGITS && b[at + 2] in DIGITS &&
+                COORDINATES.matchesAt(b.text(at, 40), 0)
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     private val DIGITS = '0'.code.toByte()..'9'.code.toByte()

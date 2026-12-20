@@ -181,7 +181,7 @@ object PhotoPieces {
 
     private fun copyWebp(b: ByteArray): ByteArray? {
         val end = b.int(4, 4, little = true) + 8
-        if (end > b.size) return null
+        if (end < 12 || end > b.size) return null
         val found = intArrayOf(1)
         val keep = setOf("VP8X", "ICCP", "ANIM", "ANMF", "ALPH", "VP8 ", "VP8L")
         var chunks = webpChunks(b, 12, end.toInt(), keep, found) ?: return null

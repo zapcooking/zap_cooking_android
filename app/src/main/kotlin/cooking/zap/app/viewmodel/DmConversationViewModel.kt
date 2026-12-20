@@ -305,6 +305,7 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun uploadMedia(uris: List<Uri>, contentResolver: ContentResolver, relayPool: RelayPool, signer: NostrSigner? = null) {
+        _sendError.value = null // An earlier refusal isn't about these.
         viewModelScope.launch(Dispatchers.Default) {
             val total = uris.size
             for ((index, uri) in uris.withIndex()) {

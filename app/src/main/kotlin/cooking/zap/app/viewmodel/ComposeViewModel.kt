@@ -1073,6 +1073,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     }
 
     fun uploadMedia(uris: List<Uri>, contentResolver: ContentResolver, signer: NostrSigner? = null) {
+        _error.value = null // An earlier refusal isn't about these.
         viewModelScope.launch {
             val total = uris.size
             for ((index, uri) in uris.withIndex()) {

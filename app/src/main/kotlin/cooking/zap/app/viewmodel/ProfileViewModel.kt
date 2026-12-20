@@ -72,6 +72,7 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
     private var refreshJob: Job? = null
 
     fun uploadImage(contentResolver: ContentResolver, uri: Uri, target: ImageTarget, signer: NostrSigner? = null) {
+        _error.value = null // An earlier refusal isn't about this one.
         viewModelScope.launch {
             try {
                 _uploading.value = when (target) {

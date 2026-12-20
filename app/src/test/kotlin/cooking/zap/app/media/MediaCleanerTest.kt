@@ -53,6 +53,8 @@ class MediaCleanerTest {
     fun aDamagedMovingPhotoIsRefusedNotFrozen() {
         val webp = mediaFixture("gps-moving.webp")
         refused(R.string.upload_photo_not_clean, webp.copyOf(webp.size / 2), "image/webp")
+        val noLength = webp.copyOf().also { for (i in 4..7) it[i] = 0 }
+        refused(R.string.upload_photo_not_clean, noLength, "image/webp")
         assertEquals(0, redraws)
     }
 

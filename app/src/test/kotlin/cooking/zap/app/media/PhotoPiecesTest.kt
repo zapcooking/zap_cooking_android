@@ -62,6 +62,16 @@ class PhotoPiecesTest {
         }
     }
 
+    @Test
+    fun givesUpOnAWebpThatSaysItIsShorterThanItsOwnStart() {
+        for (name in listOf("gps.webp", "gps-moving.webp")) for (says in 0..4) {
+            val damaged = mediaFixture(name)
+            for (i in 4..7) damaged[i] = 0
+            damaged[4] = says.toByte()
+            assertNull("$name $says", PhotoPieces.copyPicture(damaged))
+        }
+    }
+
     @Test(timeout = 60_000)
     fun neverHangsThrowsOrKeepsALocationInADamagedFile() {
         val random = Random(1)

@@ -151,6 +151,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
     fun updateAbout(value: String) { _about.value = value }
 
     fun uploadImage(contentResolver: ContentResolver, uri: Uri, signer: NostrSigner? = null) {
+        _error.value = null // An earlier refusal isn't about this one.
         viewModelScope.launch {
             try {
                 _uploading.value = "Uploading..."
