@@ -55,8 +55,8 @@
     <string name="auth_tagline">небольшой интерфейс для прокрутки постов</string>
     <string name="auth_hide_key">Скрыть ключ</string>
     <string name="auth_show_key">Показать ключ</string>
-    <string name="auth_already_on_phone">Этот аккаунт уже есть на этом телефоне, и мы переключились на него.</string>
-    <string name="auth_already_on_phone_signer">Вы вошли с ключом, сохранённым на этом телефоне, а не через приложение для подписи.</string>
+    <string name="auth_already_on_phone">Этот аккаунт уже есть на телефоне, мы переключились на него.</string>
+    <string name="auth_already_on_phone_signer">Вход с ключом на телефоне, а не через приложение для подписи.</string>
     <string name="btn_continue">Продолжить</string>
     <string name="btn_lets_go">Поехали</string>
     <string name="btn_save_profile">Сохранить профиль</string>
