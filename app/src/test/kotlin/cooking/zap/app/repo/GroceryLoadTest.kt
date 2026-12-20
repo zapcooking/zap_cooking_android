@@ -1508,6 +1508,29 @@ class GroceryLoadTest {
     }
 
     @Test
+    fun phoneCanBeReadAgain_whileOffline_bothChangesAreOnThePhone() = runBlocking {
+        unreadableAfterRestart()
+        setAll(Mode.REFUSES)
+        assertTrue(add("Jam"))
+        phoneUnreadable = false
+        load()
+        settle()
+        val stored = phone[me.pubkeyHex]!!
+        assertTrue(stored, "Eggs" in stored && "Jam" in stored)
+    }
+
+    @Test
+    fun phoneCouldNotBeReadAtFirst_anItemRemovedElsewhereSinceStaysRemoved() = runBlocking {
+        unreadableAfterRestart()
+        save(list(1_760_000_100, "Milk"))
+        load()
+        assertEquals(listOf("Milk"), shown())
+        phoneUnreadable = false
+        load()
+        assertEquals(listOf("Milk", "Eggs"), shown())
+    }
+
+    @Test
     fun damagedChangesOnThePhone_areKeptAside_andNewOnesAreStored() = runBlocking {
         save(list(1_760_000_000, "Milk"))
         phone[me.pubkeyHex] = "not it"
