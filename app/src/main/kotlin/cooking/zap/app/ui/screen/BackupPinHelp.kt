@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -42,8 +43,11 @@ internal fun PinHelpPage(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                // Outside the scroll, so text never slides under the back arrow.
+                .statusBarsPadding()
+                .padding(top = 56.dp)
                 .verticalScroll(rememberScrollState())
-                .padding(start = 24.dp, end = 24.dp, top = 88.dp, bottom = 32.dp)
+                .padding(start = 24.dp, end = 24.dp, top = 8.dp, bottom = 32.dp)
         ) {
             when (page) {
                 PinHelp.Forgot -> ForgotPin(onSignInAnotherWay, onStartNewAccount)
@@ -72,10 +76,17 @@ private fun ForgotPin(onSignInAnotherWay: () -> Unit, onStartNewAccount: () -> U
     }
     Spacer(Modifier.height(28.dp))
 
+    Section(stringResource(R.string.forgot_pin_two_accounts_title))
+    Body(stringResource(R.string.forgot_pin_two_accounts_body))
+    Spacer(Modifier.height(20.dp))
+
     Section(stringResource(R.string.forgot_pin_none_title))
     Body(stringResource(R.string.forgot_pin_none_body))
     Spacer(Modifier.height(12.dp))
     Body(stringResource(R.string.forgot_pin_keep_backup))
+    Spacer(Modifier.height(20.dp))
+    Section(stringResource(R.string.forgot_pin_cook_plus_title))
+    Body(stringResource(R.string.forgot_pin_cook_plus_body))
     Spacer(Modifier.height(12.dp))
     TextButton(onClick = onStartNewAccount, modifier = Modifier.fillMaxWidth()) {
         Text(stringResource(R.string.forgot_pin_new_account))
@@ -86,6 +97,8 @@ private fun ForgotPin(onSignInAnotherWay: () -> Unit, onStartNewAccount: () -> U
 private fun StartNewAccount(onCreate: () -> Unit, onGoBack: () -> Unit) {
     Title(stringResource(R.string.new_account_title))
     Body(stringResource(R.string.new_account_body))
+    Spacer(Modifier.height(12.dp))
+    Body(stringResource(R.string.new_account_cook_plus))
     Spacer(Modifier.height(24.dp))
     Button(onClick = onCreate, modifier = Modifier.fillMaxWidth()) {
         Text(stringResource(R.string.new_account_create))

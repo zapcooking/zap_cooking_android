@@ -114,7 +114,7 @@
     <string name="pin_restore_hint">Use 4–8 digits</string>
     <string name="pin_restore_title">Enter your Zap Cooking backup PIN</string>
     <string name="pin_restore_body">This is the PIN you chose in Zap Cooking when you first used Google to back up your account. It isn\'t your Google password, your phone\'s PIN or your Google Password Manager PIN.</string>
-    <string name="pin_restore_did_not_open">That PIN didn\'t open a backup. Check it and try again.</string>
+    <string name="pin_restore_did_not_open">That PIN didn\'t open a backup. Check it and try again. If you have more than one Google account, your backup may be in the other one\'s Google Drive.</string>
     <string name="pin_restore_none_loaded">We couldn\'t load your backup, so your PIN hasn\'t been checked. Check your connection and try again.</string>
     <string name="pin_restore_some_not_loaded">We couldn\'t load all your backups, so we can\'t tell if this PIN is right. Check your connection and try again.</string>
     <string name="pin_restore_forgot">Forgot backup PIN?</string>
@@ -137,12 +137,17 @@
     <string name="forgot_pin_device_body">Don\'t log out or remove Zap Cooking there. In the app, open Keys and save your private key. On zap.cooking, open Settings &gt; Security. Then use that key here.</string>
     <string name="forgot_pin_icloud">An iCloud backup made on iPhone can\'t be opened here. Use your private key instead.</string>
     <string name="forgot_pin_other_way">Sign in another way</string>
+    <string name="forgot_pin_two_accounts_title">More than one Google account?</string>
+    <string name="forgot_pin_two_accounts_body">Your backup may be in the other one\'s Google Drive. Go back and choose that account.</string>
     <string name="forgot_pin_none_title">None of these?</string>
     <string name="forgot_pin_none_body">Then your PIN is the only way back into this account. There\'s no limit on tries here. If you can\'t remember it, we can\'t recover the account, and neither can anyone else at Zap Cooking.</string>
     <string name="forgot_pin_keep_backup">Keep your backup in case you remember the PIN. Don\'t delete Zap Cooking\'s hidden app data from Google Drive, because that deletes the backup.</string>
+    <string name="forgot_pin_cook_plus_title">Have Cook+ on the old account?</string>
+    <string name="forgot_pin_cook_plus_body">Email support@zap.cooking to stop a card renewal, or to move the membership to a new account once. You\'ll need to show that you paid. Never send your private key or PIN. We won\'t ask for them.</string>
     <string name="forgot_pin_new_account">Start a new account</string>
     <string name="new_account_title">Start a new account?</string>
     <string name="new_account_body">This is a separate account. Your recipes, followers, messages and Cook+ membership stay with the old one. So does your Zap Cooking wallet, unless you saved its recovery phrase. Your old backup won\'t be changed. If you remember the PIN later, you can still restore it.</string>
+    <string name="new_account_cook_plus">Have Cook+ on the old account? Email support@zap.cooking to stop a card renewal, or to move the membership to the new account once. You\'ll need to show that you paid. Never send your private key or PIN. We won\'t ask for them.</string>
     <string name="new_account_create">Create new account</string>
     <string name="new_account_go_back">Go back</string>
     <string name="btn_unlock">Unlock</string>

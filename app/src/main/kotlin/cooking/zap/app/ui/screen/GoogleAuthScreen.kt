@@ -3,6 +3,7 @@ package cooking.zap.app.ui.screen
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -20,6 +21,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -139,8 +142,11 @@ fun GoogleAuthScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .imePadding()
+                    // Outside the scroll, so text never slides under the back arrow.
+                    .statusBarsPadding()
+                    .padding(top = 56.dp)
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 32.dp, vertical = 64.dp),
+                    .padding(start = 32.dp, end = 32.dp, bottom = 64.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
             ) {
@@ -462,6 +468,7 @@ private fun RestorePinBlock(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PinField(
     value: String,
@@ -474,8 +481,16 @@ private fun PinField(
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
 
-    LaunchedEffect(autoFocus) {
-        if (autoFocus) focusRequester.requestFocus()
+    val bringIntoView = remember { BringIntoViewRequester() }
+
+    LaunchedEffect(autoFocus, errorText) {
+        if (autoFocus) {
+            focusRequester.requestFocus()
+            // Asked for by name: focus alone does nothing when the field already has it.
+            keyboard?.show()
+        }
+        // On a small phone the message can be below the fold.
+        if (errorText != null) bringIntoView.bringIntoView()
     }
 
     OutlinedTextField(
@@ -504,6 +519,7 @@ private fun PinField(
         modifier = Modifier
             .fillMaxWidth()
             .focusRequester(focusRequester)
+            .bringIntoViewRequester(bringIntoView)
     )
 }
 
