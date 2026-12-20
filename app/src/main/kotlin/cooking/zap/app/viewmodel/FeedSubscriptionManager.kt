@@ -74,7 +74,8 @@ class FeedSubscriptionManager(
     private val scope: CoroutineScope,
     private val processingContext: CoroutineContext,
     private val pubkeyHex: String?,
-    private val prefs: SharedPreferences
+    private val prefs: SharedPreferences,
+    private val feedChoice: FeedChoiceStore,
 ) {
     companion object {
         val FEED_KINDS = listOf(1, 6, 1068, 6969, 30023, 20, 21, 22)
@@ -91,12 +92,6 @@ class FeedSubscriptionManager(
             "wss://nos.lol",
             "wss://relay.primal.net",
         ).distinct()
-        private const val KEY_LAST_FEED_TYPE = "last_feed_type"
-        private const val KEY_LAST_RELAY_URL = "last_relay_url"
-        private const val KEY_LAST_RELAY_SET_NAME = "last_relay_set_name"
-        private const val KEY_LAST_RELAY_SET_RELAYS = "last_relay_set_relays"
-        private const val KEY_LAST_LIST_PUBKEY = "last_list_pubkey"
-        private const val KEY_LAST_LIST_DTAG = "last_list_dtag"
         private const val HASHTAG_BATCH_SIZE = 10
     }
 
@@ -187,9 +182,10 @@ class FeedSubscriptionManager(
     var freshHooks: FreshFeedHooks? = null
 
     /**
-     * The author feed's live subscription was closed for Fresh and not
-     * reopened yet. The next author feed picked resubscribes: without this a
-     * switch to Follows is filter-only and would show a feed nothing feeds.
+     * The author feed has no live subscription: closed for Fresh, or never
+     * opened because the app landed on a relay-backed feed. The next author
+     * feed picked resubscribes: without this a switch to Follows is
+     * filter-only and would show a feed nothing feeds.
      */
     private var mainFeedSuspended = false
 
@@ -306,8 +302,9 @@ class FeedSubscriptionManager(
             FeedType.FOR_YOU, FeedType.FOLLOWS, FeedType.EXTENDED_FOLLOWS -> {
                 if (mainFeedSuspended) {
                     // Coming back from Fresh (directly, or through a
-                    // relay-backed feed): the author feed was closed.
-                    Log.d("RLC", "[FeedSub] setFeedType $prev → $type — author feed was closed for Fresh, resubscribing")
+                    // relay-backed feed), or from a relay-backed landing:
+                    // the author feed is not open.
+                    Log.d("RLC", "[FeedSub] setFeedType $prev → $type — author feed is not open, resubscribing")
                     resubscribeFeed()
                 } else if (prev == FeedType.LIST) {
                     Log.d("RLC", "[FeedSub] switching from $prev to $type — rebuilding feed from cache and resubscribing")
@@ -368,10 +365,7 @@ class FeedSubscriptionManager(
         _selectedRelaySet.value = null
         _selectedRelay.value = url
         if (_feedType.value == FeedType.RELAY) {
-            prefs.edit()
-                .putString(KEY_LAST_RELAY_URL, url)
-                .remove(KEY_LAST_RELAY_SET_NAME).remove(KEY_LAST_RELAY_SET_RELAYS)
-                .apply()
+            persistFeedSelection(FeedType.RELAY)
             eventRepo.clearRelayFeed()
             subscribeRelayFeed()
         }
@@ -381,11 +375,7 @@ class FeedSubscriptionManager(
         _selectedRelaySet.value = relaySet
         _selectedRelay.value = null
         if (_feedType.value == FeedType.RELAY) {
-            prefs.edit()
-                .putString(KEY_LAST_RELAY_SET_NAME, relaySet.name)
-                .putString(KEY_LAST_RELAY_SET_RELAYS, relaySet.relays.joinToString(","))
-                .remove(KEY_LAST_RELAY_URL)
-                .apply()
+            persistFeedSelection(FeedType.RELAY)
             eventRepo.clearRelayFeed()
             subscribeRelayFeed()
         }
@@ -402,7 +392,7 @@ class FeedSubscriptionManager(
 
     fun subscribeFeed() {
         // On the very first subscribe, resolve the landing feed (explicit saved
-        // choice, else the OnlyFood default) BEFORE any REQ fires, then subscribe to
+        // choice, else the default) BEFORE any REQ fires, then subscribe to
         // it directly — no FOR_YOU bootstrap that gets swapped out post-hoc. This
         // kills the cold-start flash, the wasted/leaked FOR_YOU subscription, and the
         // scroll reset, and lets the landing feed own the loading-Done handoff.
@@ -421,6 +411,8 @@ class FeedSubscriptionManager(
                 return
             }
             if (isRelayBackedFeed(landing)) {
+                // The author feed was never opened: the first one picked subscribes.
+                mainFeedSuspended = true
                 // OnlyFood paints from cache first so there's instant content under the
                 // loading indicator (merge fresh on top → clear=false); its EOSE arms
                 // loading-Done via onRelayFeedEose(). Other relay feeds clear first.
@@ -466,39 +458,34 @@ class FeedSubscriptionManager(
      * Resolve the landing feed ONCE, before the first subscription fires, so we can
      * subscribe directly to the right feed instead of booting FOR_YOU and swapping.
      *
-     * An explicit saved choice ([KEY_LAST_FEED_TYPE]) wins; otherwise we fall back to
-     * the OnlyFood default. Applying the DEFAULT must NOT write [KEY_LAST_FEED_TYPE] —
-     * only an explicit user selection (via [setFeedType] → [persistFeedSelection])
-     * persists — so "never chose" stays distinct from "chose OnlyFood", preserving the
-     * "default unless the user picked something" logic. Sets [_feedType] (plus relay /
-     * list state) directly, without persisting or triggering a subscription.
+     * An explicit saved choice wins, for the account signed in now; an account that
+     * never picked one gets [FeedChoiceStore]'s default (Fresh for a new sign-in).
+     * Landing on the default saves no choice, so "never chose" stays distinct from
+     * "chose it"; only [setFeedType] → [persistFeedSelection] saves one. Sets
+     * [_feedType] (plus relay / list state) directly, without persisting or triggering
+     * a subscription.
      */
     private fun resolveInitialFeedType(): FeedType {
-        val savedName = prefs.getString(KEY_LAST_FEED_TYPE, null)
-        var landing = FreshFeedSwitch.landing(savedName, FeatureFlags.FRESH_FEED_ENABLED, default = FeedType.ONLY_FOOD)
+        val choice = feedChoice.landing(keyRepo.getPubkeyHex())
+        var landing = choice.type
 
         when (landing) {
             FeedType.RELAY -> {
-                val relaySetName = prefs.getString(KEY_LAST_RELAY_SET_NAME, null)
-                val relaySetRelays = prefs.getString(KEY_LAST_RELAY_SET_RELAYS, null)
-                if (relaySetName != null && relaySetRelays != null) {
-                    val urls = relaySetRelays.split(",").filter { it.isNotBlank() }.toSet()
-                    if (urls.isNotEmpty()) {
-                        _selectedRelaySet.value = RelaySet(pubkeyHex ?: "", dTag = "", name = relaySetName, relays = urls, createdAt = 0)
-                    }
-                } else {
-                    prefs.getString(KEY_LAST_RELAY_URL, null)?.let { _selectedRelay.value = it }
+                if (choice.relaySetName != null && choice.relaySetRelays.isNotEmpty()) {
+                    _selectedRelaySet.value = RelaySet(pubkeyHex ?: "", dTag = "", name = choice.relaySetName, relays = choice.relaySetRelays, createdAt = 0)
+                } else if (choice.relaySetName == null) {
+                    _selectedRelay.value = choice.relayUrl
                 }
-                // No restorable relay target → fall back to the default.
+                // No restorable relay target → fall back.
                 if (_selectedRelaySet.value == null && _selectedRelay.value == null) {
-                    landing = FeedType.ONLY_FOOD
+                    landing = FeedChoiceStore.LEGACY_DEFAULT
                 }
             }
             FeedType.LIST -> {
-                val pubkey = prefs.getString(KEY_LAST_LIST_PUBKEY, null)
-                val dTag = prefs.getString(KEY_LAST_LIST_DTAG, null)
-                val list = if (pubkey != null && dTag != null) listRepo.getList(pubkey, dTag) else null
-                if (list != null) listRepo.selectList(list) else landing = FeedType.ONLY_FOOD
+                val list = if (choice.listPubkey != null && choice.listDTag != null) {
+                    listRepo.getList(choice.listPubkey, choice.listDTag)
+                } else null
+                if (list != null) listRepo.selectList(list) else landing = FeedChoiceStore.LEGACY_DEFAULT
             }
             else -> {}
         }
@@ -654,11 +641,13 @@ class FeedSubscriptionManager(
             FeedType.RELAY, FeedType.TRENDING, FeedType.ONLY_FOOD, FeedType.FRESH -> {
                 // RELAY/TRENDING feeds use their own subscribe methods — should not reach here
                 Log.w("RLC", "[FeedSub] resubscribeFeed() called for ${_feedType.value} type, skipping")
+                mainFeedSuspended = true  // closed above and not reopened
                 return
             }
             FeedType.LIVE_VIDEO -> {
                 // Discovery feeds the list; no notes feed to subscribe or wait
                 // on, so the initial load is done the moment it's asked for.
+                mainFeedSuspended = true  // closed above and not reopened
                 _initialLoadDone.value = true
                 _initLoadingState.value = InitLoadingState.Done
                 return
@@ -1564,38 +1553,21 @@ class FeedSubscriptionManager(
         _trendingUsersLoading.value = false
         isLoadingMore = false
         hasResolvedInitialFeed = false
-        prefs.edit()
-            .remove(KEY_LAST_FEED_TYPE).remove(KEY_LAST_RELAY_URL)
-            .remove(KEY_LAST_RELAY_SET_NAME).remove(KEY_LAST_RELAY_SET_RELAYS)
-            .remove(KEY_LAST_LIST_PUBKEY).remove(KEY_LAST_LIST_DTAG)
-            .apply()
     }
 
+    /** Save [type] as the signed-in account's explicit pick. */
     private fun persistFeedSelection(type: FeedType) {
-        val editor = prefs.edit().putString(KEY_LAST_FEED_TYPE, type.name)
-        when (type) {
-            FeedType.RELAY -> {
-                val set = _selectedRelaySet.value
-                if (set != null) {
-                    editor.putString(KEY_LAST_RELAY_SET_NAME, set.name)
-                    editor.putString(KEY_LAST_RELAY_SET_RELAYS, set.relays.joinToString(","))
-                    editor.remove(KEY_LAST_RELAY_URL)
-                } else {
-                    val url = _selectedRelay.value
-                    if (url != null) editor.putString(KEY_LAST_RELAY_URL, url)
-                    editor.remove(KEY_LAST_RELAY_SET_NAME).remove(KEY_LAST_RELAY_SET_RELAYS)
-                }
-            }
-            FeedType.LIST -> {
-                val list = listRepo.selectedList.value
-                if (list != null) {
-                    editor.putString(KEY_LAST_LIST_PUBKEY, list.pubkey)
-                    editor.putString(KEY_LAST_LIST_DTAG, list.dTag)
-                }
-            }
-            else -> {}
-        }
-        editor.apply()
+        val pubkey = keyRepo.getPubkeyHex() ?: return
+        val relaySet = _selectedRelaySet.value
+        val list = listRepo.selectedList.value
+        feedChoice.save(pubkey, FeedChoiceStore.Choice(
+            type = type,
+            relayUrl = _selectedRelay.value,
+            relaySetName = relaySet?.name,
+            relaySetRelays = relaySet?.relays ?: emptySet(),
+            listPubkey = list?.pubkey,
+            listDTag = list?.dTag,
+        ))
     }
 
     /**

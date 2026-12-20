@@ -62,6 +62,8 @@
     <string name="auth_tagline">게시물을 스크롤하는 작은 인터페이스</string>
     <string name="auth_hide_key">키 숨기기</string>
     <string name="auth_show_key">키 표시</string>
+    <string name="auth_already_on_phone">이 계정은 이미 이 휴대폰에 있어서 해당 계정으로 전환했습니다.</string>
+    <string name="auth_already_on_phone_signer">서명 앱이 아니라 이 휴대폰에 저장된 키로 로그인되어 있습니다.</string>
 
     <!-- Buttons -->
     <string name="btn_continue">계속</string>

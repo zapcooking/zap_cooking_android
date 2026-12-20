@@ -54,6 +54,7 @@ import cooking.zap.app.nostr.RemoteSigner
 import cooking.zap.app.nostr.SignResult
 import cooking.zap.app.nostr.SignerIntentBridge
 import cooking.zap.app.repo.InterfacePreferences
+import cooking.zap.app.repo.SignUpExit
 import cooking.zap.app.repo.SigningMode
 import android.content.Context
 import androidx.compose.runtime.rememberCoroutineScope
@@ -150,6 +151,7 @@ import cooking.zap.app.viewmodel.RecipeTagFeedViewModel
 import cooking.zap.app.viewmodel.OnlyFoodFeedViewModel
 import cooking.zap.app.viewmodel.CheffyViewModel
 import cooking.zap.app.viewmodel.AboutViewModel
+import cooking.zap.app.viewmodel.AlreadyOnPhone
 import cooking.zap.app.viewmodel.SousChefViewModel
 import cooking.zap.app.viewmodel.AuthViewModel
 import cooking.zap.app.viewmodel.ComposeViewModel
@@ -178,6 +180,7 @@ import cooking.zap.app.viewmodel.PowStatus
 import cooking.zap.app.viewmodel.SplashViewModel
 import cooking.zap.app.viewmodel.LiveStreamViewModel
 import cooking.zap.app.viewmodel.WalletViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.CompositionLocalProvider
@@ -505,7 +508,8 @@ fun WispNavHost(
     var noteReviewTarget by remember { mutableStateOf<NostrEvent?>(null) }
     val noteReviewViewModel: cooking.zap.app.viewmodel.NoteReviewViewModel = viewModel()
 
-    val onSwitchAccount: (String) -> Unit = { pubkeyHex ->
+    // Everything that has to stop before the active account changes…
+    val beforeAccountChange: () -> Unit = {
         // End any note-review session BEFORE identity changes — no
         // mixed-identity poll/payment/draft may survive (audit S1).
         noteReviewViewModel.onSheetClosed()
@@ -514,7 +518,9 @@ fun WispNavHost(
         feedViewModel.resetForAccountSwitch()
         walletViewModel.suspendForAccountSwitch()  // disconnect only, preserve credentials
         groupListViewModel.reset()
-        authViewModel.switchAccount(pubkeyHex)
+    }
+    // …and everything that has to load once it has.
+    val afterAccountChange: () -> Unit = {
         feedViewModel.reloadForNewAccount()
         relayViewModel.reload()
         blossomServersViewModel.reload()
@@ -524,6 +530,22 @@ fun WispNavHost(
         // initRelays() is called by the LOADING composable's LaunchedEffect
         navController.navigate(Routes.LOADING) {
             popUpTo(0) { inclusive = true }
+        }
+    }
+
+    val onSwitchAccount: (String) -> Unit = { pubkeyHex ->
+        beforeAccountChange()
+        authViewModel.switchAccount(pubkeyHex)
+        afterAccountChange()
+    }
+
+    LaunchedEffect(Unit) {
+        authViewModel.alreadyOnPhone.collect { kept ->
+            val message = when (kept) {
+                AlreadyOnPhone.SWITCHED -> R.string.auth_already_on_phone
+                AlreadyOnPhone.KEY_USED_INSTEAD_OF_SIGNER -> R.string.auth_already_on_phone_signer
+            }
+            Toast.makeText(context, context.getString(message), Toast.LENGTH_LONG).show()
         }
     }
 
@@ -1159,22 +1181,32 @@ fun WispNavHost(
         GroceryDeleteStoppedDialog(why, onDismiss = { stoppedDeletes = stoppedDeletes.drop(1) })
     }
 
-    // Global surface for meal-plan publish failures — same discipline as grocery
-    // ("sent to 0 relays" is visible; the debounced save may land after the user
-    // has navigated away from the planner section).
+    // Global surface for meal-plan save failures — same discipline as grocery: the
+    // debounced save may land after the user has navigated away from the planner section.
+    // Kept while the app is open, and bound here: it sends changes that aren't saved yet,
+    // also when the planner hasn't been opened since the app was.
+    val plannerViewModel: cooking.zap.app.viewmodel.PlannerViewModel =
+        viewModel(viewModelStoreOwner = activity)
+    val plannerAccount = activeSigner?.pubkeyHex
+    LaunchedEffect(plannerViewModel, plannerAccount, signingMode) {
+        if (plannerAccount == null || feedViewModel.getUserPubkey() != plannerAccount) return@LaunchedEffect
+        plannerViewModel.bind(
+            feedViewModel.plannerRepo,
+            canWriteProvider = { signingMode != SigningMode.READ_ONLY && feedViewModel.getUserPubkey() != null },
+            accountKey = plannerAccount,
+        )
+    }
     LaunchedEffect(feedViewModel) {
         feedViewModel.plannerRepo.writeResults.collect { result ->
             val message = when (result) {
-                is cooking.zap.app.repo.PlannerRepository.WriteResult.NoRelays ->
-                    context.getString(R.string.planner_error_no_relays)
                 is cooking.zap.app.repo.PlannerRepository.WriteResult.SignerMissing ->
                     context.getString(R.string.planner_error_signer_missing)
-                is cooking.zap.app.repo.PlannerRepository.WriteResult.SignerError ->
-                    context.getString(R.string.planner_error_signer, result.message)
-                is cooking.zap.app.repo.PlannerRepository.WriteResult.NewerExists ->
-                    context.getString(
+                is cooking.zap.app.repo.PlannerRepository.WriteResult.SaveStopped ->
+                    // When it's open on screen, a notice there already says why.
+                    if (plannerViewModel.weekOnScreen == result.weekId) null
+                    else context.getString(
                         R.string.planner_error_save_stopped,
-                        cooking.zap.app.mealplan.Week.weekDisplayRange(result.weekId),
+                        cooking.zap.app.mealplan.Week.weekDates(result.weekId),
                     )
                 is cooking.zap.app.repo.PlannerRepository.WriteResult.Ok,
                 is cooking.zap.app.repo.PlannerRepository.WriteResult.AccountChanged,
@@ -3861,9 +3893,6 @@ fun WispNavHost(
             val recipeFeedViewModel: RecipeFeedViewModel = viewModel()
             val recipePacksViewModel: RecipePacksViewModel = viewModel()
             val cookbookViewModel: CookbookViewModel = viewModel()
-            // Kept while the app is open: it can hold changes that aren't saved yet.
-            val plannerViewModel: cooking.zap.app.viewmodel.PlannerViewModel =
-                viewModel(viewModelStoreOwner = activity)
             val plannerPubkey = feedViewModel.getUserPubkey()
             // DEBUG-only: plant / clean up an undecryptable meal-plan event so
             // the PR 8 DecryptFailed week state can be exercised on-device.
@@ -5008,9 +5037,40 @@ fun WispNavHost(
         }
 
         composable(Routes.ONBOARDING_PROFILE) {
+            // This screen stays composed while the next one slides in: without the flag a second
+            // Back would leave the account the first one just returned to.
+            var leaving by remember { mutableStateOf(false) }
+            var finishJob by remember { mutableStateOf<Job?>(null) }
             val onBack: () -> Unit = {
-                authViewModel.keyRepo.clearKeypair()
-                navController.popBackStack()
+                if (!leaving) {
+                    leaving = true
+                    finishJob?.cancel()
+                    onboardingViewModel.cancelDiscovery()
+                    beforeAccountChange()
+                    // Sign-up connects the wallet without WalletViewModel, so stop it here.
+                    feedViewModel.sparkRepo.disconnect()
+                    when (authViewModel.leaveSignUp()) {
+                        SignUpExit.OTHER_ACCOUNT -> {
+                            authViewModel.isAddingAccount = false
+                            authViewModel.previousAccountPubkey = null
+                            afterAccountChange()
+                        }
+                        SignUpExit.SIGNED_OUT -> {
+                            authViewModel.isAddingAccount = false
+                            authViewModel.previousAccountPubkey = null
+                            groupListInitKey++
+                            navController.navigate(Routes.SPLASH) {
+                                popUpTo(0) { inclusive = true }
+                            }
+                        }
+                        // The key stays, so offer sign-in over it: Cancel there returns to it.
+                        SignUpExit.KEPT -> {
+                            activeSigner?.let { feedViewModel.setSigner(it) }
+                            groupListInitKey++
+                            onAddAccount()
+                        }
+                    }
+                }
             }
             val scope = rememberCoroutineScope()
             BackHandler(onBack = onBack)
@@ -5020,13 +5080,13 @@ fun WispNavHost(
             OnboardingScreen(
                 viewModel = onboardingViewModel,
                 onContinue = {
-                    scope.launch {
+                    finishJob = scope.launch {
                         if (onboardingViewModel.finishProfile(
                                 feedViewModel.relayPool,
                                 sparkRepo = feedViewModel.sparkRepo,
                                 walletModeRepo = feedViewModel.walletModeRepo,
                                 signer = activeSigner
-                            )) {
+                            ) && !leaving) {
                             // Re-key all per-account state to the new pubkey now, BEFORE
                             // the Topics step publishes its interest set. reloadForNewAccount()
                             // runs clearAll() + switches contactRepo/interestRepo to the

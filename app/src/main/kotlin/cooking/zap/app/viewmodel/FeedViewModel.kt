@@ -378,6 +378,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         userReadRelaysProvider = { getUserPubkey()?.let { relayListRepo.getReadRelays(it) } ?: emptyList() },
         userPubkeyProvider = { getUserPubkey() },
         signerProvider = { signer },
+        unsentStore = cooking.zap.app.repo.EncryptedUnsentGroceryStore(app, file = "wisp_unsent_planner"),
     )
 
     /**
@@ -422,12 +423,19 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     val zapSender = ZapSender(keyRepo, { activeWalletProvider }, relayPool, relayListRepo, HttpClientFactory.createRelayClient(), interfacePrefs)
     val powManager = PowManager(powPrefs, relayPool, outboxRouter, eventRepo, viewModelScope)
 
+    // The feed each account picked. The one-time move of accounts already on
+    // the device runs here: before any sign-in can add a new one.
+    private val feedPrefs = app.getSharedPreferences(FeedChoiceStore.PREFS_NAME, Context.MODE_PRIVATE)
+    private val feedChoice = FeedChoiceStore(feedPrefs).apply {
+        migrate(accounts = keyRepo.getAccountList().map { it.pubkeyHex }, activePubkey = keyRepo.getPubkeyHex())
+    }
+
     // -- Manager classes --
     val feedSub: FeedSubscriptionManager = FeedSubscriptionManager(
         relayPool, outboxRouter, subManager, eventRepo, contactRepo, listRepo, notifRepo,
         extendedNetworkRepo, interestRepo, keyRepo, healthTracker, relayScoreBoard, profileRepo,
         metadataFetcher, viewModelScope, processingDispatcher, pubkeyHex,
-        getApplication<Application>().getSharedPreferences("wisp_feed", android.content.Context.MODE_PRIVATE)
+        feedPrefs, feedChoice,
     )
 
     val eventRouter: EventRouter = EventRouter(

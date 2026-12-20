@@ -13,6 +13,7 @@ import coil3.request.crossfade
 import cooking.zap.app.db.WispObjectBox
 import cooking.zap.app.nostr.BlossomUri
 import cooking.zap.app.relay.HttpClientFactory
+import cooking.zap.app.relay.withDownloadLimit
 import cooking.zap.app.repo.BlossomRepository
 import cooking.zap.app.repo.BlossomUriResolver
 import cooking.zap.app.repo.DiagnosticLogger
@@ -45,7 +46,9 @@ class WispApp : Application(), SingletonImageLoader.Factory {
                 // use), so the per-attempt budget has room for a multi-MB
                 // image on a slow server.
                 .callTimeout(20, TimeUnit.SECONDS)
-                .build(),
+                .build()
+                // The check holds the whole blob in memory.
+                .withDownloadLimit(),
             accountServers = {
                 BlossomRepository.readServersFromPrefs(context, keyRepo.getPubkeyHex())
             },
@@ -54,7 +57,7 @@ class WispApp : Application(), SingletonImageLoader.Factory {
             .components {
                 add(AnimatedImageDecoder.Factory())
                 add(VideoFrameDecoder.Factory())
-                add(OkHttpNetworkFetcherFactory(callFactory = { HttpClientFactory.getImageClient() }))
+                add(OkHttpNetworkFetcherFactory(callFactory = { HttpClientFactory.getImageClient().withDownloadLimit() }))
                 add(BlossomUriInterceptor(resolver))
             }
             .memoryCache {

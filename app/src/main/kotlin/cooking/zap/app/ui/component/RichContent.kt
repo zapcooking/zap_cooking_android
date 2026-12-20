@@ -248,7 +248,7 @@ private val imageExtensions = setOf("jpg", "jpeg", "png", "gif", "webp", "heic",
 private inline val globalMuted: MutableStateFlow<Boolean> get() = PipController.globalMuted
 private inline val activeVideoUrl: MutableStateFlow<String?> get() = PipController.activeVideoUrl
 
-private val videoExtensions = setOf("mp4", "mov", "webm", "m3u8")
+internal val videoExtensions = setOf("mp4", "mov", "webm", "m3u8")
 private val audioExtensions = setOf("mp3", "wav", "ogg", "m4a", "flac", "aac")
 
 private val imageMimeTypes = setOf("image/jpeg", "image/png", "image/gif", "image/webp", "image/svg+xml", "image/heic", "image/heif")
