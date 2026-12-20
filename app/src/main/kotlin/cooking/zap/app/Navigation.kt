@@ -1276,12 +1276,18 @@ fun WispNavHost(
     Box(modifier = Modifier.padding(innerPadding)) {
     // Global overlay: orange "Draft saved" pill drops in whenever the composer saves a draft.
     DraftSavedPill(trigger = composeViewModel.draftSaved)
+    // Set by the backup PIN help, read by the splash screen: open its key and signer choices.
+    val signInChoicesRequested = remember { booleanArrayOf(false) }
     CompositionLocalProvider(LocalCanSign provides (signingMode != SigningMode.READ_ONLY)) {
     NavHost(
         navController = navController,
         startDestination = startDestination
     ) {
         composable(Routes.SPLASH) {
+            // Read once, so the sheet opens only for the tap that asked for it.
+            val openSignInChoices = remember {
+                signInChoicesRequested[0].also { signInChoicesRequested[0] = false }
+            }
             SplashScreen(
                 viewModel = splashViewModel,
                 authViewModel = authViewModel,
@@ -1310,7 +1316,7 @@ fun WispNavHost(
                 onContinueWithGoogle = {
                     navController.navigate(Routes.GOOGLE_AUTH)
                 },
-                startOnSignIn = authViewModel.isAddingAccount,
+                startOnSignIn = authViewModel.isAddingAccount || openSignInChoices,
                 onCancel = if (authViewModel.isAddingAccount) {
                     {
                         authViewModel.isAddingAccount = false
@@ -1338,6 +1344,11 @@ fun WispNavHost(
             cooking.zap.app.ui.screen.GoogleAuthScreen(
                 viewModel = googleAuthViewModel,
                 onCancel = {
+                    googleAuthViewModel.reset()
+                    navController.popBackStack()
+                },
+                onSignInAnotherWay = {
+                    signInChoicesRequested[0] = true
                     googleAuthViewModel.reset()
                     navController.popBackStack()
                 },

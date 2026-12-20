@@ -963,6 +963,17 @@ rejects at upload and Zapstore cannot install as an update. So:
 Android emulator will not coexist — the Gradle daemon gets killed
 mid-build ("daemon disappeared unexpectedly"). Run them one at a time.
 
+### Backup PIN rules
+- New PINs are 6 to 8 digits (`BackupCrypto.isValidNewPin`). Restoring takes
+  4 to 8 (`isValidPin`), because older backups use shorter PINs. "Create
+  another account" reuses the PIN just entered, even a short one.
+- Only `BackupPinProblem.DidNotOpen` may say the PIN didn't work: every
+  backup downloaded and none opened. A failed download says nothing about
+  the PIN.
+- The PIN can't be reset. "Forgot backup PIN?" (`BackupPinHelp.kt`) lists the
+  other ways in and never changes or deletes a backup.
+- This text is English only for now.
+
 ### Contributor note
 Google sign-in only works for builds signed by a cert registered in the
 Cloud project. A fresh clone + your own debug keystore ⇒ sign-in fails
