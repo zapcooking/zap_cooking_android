@@ -63,6 +63,10 @@ object Nip78 {
         }
     }
 
+    /** Whether a kind 30078 event is a wallet backup, and not a grocery list, meal plan or other app data. */
+    fun isWalletBackup(event: NostrEvent): Boolean =
+        extractDTag(event)?.startsWith(D_TAG_PREFIX) == true
+
     /** Check if a backup event has been deleted. */
     fun isDeletedBackup(event: NostrEvent): Boolean {
         if (event.content.isBlank()) return true
