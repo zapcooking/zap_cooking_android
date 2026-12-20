@@ -1111,5 +1111,3 @@ class GroceryRepository(
 
     private fun nowSeconds(): Long = System.currentTimeMillis() / 1000
 }
-
-private fun NostrEvent.version() = ListVersion(created_at, id)

@@ -1181,22 +1181,32 @@ fun WispNavHost(
         GroceryDeleteStoppedDialog(why, onDismiss = { stoppedDeletes = stoppedDeletes.drop(1) })
     }
 
-    // Global surface for meal-plan publish failures — same discipline as grocery
-    // ("sent to 0 relays" is visible; the debounced save may land after the user
-    // has navigated away from the planner section).
+    // Global surface for meal-plan save failures — same discipline as grocery: the
+    // debounced save may land after the user has navigated away from the planner section.
+    // Kept while the app is open, and bound here: it sends changes that aren't saved yet,
+    // also when the planner hasn't been opened since the app was.
+    val plannerViewModel: cooking.zap.app.viewmodel.PlannerViewModel =
+        viewModel(viewModelStoreOwner = activity)
+    val plannerAccount = activeSigner?.pubkeyHex
+    LaunchedEffect(plannerViewModel, plannerAccount, signingMode) {
+        if (plannerAccount == null || feedViewModel.getUserPubkey() != plannerAccount) return@LaunchedEffect
+        plannerViewModel.bind(
+            feedViewModel.plannerRepo,
+            canWriteProvider = { signingMode != SigningMode.READ_ONLY && feedViewModel.getUserPubkey() != null },
+            accountKey = plannerAccount,
+        )
+    }
     LaunchedEffect(feedViewModel) {
         feedViewModel.plannerRepo.writeResults.collect { result ->
             val message = when (result) {
-                is cooking.zap.app.repo.PlannerRepository.WriteResult.NoRelays ->
-                    context.getString(R.string.planner_error_no_relays)
                 is cooking.zap.app.repo.PlannerRepository.WriteResult.SignerMissing ->
                     context.getString(R.string.planner_error_signer_missing)
-                is cooking.zap.app.repo.PlannerRepository.WriteResult.SignerError ->
-                    context.getString(R.string.planner_error_signer, result.message)
-                is cooking.zap.app.repo.PlannerRepository.WriteResult.NewerExists ->
-                    context.getString(
+                is cooking.zap.app.repo.PlannerRepository.WriteResult.SaveStopped ->
+                    // When it's open on screen, a notice there already says why.
+                    if (plannerViewModel.weekOnScreen == result.weekId) null
+                    else context.getString(
                         R.string.planner_error_save_stopped,
-                        cooking.zap.app.mealplan.Week.weekDisplayRange(result.weekId),
+                        cooking.zap.app.mealplan.Week.weekDates(result.weekId),
                     )
                 is cooking.zap.app.repo.PlannerRepository.WriteResult.Ok,
                 is cooking.zap.app.repo.PlannerRepository.WriteResult.AccountChanged,
@@ -3883,9 +3893,6 @@ fun WispNavHost(
             val recipeFeedViewModel: RecipeFeedViewModel = viewModel()
             val recipePacksViewModel: RecipePacksViewModel = viewModel()
             val cookbookViewModel: CookbookViewModel = viewModel()
-            // Kept while the app is open: it can hold changes that aren't saved yet.
-            val plannerViewModel: cooking.zap.app.viewmodel.PlannerViewModel =
-                viewModel(viewModelStoreOwner = activity)
             val plannerPubkey = feedViewModel.getUserPubkey()
             // DEBUG-only: plant / clean up an undecryptable meal-plan event so
             // the PR 8 DecryptFailed week state can be exercised on-device.
