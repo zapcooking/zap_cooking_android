@@ -15,6 +15,19 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 
+/** The key of the grid's loading footer, which isn't a card. */
+internal const val LOADING_FOOTER_KEY = "loading-more"
+
+/**
+ * The first and last cards on screen, given the first and last grid items. The
+ * loading footer comes right after the last card, so it counts as that card.
+ * Otherwise the footer going away looks like a scroll and asks for another page.
+ */
+internal fun cardsOnScreen(first: Int, last: Int, endsWithFooter: Boolean): Pair<Int, Int> {
+    val lastCard = if (endsWithFooter) last - 1 else last
+    return minOf(first, lastCard) to lastCard
+}
+
 /**
  * The Recipes feed — recipe cards ONLY (kind 30023 `#t zapcooking`/
  * `nostrcooking`). An observer over [RecipeRepository] (concern 1.2), which
@@ -114,7 +127,7 @@ class RecipeFeedViewModel : ViewModel() {
     }
 
     /**
-     * The first and last grid items on screen, or -1 when the grid isn't showing.
+     * The first and last cards on screen, or -1 when the grid isn't showing.
      * Near the end, this fetches the next (older) page. Safe to call repeatedly:
      * pages load one at a time, and none after the catalog runs out.
      */

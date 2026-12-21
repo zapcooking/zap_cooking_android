@@ -10,6 +10,8 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -463,6 +465,35 @@ class RecipeFeedAuthorLimitTest {
         vm.scrollTo(vm.cards.lastIndex)
         advanceUntilIdle()
         assertEquals(2, relays.pages)
+    }
+
+    /**
+     * Five cards on a screen that fits nine, so the loading footer is on screen too.
+     * The footer coming and going isn't a scroll.
+     */
+    @Test
+    fun loadingFooter_doesNotAskForAnotherPage() = test {
+        val (vm, relays) = tab(List(5) { entry(it, cook(it)) }) { oneRelaySilent = true }
+        val grid = launch {
+            combine(vm.recipes, vm.isLoadingMore) { cards, footer ->
+                if (cards.isEmpty()) -1 to -1
+                else cardsOnScreen(0, if (footer) cards.size else cards.lastIndex, endsWithFooter = footer)
+            }.distinctUntilChanged().collect { (first, last) -> vm.onVisible(first, last) }
+        }
+        advanceTimeBy(600_000)
+        assertEquals(5, vm.cards.size)
+        assertFalse(relays.exhausted.value)
+        assertEquals(1, relays.pages)
+        grid.cancel()
+    }
+
+    @Test
+    fun cardsOnScreen_countsTheFooterAsTheLastCard() {
+        assertEquals(4 to 9, cardsOnScreen(4, 9, endsWithFooter = false))
+        assertEquals(4 to 9, cardsOnScreen(4, 10, endsWithFooter = true))
+        // Only the footer is on screen.
+        assertEquals(9 to 9, cardsOnScreen(10, 10, endsWithFooter = true))
+        assertEquals(-1 to -1, cardsOnScreen(-1, -1, endsWithFooter = false))
     }
 
     /** The full list and the paging stay the repository's: nothing is dropped from them. */

@@ -2,6 +2,7 @@ package cooking.zap.app.ui.screen
 
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalOverscrollConfiguration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -94,7 +95,9 @@ import cooking.zap.app.ui.component.RecipeTrendPillPlaceholder
 import cooking.zap.app.ui.component.RecipePosterSkeleton
 import cooking.zap.app.viewmodel.CookbookViewModel
 import cooking.zap.app.viewmodel.GroceryListViewModel
+import cooking.zap.app.viewmodel.LOADING_FOOTER_KEY
 import cooking.zap.app.viewmodel.RecipeFeedViewModel
+import cooking.zap.app.viewmodel.cardsOnScreen
 import cooking.zap.app.viewmodel.RecipeTrendState
 import cooking.zap.app.viewmodel.RecipePacksTab
 import cooking.zap.app.viewmodel.RecipePacksViewModel
@@ -203,7 +206,11 @@ fun RecipeFeedScreen(
             snapshotFlow {
                 if (mainTab == RecipesMainTab.RECIPES) {
                     val visible = gridState.layoutInfo.visibleItemsInfo
-                    (visible.firstOrNull()?.index ?: -1) to (visible.lastOrNull()?.index ?: -1)
+                    cardsOnScreen(
+                        first = visible.firstOrNull()?.index ?: -1,
+                        last = visible.lastOrNull()?.index ?: -1,
+                        endsWithFooter = visible.lastOrNull()?.key == LOADING_FOOTER_KEY,
+                    )
                 } else {
                     -1 to -1
                 }
@@ -379,29 +386,33 @@ fun RecipeFeedScreen(
                                 }
                             }
                             else -> {
-                                LazyVerticalGrid(
-                                    state = gridState,
-                                    columns = columns,
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentPadding = gridContentPadding,
-                                    horizontalArrangement = spacing,
-                                    verticalArrangement = spacing,
-                                ) {
-                                    gridItems(recipes, key = { it.id }) { recipe ->
-                                        RecipeCard(
-                                            recipe = recipe,
-                                            onClick = { onRecipeClick(recipe.author, recipe.dTag) },
-                                        )
-                                    }
-                                    // Loading-more footer: a full-width (all columns) row with a
-                                    // poster skeleton while the next page is in flight.
-                                    if (isLoadingMore) {
-                                        item(span = { GridItemSpan(maxLineSpan) }) {
-                                            Box(
-                                                Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                                                contentAlignment = Alignment.Center,
-                                            ) {
-                                                RecipePosterSkeleton(Modifier.width(150.dp).aspectRatio(2f / 3f))
+                                // No stretch at the end of the list. When cards arrive while the edge is
+                                // stretched, the stretch keeps taking every swipe and the grid stands still.
+                                CompositionLocalProvider(LocalOverscrollConfiguration provides null) {
+                                    LazyVerticalGrid(
+                                        state = gridState,
+                                        columns = columns,
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentPadding = gridContentPadding,
+                                        horizontalArrangement = spacing,
+                                        verticalArrangement = spacing,
+                                    ) {
+                                        gridItems(recipes, key = { it.id }) { recipe ->
+                                            RecipeCard(
+                                                recipe = recipe,
+                                                onClick = { onRecipeClick(recipe.author, recipe.dTag) },
+                                            )
+                                        }
+                                        // Loading-more footer: a full-width (all columns) row with a
+                                        // poster skeleton while the next page is in flight.
+                                        if (isLoadingMore) {
+                                            item(key = LOADING_FOOTER_KEY, span = { GridItemSpan(maxLineSpan) }) {
+                                                Box(
+                                                    Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    RecipePosterSkeleton(Modifier.width(150.dp).aspectRatio(2f / 3f))
+                                                }
                                             }
                                         }
                                     }
