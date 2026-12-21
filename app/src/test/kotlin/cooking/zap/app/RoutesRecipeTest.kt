@@ -1,5 +1,6 @@
 package cooking.zap.app
 
+import cooking.zap.app.nostr.NostrUriData
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Test
@@ -9,7 +10,7 @@ import org.junit.Test
  * d-tags contain characters that are illegal/ambiguous in a URL path —
  * notably `(` `)` and `/` (e.g. "mai-tai-barcadi-(german/-deutsch)"). If the
  * d-tag weren't URL-encoded, the NavController would mis-route or 404. These
- * pin the encode (and the round-trip the composable relies on).
+ * pin the encode, and that Navigation's own decode gives the d-tag back.
  */
 class RoutesRecipeTest {
 
@@ -38,10 +39,44 @@ class RoutesRecipeTest {
         assertEquals(3, route.split('/').size)
     }
 
+    /** Real d-tags from relays, plus the characters that end a path. */
+    private val awkwardDTags = listOf(
+        "tuscan-peposo-(black-pepper-beef-stew)",
+        "https://cooking.nytimes.com/recipes/797004373-guinness-gingerbread#recipe",
+        "wait,-there's-no-egg?!",
+        "swedish-meatballs-(köttbullar)-...but-100%-beef",
+        "sweet-+-sour-meatballs",
+        "chai-spiced-cacao-with-cayenne-🥵",
+        "a b/c?d=e&f#g",
+        "already%2Fencoded",
+    )
+
+    /** What Navigation does to a path argument: `Uri.decode`, which keeps `+`. */
+    private fun navDecode(segment: String): String =
+        java.net.URLDecoder.decode(segment.replace("+", "%2B"), "UTF-8")
+
+    private fun assertOneSafeSegment(prefix: String, route: String?, dTag: String) {
+        requireNotNull(route)
+        assertEquals(prefix, route.substringBeforeLast('/') + "/")
+        val segment = route.substringAfterLast('/')
+        assertFalse("$segment ends the path early", segment.contains('?') || segment.contains('#'))
+        assertEquals(dTag, navDecode(segment))
+    }
+
     @Test
-    fun recipe_roundTripsThroughUrlDecoder() {
-        val dTag = "tuscan-peposo-(black-pepper-beef-stew)"
-        val encoded = Routes.recipe("a", dTag).substringAfterLast('/')
-        assertEquals(dTag, java.net.URLDecoder.decode(encoded, "UTF-8"))
+    fun recipeAndArticle_carryAnyDTagUnchanged() {
+        for (dTag in awkwardDTags) {
+            assertOneSafeSegment("recipe/a/", Routes.recipe("a", dTag), dTag)
+            assertOneSafeSegment("article/30023/a/", Routes.article(30023, "a", dTag), dTag)
+        }
+    }
+
+    /** #388: a link to an archive recipe crashed because its d-tag is a web address. */
+    @Test
+    fun articleLink_carriesAnyDTagUnchanged() {
+        for (dTag in awkwardDTags) {
+            val link = NostrUriData.AddressRef(dTag = dTag, relays = emptyList(), author = "a", kind = 30023)
+            assertOneSafeSegment("article/30023/a/", link.toRoute(), dTag)
+        }
     }
 }
