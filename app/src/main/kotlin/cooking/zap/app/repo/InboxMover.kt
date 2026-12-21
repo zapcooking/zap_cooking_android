@@ -48,8 +48,8 @@ class InboxMover(
     private val getUserPubkey: () -> String?,
     /** The inbox relays this app is using now. They may never have been published. */
     private val localRelays: () -> List<String>,
-    /** The date of the newest published list this phone has seen from someone. */
-    private val listSeenAt: (String) -> Long?,
+    /** The newest published list this phone has seen from someone, also while another account was in use. */
+    private val listSeen: (String) -> SeenList?,
     /** Start using a list that public relays have. */
     private val onSaved: (NostrEvent) -> Unit,
     /** Use these inboxes in this app only: the cook declined to publish them. */
@@ -58,6 +58,8 @@ class InboxMover(
     private val confirmMs: Long = 8_000,
     private val retryMs: List<Long> = listOf(30_000, 120_000, 600_000),
 ) {
+    data class SeenList(val relays: List<String>, val createdAt: Long)
+
     enum class Problem { LIST_UNKNOWN, RELAY_FAILED, NOT_SIGNED, NOT_SAVED }
 
     /** The notice on Messages. */
@@ -115,7 +117,7 @@ class InboxMover(
         if (local.isNotEmpty() && local.none(::isClosing)) return true
         val author = signer.pubkeyHex
         val read = readList(author) ?: return false
-        return when (needOf(tagsOf(read, local), published = read.event != null)) {
+        return when (needOf(read.tags, published = read.event != null)) {
             Need.NOTHING -> {
                 read.event?.let { if (isCurrent(author)) onSaved(it) }
                 true
@@ -172,7 +174,7 @@ class InboxMover(
         if (!givesMessagesBack(RelayConfig.INBOX_RELAY, author)) return failed(Problem.RELAY_FAILED)
         // Read just before replacing it: another app may have changed it since the check.
         val read = readList(author) ?: return failed(Problem.LIST_UNKNOWN)
-        val tags = tagsOf(read, localRelays())
+        val tags = read.tags
         val need = needOf(tags, published = read.event != null)
         if (need == Need.NOTHING || need == Need.NEW_LIST) {
             // It has no closed relay any more, so it isn't ours to change.
@@ -190,7 +192,8 @@ class InboxMover(
         true
     }
 
-    private class Read(val event: NostrEvent?, val relays: List<String>)
+    /** [tags]: what's in [event], or when there is none, the inboxes this phone knows. */
+    private class Read(val event: NostrEvent?, val tags: List<List<String>>, val relays: List<String>)
 
     /**
      * Their newest list, or none. Null when that isn't certain: too few relays answered, or
@@ -209,10 +212,15 @@ class InboxMover(
         )
         if (!result.complete) return null
         val found = result.events.firstOrNull()
-        val seenAt = listSeenAt(author)
-        // With none found, the list this phone uses is that newest one, unless it uses none.
-        val certain = seenAt == null || if (found != null) found.created_at >= seenAt else localRelays().isNotEmpty()
-        return if (certain) Read(found, own) else null
+        val seen = listSeen(author)
+        if (found != null) return if (found.created_at >= (seen?.createdAt ?: 0L)) Read(found, found.tags, own) else null
+        val local = localRelays()
+        // They emptied the list later, which [listSeen] doesn't keep.
+        if (seen != null && local.isEmpty()) return null
+        // Both, or an inbox could be dropped: another account can have brought in a newer list,
+        // and one added in settings is only here until it's published.
+        val inboxes = (seen?.relays.orEmpty() + local).distinctBy(RelayConfig::normalizeForCompare)
+        return Read(null, Nip51.buildRelaySetTags(inboxes), own)
     }
 
     /**
@@ -226,7 +234,7 @@ class InboxMover(
         tags: List<List<String>>,
         declined: () -> Unit = {},
     ): Problem? {
-        val replacedAt = maxOf(read.event?.created_at ?: 0L, listSeenAt(signer.pubkeyHex) ?: 0L)
+        val replacedAt = maxOf(read.event?.created_at ?: 0L, listSeen(signer.pubkeyHex)?.createdAt ?: 0L)
         val event = try {
             signer.signEvent(
                 kind = Nip51.KIND_DM_RELAYS,
@@ -305,9 +313,6 @@ class InboxMover(
 
         fun isClosing(url: String) = host(url) == host(RelayConfig.CLOSED_INBOX_RELAY)
         private fun isOurs(url: String) = host(url) == host(RelayConfig.INBOX_RELAY)
-
-        /** The published list, or when there is none, what this app is using. */
-        private fun tagsOf(read: Read, local: List<String>) = read.event?.tags ?: Nip51.buildRelaySetTags(local)
 
         /** What to do about the list with these [tags]. A [published] list without relays is the cook's choice. */
         fun needOf(tags: List<List<String>>, published: Boolean): Need {

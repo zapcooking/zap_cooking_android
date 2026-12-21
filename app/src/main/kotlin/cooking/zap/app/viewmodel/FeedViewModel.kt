@@ -405,7 +405,11 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         userReadRelaysProvider = { getUserPubkey()?.let { relayListRepo.getReadRelays(it) } ?: emptyList() },
         getUserPubkey = { getUserPubkey() },
         localRelays = { keyRepo.getDmRelays() },
-        listSeenAt = { relayListRepo.getDmUpdatedAt(it) },
+        listSeen = { pubkey ->
+            relayListRepo.getDmUpdatedAt(pubkey)?.let {
+                cooking.zap.app.repo.InboxMover.SeenList(relayListRepo.getDmRelays(pubkey).orEmpty(), it)
+            }
+        },
         onSaved = { eventRouter.useInboxList(it) },
         onDeclined = { eventRouter.useInboxes(it) },
     )

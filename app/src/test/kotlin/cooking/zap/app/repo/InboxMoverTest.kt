@@ -14,6 +14,7 @@ import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.repo.InboxMover.Need
 import cooking.zap.app.repo.InboxMover.Notice
 import cooking.zap.app.repo.InboxMover.Problem
+import cooking.zap.app.repo.InboxMover.SeenList
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -44,8 +45,8 @@ class InboxMoverTest {
     private val relays = FakeRelays()
     private var signedIn = me.pubkeyHex
     private var local = emptyList<String>()
-    /** The date of the newest list the phone has seen. */
-    private var seenAt: Long? = null
+    /** The newest list the phone has seen. */
+    private var seen: SeenList? = null
     private val saved = ArrayList<NostrEvent>()
     private val mover = mover(knownRelaysOf = me.pubkeyHex)
 
@@ -54,8 +55,8 @@ class InboxMoverTest {
         userReadRelaysProvider = { emptyList() },
         getUserPubkey = { signedIn },
         localRelays = { local },
-        listSeenAt = { seenAt },
-        onSaved = { saved += it; local = Nip51.parseRelaySet(it); seenAt = it.created_at },
+        listSeen = { seen },
+        onSaved = { saved += it; local = Nip51.parseRelaySet(it); seen = SeenList(local, it.created_at) },
         onDeclined = { local = it },
         readTimeouts = OwnRecordReader.Timeouts(connectMs = 500, silentMs = 500, slowGraceMs = 200, downGraceMs = 100),
         confirmMs = 700,
@@ -140,7 +141,7 @@ class InboxMoverTest {
     }
 
     @Test fun `an account whose list was emptied on another phone isn't given a new one`() = runBlocking {
-        seenAt = 1_700_000_000
+        seen = SeenList(listOf(closed), 1_700_000_000)
         mover.check(me)
         assertEquals(emptyList<Any>(), lists())
     }
@@ -245,7 +246,7 @@ class InboxMoverTest {
     @Test fun `an older list never replaces one this phone has seen`() = runBlocking {
         has(relay(closed), at = 1_700_000_000)
         local = listOf(other, closed)
-        seenAt = 1_700_000_100
+        seen = SeenList(local, 1_700_000_100)
         mover.check(me)
         assertEquals(Notice.Hidden, mover.notice.value)
         mover.moveNow(me)
@@ -256,13 +257,32 @@ class InboxMoverTest {
 
     @Test fun `a list only this phone still has keeps its other inboxes, and is replaced by a newer one`() = runBlocking {
         local = listOf(other, closed)
-        seenAt = System.currentTimeMillis() / 1000 + 500
-        val before = seenAt!!
+        val before = System.currentTimeMillis() / 1000 + 500
+        seen = SeenList(local, before)
         mover.check(me)
         assertEquals(Notice.Offer(others = true), mover.notice.value)
         mover.moveNow(me)
         assertEquals(listOf(relay(other), relay(ours)), saved.single().tags)
         assertTrue(saved.single().created_at > before)
+    }
+
+    /** While another account was in use, the phone saw a newer list from this one. No relay has any now. */
+    @Test fun `an inbox seen while using another account is kept`() = runBlocking {
+        local = listOf(closed)
+        seen = SeenList(listOf(closed, other), 1_700_000_100)
+        mover.check(me)
+        assertEquals(emptyList<Any>(), lists())
+        assertEquals(Notice.Offer(others = true), mover.notice.value)
+        mover.moveNow(me)
+        assertEquals(listOf(relay(ours), relay(other)), saved.single().tags)
+    }
+
+    @Test fun `an inbox added in settings but not published is kept`() = runBlocking {
+        local = listOf(closed, other)
+        seen = SeenList(listOf(closed), 1_700_000_100)
+        mover.check(me)
+        assertEquals(emptyList<Any>(), lists())
+        assertEquals(Notice.Offer(others = true), mover.notice.value)
     }
 
     // ---- asking first -------------------------------------------------------
