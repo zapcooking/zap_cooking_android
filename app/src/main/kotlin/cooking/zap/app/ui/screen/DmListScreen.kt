@@ -47,6 +47,8 @@ import cooking.zap.app.nostr.DmConversation
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.toNpub
 import cooking.zap.app.repo.EventRepository
+import cooking.zap.app.repo.InboxMover
+import cooking.zap.app.ui.component.InboxNotice
 import cooking.zap.app.ui.component.ProfilePicture
 import cooking.zap.app.viewmodel.DmListViewModel
 import cooking.zap.app.viewmodel.GroupListViewModel
@@ -74,6 +76,9 @@ fun DmListScreen(
     onBack: (() -> Unit)? = null,
     onConversation: (DmConversation) -> Unit,
     onNewDm: () -> Unit = {},
+    inboxNotice: InboxMover.Notice = InboxMover.Notice.Hidden,
+    onMoveInbox: () -> Unit = {},
+    onHideInboxNotice: () -> Unit = {},
     onGroupRoom: (relayUrl: String, groupId: String) -> Unit = { _, _ -> }
 ) {
     val conversations by viewModel.conversationList.collectAsState()
@@ -133,7 +138,10 @@ fun DmListScreen(
                 .padding(padding)
         ) {
             when (selectedTab) {
-                0 -> DmListContent(conversations, eventRepo, onConversation)
+                0 -> {
+                    InboxNotice(inboxNotice, onMoveInbox, onHideInboxNotice)
+                    DmListContent(conversations, eventRepo, onConversation)
+                }
                 else -> RoomsTab(
                     groupListViewModel = groupListViewModel,
                     eventRepo = eventRepo,

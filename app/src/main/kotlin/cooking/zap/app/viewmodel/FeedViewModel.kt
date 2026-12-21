@@ -399,6 +399,19 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     /** zap.cooking backend client (membership today; Phase 2 AI endpoints). */
     val zapCookingApi = cooking.zap.app.api.ZapCookingApi()
 
+    /** Keeps the cook's private message inbox (kind 10050) on a relay that exists. */
+    val inboxMover: cooking.zap.app.repo.InboxMover = cooking.zap.app.repo.InboxMover(
+        relayPool, outboxRouter,
+        userReadRelaysProvider = { getUserPubkey()?.let { relayListRepo.getReadRelays(it) } ?: emptyList() },
+        getUserPubkey = { getUserPubkey() },
+        localRelays = { keyRepo.getDmRelays() },
+        onSaved = { eventRouter.useInboxList(it) },
+    )
+
+    fun moveInbox() {
+        viewModelScope.launch { inboxMover.moveNow(signer) }
+    }
+
     /** Recipe create spine — sign + publish kind-30023 (Sous Chef Publish, concern 2.2). */
     val recipePublisher = cooking.zap.app.repo.RecipePublisher(relayPool, eventRepo, blossomRepo)
 
@@ -478,6 +491,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         registerAuthSigner = { registerAuthSigner() },
         fetchEmojiSets = { listCrud.fetchEmojiSets() },
         getSigner = { signer },
+        inboxMover = inboxMover,
         migrateRecipeBookmarks = { migrateRecipeBookmarksIfNeeded() },
         isLiveContentHidden = { interfacePrefs.isLiveStreamsHidden() }
     )
