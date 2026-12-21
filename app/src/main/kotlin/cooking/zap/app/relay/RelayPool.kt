@@ -1402,6 +1402,11 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
         return relayIndex[url]?.awaitConnected(timeoutMs) ?: false
     }
 
+    /** Ask the signer for a login to [url] again, unless it's logged in already. */
+    fun askForLoginAgain(url: String) {
+        if (!isAuthenticated(url)) relayIndex[url]?.repeatChallenge()
+    }
+
     /** Clear cooldown for a specific relay so it can be retried immediately. */
     fun clearCooldown(url: String) {
         relayCooldowns.remove(url)

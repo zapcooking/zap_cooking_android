@@ -8,6 +8,8 @@ import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.Nip51
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
+import cooking.zap.app.nostr.SignerCancelledException
+import cooking.zap.app.nostr.SignerRejectedException
 import cooking.zap.app.relay.AuthedRelayReader
 import cooking.zap.app.relay.OutboxRouter
 import cooking.zap.app.relay.OwnRecordReader
@@ -46,8 +48,12 @@ class InboxMover(
     private val getUserPubkey: () -> String?,
     /** The inbox relays this app is using now. They may never have been published. */
     private val localRelays: () -> List<String>,
+    /** The date of the newest published list this phone has seen from someone. */
+    private val listSeenAt: (String) -> Long?,
     /** Start using a list that public relays have. */
     private val onSaved: (NostrEvent) -> Unit,
+    /** Use these inboxes in this app only: the cook declined to publish them. */
+    private val onDeclined: (List<String>) -> Unit,
     readTimeouts: OwnRecordReader.Timeouts = OwnRecordReader.Timeouts(),
     private val confirmMs: Long = 8_000,
     private val retryMs: List<Long> = listOf(30_000, 120_000, 600_000),
@@ -114,10 +120,7 @@ class InboxMover(
                 read.event?.let { if (isCurrent(author)) onSaved(it) }
                 true
             }
-            Need.NEW_LIST -> save(signer, read, Nip51.buildRelaySetTags(RelayConfig.DEFAULT_DM_RELAYS)).let {
-                // Declined: asking again on this start would nag.
-                it == null || it == Problem.NOT_SIGNED
-            }
+            Need.NEW_LIST -> newList(signer, read)
             Need.MOVE_BUT_ASK -> {
                 offer(author, others = true)
                 true
@@ -129,6 +132,17 @@ class InboxMover(
                 true
             }
         }
+    }
+
+    /** True when there's nothing left to do on this start. */
+    private suspend fun newList(signer: NostrSigner, read: Read): Boolean {
+        // Not with a signer app: the test needs a login, one more request to approve.
+        if (signer is LocalSigner && !givesMessagesBack(RelayConfig.INBOX_RELAY, signer.pubkeyHex)) return false
+        val problem = save(signer, read, Nip51.buildRelaySetTags(RelayConfig.DEFAULT_DM_RELAYS)) {
+            // Kept on the phone, so the next start doesn't ask again.
+            onDeclined(RelayConfig.DEFAULT_DM_RELAYS)
+        }
+        return problem == null || problem == Problem.NOT_SIGNED
     }
 
     private fun offer(author: String, others: Boolean) {
@@ -153,6 +167,8 @@ class InboxMover(
             return false
         }
         show(Notice.Moving)
+        // They may have declined the login the last time.
+        if (asked) relayPool.askForLoginAgain(RelayConfig.INBOX_RELAY)
         if (!givesMessagesBack(RelayConfig.INBOX_RELAY, author)) return failed(Problem.RELAY_FAILED)
         // Read just before replacing it: another app may have changed it since the check.
         val read = readList(author) ?: return failed(Problem.LIST_UNKNOWN)
@@ -176,7 +192,10 @@ class InboxMover(
 
     private class Read(val event: NostrEvent?, val relays: List<String>)
 
-    /** Their newest list, or none. Null when too few relays answered to know either. */
+    /**
+     * Their newest list, or none. Null when that isn't certain: too few relays answered, or
+     * the phone has seen a newer list than they have.
+     */
     private suspend fun readList(author: String): Read? {
         val (own, known) = ownRelays.own("inbox-", author)
         if (!known) return null
@@ -188,7 +207,12 @@ class InboxMover(
             // Our apps publish the list to the inbox itself too.
             also = ownRelays.others() + LOOKUP_RELAYS + RelayConfig.INBOX_RELAY,
         )
-        return if (result.complete) Read(result.events.firstOrNull(), own) else null
+        if (!result.complete) return null
+        val found = result.events.firstOrNull()
+        val seenAt = listSeenAt(author)
+        // With none found, the list this phone uses is that newest one, unless it uses none.
+        val certain = seenAt == null || if (found != null) found.created_at >= seenAt else localRelays().isNotEmpty()
+        return if (certain) Read(found, own) else null
     }
 
     /**
@@ -196,19 +220,26 @@ class InboxMover(
      * where other people's apps look. If only the inbox itself had it, senders would keep
      * using the old list, and the next check here would find the new one and see nothing to do.
      */
-    private suspend fun save(signer: NostrSigner, read: Read, tags: List<List<String>>): Problem? {
+    private suspend fun save(
+        signer: NostrSigner,
+        read: Read,
+        tags: List<List<String>>,
+        declined: () -> Unit = {},
+    ): Problem? {
+        val replacedAt = maxOf(read.event?.created_at ?: 0L, listSeenAt(signer.pubkeyHex) ?: 0L)
         val event = try {
             signer.signEvent(
                 kind = Nip51.KIND_DM_RELAYS,
                 content = read.event?.content.orEmpty(),
                 tags = tags,
                 // Newer than the one it replaces, even if that one is dated ahead.
-                createdAt = maxOf(System.currentTimeMillis() / 1000, (read.event?.created_at ?: 0L) + 1),
+                createdAt = maxOf(System.currentTimeMillis() / 1000, replacedAt + 1),
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "the inbox list wasn't signed: ${e.message}")
+            if ((e is SignerRejectedException || e is SignerCancelledException) && isCurrent(signer.pubkeyHex)) declined()
             return Problem.NOT_SIGNED
         }
         if (event.pubkey != signer.pubkeyHex || !isCurrent(event.pubkey)) return Problem.NOT_SIGNED

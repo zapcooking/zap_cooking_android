@@ -44,6 +44,9 @@ internal class FakeRelays : AutoCloseable {
     /** Requests for this kind get no answer, on any host. */
     @Volatile var silentKind: Int? = null
 
+    /** Hosts that want a login before a request, and repeat one challenge per connection, like our inbox. */
+    val wantsLogin = CopyOnWriteArrayList<String>()
+
     private val server = MockWebServer()
     val pool: RelayPool
 
@@ -54,6 +57,9 @@ internal class FakeRelays : AutoCloseable {
                 Thread.sleep(connectMs)
                 if (mode(host) == Mode.DOWN) return MockResponse().setResponseCode(503)
                 return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                    private val challenge = "challenge-${System.nanoTime()}"
+                    private var loggedIn = false
+
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         val m = Json.parseToJsonElement(text).jsonArray
                         if (m[0].jsonPrimitive.content == "EVENT") {
@@ -64,7 +70,16 @@ internal class FakeRelays : AutoCloseable {
                                 webSocket.send("""["OK","${event.id}",$it,""]""")
                             }
                         }
+                        if (m[0].jsonPrimitive.content == "AUTH") {
+                            val login = NostrEvent.fromJson(m[1].toString())
+                            if (listOf("challenge", challenge) in login.tags) loggedIn = true
+                        }
                         if (m[0].jsonPrimitive.content != "REQ") return
+                        if (host in wantsLogin && !loggedIn) {
+                            webSocket.send("[\"AUTH\",\"$challenge\"]")
+                            webSocket.send("[\"CLOSED\",${m[1]},\"auth-required: log in first\"]")
+                            return
+                        }
                         if (m.drop(2).any { f -> f.jsonObject["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == silentKind } == true }) return
                         when (mode(host)) {
                             Mode.ANSWERS -> {

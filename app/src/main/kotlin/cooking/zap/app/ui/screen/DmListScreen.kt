@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -138,9 +139,8 @@ fun DmListScreen(
                 .padding(padding)
         ) {
             when (selectedTab) {
-                0 -> {
+                0 -> DmListContent(conversations, eventRepo, onConversation) {
                     InboxNotice(inboxNotice, onMoveInbox, onHideInboxNotice)
-                    DmListContent(conversations, eventRepo, onConversation)
                 }
                 else -> RoomsTab(
                     groupListViewModel = groupListViewModel,
@@ -157,38 +157,44 @@ fun DmListScreen(
 private fun DmListContent(
     conversations: List<DmConversation>,
     eventRepo: EventRepository,
-    onConversation: (DmConversation) -> Unit
+    onConversation: (DmConversation) -> Unit,
+    notice: @Composable () -> Unit
 ) {
-    if (conversations.isEmpty()) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(32.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Spacer(Modifier.height(64.dp))
-            Text(
-                stringResource(R.string.error_no_messages),
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+    // The notice scrolls with the rest: with large text it can be taller than the screen. Its
+    // item is never empty, or the list would stay at the first conversation when it appears.
+    LazyColumn(modifier = Modifier.fillMaxSize()) {
+        item(key = "notice") { Box(Modifier.heightIn(min = 1.dp)) { notice() } }
+        if (conversations.isEmpty()) item(key = "empty") { NoConversations() }
+        items(items = conversations, key = { it.conversationKey }, contentType = { "conversation" }) { convo ->
+            ConversationRow(
+                convo = convo,
+                eventRepo = eventRepo,
+                onClick = { onConversation(convo) }
             )
-            Text(
-                stringResource(R.string.error_send_message_hint),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline, thickness = 0.5.dp)
         }
-    } else {
-        LazyColumn(modifier = Modifier.fillMaxSize()) {
-            items(items = conversations, key = { it.conversationKey }, contentType = { "conversation" }) { convo ->
-                ConversationRow(
-                    convo = convo,
-                    eventRepo = eventRepo,
-                    onClick = { onConversation(convo) }
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline, thickness = 0.5.dp)
-            }
-        }
+    }
+}
+
+@Composable
+private fun NoConversations() {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Spacer(Modifier.height(64.dp))
+        Text(
+            stringResource(R.string.error_no_messages),
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            stringResource(R.string.error_send_message_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

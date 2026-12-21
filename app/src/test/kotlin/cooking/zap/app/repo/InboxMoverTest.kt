@@ -44,6 +44,8 @@ class InboxMoverTest {
     private val relays = FakeRelays()
     private var signedIn = me.pubkeyHex
     private var local = emptyList<String>()
+    /** The date of the newest list the phone has seen. */
+    private var seenAt: Long? = null
     private val saved = ArrayList<NostrEvent>()
     private val mover = mover(knownRelaysOf = me.pubkeyHex)
 
@@ -52,7 +54,9 @@ class InboxMoverTest {
         userReadRelaysProvider = { emptyList() },
         getUserPubkey = { signedIn },
         localRelays = { local },
-        onSaved = { saved += it; local = Nip51.parseRelaySet(it) },
+        listSeenAt = { seenAt },
+        onSaved = { saved += it; local = Nip51.parseRelaySet(it); seenAt = it.created_at },
+        onDeclined = { local = it },
         readTimeouts = OwnRecordReader.Timeouts(connectMs = 500, silentMs = 500, slowGraceMs = 200, downGraceMs = 100),
         confirmMs = 700,
         retryMs = emptyList(),
@@ -120,6 +124,27 @@ class InboxMoverTest {
         assertEquals(emptyList<Any>(), lists())
     }
 
+    @Test fun `our relay isn't given to anyone while it's down`() = runBlocking {
+        relays.modes[oursHost] = Mode.DOWN
+        mover.check(me)
+        assertEquals(emptyList<Any>(), lists())
+        assertEquals(emptyList<String>(), local)
+    }
+
+    @Test fun `someone who declines the new list isn't asked at the next start`() = runBlocking {
+        val app = SignerApp(me, declines = true)
+        repeat(3) { mover.check(app) }
+        assertEquals(1, app.asked)
+        assertEquals("nor for a login to test our relay", emptyList<Any>(), relays.published)
+        assertEquals("read here, as before", listOf(ours), local)
+    }
+
+    @Test fun `an account whose list was emptied on another phone isn't given a new one`() = runBlocking {
+        seenAt = 1_700_000_000
+        mover.check(me)
+        assertEquals(emptyList<Any>(), lists())
+    }
+
     // ---- moving -------------------------------------------------------------
 
     @Test fun `someone with only the closed inbox is moved, and the rest of the list stays`() = runBlocking {
@@ -161,6 +186,27 @@ class InboxMoverTest {
         assertEquals(listOf(relay(ours)), saved.single().tags)
     }
 
+    /** Our relay repeats one challenge per connection, which the pool ignores. */
+    @Test fun `trying again asks for the login again after it was declined`() = runBlocking {
+        has(relay(closed))
+        local = listOf(closed)
+        relays.wantsLogin += oursHost
+        var asked = 0
+        var declines = true
+        relays.pool.setAuthSigner { relay, challenge ->
+            asked++
+            if (declines) throw SignerCancelledException("no")
+            me.signEvent(22242, "", listOf(listOf("relay", relay), listOf("challenge", challenge)))
+        }
+        mover.moveNow(me)
+        assertEquals(Notice.Offer(others = false, Problem.RELAY_FAILED), mover.notice.value)
+        assertEquals(1, asked)
+        declines = false
+        mover.moveNow(me)
+        assertEquals(Notice.Moved, mover.notice.value)
+        assertEquals(2, asked)
+    }
+
     /** It takes messages, but never gives any back. */
     @Test fun `nothing changes until our relay gives a message back`() = staysPut(Mode.SILENT)
 
@@ -193,6 +239,30 @@ class InboxMoverTest {
             assertEquals(emptyList<Any>(), lists())
             assertEquals(newer, saved.last())
         }
+    }
+
+    /** The relay with the newer list doesn't answer, and the others still have the old one. */
+    @Test fun `an older list never replaces one this phone has seen`() = runBlocking {
+        has(relay(closed), at = 1_700_000_000)
+        local = listOf(other, closed)
+        seenAt = 1_700_000_100
+        mover.check(me)
+        assertEquals(Notice.Hidden, mover.notice.value)
+        mover.moveNow(me)
+        assertEquals(Notice.Offer(others = false, Problem.LIST_UNKNOWN), mover.notice.value)
+        assertEquals(emptyList<Any>(), lists())
+        assertEquals(listOf(other, closed), local)
+    }
+
+    @Test fun `a list only this phone still has keeps its other inboxes, and is replaced by a newer one`() = runBlocking {
+        local = listOf(other, closed)
+        seenAt = System.currentTimeMillis() / 1000 + 500
+        val before = seenAt!!
+        mover.check(me)
+        assertEquals(Notice.Offer(others = true), mover.notice.value)
+        mover.moveNow(me)
+        assertEquals(listOf(relay(other), relay(ours)), saved.single().tags)
+        assertTrue(saved.single().created_at > before)
     }
 
     // ---- asking first -------------------------------------------------------

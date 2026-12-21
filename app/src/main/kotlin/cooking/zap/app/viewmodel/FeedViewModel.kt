@@ -405,7 +405,9 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         userReadRelaysProvider = { getUserPubkey()?.let { relayListRepo.getReadRelays(it) } ?: emptyList() },
         getUserPubkey = { getUserPubkey() },
         localRelays = { keyRepo.getDmRelays() },
+        listSeenAt = { relayListRepo.getDmUpdatedAt(it) },
         onSaved = { eventRouter.useInboxList(it) },
+        onDeclined = { eventRouter.useInboxes(it) },
     )
 
     fun moveInbox() {
