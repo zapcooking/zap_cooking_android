@@ -1945,7 +1945,7 @@
     <string name="inbox_moving">Moving your inbox…</string>
     <string name="inbox_moved">Your inbox has moved.</string>
     <string name="inbox_problem_list_unknown">We couldn\'t load your current inbox settings, so nothing was changed. Check your connection and try again.</string>
-    <string name="inbox_problem_relay_failed">The new inbox didn\'t answer, so nothing was changed. Try again in a few minutes.</string>
+    <string name="inbox_problem_relay_failed">We couldn\'t check the new inbox, so nothing was changed. Try again in a few minutes. If your signer app asks you to log in, approve it.</string>
     <string name="inbox_problem_not_signed">Your new inbox setting wasn\'t approved, so nothing was changed. Try again and approve it.</string>
     <string name="inbox_problem_not_saved">We couldn\'t confirm that your new inbox setting was saved. Try again.</string>
 </resources>
