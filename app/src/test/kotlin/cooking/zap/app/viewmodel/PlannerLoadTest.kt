@@ -1605,6 +1605,8 @@ class PlannerLoadTest {
         phoneUnreadable = false
         save(plan(later(), me, "mon" to "Cod", "thu" to "Pizza"))
         refresh(vm)
+        // Loading can be over a few milliseconds before the week is redrawn.
+        withTimeoutOrNull(2_000) { while ("Pizza" !in shown(vm)) delay(20) }
         assertEquals(listOf("Cod", "Soup", "Tacos", "Pizza"), shown(vm))
         // And after another restart, before anything is sent.
         val again = reopen(vm)
