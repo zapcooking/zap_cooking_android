@@ -266,6 +266,20 @@ class RecipeFeedGapTest {
         assertFalse(repo.exhausted.value)
     }
 
+    /** It sends its newest 100 for every page. */
+    @Test
+    fun relayThatIgnoresUntil_doesNotHoldPagingBack() = runBlocking {
+        relaysHold(0 until 500)
+        relaysHold(0 until 100, PRIMAL)
+        relays.modes[PRIMAL] = FakeRelays.Mode.IGNORES_UNTIL
+        val repo = open()
+        repeat(6) {
+            repo.loadMore()
+            repo.idle()
+        }
+        assertEquals((0 until 500).toSet(), repo.indexes)
+    }
+
     // ---- Carrying on
 
     /**
@@ -434,6 +448,26 @@ class RecipeFeedGapTest {
         repo.idle()
         closeApp()
         relays.modes.clear()
+        clock += RecipeFeedCoverage.DOUBTED_SECONDS + 1
+        open().loadToTheEnd()
+        assertEquals((0 until 400).toSet(), phone.indexes)
+    }
+
+    /** Opened offline, so no page says how many relays usually answer. */
+    @Test
+    fun shortOlderPageAfterOpeningOffline_isLookedAtAgainAfterAnHour() = runBlocking {
+        phone.store(listOf(recipe(50)))
+        relaysHold(0 until 400)
+        relaysHold(listOf(120, 399), PRIMAL)
+        relays.all = FakeRelays.Mode.REFUSES
+        val repo = open()
+        relays.modes[PRIMAL] = FakeRelays.Mode.ANSWERS
+        repo.loadMore()
+        repo.idle()
+        assertEquals(setOf(50, 120, 399), phone.indexes)
+        closeApp()
+        relays.modes.clear()
+        relays.all = FakeRelays.Mode.ANSWERS
         clock += RecipeFeedCoverage.DOUBTED_SECONDS + 1
         open().loadToTheEnd()
         assertEquals((0 until 400).toSet(), phone.indexes)

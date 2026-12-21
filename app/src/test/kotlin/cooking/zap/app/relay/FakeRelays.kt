@@ -26,7 +26,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  * Relays are named by host, such as `pantry.zap.cooking`.
  */
 internal class FakeRelays : AutoCloseable {
-    enum class Mode { ANSWERS, SILENT, REFUSES, DOWN }
+    enum class Mode { ANSWERS, IGNORES_UNTIL, SILENT, REFUSES, DOWN }
 
     /** What every relay does, unless [modes] says otherwise for that host. */
     @Volatile var all = Mode.ANSWERS
@@ -55,9 +55,9 @@ internal class FakeRelays : AutoCloseable {
                         if (m[0].jsonPrimitive.content == "EVENT") published += host to NostrEvent.fromJson(m[1].toString())
                         if (m[0].jsonPrimitive.content != "REQ") return
                         when (mode(host)) {
-                            Mode.ANSWERS -> {
+                            Mode.ANSWERS, Mode.IGNORES_UNTIL -> {
                                 val held = events.filter { (on, _) -> on == "*" || on == host }.map { it.second }
-                                for (event in m.drop(2).flatMap { newest(held, it.jsonObject) }.distinct()) {
+                                for (event in m.drop(2).flatMap { newest(held, asRead(host, it.jsonObject)) }.distinct()) {
                                     val json = Json.parseToJsonElement(ClientMessage.event(event)).jsonArray[1]
                                     webSocket.send("""["EVENT",${m[1]},$json]""")
                                 }
@@ -93,6 +93,9 @@ internal class FakeRelays : AutoCloseable {
     }
 
     private fun mode(host: String) = modes[host] ?: all
+
+    private fun asRead(host: String, filter: JsonObject) =
+        if (mode(host) == Mode.IGNORES_UNTIL) JsonObject(filter - "until") else filter
 
     /** A filter with a limit gets the newest ones that match. */
     private fun newest(held: List<NostrEvent>, filter: JsonObject): List<NostrEvent> {

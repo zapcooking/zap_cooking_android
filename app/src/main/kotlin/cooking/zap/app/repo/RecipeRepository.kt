@@ -416,7 +416,9 @@ class RecipeRepository internal constructor(
         // Stored before it counts as fetched, or closing the app in between would lose
         // these recipes for good.
         runCatching { store.store(recipes) }.onFailure { storeFailed = true }
-        val reach = pageReach(events.values.map { it.created_at }, until, limit)
+        // Some relays ignore `until` and send their newest again. Those say nothing about this page.
+        val dates = events.values.map { it.created_at }.filter { until == null || it <= until }
+        val reach = pageReach(dates, until, limit)
         coordMutex.withLock {
             if (!filling) {
                 // All of them again: running out of time can interrupt one being added.
@@ -430,8 +432,8 @@ class RecipeRepository internal constructor(
                 // A short page reaches down to its last recipe. If the relay with most of
                 // them was silent, that jumps over them. One that is always silent doesn't
                 // count: other pages come back without it.
-                val expected = if (until == null) union.size else mostAnswered
-                val doubtful = events.size < limit && answered.size < expected
+                val expected = if (until == null || mostAnswered == 0) union.size else mostAnswered
+                val doubtful = dates.size < limit && answered.size < expected
                 val reached = covered.plus(top = until ?: newest, bottom = reach)
                 save(if (doubtful) reached.doubted(now()) else reached)
                 if (until == null) newestLoaded = true
