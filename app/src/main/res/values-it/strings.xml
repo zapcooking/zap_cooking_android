@@ -136,6 +136,8 @@
     <string name="btn_receive">Ricevi</string>
     <string name="btn_next">Avanti</string>
     <string name="btn_logout">Disconnetti</string>
+    <!-- Log-out dialog warnings -->
+    <string name="logout_watch_only">Puoi accedere di nuovo con il tuo npub in qualsiasi momento.</string>
     <string name="btn_use_as_feed">Usa come Feed</string>
     <string name="btn_follow_all_members">Segui Tutti i Membri</string>
     <string name="btn_copy_list_json">Copia JSON Lista</string>
