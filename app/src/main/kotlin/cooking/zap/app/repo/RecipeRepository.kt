@@ -173,6 +173,10 @@ class RecipeRepository internal constructor(
     private val found = ArrayList<NostrEvent>()
     /** A page couldn't be stored (a full disk), so [covered] mustn't be saved any more. */
     @Volatile private var storeFailed = false
+    /** The newest page has come back since launch. */
+    @Volatile private var newestLoaded = false
+    /** The most relays that answered one page since launch. Guarded by [coordMutex]. */
+    private var mostAnswered = 0
 
     private var loadJob: Job? = null
     private var loadMoreJob: Job? = null
@@ -370,6 +374,7 @@ class RecipeRepository internal constructor(
         val finished = HashSet<String>()
         val answered = HashSet<String>()
         val filters = RecipeFormats.active.map { it.feedFilter(limit, until) }
+        val union = readRelays()
         val answers = relayPool.watchSubscription(subId)
         var asked = 0
         var changed = false
@@ -394,7 +399,7 @@ class RecipeRepository internal constructor(
         }
 
         try {
-            for (url in readRelays()) if (relayPool.askRelay(url, subId, filters)) asked++
+            for (url in union) if (relayPool.askRelay(url, subId, filters)) asked++
             withTimeoutOrNull(timeoutMs) {
                 while (finished.size < asked) {
                     // Emit once per burst: each emit parses and sorts the whole list.
@@ -422,8 +427,16 @@ class RecipeRepository internal constructor(
             if (reach != null) {
                 // A recipe dated in the future would make later ones look fetched already.
                 val newest = events.values.map { it.created_at }.filter { it <= now() }.maxOrNull() ?: reach
-                save(covered.plus(top = until ?: newest, bottom = reach))
+                // A short page reaches down to its last recipe. If the relay with most of
+                // them was silent, that jumps over them. One that is always silent doesn't
+                // count: other pages come back without it.
+                val expected = if (until == null) union.size else mostAnswered
+                val doubtful = events.size < limit && answered.size < expected
+                val reached = covered.plus(top = until ?: newest, bottom = reach)
+                save(if (doubtful) reached.doubted(now()) else reached)
+                if (until == null) newestLoaded = true
             }
+            mostAnswered = maxOf(mostAnswered, answered.size)
         }
         emitIfChanged()
         val end = when {
@@ -705,8 +718,9 @@ class RecipeRepository internal constructor(
                 isLoading.first { !it }
                 isRefreshing.first { !it }
                 isFilling.first { !it }
-                // No cursor yet: the newest page.
-                val page = fetchPage("recipe-preload", pageCursor(), perPage, timeouts.olderMs)
+                // The newest page first, unless the Recipes tab has loaded it since launch.
+                val cursor = if (newestLoaded) pageCursor() else null
+                val page = fetchPage("recipe-preload", cursor, perPage, timeouts.olderMs)
                 pages++
                 if (page.end == PageEnd.NOTHING_OLDER && page.everyRelayAnswered) break
                 if (page.end == PageEnd.MOVED) stalled = 0 else stalled++
@@ -1179,6 +1193,7 @@ class RecipeRepository internal constructor(
         _isRefreshing.value = false
         _exhausted.value = false
         covered = null
+        newestLoaded = false
         found.clear()
         _isTagLoading.value = false
         _isTagLoadingMore.value = false

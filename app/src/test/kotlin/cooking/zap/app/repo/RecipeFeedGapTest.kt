@@ -189,6 +189,16 @@ class RecipeFeedGapTest {
         assertEquals((0 until 500).toSet(), phone.indexes)
     }
 
+    /** Search or a category opened before the Recipes tab. */
+    @Test
+    fun preloadCatalogFirst_getsTheNewestRecipes() = runBlocking {
+        phoneHas(150 until 400)
+        relaysHold(0 until 400)
+        launchApp().preloadCatalog()
+        withTimeout(30_000) { while (phone.events.size < 400) delay(5) }
+        assertEquals((0 until 400).toSet(), phone.indexes)
+    }
+
     // ---- What relays send
 
     /** The second relay's recipes are far apart, so its page reaches much further down. */
@@ -393,6 +403,53 @@ class RecipeFeedGapTest {
         clock += RecipeFeedCoverage.TRUSTED_SECONDS + 1
         open()
         assertEquals(401, phone.events.size)
+    }
+
+    /** The relay with most recipes was silent, and the other's few are spread over the whole catalog. */
+    @Test
+    fun shortNewestPageWithASilentRelay_isLookedAtAgainAfterAnHour() = runBlocking {
+        relaysHold(0 until 400)
+        relaysHold(listOf(3, 90, 180, 270, 399), PRIMAL)
+        relays.modes[NOS] = FakeRelays.Mode.SILENT
+        assertEquals(5, open(olderMs = 400, newestMs = 400).indexes.size)
+        closeApp()
+        relays.modes.clear()
+        // Not at every launch.
+        open()
+        closeApp()
+        assertTrue(phone.indexes.size < 400)
+        clock += RecipeFeedCoverage.DOUBTED_SECONDS + 1
+        open().loadToTheEnd()
+        assertEquals((0 until 400).toSet(), phone.indexes)
+    }
+
+    /** The same, further down: it answered the newest page and then went quiet. */
+    @Test
+    fun shortOlderPageWithARelayGoneSilent_isLookedAtAgainAfterAnHour() = runBlocking {
+        relaysHold(0 until 400)
+        relaysHold(listOf(120, 399), PRIMAL)
+        val repo = open()
+        relays.modes[NOS] = FakeRelays.Mode.REFUSES
+        repo.loadMore()
+        repo.idle()
+        closeApp()
+        relays.modes.clear()
+        clock += RecipeFeedCoverage.DOUBTED_SECONDS + 1
+        open().loadToTheEnd()
+        assertEquals((0 until 400).toSet(), phone.indexes)
+    }
+
+    @Test
+    fun relayThatIsAlwaysSilent_doesNotBringTheCatalogBackEveryHour() = runBlocking {
+        relays.modes[PRIMAL] = FakeRelays.Mode.REFUSES
+        relaysHold(0 until 250)
+        val repo = open()
+        repeat(4) {
+            repo.loadMore()
+            repo.idle()
+        }
+        assertEquals((0 until 250).toSet(), phone.indexes)
+        assertNull(phone.coverage.doubtedAt)
     }
 
     // ---- The saved stretches

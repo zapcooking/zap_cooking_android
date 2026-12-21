@@ -21,6 +21,8 @@ internal data class RecipeFeedCoverage(
     val spans: List<Span> = emptyList(),
     /** When the whole catalog was first covered. Null until then. */
     val completedAt: Long? = null,
+    /** When a page first came back short while a relay was silent, so it may have missed some. */
+    val doubtedAt: Long? = null,
 ) {
     /** `created_at` from [top] down to [bottom], both included. */
     @Serializable
@@ -53,6 +55,9 @@ internal data class RecipeFeedCoverage(
     /** A fill got all the way down. */
     fun completed(now: Long) = if (completedAt == null) copy(completedAt = now) else this
 
+    /** Some of what this covers may have been missed. */
+    fun doubted(now: Long) = if (doubtedAt == null) copy(doubtedAt = now) else this
+
     /**
      * What to go by at launch: the saved coverage, less whatever is no longer stored.
      * [floor] is null when no recipes are.
@@ -60,6 +65,7 @@ internal data class RecipeFeedCoverage(
     fun atLaunch(floor: Long?, now: Long): RecipeFeedCoverage = when {
         floor == null -> RecipeFeedCoverage()
         completedAt != null && now - completedAt > TRUSTED_SECONDS -> RecipeFeedCoverage()
+        doubtedAt != null && now - doubtedAt > DOUBTED_SECONDS -> RecipeFeedCoverage()
         else -> without(floor)
     }
 
@@ -69,6 +75,9 @@ internal data class RecipeFeedCoverage(
          * relay that didn't answer, or that reached a relay late.
          */
         const val TRUSTED_SECONDS = 7 * 86_400L
+
+        /** The same after a page that may have missed some. Not every launch: a relay can stay down. */
+        const val DOUBTED_SECONDS = 3_600L
     }
 }
 
