@@ -114,6 +114,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import cooking.zap.app.R
 import cooking.zap.app.repo.ZapRefusedException
+import cooking.zap.app.repo.payLnurl
 import cooking.zap.app.ui.theme.WispThemeColors
 import cooking.zap.app.ui.util.LocalCanSign
 import cooking.zap.app.ui.util.InvoicePayRefusal
@@ -122,6 +123,7 @@ import cooking.zap.app.ui.util.zapInsteadNeedsConfirm
 import cooking.zap.app.ui.util.zapInsteadOffered
 import cooking.zap.app.nostr.Bolt11
 import cooking.zap.app.nostr.BlossomUri
+import cooking.zap.app.nostr.InvoiceMismatchException
 import cooking.zap.app.nostr.Noffer
 import cooking.zap.app.nostr.NofferData
 import cooking.zap.app.nostr.toNpub
@@ -993,6 +995,8 @@ private fun LnurlPayableCard(
     var sheetAmount by remember { mutableStateOf<LightningPayAmount>(LightningPayAmount.AnyAmount) }
     var pendingCallback by remember { mutableStateOf<String?>(null) }
     var showQrDialog by remember { mutableStateOf(false) }
+    // Why the last payment wasn't made, when it was refused. Stays until the next try.
+    var refusedLine by remember { mutableStateOf<String?>(null) }
 
     val displayLabel = remember(value) {
         if (isLnurl) {
@@ -1017,9 +1021,9 @@ private fun LnurlPayableCard(
                     showPaySheet = false
                     scope.launch {
                         payState = LnurlPayState.Paying
-                        val bolt11 = Nip57.fetchSimpleInvoice(callback, amountSats * 1000, httpClient)
-                        val success = if (bolt11 != null && onPayInvoice != null) onPayInvoice(bolt11).isSuccess else false
-                        payState = if (success) LnurlPayState.Success else LnurlPayState.Failed
+                        val result = onPayInvoice?.let { payLnurl(callback, amountSats, httpClient, it) }
+                        refusedLine = (result?.exceptionOrNull() as? InvoiceMismatchException)?.message
+                        payState = if (result?.isSuccess == true) LnurlPayState.Success else LnurlPayState.Failed
                         delay(3000)
                         payState = LnurlPayState.Idle
                     }
@@ -1106,10 +1110,12 @@ private fun LnurlPayableCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (isLnurl) stringResource(R.string.lnurl_type_lnurl)
-                           else stringResource(R.string.lnurl_type_address),
+                    text = refusedLine
+                        ?: if (isLnurl) stringResource(R.string.lnurl_type_lnurl)
+                        else stringResource(R.string.lnurl_type_address),
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (refusedLine != null) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             Spacer(Modifier.width(8.dp))
@@ -1145,6 +1151,7 @@ private fun LnurlPayableCard(
                     if (onPayInvoice != null) {
                         Button(
                             onClick = {
+                                refusedLine = null
                                 payState = LnurlPayState.Resolving
                                 scope.launch {
                                     val info = if (isLnurl) {

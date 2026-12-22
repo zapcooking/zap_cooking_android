@@ -276,6 +276,10 @@
     <string name="btn_receive">Receive</string>
     <string name="btn_next">Next</string>
     <string name="btn_logout">Logout</string>
+    <!-- Log-out dialog warnings -->
+    <string name="logout_backup_key">Back up your private key before logging out. Without it, your Nostr account cannot be recovered.</string>
+    <string name="logout_watch_only">Sign back in with your npub anytime.</string>
+    <string name="logout_backup_wallet">Back up your wallet recovery phrase. Without it, your funds cannot be recovered.</string>
     <string name="btn_use_as_feed">Use as Feed</string>
     <string name="btn_follow_all_members">Follow All Members</string>
     <string name="btn_copy_list_json">Copy List JSON</string>
@@ -679,6 +683,12 @@
     <string name="wallet_connect_lightning">Connect a Lightning wallet to send and receive sats. Paste a NWC connection string from your wallet provider.</string>
     <string name="wallet_recommended">Recommended wallets</string>
     <string name="wallet_connecting">Connecting…</string>
+    <string name="wallet_cant_connect_title">Couldn\'t connect to your wallet</string>
+    <string name="wallet_cant_connect_body">Your wallet is still saved on this phone. Check your connection and try again.</string>
+    <string name="wallet_cant_connect_try_again">Try again</string>
+    <string name="wallet_set_up_another">Set up another wallet</string>
+    <string name="wallet_set_up_another_note">If you set up another wallet, this one\'s recovery phrase stays on this phone, but the app can\'t show it to you yet.</string>
+    <string name="wallet_cant_open_body">The app can\'t open the wallet saved on this phone.</string>
     <string name="wallet_lightning_address_setup">Set up your Lightning Address</string>
     <string name="wallet_get_username">Get a username@sats.zap.cooking address</string>
     <string name="wallet_tap_to_reveal">Tap to reveal</string>
@@ -1318,9 +1328,6 @@
     <string name="error_no_relays_connected">No relays connected — note was not published</string>
     <string name="error_draft_delete_failed">Couldn\'t clear draft</string>
 
-    <!-- Logout Warning -->
-    <string name="logout_warning">Make sure you\'ve backed up your private key before logging out. You can find it in Keys settings. Without it, you won\'t be able to recover your account.</string>
-
     <!-- Wallet -->
     <string name="wallet_connect_title">Zap Cooking is better with zaps!</string>
     <string name="wallet_connect_subtitle">Send and receive Lightning payments, and zap anyone on Nostr.</string>
@@ -1344,6 +1351,7 @@
     <string name="wallet_restore_seed_subtitle">12 words from a Spark-based wallet</string>
     <string name="wallet_restore_relays_title">Restore from relays</string>
     <string name="wallet_restore_relays_subtitle">Encrypted backup from another device</string>
+    <string name="wallet_phrase_not_saved">Couldn\'t save this wallet on your phone, so nothing was changed.</string>
     <string name="wallet_close">Close</string>
     <string name="wallet_nwc_connection_string">NWC Connection String</string>
     <string name="wallet_connect">Connect</string>
@@ -1933,4 +1941,18 @@
     <string name="profile_restore">Restore</string>
     <string name="cd_profile_restore">Restore your follows, mutes, profile, or bookmarks from relay history</string>
 
+    <!-- Private message inbox: the relay most members used shut down -->
+    <string name="inbox_closed_title">Your message inbox has closed</string>
+    <string name="inbox_closed_title_one_of">One of your message inboxes has closed</string>
+    <string name="inbox_closed_body">auth.nostr1.com has shut down, so private messages sent there won\'t reach you. Move to the Zap Cooking inbox to keep getting them. Your messages stay encrypted, so Zap Cooking can\'t read them.</string>
+    <string name="inbox_closed_others_stay">Your other inboxes stay as they are.</string>
+    <string name="inbox_move">Move my inbox</string>
+    <string name="inbox_try_again">Try again</string>
+    <string name="inbox_not_now">Not now</string>
+    <string name="inbox_moving">Moving your inbox…</string>
+    <string name="inbox_moved">Your inbox has moved.</string>
+    <string name="inbox_problem_list_unknown">We couldn\'t load your current inbox settings, so nothing was changed. Check your connection and try again.</string>
+    <string name="inbox_problem_relay_failed">We couldn\'t check the new inbox, so nothing was changed. Try again in a few minutes. If your signer app asks you to log in, approve it.</string>
+    <string name="inbox_problem_not_signed">Your new inbox setting wasn\'t approved, so nothing was changed. Try again and approve it.</string>
+    <string name="inbox_problem_not_saved">We couldn\'t confirm that your new inbox setting was saved. Try again.</string>
 </resources>

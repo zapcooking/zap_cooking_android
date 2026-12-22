@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.1]
+
+📬 Your message inbox — auth.nostr1.com, the private message inbox many accounts used, has shut down. If it was your only inbox, the app moves you to the Zap Cooking inbox. If you have other inboxes or use a signer app, open Messages to move. Old messages left on auth.nostr1.com can't be copied.
+
+🛠️ Plus: Some recipes that closed the app or said "not found" when you opened them, from a link or inside the app, now open.
+
+
 ## [1.9.0]
 
 ⚠️ Before you update — Connect to the internet, open your meal planner and grocery lists, and check that your latest changes also show on zap.cooking. Changes made offline in an older version can be lost. If anything is missing from the website, add it there first. Then open Keys from the menu and save your private key somewhere safe. We can't recover it for you.

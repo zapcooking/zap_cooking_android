@@ -2,15 +2,22 @@ package cooking.zap.app.nostr
 
 object Bolt11 {
     private val bech32Charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
-    private val hrpAmountRegex = Regex("""ln\w+?(\d+)([munp]?)$""")
+    /** All of an invoice's prefix: `ln`, the network, then the amount if it names one. */
+    private val prefixRegex = Regex("""ln(?:bcrt|bc|tbs|tb|sb)(?:([0-9]+)([munp]?))?""")
+
+    /** No invoice can be for more than every bitcoin there will ever be. */
+    const val MAX_SATS = 2_100_000_000_000_000L
 
     data class DecodedInvoice(
-        val amountSats: Long?,
+        /** The exact amount. Null when the invoice names none. */
+        val amountMsats: Long?,
         val paymentHash: String?,
         val description: String?,
         val expiry: Long,
         val timestamp: Long
     ) {
+        val amountSats: Long? = amountMsats?.let { it / 1000 }
+
         fun isExpired(): Boolean {
             val now = System.currentTimeMillis() / 1000
             return now > timestamp + expiry
@@ -38,8 +45,11 @@ object Bolt11 {
         val dataLen = data5.size - 6
         if (dataLen < 7 + 104) return null
 
-        // Parse amount from HRP
-        val amountSats = parseHrpAmount(hrp)
+        // The whole prefix has to be an invoice's, from its first character to its last
+        val prefix = prefixRegex.matchEntire(hrp) ?: return null
+        val amountMsats = if (prefix.groups[1] == null) null else {
+            parseAmount(prefix.groupValues[1], prefix.groupValues[2]) ?: return null
+        }
 
         // Timestamp: first 7 x 5-bit values = 35-bit big-endian unix timestamp
         var timestamp = 0L
@@ -86,7 +96,7 @@ object Bolt11 {
         }
 
         return DecodedInvoice(
-            amountSats = amountSats,
+            amountMsats = amountMsats,
             paymentHash = paymentHash,
             description = description,
             expiry = expiry,
@@ -94,18 +104,20 @@ object Bolt11 {
         )
     }
 
-    private fun parseHrpAmount(hrp: String): Long? {
-        val match = hrpAmountRegex.find(hrp) ?: return null
-        val amount = match.groupValues[1].toLongOrNull() ?: return null
-        val multiplier = match.groupValues[2]
-        return when (multiplier) {
-            "m" -> amount * 100_000
-            "u" -> amount * 100
-            "n" -> amount / 10
-            "p" -> amount / 10_000
-            "" -> amount * 100_000_000
-            else -> null
+    /** The amount in millisats, or null when it isn't one an invoice can be for. */
+    private fun parseAmount(digits: String, unit: String): Long? {
+        val amount = digits.toLongOrNull() ?: return null
+        val max = MAX_SATS * 1000
+        // Ten of these make a millisat, the smallest amount there is.
+        if (unit == "p") return if (amount % 10 == 0L) (amount / 10).takeIf { it <= max } else null
+        val msatsPerUnit = when (unit) {
+            "m" -> 100_000_000L
+            "u" -> 100_000L
+            "n" -> 100L
+            else -> 100_000_000_000L
         }
+        // Compared before multiplying, so the multiplication can't overflow.
+        return if (amount <= max / msatsPerUnit) amount * msatsPerUnit else null
     }
 
     /** Convert 5-bit values to 8-bit byte array (bech32 to bytes) */

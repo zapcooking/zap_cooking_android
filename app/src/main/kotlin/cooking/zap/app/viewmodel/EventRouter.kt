@@ -2,9 +2,11 @@ package cooking.zap.app.viewmodel
 
 import android.util.Log
 import cooking.zap.app.nostr.Blossom
+import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.DmMessage
 import cooking.zap.app.nostr.DmReaction
 import cooking.zap.app.nostr.EncryptedMedia
+import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.DmZap
 import cooking.zap.app.nostr.Nip09
 import cooking.zap.app.nostr.Nip10
@@ -101,6 +103,41 @@ class EventRouter(
         if (existing != null && event.created_at <= existing) return false
         selfDataTimestamps[key] = event.created_at
         return true
+    }
+
+    /** Use [list], the newest inbox list (kind 10050) of the signed-in cook. */
+    fun useInboxList(list: NostrEvent) {
+        if (isOlderInboxList(list)) return
+        isNewestSelfData(list) // an older copy arriving later is ignored
+        relayListRepo.updateDmRelaysFromEvent(list)
+        useInboxes(Nip51.parseRelaySet(list), list.pubkey)
+    }
+
+    /** The phone keeps the newest list it has seen, also from before a restart. */
+    private fun isOlderInboxList(list: NostrEvent): Boolean {
+        val seenAt = maxOf(
+            relayListRepo.getDmUpdatedAt(list.pubkey) ?: 0L,
+            selfDataTimestamps["${list.pubkey}:${list.kind}"] ?: 0L,
+        )
+        return list.created_at < seenAt
+    }
+
+    /** Read the signed-in cook's messages from [urls]. */
+    fun useInboxes(urls: List<String>, pubkey: String? = getUserPubkey()) {
+        if (pubkey == null) return
+        keyRepo.saveDmRelays(urls)
+        val before = relayPool.getDmRelayUrls().toSet()
+        relayPool.updateDmRelays(urls)
+        // The list can arrive after messages were asked for, so ask the new ones too. An
+        // inbox may only ask for a login once it's asked for something.
+        for (url in relayPool.getDmRelayUrls() - before) {
+            relayPool.sendToRelay(url, ClientMessage.req("dms", Filter(kinds = listOf(1059), pTags = listOf(pubkey))))
+            // Private zap receipts, as in StartupCoordinator.subscribeDmsAndNotifications
+            relayPool.sendToRelay(
+                url,
+                ClientMessage.req("notif", Filter(kinds = listOf(9735), pTags = listOf(pubkey), limit = 100)),
+            )
+        }
     }
 
     fun clearSelfDataTimestamps() {
@@ -411,10 +448,8 @@ class EventRouter(
             if (event.kind == Nip51.KIND_DM_RELAYS) {
                 relayListRepo.updateDmRelaysFromEvent(event)
                 val myPubkey = getUserPubkey()
-                if (myPubkey != null && event.pubkey == myPubkey && isNewestSelfData(event)) {
-                    val urls = Nip51.parseRelaySet(event)
-                    keyRepo.saveDmRelays(urls)
-                    relayPool.updateDmRelays(urls)
+                if (myPubkey != null && event.pubkey == myPubkey && !isOlderInboxList(event) && isNewestSelfData(event)) {
+                    useInboxes(Nip51.parseRelaySet(event), myPubkey)
                 }
             }
             if (event.kind == Nip51.KIND_SEARCH_RELAYS) {

@@ -288,10 +288,19 @@ object Routes {
      * constant 30023, so the route carries only author + d-tag. Real recipe
      * d-tags contain `(`, `)`, and even `/` (e.g.
      * "mai-tai-barcadi-(german/-deutsch)") — an un-encoded d-tag would break
-     * the NavController path; the composable decodes it back with URLDecoder.
+     * the NavController path. See [encodePathArg] for how it is read back.
      */
     fun recipe(author: String, dTag: String): String =
-        "recipe/$author/${java.net.URLEncoder.encode(dTag, "UTF-8")}"
+        "recipe/$author/${encodePathArg(dTag)}"
+
+    /**
+     * Encode a value for one path segment. Navigation decodes path arguments
+     * itself (`Uri.decode`), so the destination must use the argument as is:
+     * decoding it again turns `+` into a space and throws on a bare `%`
+     * ("…-100%-beef"). `Uri.decode` leaves `+` alone, so a space goes as `%20`.
+     */
+    private fun encodePathArg(value: String): String =
+        java.net.URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
     /** Build a recipe-pack detail route (stubbed in PR A, implemented in PR B). */
     fun recipePack(author: String, dTag: String): String =
@@ -311,7 +320,7 @@ object Routes {
 
     /** The plain article route (kind 30023 long-form that isn't a recipe). */
     fun article(kind: Int, author: String, dTag: String): String =
-        "article/$kind/$author/${java.net.URLEncoder.encode(dTag, "UTF-8")}"
+        "article/$kind/$author/${encodePathArg(dTag)}"
 
     /**
      * Build the video reader route (NIP-71, kinds 21/22/34235/34236), URL-encoding
@@ -374,7 +383,7 @@ fun NostrUriData.toRoute(): String? = when (this) {
     is NostrUriData.NoteRef -> "thread/$eventId"
     is NostrUriData.AddressRef ->
         when {
-            kind == 30023 && author != null -> "article/$kind/$author/$dTag"
+            kind == 30023 && author != null -> Routes.article(kind, author, dTag)
             kind != null && Nip71.isVideoKind(kind) && author != null ->
                 Routes.video(kind, author, dTag, relays.firstOrNull())
             else -> null
@@ -2070,6 +2079,7 @@ fun WispNavHost(
                     feedViewModel.metadataFetcher.queueProfileFetch(pubkey)
                 }
             }
+            val inboxNotice by feedViewModel.inboxMover.notice.collectAsState()
             DmListScreen(
                 viewModel = dmListViewModel,
                 groupListViewModel = groupListViewModel,
@@ -2087,6 +2097,9 @@ fun WispNavHost(
                 onNewDm = {
                     navController.navigate(Routes.CONTACT_PICKER)
                 },
+                inboxNotice = inboxNotice,
+                onMoveInbox = feedViewModel::moveInbox,
+                onHideInboxNotice = feedViewModel.inboxMover::dismiss,
                 onGroupRoom = { relayUrl, groupId ->
                     val encoded = android.util.Base64.encodeToString(
                         relayUrl.toByteArray(Charsets.UTF_8),
@@ -3203,9 +3216,8 @@ fun WispNavHost(
         ) { backStackEntry ->
             val kind = backStackEntry.arguments?.getInt("kind") ?: return@composable
             val author = backStackEntry.arguments?.getString("author") ?: return@composable
-            val dTag = java.net.URLDecoder.decode(
-                backStackEntry.arguments?.getString("dTag") ?: return@composable, "UTF-8"
-            )
+            // Navigation has already decoded it (see Routes.encodePathArg).
+            val dTag = backStackEntry.arguments?.getString("dTag") ?: return@composable
             val articleViewModel: ArticleViewModel = viewModel()
             LaunchedEffect(kind, author, dTag) {
                 articleViewModel.loadArticle(kind, author, dTag, feedViewModel.eventRepo)
@@ -3627,9 +3639,8 @@ fun WispNavHost(
             )
         ) { backStackEntry ->
             val author = backStackEntry.arguments?.getString("author") ?: return@composable
-            val dTag = java.net.URLDecoder.decode(
-                backStackEntry.arguments?.getString("dTag") ?: return@composable, "UTF-8"
-            )
+            // Navigation has already decoded it (see Routes.encodePathArg).
+            val dTag = backStackEntry.arguments?.getString("dTag") ?: return@composable
             val recipeDetailViewModel: RecipeDetailViewModel = viewModel()
             LaunchedEffect(author, dTag) {
                 recipeDetailViewModel.load(

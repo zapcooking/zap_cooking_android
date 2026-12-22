@@ -6,6 +6,8 @@ import cooking.zap.app.nostr.Bolt11
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import android.content.ContentResolver
+import cooking.zap.app.nostr.InvoiceAmountCheck
+import cooking.zap.app.nostr.InvoiceMismatchException
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.RemoteSigner
 import cooking.zap.app.nostr.Nip57
@@ -27,12 +29,14 @@ import cooking.zap.app.repo.NwcLiveness
 import cooking.zap.app.repo.NwcRepository
 import cooking.zap.app.repo.SparkRepository
 import cooking.zap.app.repo.StableBalanceState
+import cooking.zap.app.repo.StoredPhrase
 import cooking.zap.app.repo.WalletMode
 import cooking.zap.app.repo.WalletModeRepository
 import cooking.zap.app.repo.WalletProvider
 import android.util.Log
 import cooking.zap.app.repo.WalletTransaction
 import cooking.zap.app.repo.ZapSender
+import cooking.zap.app.repo.checkedOfferInvoice
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.relay.deleteWalletBackups
 import kotlinx.coroutines.CancellationException
@@ -41,12 +45,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.yield
+import okhttp3.OkHttpClient
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 
@@ -104,6 +111,24 @@ sealed class FeeState {
     object Loading : FeeState()
     data class Estimated(val feeSats: Long) : FeeState()
     object Unavailable : FeeState()
+}
+
+/** What the Wallet tab shows for the built-in (Spark) wallet stored on this phone. */
+enum class StoredWallet {
+    /** Nothing: no Spark wallet in use, or it is connected. */
+    NONE,
+    CONNECTING,
+    CANT_CONNECT,
+    /** Its phrase is stored, but this phone can't read it. Connecting can't work. */
+    CANT_OPEN,
+}
+
+internal fun storedWallet(mode: WalletMode, phrase: StoredPhrase, state: WalletState): StoredWallet = when {
+    mode != WalletMode.SPARK || state is WalletState.Connected -> StoredWallet.NONE
+    phrase == StoredPhrase.NONE -> StoredWallet.NONE
+    phrase == StoredPhrase.UNREADABLE -> StoredWallet.CANT_OPEN
+    state is WalletState.Connecting -> StoredWallet.CONNECTING
+    else -> StoredWallet.CANT_CONNECT
 }
 
 sealed class WalletPage {
@@ -270,6 +295,10 @@ class WalletViewModel(
     private val _restoreMnemonic = MutableStateFlow("")
     val restoreMnemonic: StateFlow<String> = _restoreMnemonic
 
+    /** The last create, restore or default couldn't save its phrase, so nothing was changed. */
+    private val _phraseNotSaved = MutableStateFlow(false)
+    val phraseNotSaved: StateFlow<Boolean> = _phraseNotSaved
+
     // Lightning address
     private val _lightningAddress = MutableStateFlow<String?>(null)
     val lightningAddress: StateFlow<String?> = _lightningAddress
@@ -367,9 +396,9 @@ class WalletViewModel(
      * transactions / pagination / lightning address into the new
      * wallet's UI. Mirrors iOS `WalletStore.clearDisplayState`.
      *
-     * The repo-side `_balance` flow is cleared inside `clearMnemonic` /
-     * by the new wallet's first balance fetch — only ViewModel-side
-     * display state needs explicit clearing here.
+     * The repo-side `_balance` flow is cleared inside `clearMnemonic` and
+     * `saveMnemonic` — only ViewModel-side display state needs explicit
+     * clearing here.
      */
     private fun clearWalletDisplayState() {
         _transactions.value = emptyList()
@@ -484,9 +513,38 @@ class WalletViewModel(
         }
     }
 
+    // --- Stored Spark wallet that isn't connected ---
+
+    fun storedWallet(): StoredWallet =
+        storedWallet(_walletMode.value, sparkRepo.storedPhrase(), _walletState.value)
+
+    fun retryStoredWallet() {
+        if (sparkRepo.isConnected.value) {
+            // Connected, but its balance couldn't be read.
+            _walletState.value = WalletState.Connecting
+            refreshBalance()
+        } else {
+            connectSparkWallet()
+        }
+    }
+
+    /**
+     * Open the setup choices while a stored wallet can't connect. Its messages stop here, or they
+     * would look like the new setup had failed. If it still connects, the tab goes straight to it.
+     */
+    fun setUpAnotherWallet() {
+        connectJob?.cancel()
+        statusCollectJob?.cancel()
+        _statusLines.value = emptyList()
+        _walletState.value = WalletState.NotConnected
+        navigateTo(WalletPage.ModeSelection)
+    }
+
     // --- Navigation ---
 
     fun navigateTo(page: WalletPage) {
+        _phraseNotSaved.value = false
+        if (page is WalletPage.SparkRestoreSeed || page is WalletPage.RestoreFromRelay) _sendError.value = null
         pageStack.add(page)
         _currentPage.value = page
         // Auto-check relay backup statuses when entering Settings.
@@ -502,6 +560,7 @@ class WalletViewModel(
 
     fun navigateBack(): Boolean {
         if (pageStack.size <= 1) return false
+        _phraseNotSaved.value = false
         val leaving = pageStack.removeAt(pageStack.lastIndex)
         if (leaving is WalletPage.SendConfirm) clearFeeState()
         _currentPage.value = pageStack.last()
@@ -516,6 +575,7 @@ class WalletViewModel(
         _sendInput.value = ""
         _sendAmount.value = ""
         _sendError.value = null
+        _phraseNotSaved.value = false
         _receiveAmount.value = ""
         _restoreMnemonic.value = ""
         _lightningAddressError.value = null
@@ -525,35 +585,42 @@ class WalletViewModel(
     /**
      * Public action for the SparkSetup screen's "Use my default wallet" CTA.
      * Re-derives the nsec-tied wallet after the user previously disconnected.
+     *
+     * The seed backup is not auto-acked — iOS leaves it false so the
+     * "default wallet is secured by your key" welcome banner can render,
+     * and Android should match. The user dismisses it by tapping through
+     * to the seed view.
      */
     fun useDefaultWallet() {
-        if (!keyRepo.hasKeypair()) return
-        // Replace any existing wallet (the user explicitly chose to switch)
-        if (sparkRepo.hasMnemonic()) {
-            sparkRepo.disconnect()
-            sparkRepo.clearMnemonic()
-        }
-        clearWalletDisplayState()
-        startDefaultWallet()
+        val keypair = keyRepo.getKeypair() ?: return
+        switchSparkWallet { sparkRepo.defaultMnemonic(keypair.privkey) }
     }
 
-    private fun startDefaultWallet() {
-        val keypair = keyRepo.getKeypair() ?: return
-        sparkRepo.generateDefaultFromPrivkey(keypair.privkey)
-        _isDefaultWallet.value = true
-        // Don't auto-ack the seed backup here — iOS leaves it false so
-        // the "default wallet is secured by your key" welcome banner can
-        // render, and Android should match. The user dismisses it by
-        // tapping through to the seed view.
-        _seedBackupAcked.value = false
+    /**
+     * Save the phrase from [mnemonic] and connect its wallet. A different phrase already stored is
+     * kept. False if it couldn't be saved: nothing has changed, and [phraseNotSaved] says so.
+     */
+    private fun switchSparkWallet(mnemonic: () -> String): Boolean {
+        val saved = try {
+            sparkRepo.saveMnemonic(mnemonic())
+        } catch (e: Exception) {
+            Log.e("WalletVM", "could not make the phrase: ${e::class.simpleName}")
+            false
+        }
+        _sendError.value = null
+        _phraseNotSaved.value = !saved
+        if (!saved) return false
+        clearWalletDisplayState()
+        // Computed, not assumed: a user restoring their nsec-derived default
+        // via NIP-78 should still light up the "default wallet" surface
+        // (and skip the non-default backup nag).
+        _isDefaultWallet.value = computeIsDefaultWallet()
         skipAutoCreate = false
         walletModeRepo.setAutoCreateSkipped(false)
-        // Show SparkSetup's Connecting state instead of a brief ModeSelection flicker.
-        if (_currentPage.value !is WalletPage.SparkSetup) {
-            pageStack.add(WalletPage.SparkSetup)
-            _currentPage.value = WalletPage.SparkSetup
-        }
+        // Setup is done. Home shows it connecting, and what to do if it can't.
+        navigateHome()
         connectSparkWallet()
+        return true
     }
 
     val isOnHome: Boolean get() = pageStack.size <= 1
@@ -874,39 +941,26 @@ class WalletViewModel(
     // --- Spark Connection ---
 
     fun generateSparkWallet() {
-        clearWalletDisplayState()
-        val mnemonic = sparkRepo.newMnemonic()
-        sparkRepo.saveMnemonic(mnemonic)
-        _isDefaultWallet.value = false
-        skipAutoCreate = false
-        walletModeRepo.setAutoCreateSkipped(false)
-        connectSparkWallet()
+        switchSparkWallet { sparkRepo.newMnemonic() }
     }
 
     fun updateRestoreMnemonic(value: String) {
         _restoreMnemonic.value = value
     }
 
-    fun restoreSparkWallet(mnemonic: String = _restoreMnemonic.value) {
+    /** False if the phrase isn't valid or couldn't be saved. The wallet is then unchanged. */
+    fun restoreSparkWallet(mnemonic: String = _restoreMnemonic.value): Boolean {
         val trimmed = mnemonic.trim().lowercase()
         Log.d("WalletBackup", "restoreSparkWallet: validating ${trimmed.split(" ").size} words")
         val validationError = sparkRepo.validateMnemonic(trimmed)
         if (validationError != null) {
             Log.e("WalletVM", "restoreSparkWallet: validation failed: $validationError")
+            _phraseNotSaved.value = false
             _sendError.value = validationError
-            return
+            return false
         }
         Log.d("WalletBackup", "restoreSparkWallet: saving and connecting")
-        clearWalletDisplayState()
-        sparkRepo.saveMnemonic(trimmed)
-        // Compute isDefaultWallet from the restored mnemonic rather than
-        // hard-coding false — a user restoring their nsec-derived default
-        // via NIP-78 should still light up the "default wallet" surface
-        // (and skip the non-default backup nag).
-        _isDefaultWallet.value = computeIsDefaultWallet()
-        skipAutoCreate = false
-        walletModeRepo.setAutoCreateSkipped(false)
-        connectSparkWallet()
+        return switchSparkWallet { trimmed }
     }
 
     fun confirmSparkBackup() {
@@ -914,6 +968,8 @@ class WalletViewModel(
     }
 
     private fun connectSparkWallet(silent: Boolean = false) {
+        // Its verdict is about the NWC wallet, and would replace this one's state.
+        livenessProbeJob?.cancel()
         walletModeRepo.setMode(WalletMode.SPARK)
         _walletMode.value = WalletMode.SPARK
 
@@ -960,10 +1016,13 @@ class WalletViewModel(
         connectJob?.cancel()
         val timeoutMs = if (_walletMode.value == WalletMode.SPARK) 60_000L else 20_000L
         connectJob = viewModelScope.launch {
+            // Spark says when an attempt has failed, so there is no need to wait out the timeout.
+            val failed = if (provider === sparkRepo) sparkRepo.connectFailed else flowOf(false)
             val connected = kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
-                provider.isConnected.first { it }
+                combine(provider.isConnected, failed) { up, down -> up to down }
+                    .first { (up, down) -> up || down }.first
             }
-            if (connected == null && _walletState.value !is WalletState.Connected) {
+            if (connected != true && _walletState.value !is WalletState.Connected) {
                 _statusLines.value = _statusLines.value + "Connection timed out"
                 _walletState.value = WalletState.Error("Connection timed out")
             }
@@ -1043,6 +1102,7 @@ class WalletViewModel(
         connectJob?.cancel()
         statusCollectJob?.cancel()
         connectionMonitorJob?.cancel()
+        livenessProbeJob?.cancel()
 
         val wasSpark = _walletMode.value == WalletMode.SPARK
 
@@ -1083,10 +1143,25 @@ class WalletViewModel(
         }
     }
 
+    /**
+     * Cancel on the NWC page. While a Spark wallet is still connecting the page offers Cancel for
+     * that too, and [disconnectWallet] would delete its phrase: only leave the page then.
+     *
+     * A Spark wallet still stored on this phone is the wallet in use again.
+     */
+    fun cancelNwcSetup() {
+        if (_walletMode.value == WalletMode.NWC) disconnectWallet() else navigateHome()
+        if (_walletMode.value == WalletMode.NONE && sparkRepo.storedPhrase() != StoredPhrase.NONE) {
+            walletModeRepo.setMode(WalletMode.SPARK)
+            refreshState()
+        }
+    }
+
     fun disconnectWallet() {
         connectJob?.cancel()
         statusCollectJob?.cancel()
         connectionMonitorJob?.cancel()
+        livenessProbeJob?.cancel()
 
         when (_walletMode.value) {
             WalletMode.NWC -> {
@@ -1118,6 +1193,7 @@ class WalletViewModel(
         connectJob?.cancel()
         statusCollectJob?.cancel()
         connectionMonitorJob?.cancel()
+        livenessProbeJob?.cancel()
 
         when (_walletMode.value) {
             WalletMode.NWC -> nwcRepo.disconnect()
@@ -1130,6 +1206,7 @@ class WalletViewModel(
         _connectionString.value = ""
         _statusLines.value = emptyList()
         clearWalletDisplayState()
+        navigateHome()
     }
 
     fun refreshState() {
@@ -1173,7 +1250,8 @@ class WalletViewModel(
         } else {
             when (mode) {
                 WalletMode.NWC -> connectNwcWallet(nwcRepo.getConnectionString() ?: "")
-                WalletMode.SPARK -> connectSparkWallet()
+                // Not while another wallet is being set up, see [setUpAnotherWallet].
+                WalletMode.SPARK -> if (WalletPage.ModeSelection !in pageStack) connectSparkWallet()
                 WalletMode.NONE -> {}
             }
         }
@@ -1420,34 +1498,10 @@ class WalletViewModel(
         _isLoading.value = true
         viewModelScope.launch {
             try {
-                val payInfo = Nip57.resolveLud16(address, httpClient)
-                if (payInfo == null) {
-                    _sendError.value = "Could not resolve lightning address"
-                    _isLoading.value = false
-                    return@launch
-                }
-
-                val amountMsats = amountSats * 1000
-                if (amountMsats < payInfo.minSendable || amountMsats > payInfo.maxSendable) {
-                    _sendError.value = "Amount out of range: ${payInfo.minSendable / 1000}-${payInfo.maxSendable / 1000} sats"
-                    _isLoading.value = false
-                    return@launch
-                }
-
-                val invoice = Nip57.fetchSimpleInvoice(payInfo.callback, amountMsats, httpClient)
-                if (invoice == null) {
-                    _sendError.value = "Failed to fetch invoice"
-                    _isLoading.value = false
-                    return@launch
-                }
-
-                val decoded = Bolt11.decode(invoice)
-                navigateTo(WalletPage.SendConfirm(
-                    invoice = invoice,
-                    amountSats = decoded?.amountSats ?: amountSats,
-                    paymentHash = decoded?.paymentHash,
-                    description = decoded?.description ?: address
-                ))
+                lightningAddressConfirmPage(address, amountSats, httpClient).fold(
+                    onSuccess = { navigateTo(it) },
+                    onFailure = { _sendError.value = it.message ?: "Failed to resolve address" }
+                )
             } catch (e: Exception) {
                 _sendError.value = e.message ?: "Failed to resolve address"
             } finally {
@@ -1471,19 +1525,8 @@ class WalletViewModel(
                     return@launch
                 }
                 val invoice = NofferClient.requestInvoice(noffer, signer, amountSats)
-                val decoded = Bolt11.decode(invoice)
-                // Map the payment hash to the offer's service pubkey so the
-                // transaction history resolves the payee's profile, same as zaps.
-                decoded?.paymentHash?.let { ZapSender.persistRecipient(it, noffer.pubkey) }
                 val payeeName = eventRepo.getProfileData(noffer.pubkey)?.displayString
-                navigateTo(WalletPage.SendConfirm(
-                    invoice = invoice,
-                    amountSats = decoded?.amountSats ?: amountSats,
-                    paymentHash = decoded?.paymentHash,
-                    description = decoded?.description?.takeIf { it.isNotBlank() }
-                        ?: payeeName?.let { "CLINK offer to $it" }
-                        ?: "CLINK offer"
-                ))
+                navigateTo(offerConfirmPage(noffer, amountSats, invoice, payeeName))
             } catch (e: NofferException) {
                 _sendError.value = if (e.code == 5 && e.rangeMin != null && e.rangeMax != null) {
                     "Amount out of range: ${e.rangeMin}-${e.rangeMax} sats"
@@ -2105,7 +2148,7 @@ class WalletViewModel(
         Log.d("WalletBackup", "restoreFromRelayBackup: status=${status::class.simpleName}")
         if (status !is RestoreFromRelayStatus.Found) return
         Log.d("WalletBackup", "restoreFromRelayBackup: restoring wallet ${status.walletId}, ${status.mnemonic.split(" ").size} words")
-        restoreSparkWallet(status.mnemonic)
+        if (!restoreSparkWallet(status.mnemonic)) return // stay on the page, which shows why
         _restoreFromRelayStatus.value = RestoreFromRelayStatus.Idle
         navigateHome()
     }
@@ -2252,4 +2295,61 @@ class WalletViewModel(
     fun resetDeleteBackupStatus() {
         _deleteBackupStatus.value = DeleteBackupStatus.Idle
     }
+}
+
+/**
+ * The confirm page for paying [amountSats] to a lightning address. It only opens for an
+ * invoice for exactly that amount.
+ */
+internal suspend fun lightningAddressConfirmPage(
+    address: String,
+    amountSats: Long,
+    httpClient: OkHttpClient
+): Result<WalletPage.SendConfirm> {
+    fun problem(message: String) = Result.failure<WalletPage.SendConfirm>(Exception(message))
+
+    val amountMsats = InvoiceAmountCheck.askedMsats(amountSats)
+        ?: return problem("Amount out of range: 1-${Bolt11.MAX_SATS} sats")
+    val payInfo = Nip57.resolveLud16(address, httpClient)
+        ?: return problem("Could not resolve lightning address")
+    if (amountMsats < payInfo.minSendable || amountMsats > payInfo.maxSendable) {
+        return problem("Amount out of range: ${payInfo.minSendable / 1000}-${payInfo.maxSendable / 1000} sats")
+    }
+    val invoice = Nip57.fetchSimpleInvoice(payInfo.callback, amountMsats, httpClient).getOrElse {
+        return if (it is InvoiceMismatchException) Result.failure(it) else problem("Failed to fetch invoice")
+    }
+    val decoded = Bolt11.decode(invoice)
+    return Result.success(WalletPage.SendConfirm(
+        invoice = invoice,
+        amountSats = amountSats,
+        paymentHash = decoded?.paymentHash,
+        description = decoded?.description ?: address
+    ))
+}
+
+/**
+ * The confirm page for an offer's invoice, which always shows the invoice's own amount.
+ * [typedSats] is null when the service sets the price. Throws [InvoiceMismatchException]
+ * when the invoice isn't for the typed amount, or its amount can't be read.
+ */
+internal fun offerConfirmPage(
+    noffer: NofferData,
+    typedSats: Long?,
+    invoice: String,
+    payeeName: String?
+): WalletPage.SendConfirm {
+    val checked = checkedOfferInvoice(invoice, typedSats)
+    val decoded = Bolt11.decode(invoice)
+    // Map the payment hash to the offer's service pubkey so the
+    // transaction history resolves the payee's profile, same as zaps.
+    decoded?.paymentHash?.let { ZapSender.persistRecipient(it, noffer.pubkey) }
+    return WalletPage.SendConfirm(
+        invoice = invoice,
+        // The page shows whole sats: round up, so it never shows less than will be paid.
+        amountSats = (checked.msats + 999) / 1000,
+        paymentHash = decoded?.paymentHash,
+        description = decoded?.description?.takeIf { it.isNotBlank() }
+            ?: payeeName?.let { "CLINK offer to $it" }
+            ?: "CLINK offer"
+    )
 }

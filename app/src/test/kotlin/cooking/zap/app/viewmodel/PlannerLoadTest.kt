@@ -92,6 +92,7 @@ class PlannerLoadTest {
     @get:Rule val timeout: Timeout = Timeout.seconds(60)
 
     private class TestSigner(private val inner: NostrSigner) : NostrSigner by inner {
+        // Each is read before the test hears that the signer was asked: the test may then set the next one.
         @Volatile var slow: CompletableDeferred<Unit>? = null
         @Volatile var encrypting = CompletableDeferred<Unit>()
         @Volatile var deniesSaves = false
@@ -110,16 +111,18 @@ class PlannerLoadTest {
         override suspend fun nip44Encrypt(plaintext: String, peerPubkeyHex: String): String {
             approvals.incrementAndGet()
             if (deniesSaves) throw SignerCancelledException("no")
+            val hold = slow
             encrypting.complete(Unit)
-            slow?.await()
+            hold?.await()
             return inner.nip44Encrypt(plaintext, peerPubkeyHex)
         }
 
         override suspend fun nip44Decrypt(ciphertext: String, peerPubkeyHex: String): String {
             asked += ciphertext
             if (ciphertext in locked) throw SignerCancelledException("no")
+            val hold = slowUnlock
             unlocking.complete(Unit)
-            slowUnlock?.await()
+            hold?.await()
             return inner.nip44Decrypt(ciphertext, peerPubkeyHex)
         }
     }
@@ -781,6 +784,13 @@ class PlannerLoadTest {
         assertEquals(null, vm.unsaved.value[week])
     }
 
+    /**
+     * Relays connecting makes the app send what's unsaved again, 1.5 seconds later. If they
+     * already hold it, that finds it there and clears [PlannerViewModel.unsaved], which a slow
+     * machine can miss. After this, only the test's own saves are left.
+     */
+    private suspend fun afterTheFirstResend() = delay(2_500)
+
     private suspend fun awaitWhy(vm: PlannerViewModel, why: NotSaved) {
         withTimeoutOrNull(10_000) { vm.unsaved.first { it[week] == why } }
         assertEquals(why, vm.unsaved.value[week])
@@ -1411,6 +1421,7 @@ class PlannerLoadTest {
         save(plan(1_760_000_000, me, "mon" to "Cod"))
         val vm = planner()
         open(vm)
+        afterTheFirstResend()
         quietAboutSaves += urls
         assertTrue(add(vm, "tue", "Soup"))
         saveNow(vm)
@@ -1429,6 +1440,7 @@ class PlannerLoadTest {
         save(plan(1_760_000_000, me, "mon" to "Cod"))
         val vm = planner()
         open(vm)
+        afterTheFirstResend()
         refuseEvents += urls
         storeAnyway += urls
         assertTrue(add(vm, "tue", "Soup"))
@@ -1605,6 +1617,8 @@ class PlannerLoadTest {
         phoneUnreadable = false
         save(plan(later(), me, "mon" to "Cod", "thu" to "Pizza"))
         refresh(vm)
+        // Loading can be over a few milliseconds before the week is redrawn.
+        withTimeoutOrNull(2_000) { while ("Pizza" !in shown(vm)) delay(20) }
         assertEquals(listOf("Cod", "Soup", "Tacos", "Pizza"), shown(vm))
         // And after another restart, before anything is sent.
         val again = reopen(vm)

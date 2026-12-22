@@ -39,6 +39,18 @@ internal class FakeRelays : AutoCloseable {
     /** Host to event, for everything the app published. */
     val published = CopyOnWriteArrayList<Pair<String, NostrEvent>>()
 
+    /** Whether a host takes an event. Taken ones are kept in [events]. Null, the default, is no answer. */
+    @Volatile var takes: (String, NostrEvent) -> Boolean? = { _, _ -> null }
+
+    /** Honor a request's `since` too, and always send newest first. `until` and `limit` count either way. */
+    @Volatile var pages = false
+
+    /** Requests for this kind get no answer, on any host. */
+    @Volatile var silentKind: Int? = null
+
+    /** Hosts that want a login before a request, and repeat one challenge per connection, like our inbox. */
+    val wantsLogin = CopyOnWriteArrayList<String>()
+
     private val server = MockWebServer()
     var pool: RelayPool
         private set
@@ -50,10 +62,30 @@ internal class FakeRelays : AutoCloseable {
                 Thread.sleep(connectMs)
                 if (mode(host) == Mode.DOWN) return MockResponse().setResponseCode(503)
                 return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                    private val challenge = "challenge-${System.nanoTime()}"
+                    private var loggedIn = false
+
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         val m = Json.parseToJsonElement(text).jsonArray
-                        if (m[0].jsonPrimitive.content == "EVENT") published += host to NostrEvent.fromJson(m[1].toString())
+                        if (m[0].jsonPrimitive.content == "EVENT") {
+                            val event = NostrEvent.fromJson(m[1].toString())
+                            published += host to event
+                            takes(host, event)?.let {
+                                if (it) events += host to event
+                                webSocket.send("""["OK","${event.id}",$it,""]""")
+                            }
+                        }
+                        if (m[0].jsonPrimitive.content == "AUTH") {
+                            val login = NostrEvent.fromJson(m[1].toString())
+                            if (listOf("challenge", challenge) in login.tags) loggedIn = true
+                        }
                         if (m[0].jsonPrimitive.content != "REQ") return
+                        if (host in wantsLogin && !loggedIn) {
+                            webSocket.send("[\"AUTH\",\"$challenge\"]")
+                            webSocket.send("[\"CLOSED\",${m[1]},\"auth-required: log in first\"]")
+                            return
+                        }
+                        if (m.drop(2).any { f -> f.jsonObject["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == silentKind } == true }) return
                         when (mode(host)) {
                             Mode.ANSWERS, Mode.IGNORES_UNTIL -> {
                                 val held = events.filter { (on, _) -> on == "*" || on == host }.map { it.second }
@@ -99,8 +131,9 @@ internal class FakeRelays : AutoCloseable {
 
     /** A filter with a limit gets the newest ones that match. */
     private fun newest(held: List<NostrEvent>, filter: JsonObject): List<NostrEvent> {
-        val matching = held.filter { matches(it, filter) }
-        val limit = filter["limit"]?.jsonPrimitive?.int ?: return matching
+        val since = filter["since"]?.jsonPrimitive?.long?.takeIf { pages } ?: 0
+        val matching = held.filter { it.created_at >= since && matches(it, filter) }
+        val limit = filter["limit"]?.jsonPrimitive?.int ?: if (pages) Int.MAX_VALUE else return matching
         return matching.sortedByDescending { it.created_at }.take(limit)
     }
 
@@ -110,6 +143,8 @@ internal class FakeRelays : AutoCloseable {
         return (filter["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == event.kind } ?: true) &&
             (filter["until"]?.jsonPrimitive?.long?.let { event.created_at <= it } ?: true) &&
             (list("authors")?.contains(event.pubkey) ?: true) &&
+            (list("ids")?.contains(event.id) ?: true) &&
+            (list("#p")?.any { it in tag("p") } ?: true) &&
             (list("#d")?.any { it in tag("d") } ?: true) &&
             (list("#t")?.any { it in tag("t") } ?: true)
     }
