@@ -63,6 +63,7 @@ class LiveStreamRepository {
     private val pendingFollowChatAt = ConcurrentHashMap<String, Long>()
 
     fun addActivity(event: NostrEvent) {
+        if (MuteRepository.isAppBlocked(event)) return
         val activity = Nip53.parseLiveActivity(event) ?: return
         val key = Nip53.aTagValue(activity.hostPubkey, activity.dTag)
         val existing = streams[key]
@@ -184,6 +185,7 @@ class LiveStreamRepository {
         val sats = Nip57.getZapAmountSats(event)
         if (sats <= 0) return
         val zapperPubkey = Nip57.getZapperPubkey(event) ?: return
+        if (MuteRepository.isAppBlocked(zapperPubkey)) return
         val zapMessage = Nip57.getZapMessage(event)
 
         val msg = LiveChatMessage(

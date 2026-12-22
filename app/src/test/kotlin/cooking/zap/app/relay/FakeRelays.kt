@@ -10,6 +10,7 @@ import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import okhttp3.OkHttpClient
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -40,6 +41,9 @@ internal class FakeRelays : AutoCloseable {
 
     /** Whether a host takes an event. Taken ones are kept in [events]. Null, the default, is no answer. */
     @Volatile var takes: (String, NostrEvent) -> Boolean? = { _, _ -> null }
+
+    /** Answer like a real relay: newest first, and no more than a request's `since`, `until` and `limit` allow. */
+    @Volatile var pages = false
 
     /** Requests for this kind get no answer, on any host. */
     @Volatile var silentKind: Int? = null
@@ -83,11 +87,19 @@ internal class FakeRelays : AutoCloseable {
                         if (m.drop(2).any { f -> f.jsonObject["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == silentKind } == true }) return
                         when (mode(host)) {
                             Mode.ANSWERS -> {
-                                for ((on, event) in events) {
-                                    if ((on == "*" || on == host) && m.drop(2).any { matches(event, it.jsonObject) }) {
-                                        val json = Json.parseToJsonElement(ClientMessage.event(event)).jsonArray[1]
-                                        webSocket.send("""["EVENT",${m[1]},$json]""")
-                                    }
+                                val filters = m.drop(2).map { it.jsonObject }
+                                var held = events.filter { (on, event) ->
+                                    (on == "*" || on == host) && filters.any { matches(event, it) }
+                                }.map { it.second }
+                                if (pages) {
+                                    val since = filters[0]["since"]?.jsonPrimitive?.long ?: 0
+                                    val until = filters[0]["until"]?.jsonPrimitive?.long ?: Long.MAX_VALUE
+                                    val limit = filters[0]["limit"]?.jsonPrimitive?.int ?: Int.MAX_VALUE
+                                    held = held.filter { it.created_at in since..until }.sortedByDescending { it.created_at }.take(limit)
+                                }
+                                for (event in held) {
+                                    val json = Json.parseToJsonElement(ClientMessage.event(event)).jsonArray[1]
+                                    webSocket.send("""["EVENT",${m[1]},$json]""")
                                 }
                                 webSocket.send("""["EOSE",${m[1]}]""")
                             }

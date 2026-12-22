@@ -1,5 +1,7 @@
 package cooking.zap.app.viewmodel
 
+import cooking.zap.app.repo.MuteRepository
+
 private val IMAGE_URL_REGEX = Regex(
     """https?://\S+\.(?:jpg|jpeg|png)(?:[?#]\S*)?""",
     RegexOption.IGNORE_CASE
@@ -29,7 +31,9 @@ internal fun isSplashPhoto(url: String, mimeType: String? = null): Boolean {
 }
 
 /** The pictures a food note offers the sign-in screen: its `imeta` and `image` tags, then links in its text. */
-internal fun splashPhotoUrls(tags: List<List<String>>, content: String): List<String> {
+internal fun splashPhotoUrls(tags: List<List<String>>, content: String, author: String = ""): List<String> {
+    // This screen reads relays on its own connection, before anyone is signed in.
+    if (MuteRepository.isAppBlocked(author)) return emptyList()
     val fromTags = tags.mapNotNull { tag ->
         when (tag.firstOrNull()) {
             "imeta" -> {

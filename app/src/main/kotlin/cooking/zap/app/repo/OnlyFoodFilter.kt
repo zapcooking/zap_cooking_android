@@ -56,7 +56,7 @@ class OnlyFoodFilter(
      */
     fun decideKind1(event: NostrEvent): Decision {
         if (event.created_at > nowSeconds() + FUTURE_SKEW_SECONDS) return Decision.FUTURE_DATED
-        if (event.pubkey in blockedPubkeys) return Decision.BLOCKED_PUBKEY
+        if (event.pubkey.lowercase() in blockedPubkeys) return Decision.BLOCKED_PUBKEY
         if (isUserBlocked(event.pubkey)) return Decision.USER_BLOCKED
         if (isDeleted(event.id)) return Decision.DELETED
         if (containsMutedWord(event.content)) return Decision.MUTED_WORD
@@ -87,7 +87,7 @@ class OnlyFoodFilter(
             "dc695cc14b8dc267ba1fca19e00c615d5bb91057d273d15961e0b2f64c0ed4b0",
             // npub1qvv7xqpkeugn4qsa9lqjuypjttpx6gewk3gzz80mew07lgpw57sq2u5jtf
             "0319e30036cf113a821d2fc12e10325ac26d232eb450211dfbcb9fefa02ea7a0",
-        )
+        ) + MuteRepository.APP_BLOCKED_PUBKEYS
 
         /** Count inline #hashtags in note content, mirroring the web's countContentHashtags. */
         private fun countContentHashtags(content: String): Int =

@@ -55,6 +55,8 @@ class DmRepository(
     }
     // Maps giftWrapId → messageId so we can merge relay URLs on duplicate receipt
     private val seenGiftWraps = ConcurrentHashMap<String, String>()
+    // giftWrapId → the message as saved, when some of its reactions or zaps are hidden
+    private val hiddenExtras = ConcurrentHashMap<String, DmMessage>()
     // Maps rumorId → (convKey, msgId) for associating 9735 receipts with DM messages
     private val rumorIdIndex = ConcurrentHashMap<String, Pair<String, String>>()
     private val dmRelayCache = LruCache<String, List<String>>(200)
@@ -108,13 +110,26 @@ class DmRepository(
     private fun seedFromPersistence() {
         val owner = myPubkey ?: return
         val p = persistence ?: return
-        val loaded = p.loadAll(owner)
+        seed(p.loadAll(owner))
+    }
+
+    /**
+     * Conversations with an account the app blocks stay hidden, as do its reactions and zaps.
+     * Nothing is removed from the phone; see [forSaving].
+     */
+    internal fun seed(loaded: List<Pair<String, DmMessage>>) {
         if (loaded.isEmpty()) return
         var newestSeen = 0L
         synchronized(lock) {
-            for ((convKey, msg) in loaded) {
-                if (seenGiftWraps.containsKey(msg.giftWrapId)) continue
-                seenGiftWraps[msg.giftWrapId] = msg.id
+            for ((convKey, saved) in loaded) {
+                if (seenGiftWraps.containsKey(saved.giftWrapId)) continue
+                seenGiftWraps[saved.giftWrapId] = saved.id
+                if ((saved.participants + saved.senderPubkey).any { MuteRepository.isAppBlocked(it) }) continue
+                val msg = saved.copy(
+                    reactions = saved.reactions.filterNot { MuteRepository.isAppBlocked(it.authorPubkey) },
+                    zaps = saved.zaps.filterNot { MuteRepository.isAppBlocked(it.zapperPubkey) },
+                )
+                if (msg != saved) hiddenExtras[saved.giftWrapId] = saved
                 if (msg.rumorId.isNotEmpty()) {
                     rumorIdIndex[msg.rumorId] = Pair(convKey, msg.id)
                 }
@@ -133,6 +148,15 @@ class DmRepository(
         }
         if (newestSeen > lastReadDmTimestamp) _hasUnreadDms.value = true
         updateConversationList()
+    }
+
+    /** [msg] with its hidden reactions and zaps put back, so saving it again doesn't erase them. */
+    internal fun forSaving(msg: DmMessage): DmMessage {
+        val saved = hiddenExtras[msg.giftWrapId] ?: return msg
+        return msg.copy(
+            reactions = saved.reactions.filter { MuteRepository.isAppBlocked(it.authorPubkey) } + msg.reactions,
+            zaps = saved.zaps.filter { MuteRepository.isAppBlocked(it.zapperPubkey) } + msg.zaps,
+        )
     }
 
     /**
@@ -271,6 +295,7 @@ class DmRepository(
      * in conversation [convKey].
      */
     fun addZap(convKey: String, messageId: String, zap: DmZap) {
+        if (MuteRepository.isAppBlocked(zap.zapperPubkey)) return
         var updated: DmMessage? = null
         synchronized(lock) {
             val messages = conversations.get(convKey) ?: return
@@ -303,7 +328,7 @@ class DmRepository(
                 }
             }
         }
-        updated?.let { msg -> myPubkey?.let { persistence?.queueMessage(it, msg) } }
+        updated?.let { msg -> myPubkey?.let { persistence?.queueMessage(it, forSaving(msg)) } }
         updateConversationList()
     }
 
@@ -312,6 +337,7 @@ class DmRepository(
      * If the original message was sent by the local user, also emits a DM_REACTION notification.
      */
     fun addReaction(convKey: String, messageId: String, reaction: DmReaction) {
+        if (MuteRepository.isAppBlocked(reaction.authorPubkey)) return
         var updated: DmMessage? = null
         synchronized(lock) {
             val messages = conversations.get(convKey) ?: return
@@ -348,7 +374,7 @@ class DmRepository(
                 }
             }
         }
-        updated?.let { msg -> myPubkey?.let { persistence?.queueMessage(it, msg) } }
+        updated?.let { msg -> myPubkey?.let { persistence?.queueMessage(it, forSaving(msg)) } }
         updateConversationList()
     }
 
@@ -500,6 +526,7 @@ class DmRepository(
             conversationParticipants.clear()
             conversationKeyCache.evictAll()
             seenGiftWraps.clear()
+            hiddenExtras.clear()
             rumorIdIndex.clear()
             dmRelayCache.evictAll()
             dmNotifItems.clear()
