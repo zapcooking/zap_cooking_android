@@ -17,9 +17,14 @@ concurrency:
 
 jobs:
   unit-tests:
-    name: Android unit tests
+    name: Android unit tests (${{ matrix.flavor }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      # A failure in one flavor doesn't hide the other's results.
+      fail-fast: false
+      matrix:
+        flavor: [Zapstore, Play]
     steps:
       # The default checkout is the PR merged into its base. Depth 2 brings in
       # both parents, so the summary can name the two commits that were tested.
@@ -34,12 +39,9 @@ jobs:
           java-version: '21'
           cache: gradle
       - name: Run the tests
-        # --continue: a failure in one flavor doesn't hide the other's results.
-        run: >-
-          ./gradlew --no-daemon --console=plain --continue
-          testZapstoreDebugUnitTest testPlayDebugUnitTest
+        run: ./gradlew --no-daemon --console=plain test${{ matrix.flavor }}DebugUnitTest
       - name: Count the tests
-        # Also fails the job when a flavor has no results, which Gradle can
+        # Also fails the job when there are no results, which Gradle can
         # report as a success.
         if: ${{ !cancelled() }}
-        run: python3 .github/scripts/unit_test_summary.py testZapstoreDebugUnitTest testPlayDebugUnitTest
+        run: python3 .github/scripts/unit_test_summary.py test${{ matrix.flavor }}DebugUnitTest
