@@ -982,6 +982,12 @@ class GroceryLoadTest {
     private fun deletionDate(url: String = urls[0]) =
         synchronized(stored) { deletions[url]?.lastOrNull()?.at() }
 
+    /** The app goes on once one relay has taken the deletion, so this one may not have it yet. */
+    private suspend fun awaitDeletionDate(at: Long) {
+        withTimeoutOrNull(5_000) { while (deletionDate() != at) delay(20) }
+        assertEquals(at, deletionDate())
+    }
+
     @Test
     fun deleteIsDatedAtTheVersionOnScreen() = runBlocking {
         save(list(1_760_000_000, "Milk"))
@@ -989,7 +995,7 @@ class GroceryLoadTest {
         val result = nextResult()
         delete()
         assertEquals(WriteResult.Ok("a"), result.await())
-        assertEquals(1_760_000_000L, deletionDate())
+        awaitDeletionDate(1_760_000_000L)
         // So one saved somewhere else meanwhile survives.
         save(list(1_760_000_100, "Milk", "Bread"))
         load()
@@ -1009,7 +1015,7 @@ class GroceryLoadTest {
         // Seen now, so it can be.
         delete()
         assertNull(shown())
-        assertEquals(1_760_000_100L, deletionDate())
+        awaitDeletionDate(1_760_000_100L)
     }
 
     @Test
@@ -1164,6 +1170,8 @@ class GroceryLoadTest {
         delete(id)
         assertNull(shown(id))
         assertFalse(me.deleting.isCompleted)
+        // The phone is written to in the background.
+        settle()
         assertNull(phone[me.pubkeyHex])
     }
 
