@@ -234,6 +234,17 @@ class SparkPhraseTest {
         assertFalse(nwc.contains("wisp_spark") || nwc.contains("spark_mnemonic"))
     }
 
+    /** Its late verdict used to replace the state of the wallet in use by then. */
+    @Test
+    fun `leaving an NWC wallet stops its check`() {
+        val wallet = File(mainDir, "viewmodel/WalletViewModel.kt").readText()
+        for (name in listOf(
+            "fun disconnectWallet(", "fun deleteWallet(", "fun suspendForAccountSwitch(", "private fun connectSparkWallet("
+        )) {
+            assertTrue(name, wallet.body(name, "\n    }\n").contains("livenessProbeJob?.cancel()"))
+        }
+    }
+
     /** A read that throws here would stop the app as the feed or the Wallet tab opens. */
     @Test
     fun `the wallet only reads the phrase through the safe readers`() {
