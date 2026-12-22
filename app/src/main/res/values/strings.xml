@@ -1345,6 +1345,7 @@
     <string name="wallet_restore_seed_subtitle">12 words from a Spark-based wallet</string>
     <string name="wallet_restore_relays_title">Restore from relays</string>
     <string name="wallet_restore_relays_subtitle">Encrypted backup from another device</string>
+    <string name="wallet_phrase_not_saved">This wallet couldn\'t be saved on your phone. Nothing was changed. Please try again.</string>
     <string name="wallet_close">Close</string>
     <string name="wallet_nwc_connection_string">NWC Connection String</string>
     <string name="wallet_connect">Connect</string>

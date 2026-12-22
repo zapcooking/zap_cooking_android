@@ -277,6 +277,9 @@ fun WalletScreen(
             }
         }
     ) { padding ->
+        val phraseNotSaved = if (viewModel.phraseNotSaved.collectAsState().value) {
+            stringResource(R.string.wallet_phrase_not_saved)
+        } else null
         when (walletState) {
             is WalletState.NotConnected,
             is WalletState.Connecting,
@@ -285,6 +288,7 @@ fun WalletScreen(
                 if (currentPage is WalletPage.RestoreFromRelay) {
                     RestoreFromRelayContent(
                         status = viewModel.restoreFromRelayStatus.collectAsState().value,
+                        error = phraseNotSaved ?: viewModel.sendError.collectAsState().value,
                         onSearch = { viewModel.searchRelayBackup() },
                         onRestore = { viewModel.restoreFromRelayBackup() },
                         onSelectBackup = { viewModel.selectBackupToRestore(it) },
@@ -336,7 +340,7 @@ fun WalletScreen(
                                 nwcRestoreState = viewModel.nwcRestoreState.collectAsState().value,
                                 onConnectionStringChange = { viewModel.updateConnectionString(it) },
                                 onConnect = { viewModel.connectNwcWallet() },
-                                onDisconnect = { viewModel.disconnectWallet() },
+                                onDisconnect = { viewModel.cancelNwcSetup() },
                                 onRestoreNwc = { viewModel.acceptNwcRestore() },
                                 onClose = { viewModel.navigateHome() }
                             )
@@ -344,6 +348,7 @@ fun WalletScreen(
                                 walletState = walletState,
                                 statusLines = viewModel.statusLines.collectAsState().value,
                                 canUseDefaultWallet = viewModel.keyRepo.hasKeypair(),
+                                phraseNotSaved = phraseNotSaved,
                                 onClose = { viewModel.navigateHome() },
                                 onUseDefaultWallet = { viewModel.useDefaultWallet() },
                                 onCreateWallet = { viewModel.generateSparkWallet() },
@@ -355,7 +360,7 @@ fun WalletScreen(
                             )
                             is WalletPage.SparkRestoreSeed -> SparkRestoreSeedContent(
                                 restoreMnemonic = viewModel.restoreMnemonic.collectAsState().value,
-                                error = viewModel.sendError.collectAsState().value,
+                                error = phraseNotSaved ?: viewModel.sendError.collectAsState().value,
                                 walletState = walletState,
                                 statusLines = viewModel.statusLines.collectAsState().value,
                                 onRestoreMnemonicChange = { viewModel.updateRestoreMnemonic(it) },
@@ -647,6 +652,7 @@ isSyncing = viewModel.isSyncing.collectAsState().value,
                     )
                     is WalletPage.RestoreFromRelay -> RestoreFromRelayContent(
                         status = viewModel.restoreFromRelayStatus.collectAsState().value,
+                        error = phraseNotSaved ?: viewModel.sendError.collectAsState().value,
                         onSearch = { viewModel.searchRelayBackup() },
                         onRestore = { viewModel.restoreFromRelayBackup() },
                         onSelectBackup = { viewModel.selectBackupToRestore(it) },
@@ -3885,6 +3891,7 @@ private fun SparkSetupContent(
     walletState: WalletState,
     statusLines: List<String>,
     canUseDefaultWallet: Boolean,
+    phraseNotSaved: String?,
     onClose: () -> Unit,
     onUseDefaultWallet: () -> Unit,
     onCreateWallet: () -> Unit,
@@ -4029,10 +4036,11 @@ private fun SparkSetupContent(
             }
         }
 
-        if (walletState is WalletState.Error) {
+        val error = phraseNotSaved ?: (walletState as? WalletState.Error)?.message
+        if (error != null) {
             Spacer(Modifier.height(16.dp))
             Text(
-                walletState.message,
+                error,
                 color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodySmall
             )
@@ -5611,6 +5619,7 @@ private fun BackupToRelayContent(
 @Composable
 private fun RestoreFromRelayContent(
     status: RestoreFromRelayStatus,
+    error: String?,
     onSearch: () -> Unit,
     onRestore: () -> Unit,
     onSelectBackup: (BackupEntry) -> Unit,
@@ -5717,6 +5726,16 @@ private fun RestoreFromRelayContent(
                 )
 
                 Spacer(Modifier.height(24.dp))
+
+                if (error != null) {
+                    Text(
+                        error,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(16.dp))
+                }
 
                 Button(
                     onClick = onRestore,
