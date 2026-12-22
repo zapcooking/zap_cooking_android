@@ -92,6 +92,7 @@ class PlannerLoadTest {
     @get:Rule val timeout: Timeout = Timeout.seconds(60)
 
     private class TestSigner(private val inner: NostrSigner) : NostrSigner by inner {
+        // Each is read before the test hears that the signer was asked: the test may then set the next one.
         @Volatile var slow: CompletableDeferred<Unit>? = null
         @Volatile var encrypting = CompletableDeferred<Unit>()
         @Volatile var deniesSaves = false
@@ -110,16 +111,18 @@ class PlannerLoadTest {
         override suspend fun nip44Encrypt(plaintext: String, peerPubkeyHex: String): String {
             approvals.incrementAndGet()
             if (deniesSaves) throw SignerCancelledException("no")
+            val hold = slow
             encrypting.complete(Unit)
-            slow?.await()
+            hold?.await()
             return inner.nip44Encrypt(plaintext, peerPubkeyHex)
         }
 
         override suspend fun nip44Decrypt(ciphertext: String, peerPubkeyHex: String): String {
             asked += ciphertext
             if (ciphertext in locked) throw SignerCancelledException("no")
+            val hold = slowUnlock
             unlocking.complete(Unit)
-            slowUnlock?.await()
+            hold?.await()
             return inner.nip44Decrypt(ciphertext, peerPubkeyHex)
         }
     }
