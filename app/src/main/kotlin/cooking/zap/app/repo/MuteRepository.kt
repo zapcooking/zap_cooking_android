@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import cooking.zap.app.nostr.MuteList
 import cooking.zap.app.nostr.Nip51
+import cooking.zap.app.nostr.Nip53
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -225,7 +226,17 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
             "e859f7912433cf3d3551e07dc31f9c964d4b464e3ff1449ddf0c2fbf8abc8d7f",
         )
 
-        fun isAppBlocked(pubkey: String): Boolean = pubkey in APP_BLOCKED_PUBKEYS
+        /** Keys are hex, so letter case doesn't matter. */
+        fun isAppBlocked(pubkey: String): Boolean = pubkey.lowercase() in APP_BLOCKED_PUBKEYS
+
+        /**
+         * Whether [event] is by one of these accounts, or is a live stream that names one as
+         * its host. A streaming service signs the stream, so its author says nothing.
+         */
+        fun isAppBlocked(event: NostrEvent): Boolean = isAppBlocked(event.pubkey) ||
+            (event.kind == Nip53.KIND_LIVE_ACTIVITY && event.tags.any {
+                it.size >= 4 && it[0] == "p" && it[3].equals("Host", ignoreCase = true) && isAppBlocked(it[1])
+            })
 
         private fun prefsName(pubkeyHex: String?): String =
             if (pubkeyHex != null) "wisp_mutes_$pubkeyHex" else "wisp_mutes"

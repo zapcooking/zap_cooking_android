@@ -470,7 +470,7 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
                         }
                         // Accounts the app blocks for everyone never reach a screen, so
                         // screens that don't check mutes (profiles, comments) need no check.
-                        val shouldEmit = if (MuteRepository.isAppBlocked(msg.event.pubkey)) {
+                        val shouldEmit = if (MuteRepository.isAppBlocked(msg.event)) {
                             false
                         } else if (bypassDedup) {
                             true

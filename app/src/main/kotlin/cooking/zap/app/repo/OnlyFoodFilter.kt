@@ -56,7 +56,7 @@ class OnlyFoodFilter(
      */
     fun decideKind1(event: NostrEvent): Decision {
         if (event.created_at > nowSeconds() + FUTURE_SKEW_SECONDS) return Decision.FUTURE_DATED
-        if (event.pubkey in blockedPubkeys) return Decision.BLOCKED_PUBKEY
+        if (event.pubkey.lowercase() in blockedPubkeys) return Decision.BLOCKED_PUBKEY
         if (isUserBlocked(event.pubkey)) return Decision.USER_BLOCKED
         if (isDeleted(event.id)) return Decision.DELETED
         if (containsMutedWord(event.content)) return Decision.MUTED_WORD

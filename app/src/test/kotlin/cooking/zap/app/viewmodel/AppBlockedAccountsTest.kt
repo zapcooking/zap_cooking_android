@@ -4,8 +4,12 @@ import android.app.Application
 import android.content.SharedPreferences
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import cooking.zap.app.db.EventEntity
+import cooking.zap.app.db.toNostrEvent
 import cooking.zap.app.fresh.FreshFeedWiring
 import cooking.zap.app.nostr.ClientMessage
+import cooking.zap.app.nostr.DmMessage
+import cooking.zap.app.nostr.DmZap
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.LocalSigner
@@ -16,11 +20,14 @@ import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayEvent
 import cooking.zap.app.relay.SubscriptionManager
 import cooking.zap.app.repo.ContactRepository
+import cooking.zap.app.repo.DmRepository
 import cooking.zap.app.repo.EventRepository
+import cooking.zap.app.repo.LiveStreamRepository
 import cooking.zap.app.repo.MetadataFetcher
 import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.OnlyFoodFilter
 import cooking.zap.app.repo.ProfileRepository
+import cooking.zap.app.repo.RelayListRepository
 import cooking.zap.app.viewmodel.thread.ThreadItem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -224,6 +231,133 @@ class AppBlockedAccountsTest {
         withTimeout(10_000) { done.await() }
         listening.cancel()
         assertEquals(setOf(ok.id), got.map { it.id }.toSet())
+    }
+
+    // ---- saved events, zaps and live streams ---------------------------------
+
+    @Test fun `saved events of theirs are never read back`() {
+        // Every read of the phone's database makes its events with this one function.
+        fun saved(by: String) = EventEntity(eventId = "1", pubkey = by, kind = 30023, content = "made-up recipe", tags = """[["d","x"]]""")
+        assertNull(saved(spam).toNostrEvent())
+        assertNull(saved(spam.uppercase()).toNostrEvent())
+        assertEquals(listOf(listOf("d", "x")), saved(cook).toNostrEvent()!!.tags)
+    }
+
+    @Test fun `letter case in a key doesn't matter`() {
+        assertTrue(MuteRepository.APP_BLOCKED_PUBKEYS.all { mutes.isBlocked(it.uppercase()) })
+        assertTrue(MuteRepository.isAppBlocked(ev(spam.uppercase())))
+        assertFalse(mutes.isBlocked(cook.uppercase()))
+
+        // Posts, reposts and polls, for these three and the two blocked only in OnlyFood.
+        val feed = EventRepository(null, mutes)
+        val kept = ev(cook)
+        val reposted = ev(cook)
+        for (key in OnlyFoodFilter.BLOCKED_PUBKEYS) {
+            feed.addHashtagFeedEvent(ev(key.uppercase()))
+            feed.addHashtagFeedEvent(repostOf(ev(key.uppercase())))
+            feed.addHashtagFeedEvent(ev(key.uppercase(), 1068, "made-up poll", listOf(listOf("option", "a", "yes"), listOf("option", "b", "no"))))
+        }
+        feed.addHashtagFeedEvent(kept)
+        feed.addHashtagFeedEvent(repostOf(reposted))
+        val shown = runBlocking { withTimeout(5_000) { feed.relayFeed.first { it.size >= 2 } } }
+        assertEquals(setOf(kept.id, reposted.id), shown.map { it.id }.toSet())
+    }
+
+    /** A receipt signed by a wallet service, for 1,000 sats sent by [sender]. */
+    private fun zap(sender: String, vararg target: List<String>) = ev(
+        "f".repeat(64), 9735, "",
+        target.toList() + listOf(
+            listOf("bolt11", "lnbc10u1madeup"),
+            listOf("description", json(ev(sender, 9734, "made-up zap message", target.toList() + listOf(listOf("amount", "1000000"), listOf("poll_option", "0"))))),
+        ),
+    )
+
+    @Test fun `a zap from them isn't counted or shown under a post`() {
+        val post = ev(cook, 6969, "made-up zap poll", listOf(listOf("poll_option", "0", "yes"), listOf("poll_option", "1", "no")))
+        repo.cacheEvent(post)
+        repo.addEvent(zap(spam, listOf("e", post.id)))
+        repo.addEvent(zap(spam.uppercase(), listOf("e", post.id)))
+        assertTrue(repo.getZapDetails(post.id).isEmpty())
+        assertEquals(0L, repo.getZapSats(post.id))
+        assertEquals(0L, repo.getZapPollTotalSats(post.id))
+        repo.addEvent(zap(cook, listOf("e", post.id)))
+        assertEquals(listOf(cook), repo.getZapDetails(post.id).map { it.pubkey })
+        assertEquals(1000L, repo.getZapSats(post.id))
+        assertEquals(1000L, repo.getZapPollTotalSats(post.id))
+    }
+
+    @Test fun `a zap from them on a private message isn't shown`() {
+        val dms = DmRepository(pubkeyHex = cook)
+        dms.addMessage(DmMessage("m", cook, "hello", now, "wrap", rumorId = "r"), "chat")
+        dms.addZap("chat", "r", DmZap(spam, 21, now))
+        dms.addZap("chat", "r", DmZap("d".repeat(64), 21, now))
+        assertEquals(listOf("d".repeat(64)), dms.getConversation("chat").single().zaps.map { it.zapperPubkey })
+    }
+
+    @Test fun `a zap from them isn't shown in live chat`() {
+        val live = LiveStreamRepository()
+        live.setCurrentStream("s")
+        live.addStreamZap(zap(spam, listOf("a", "s")), "s")
+        assertTrue(live.currentChatMessages.value.isEmpty())
+        assertEquals(0L, live.streamZapTotal.value)
+        live.addStreamZap(zap(cook, listOf("a", "s")), "s")
+        assertEquals(listOf(cook), live.currentChatMessages.value.map { it.senderPubkey })
+    }
+
+    /** A live stream signed by a streaming service, which names its [host]. */
+    private fun stream(host: String, d: String) = ev(
+        "f".repeat(64), 30311, "",
+        listOf(
+            listOf("d", d), listOf("title", "made-up stream"), listOf("status", "live"),
+            listOf("streaming", "https://x.example/a.m3u8"), listOf("p", host, "", "Host"),
+        ),
+        at = System.currentTimeMillis() / 1000,
+    )
+
+    @Test fun `a live stream they host isn't listed, and doesn't get past the relay connection`() = runBlocking {
+        val live = LiveStreamRepository()
+        val ok = stream(cook, "ok")
+        listOf(stream(spam, "a"), stream(spam.uppercase(), "b"), ok).forEach(live::addActivity)
+        assertEquals(listOf("ok"), live.liveStreams.value.values.map { it.activity.dTag })
+
+        listOf(stream(spam, "a"), stream(spam.uppercase(), "b"), ok).forEach { relays.events += "*" to it }
+        val got = mutableListOf<String>()
+        val listening = scope.async(Dispatchers.Unconfined) { pool.relayEvents.collect { got += it.event.id } }
+        val done = scope.async(Dispatchers.Unconfined) { pool.eoseSignals.first { it == "live-activities" } }
+        pool.sendToRelayOrEphemeral("wss://relay.example.com", ClientMessage.req("live-activities", Filter(kinds = listOf(30311))))
+        withTimeout(10_000) { done.await() }
+        listening.cancel()
+        assertEquals(listOf(ok.id), got)
+    }
+
+    @Test fun `older live chat keeps loading past one of their messages`() = runBlocking {
+        val key = "30311:$cook:show"
+        fun chat(by: String, at: Long) = ev(by, 1311, "made-up chat", listOf(listOf("a", key)), at)
+        val all = (1..130L).map { chat(cook, now + it) }
+        relays.pages = true
+        all.forEach { relays.events += "*" to it }
+        relays.events += "*" to chat(spam, now + 60) // inside the second page of 50
+
+        val live = LiveStreamRepository()
+        scope.async(Dispatchers.Unconfined) {
+            pool.relayEvents.collect { if (it.subscriptionId.startsWith("live-chat-")) live.addChatMessage(it.event) }
+        }
+        val lists = RelayListRepository(app)
+        lists.updateFromEvent(ev(cook, 10002, "", listOf(listOf("r", "wss://relay.example.com"))))
+        val vm = opened(LiveStreamViewModel(app))
+        vm.init(
+            cook, "show", live, pool, lists, relays.outboxRouter(cook), SubscriptionManager(pool),
+            ContactRepository(app), profiles, listOf("wss://relay.example.com"),
+        )
+        suspend fun until(what: () -> Boolean) = withTimeout(20_000) { while (!what()) kotlinx.coroutines.delay(20) }
+        until { live.chatMessageCount(key) >= 50 && !vm.isLoadingOlder.value }
+        repeat(10) {
+            if (!vm.hasMoreChatHistory.value) return@repeat
+            vm.loadOlderMessages()
+            until { !vm.isLoadingOlder.value }
+        }
+        assertFalse(vm.hasMoreChatHistory.value)
+        assertEquals(130, live.chatMessageCount(key))
     }
 
     // ---- the member's own list -----------------------------------------------

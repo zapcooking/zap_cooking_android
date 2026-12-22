@@ -271,6 +271,7 @@ class DmRepository(
      * in conversation [convKey].
      */
     fun addZap(convKey: String, messageId: String, zap: DmZap) {
+        if (MuteRepository.isAppBlocked(zap.zapperPubkey)) return
         var updated: DmMessage? = null
         synchronized(lock) {
             val messages = conversations.get(convKey) ?: return

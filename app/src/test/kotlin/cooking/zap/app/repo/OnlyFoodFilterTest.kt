@@ -245,6 +245,7 @@ class OnlyFoodFilterTest {
             "e859f7912433cf3d3551e07dc31f9c964d4b464e3ff1449ddf0c2fbf8abc8d7f",
         )) {
             assertEquals(OnlyFoodFilter.Decision.BLOCKED_PUBKEY, f.decideKind1(ev("spam", pubkey = pubkey, content = "food")))
+            assertEquals(OnlyFoodFilter.Decision.BLOCKED_PUBKEY, f.decideKind1(ev("spam", pubkey = pubkey.uppercase(), content = "food")))
         }
     }
 
