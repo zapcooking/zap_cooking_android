@@ -199,6 +199,7 @@ import cooking.zap.app.viewmodel.DeleteBackupStatus
 import cooking.zap.app.viewmodel.RelayBackupInfo
 import cooking.zap.app.viewmodel.BackupEntry
 import cooking.zap.app.viewmodel.RestoreFromRelayStatus
+import cooking.zap.app.viewmodel.StoredWallet
 import cooking.zap.app.viewmodel.WalletPage
 import cooking.zap.app.viewmodel.WalletState
 import cooking.zap.app.viewmodel.WalletViewModel
@@ -251,7 +252,6 @@ fun WalletScreen(
     // iOS — leaves more headroom for the centered logo + title layout.
     val hideAppBar = currentPage is WalletPage.Home ||
         currentPage is WalletPage.Transactions ||
-        currentPage is WalletPage.ModeSelection ||
         currentPage is WalletPage.NwcSetup ||
         currentPage is WalletPage.SparkSetup ||
         currentPage is WalletPage.SparkRestoreSeed
@@ -302,6 +302,8 @@ fun WalletScreen(
                            currentPage !is WalletPage.SparkSetup &&
                            currentPage !is WalletPage.SparkRestoreSeed &&
                            currentPage !is WalletPage.SparkBackup) {
+                    val stored = if (currentPage is WalletPage.ModeSelection) StoredWallet.NONE
+                        else viewModel.storedWallet()
                     // Mode picker — must NOT live inside a verticalScroll, otherwise
                     // weighted spacers collapse and the two rows ride up to the top
                     // of the page instead of anchoring near the bottom.
@@ -311,10 +313,19 @@ fun WalletScreen(
                             .padding(padding)
                             .padding(horizontal = 16.dp)
                     ) {
-                        WalletModeSelectionContent(
-                            onSelectNwc = { viewModel.selectNwcMode() },
-                            onSelectSpark = { viewModel.selectSparkMode() }
-                        )
+                        if (stored == StoredWallet.NONE) {
+                            WalletModeSelectionContent(
+                                onSelectNwc = { viewModel.selectNwcMode() },
+                                onSelectSpark = { viewModel.selectSparkMode() }
+                            )
+                        } else {
+                            StoredWalletContent(
+                                stored = stored,
+                                onRetry = { viewModel.retryStoredWallet() },
+                                onSetUpAnother = { viewModel.setUpAnotherWallet() },
+                                onConnectNwc = { viewModel.selectNwcMode() }
+                            )
+                        }
                     }
                 } else {
                     // Setup screens (NwcSetup / SparkSetup / SparkRestoreSeed)
@@ -345,8 +356,6 @@ fun WalletScreen(
                                 onClose = { viewModel.navigateHome() }
                             )
                             is WalletPage.SparkSetup -> SparkSetupContent(
-                                walletState = walletState,
-                                statusLines = viewModel.statusLines.collectAsState().value,
                                 canUseDefaultWallet = viewModel.keyRepo.hasKeypair(),
                                 phraseNotSaved = phraseNotSaved,
                                 onClose = { viewModel.navigateHome() },
@@ -361,8 +370,6 @@ fun WalletScreen(
                             is WalletPage.SparkRestoreSeed -> SparkRestoreSeedContent(
                                 restoreMnemonic = viewModel.restoreMnemonic.collectAsState().value,
                                 error = phraseNotSaved ?: viewModel.sendError.collectAsState().value,
-                                walletState = walletState,
-                                statusLines = viewModel.statusLines.collectAsState().value,
                                 onRestoreMnemonicChange = { viewModel.updateRestoreMnemonic(it) },
                                 onRestoreWallet = { viewModel.restoreSparkWallet() },
                                 onBack = { viewModel.navigateBack() }
@@ -3575,6 +3582,64 @@ private fun TxDetailRow(
 
 // --- Wallet Mode Selection ---
 
+/** The built-in wallet on this phone while it connects, and when it can't. */
+@Composable
+private fun StoredWalletContent(
+    stored: StoredWallet,
+    onRetry: () -> Unit,
+    onSetUpAnother: () -> Unit,
+    onConnectNwc: () -> Unit
+) {
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        if (stored == StoredWallet.CONNECTING) {
+            CircularProgressIndicator()
+            Spacer(Modifier.height(16.dp))
+            Text(
+                stringResource(R.string.wallet_connecting),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            return@Column
+        }
+        val cantOpen = stored == StoredWallet.CANT_OPEN
+        Text(
+            stringResource(R.string.wallet_cant_connect_title),
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSurface,
+            textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(12.dp))
+        Text(
+            stringResource(if (cantOpen) R.string.wallet_cant_open_body else R.string.wallet_cant_connect_body),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(24.dp))
+        if (cantOpen) {
+            // Setting up another Spark wallet is refused here: it can't keep a phrase it can't read.
+            TextButton(onClick = onConnectNwc) { Text(stringResource(R.string.wallet_nwc_subtitle)) }
+        } else {
+            Button(onClick = onRetry, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.wallet_cant_connect_try_again))
+            }
+            Spacer(Modifier.height(12.dp))
+            TextButton(onClick = onSetUpAnother) { Text(stringResource(R.string.wallet_set_up_another)) }
+            Text(
+                stringResource(R.string.wallet_set_up_another_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+}
+
 @Composable
 private fun WalletModeSelectionContent(
     onSelectNwc: () -> Unit,
@@ -3888,8 +3953,6 @@ private fun SparkOptionRow(
 
 @Composable
 private fun SparkSetupContent(
-    walletState: WalletState,
-    statusLines: List<String>,
     canUseDefaultWallet: Boolean,
     phraseNotSaved: String?,
     onClose: () -> Unit,
@@ -3898,8 +3961,6 @@ private fun SparkSetupContent(
     onRestoreFromSeed: () -> Unit,
     onRestoreFromRelay: () -> Unit
 ) {
-    val isConnecting = walletState is WalletState.Connecting
-
     Column(modifier = Modifier.fillMaxWidth()) {
         Spacer(Modifier.height(12.dp))
         // Top-right Close button — full dismiss back to mode picker.
@@ -4036,40 +4097,13 @@ private fun SparkSetupContent(
             }
         }
 
-        val error = phraseNotSaved ?: (walletState as? WalletState.Error)?.message
-        if (error != null) {
+        if (phraseNotSaved != null) {
             Spacer(Modifier.height(16.dp))
             Text(
-                error,
+                phraseNotSaved,
                 color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodySmall
             )
-        }
-
-        if (isConnecting) {
-            Spacer(Modifier.height(20.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                Spacer(Modifier.width(12.dp))
-                Text("Connecting...", style = MaterialTheme.typography.bodyMedium)
-            }
-        }
-
-        if (statusLines.isNotEmpty()) {
-            Spacer(Modifier.height(12.dp))
-            Column(modifier = Modifier.fillMaxWidth()) {
-                statusLines.forEach { line ->
-                    Text(
-                        line,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
         }
     }
 }
@@ -4080,14 +4114,10 @@ private fun SparkSetupContent(
 private fun SparkRestoreSeedContent(
     restoreMnemonic: String,
     error: String?,
-    walletState: WalletState,
-    statusLines: List<String>,
     onRestoreMnemonicChange: (String) -> Unit,
     onRestoreWallet: () -> Unit,
     onBack: () -> Unit
 ) {
-    val isConnecting = walletState is WalletState.Connecting
-
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) {
@@ -4138,35 +4168,9 @@ private fun SparkRestoreSeedContent(
         Button(
             onClick = onRestoreWallet,
             modifier = Modifier.fillMaxWidth(),
-            enabled = restoreMnemonic.isNotBlank() && !isConnecting
+            enabled = restoreMnemonic.isNotBlank()
         ) {
             Text("Restore Wallet")
-        }
-
-        if (isConnecting) {
-            Spacer(Modifier.height(20.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                Spacer(Modifier.width(12.dp))
-                Text("Connecting...", style = MaterialTheme.typography.bodyMedium)
-            }
-        }
-
-        if (statusLines.isNotEmpty()) {
-            Spacer(Modifier.height(12.dp))
-            Column(modifier = Modifier.fillMaxWidth()) {
-                statusLines.forEach { line ->
-                    Text(
-                        line,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
         }
     }
 }

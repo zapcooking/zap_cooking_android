@@ -44,6 +44,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import cooking.zap.app.BuildConfig
@@ -113,6 +114,22 @@ private fun SharedPreferences.Editor.putOrRemove(key: String, value: String?): S
 internal fun storedOrDefaultPhrase(prefs: SharedPreferences, derive: () -> String): String =
     prefs.getString(KEY_MNEMONIC, null)
         ?: derive().also { check(replacePhrase(prefs, it)) { "Could not save the default wallet" } }
+
+/** Whether a recovery phrase is stored, and whether this phone can still read it. */
+enum class StoredPhrase { NONE, READABLE, UNREADABLE }
+
+internal fun storedPhrase(prefs: SharedPreferences): StoredPhrase = try {
+    if (prefs.getString(KEY_MNEMONIC, null) != null) StoredPhrase.READABLE else StoredPhrase.NONE
+} catch (e: Exception) {
+    StoredPhrase.UNREADABLE // it can't be decrypted
+}
+
+/** The stored phrase, or null if there is none or it can't be read. [storedPhrase] tells which. */
+internal fun readPhrase(prefs: SharedPreferences): String? = try {
+    prefs.getString(KEY_MNEMONIC, null)
+} catch (e: Exception) {
+    null
+}
 
 class SparkRepository(
     private val context: Context,
@@ -202,6 +219,10 @@ class SparkRepository(
     private val _isConnected = MutableStateFlow(false)
     override val isConnected: StateFlow<Boolean> = _isConnected
 
+    /** The last [connect] ended in an error. It isn't tried again until the next [connect]. */
+    private val _connectFailed = MutableStateFlow(false)
+    val connectFailed: StateFlow<Boolean> = _connectFailed
+
     private val _statusLog = MutableSharedFlow<String>(extraBufferCapacity = 32)
     override val statusLog: SharedFlow<String> = _statusLog
 
@@ -244,7 +265,11 @@ class SparkRepository(
 
     // --- Mnemonic management ---
 
-    fun hasMnemonic(): Boolean = encPrefs.getString(KEY_MNEMONIC, null) != null
+    /** Never throws: the feed and the Wallet tab ask as they open. */
+    fun storedPhrase(): StoredPhrase = storedPhrase(encPrefs)
+
+    /** True if there is a phrase this phone can read, so a wallet to connect. */
+    fun hasMnemonic(): Boolean = storedPhrase() == StoredPhrase.READABLE
 
     override fun hasConnection(): Boolean = hasMnemonic()
 
@@ -359,7 +384,7 @@ class SparkRepository(
         return true
     }
 
-    fun getMnemonic(): String? = encPrefs.getString(KEY_MNEMONIC, null)
+    fun getMnemonic(): String? = readPhrase(encPrefs)
 
     /** Remove the current phrase. Phrases kept by [saveMnemonic] stay. */
     fun clearMnemonic() {
@@ -386,15 +411,18 @@ class SparkRepository(
      * banner over a non-default restored wallet on iOS; mirror fix here).
      */
     fun isDefaultWallet(privkey: ByteArray): Boolean {
-        val current = encPrefs.getString(KEY_MNEMONIC, null) ?: return false
+        val current = getMnemonic() ?: return false
         val wordlist = BIP39_WORDS
         if (wordlist.size < 2048) return false
         val derived = entropyToMnemonic(Keys.deriveSparkEntropy(privkey), wordlist)
         return normalizePhrase(current) == normalizePhrase(derived)
     }
 
-    fun isSeedBackupAcknowledged(): Boolean =
+    fun isSeedBackupAcknowledged(): Boolean = try {
         encPrefs.getBoolean(KEY_SEED_ACKED, false)
+    } catch (e: Exception) {
+        false // it can't be decrypted
+    }
 
     fun setSeedBackupAcknowledged(acked: Boolean) {
         encPrefs.edit().putBoolean(KEY_SEED_ACKED, acked).apply()
@@ -416,6 +444,7 @@ class SparkRepository(
         _isSyncing.value = true
 
         scope?.cancel()
+        _connectFailed.value = false
         val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = newScope
 
@@ -508,6 +537,8 @@ class SparkRepository(
                 emitStatus("Connection failed: ${e.message}")
                 Log.e(TAG, "Spark connect failed", e)
                 _isConnected.value = false
+                // A cancelled attempt was replaced or stopped, which isn't a failure.
+                if (newScope.isActive) _connectFailed.value = true
             }
         }
     }
