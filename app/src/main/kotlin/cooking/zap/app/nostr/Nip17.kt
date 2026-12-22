@@ -118,6 +118,7 @@ object Nip17 {
 
     /**
      * Unwrap a received gift wrap (kind 1059) to extract the inner rumor.
+     * Null unless the seal is signed by the rumor's own author.
      */
     fun unwrapGiftWrap(recipientPrivkey: ByteArray, giftWrap: NostrEvent): Rumor? {
         if (giftWrap.kind != 1059) return null
@@ -130,33 +131,44 @@ object Nip17 {
 
             // Parse seal
             val seal = NostrEvent.fromJson(sealJson)
-            if (seal.kind != 13) return null
+            if (!isSoundSeal(seal)) return null
 
             // Decrypt seal → rumor JSON
             val sealPubkey = seal.pubkey.hexToByteArray()
             val sealKey = Nip44.getConversationKey(recipientPrivkey, sealPubkey)
             val rumorJson = Nip44.decrypt(seal.content, sealKey)
 
-            // Parse rumor
-            val rumorObj = json.parseToJsonElement(rumorJson).jsonObject
-            val kind = rumorObj["kind"]?.jsonPrimitive?.content?.toIntOrNull()
-            if (kind != 14 && kind != 7 && kind != 15 && kind != 1) return null
-
-            val tags = rumorObj["tags"]?.jsonArray?.map { tagArr ->
-                tagArr.jsonArray.map { it.jsonPrimitive.content }
-            } ?: emptyList()
-
-            Rumor(
-                pubkey = rumorObj["pubkey"]?.jsonPrimitive?.content ?: seal.pubkey,
-                createdAt = rumorObj["created_at"]?.jsonPrimitive?.content?.toLongOrNull()
-                    ?: seal.created_at,
-                kind = kind,
-                content = rumorObj["content"]?.jsonPrimitive?.content ?: "",
-                tags = tags
-            )
+            openRumor(seal, rumorJson)
         } catch (_: Exception) {
             null
         }
+    }
+
+    /** The seal is the only signed layer that names the sender, so its id and signature have to hold. */
+    private fun isSoundSeal(seal: NostrEvent): Boolean = seal.kind == 13 && seal.verifySignature()
+
+    /**
+     * Reads the rumor inside [seal]. The rumor isn't signed, so its author has to be the
+     * seal's author (NIP-17). Null otherwise, and for kinds the app doesn't take.
+     */
+    private fun openRumor(seal: NostrEvent, rumorJson: String): Rumor? {
+        val rumorObj = json.parseToJsonElement(rumorJson).jsonObject
+        if (rumorObj["pubkey"]?.jsonPrimitive?.content != seal.pubkey) return null
+        val kind = rumorObj["kind"]?.jsonPrimitive?.content?.toIntOrNull()
+        if (kind != 14 && kind != 7 && kind != 15 && kind != 1) return null
+
+        val tags = rumorObj["tags"]?.jsonArray?.map { tagArr ->
+            tagArr.jsonArray.map { it.jsonPrimitive.content }
+        } ?: emptyList()
+
+        return Rumor(
+            pubkey = seal.pubkey,
+            createdAt = rumorObj["created_at"]?.jsonPrimitive?.content?.toLongOrNull()
+                ?: seal.created_at,
+            kind = kind,
+            content = rumorObj["content"]?.jsonPrimitive?.content ?: "",
+            tags = tags
+        )
     }
 
     /**
@@ -250,7 +262,7 @@ object Nip17 {
 
     /**
      * Unwrap a received gift wrap using a NostrSigner (for remote signer support).
-     * Uses signer.nip44Decrypt for both decrypt layers.
+     * Uses signer.nip44Decrypt for both decrypt layers. Same rules as [unwrapGiftWrap].
      */
     suspend fun unwrapGiftWrapRemote(signer: NostrSigner, giftWrap: NostrEvent): Rumor? {
         if (giftWrap.kind != 1059) return null
@@ -261,28 +273,12 @@ object Nip17 {
 
             // Parse seal
             val seal = NostrEvent.fromJson(sealJson)
-            if (seal.kind != 13) return null
+            if (!isSoundSeal(seal)) return null
 
             // Decrypt seal → rumor JSON
             val rumorJson = signer.nip44Decrypt(seal.content, seal.pubkey)
 
-            // Parse rumor
-            val rumorObj = json.parseToJsonElement(rumorJson).jsonObject
-            val kind = rumorObj["kind"]?.jsonPrimitive?.content?.toIntOrNull()
-            if (kind != 14 && kind != 7 && kind != 15 && kind != 1) return null
-
-            val tags = rumorObj["tags"]?.jsonArray?.map { tagArr ->
-                tagArr.jsonArray.map { it.jsonPrimitive.content }
-            } ?: emptyList()
-
-            Rumor(
-                pubkey = rumorObj["pubkey"]?.jsonPrimitive?.content ?: seal.pubkey,
-                createdAt = rumorObj["created_at"]?.jsonPrimitive?.content?.toLongOrNull()
-                    ?: seal.created_at,
-                kind = kind,
-                content = rumorObj["content"]?.jsonPrimitive?.content ?: "",
-                tags = tags
-            )
+            openRumor(seal, rumorJson)
         } catch (_: Exception) {
             null
         }
