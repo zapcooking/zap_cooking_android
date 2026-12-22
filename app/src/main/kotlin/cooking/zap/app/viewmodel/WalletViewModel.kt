@@ -964,6 +964,8 @@ class WalletViewModel(
     }
 
     private fun connectSparkWallet(silent: Boolean = false) {
+        // Its verdict is about the NWC wallet, and would replace this one's state.
+        livenessProbeJob?.cancel()
         walletModeRepo.setMode(WalletMode.SPARK)
         _walletMode.value = WalletMode.SPARK
 
@@ -1096,6 +1098,7 @@ class WalletViewModel(
         connectJob?.cancel()
         statusCollectJob?.cancel()
         connectionMonitorJob?.cancel()
+        livenessProbeJob?.cancel()
 
         val wasSpark = _walletMode.value == WalletMode.SPARK
 
@@ -1154,6 +1157,7 @@ class WalletViewModel(
         connectJob?.cancel()
         statusCollectJob?.cancel()
         connectionMonitorJob?.cancel()
+        livenessProbeJob?.cancel()
 
         when (_walletMode.value) {
             WalletMode.NWC -> {
@@ -1185,6 +1189,7 @@ class WalletViewModel(
         connectJob?.cancel()
         statusCollectJob?.cancel()
         connectionMonitorJob?.cancel()
+        livenessProbeJob?.cancel()
 
         when (_walletMode.value) {
             WalletMode.NWC -> nwcRepo.disconnect()
