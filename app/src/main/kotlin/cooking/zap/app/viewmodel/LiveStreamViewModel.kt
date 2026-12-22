@@ -345,7 +345,7 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
      * through EventRouter via the shared "live-chat-" prefix (pool dedup is
      * bypassed for it; the repo dedupes the overlap). `until` is inclusive so
      * boundary-second messages aren't skipped. Null [until] fetches the newest
-     * page; returns the number of unique events received.
+     * page; returns how many messages it brought that are older than [until].
      */
     private suspend fun fetchChatHistoryPage(until: Long?): Int {
         val pool = relayPool ?: return 0
@@ -360,7 +360,9 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         val seenIds = Collections.synchronizedSet(HashSet<String>())
         val counter = viewModelScope.launch(Dispatchers.Default) {
             pool.relayEvents.collect { relayEvent ->
-                if (relayEvent.subscriptionId == subId && seenIds.add(relayEvent.event.id)) {
+                if (relayEvent.subscriptionId == subId && seenIds.add(relayEvent.event.id) &&
+                    (until == null || relayEvent.event.created_at < until)
+                ) {
                     received.incrementAndGet()
                 }
             }
@@ -391,8 +393,10 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         _isLoadingOlder.value = true
         viewModelScope.launch(Dispatchers.Default) {
             try {
-                val received = fetchChatHistoryPage(until = oldest)
-                if (received < CHAT_PAGE_SIZE ||
+                // Not "fewer than a page": blocked accounts' messages are dropped before
+                // they're counted, so a full page can look short.
+                val older = fetchChatHistoryPage(until = oldest)
+                if (older == 0 ||
                     repo.chatMessageCount(aTagValue) >= LiveStreamRepository.MAX_CHAT_MESSAGES
                 ) {
                     _hasMoreChatHistory.value = false

@@ -114,7 +114,7 @@ class SplashViewModel(app: Application) : AndroidViewModel(app) {
                                     (tag as? JsonArray)?.map { (it as? JsonPrimitive)?.content.orEmpty() }
                                 }
 
-                                splashPhotoUrls(tags, content).forEach { url ->
+                                splashPhotoUrls(tags, content, pubkey).forEach { url ->
                                     noteEvents.trySend(Candidate(url, pubkey) to createdAt)
                                 }
                             }

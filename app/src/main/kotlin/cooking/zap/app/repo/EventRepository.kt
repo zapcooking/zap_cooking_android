@@ -547,6 +547,8 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
             30315 -> processUserStatus(event)
             9735 -> {
                 val (zapperPk, zapMessage) = resolveZapSender(event)
+                // The wallet service signs the receipt, so the relay connection can't tell.
+                if (zapperPk != null && MuteRepository.isAppBlocked(zapperPk)) return
                 if (zapperPk != null && isWotFiltered(zapperPk, 9735)) return
                 val targetId = Nip57.getZappedEventId(event)
                     ?: resolveAddressableTarget(event)
@@ -1039,7 +1041,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
             // Sender from embedded kind 9734 zap request — for DIP-03 private
             // zaps, resolveZapSender decrypts so wallet history shows the real
             // counterparty rather than the ephemeral pubkey.
-            val sender = resolveZapSender(event).first
+            val sender = resolveZapSender(event).first?.takeUnless(MuteRepository::isAppBlocked)
             if (sender != null) senders[hash] = sender
             // Recipient from 'p' tag of the receipt
             val recipient = event.tags.firstOrNull { it.size >= 2 && it[0] == "p" }?.get(1)
@@ -1624,7 +1626,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         // Bare `return`s below are non-local returns from this function (synchronized
         // is inline), so the monitor is always released on exit.
         if (event.created_at > System.currentTimeMillis() / 1000 + 30) return
-        if (event.pubkey in ONLY_FOOD_BLOCKED_PUBKEYS) return  // app-level OnlyFood curation
+        if (event.pubkey.lowercase() in ONLY_FOOD_BLOCKED_PUBKEYS) return  // app-level OnlyFood curation
         if (muteRepo?.isBlocked(event.pubkey) == true) return
         if (deletedEventsRepo?.isDeleted(event.id) == true) return
 
@@ -1660,7 +1662,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
                 if (event.content.isNotBlank()) {
                     try {
                         val inner = NostrEvent.fromJson(event.content)
-                        if (inner.pubkey in ONLY_FOOD_BLOCKED_PUBKEYS) return  // drop reposts of blocked author
+                        if (inner.pubkey.lowercase() in ONLY_FOOD_BLOCKED_PUBKEYS) return  // drop reposts of blocked author
                         if (muteRepo?.isBlocked(inner.pubkey) == true) return
                         if (muteRepo?.containsMutedWord(inner.content) == true) return
                         if (isStructuralSpam(inner)) return          // structural caps on reposted note
