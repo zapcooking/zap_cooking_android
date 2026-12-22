@@ -91,6 +91,7 @@ class GroceryLoadTest {
 
     /** A signer that can be slow, or say no. */
     private class TestSigner(val inner: NostrSigner) : NostrSigner by inner {
+        // Each is read before the test hears that the signer was asked: the test may then set the next one.
         @Volatile var slow: CompletableDeferred<Unit>? = null
         @Volatile var encrypting = CompletableDeferred<Unit>()
         @Volatile var deniesSaves = false
@@ -110,24 +111,27 @@ class GroceryLoadTest {
         override suspend fun signEvent(kind: Int, content: String, tags: List<List<String>>, createdAt: Long): NostrEvent {
             if (kind == 5) {
                 if (deniesDeletes) throw SignerCancelledException("no")
+                val hold = slowDelete
                 deleting.complete(Unit)
-                slowDelete?.await()
+                hold?.await()
             }
             return inner.signEvent(kind, content, tags, createdAt)
         }
 
         override suspend fun nip44Encrypt(plaintext: String, peerPubkeyHex: String): String {
             if (deniesSaves) throw SignerCancelledException("no")
+            val hold = slow
             encrypting.complete(Unit)
-            slow?.await()
+            hold?.await()
             return inner.nip44Encrypt(plaintext, peerPubkeyHex)
         }
 
         override suspend fun nip44Decrypt(ciphertext: String, peerPubkeyHex: String): String {
             asked += ciphertext
             if (ciphertext in locked) throw SignerCancelledException("no")
+            val hold = slowUnlock
             unlocking.complete(Unit)
-            slowUnlock?.await()
+            hold?.await()
             return inner.nip44Decrypt(ciphertext, peerPubkeyHex)
         }
     }
@@ -978,6 +982,12 @@ class GroceryLoadTest {
     private fun deletionDate(url: String = urls[0]) =
         synchronized(stored) { deletions[url]?.lastOrNull()?.at() }
 
+    /** The app goes on once one relay has taken the deletion, so this one may not have it yet. */
+    private suspend fun awaitDeletionDate(at: Long) {
+        withTimeoutOrNull(5_000) { while (deletionDate() != at) delay(20) }
+        assertEquals(at, deletionDate())
+    }
+
     @Test
     fun deleteIsDatedAtTheVersionOnScreen() = runBlocking {
         save(list(1_760_000_000, "Milk"))
@@ -985,7 +995,7 @@ class GroceryLoadTest {
         val result = nextResult()
         delete()
         assertEquals(WriteResult.Ok("a"), result.await())
-        assertEquals(1_760_000_000L, deletionDate())
+        awaitDeletionDate(1_760_000_000L)
         // So one saved somewhere else meanwhile survives.
         save(list(1_760_000_100, "Milk", "Bread"))
         load()
@@ -1005,7 +1015,7 @@ class GroceryLoadTest {
         // Seen now, so it can be.
         delete()
         assertNull(shown())
-        assertEquals(1_760_000_100L, deletionDate())
+        awaitDeletionDate(1_760_000_100L)
     }
 
     @Test
@@ -1160,6 +1170,8 @@ class GroceryLoadTest {
         delete(id)
         assertNull(shown(id))
         assertFalse(me.deleting.isCompleted)
+        // The phone is written to in the background.
+        settle()
         assertNull(phone[me.pubkeyHex])
     }
 

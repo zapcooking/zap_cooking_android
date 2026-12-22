@@ -15,7 +15,9 @@ import cooking.zap.app.repo.InboxMover.Need
 import cooking.zap.app.repo.InboxMover.Notice
 import cooking.zap.app.repo.InboxMover.Problem
 import cooking.zap.app.repo.InboxMover.SeenList
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -81,12 +83,18 @@ class InboxMoverTest {
 
     private fun lists() = relays.published.filter { it.second.kind == Nip51.KIND_DM_RELAYS }
 
+    /** Saving is done once one relay has the list. The others get it at about the same time. */
+    private suspend fun awaitListOn(hosts: List<String>) {
+        withTimeoutOrNull(5_000) { while (!lists().map { it.first }.containsAll(hosts)) delay(10) }
+        assertEquals("didn't get the list", emptyList<String>(), hosts - lists().map { it.first }.toSet())
+    }
+
     // ---- no list ------------------------------------------------------------
 
     @Test fun `an account without a list gets our relay`() = runBlocking {
         mover.check(me)
         assertEquals(listOf(relay(ours)), saved.single().tags)
-        assertTrue("on the cook's own relays", lists().map { it.first }.containsAll(RelayConfig.DEFAULTS.map { it.url.removePrefix("wss://") }))
+        awaitListOn(RelayConfig.DEFAULTS.map { it.url.removePrefix("wss://") }) // the cook's own relays
     }
 
     @Test fun `relays that don't answer never mean there is no list`() = runBlocking {
@@ -160,7 +168,7 @@ class InboxMoverTest {
         val (host, test) = relays.published.single { it.second.kind == 1059 }
         assertEquals(oursHost, host)
         // Our website looks it up on purplepag.es, and may have saved the old one there.
-        assertTrue(lists().any { it.first == "purplepag.es" })
+        awaitListOn(listOf("purplepag.es"))
         assertTrue(test.tags.any { it == listOf("p", me.pubkeyHex) } && test.tags.any { it[0] == "expiration" })
     }
 
