@@ -87,6 +87,10 @@ class OnlyFoodFilter(
             "dc695cc14b8dc267ba1fca19e00c615d5bb91057d273d15961e0b2f64c0ed4b0",
             // npub1qvv7xqpkeugn4qsa9lqjuypjttpx6gewk3gzz80mew07lgpw57sq2u5jtf
             "0319e30036cf113a821d2fc12e10325ac26d232eb450211dfbcb9fefa02ea7a0",
+            // Three spam accounts, blocked 2026-12-21
+            "3c0102537468870c595b65aac0e15869d18e268c055ad044c0aa40db5222b903",
+            "22cdf49c0c0b39ab4d7eafb500e1ca69efa7a0c91edf418d9a848b6f18997a67",
+            "e859f7912433cf3d3551e07dc31f9c964d4b464e3ff1449ddf0c2fbf8abc8d7f",
         )
 
         /** Count inline #hashtags in note content, mirroring the web's countContentHashtags. */
