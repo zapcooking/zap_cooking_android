@@ -16,6 +16,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  probe:
+    name: Probe ${{ matrix.what }} ${{ matrix.when }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [count, signer]
+        when: [before, after]
+    steps:
+      # The default checkout is the PR merged into its base. Depth 2 brings in
+      # both parents, so the summary can name the two commits that were tested.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      # 21 is the JDK inside Android Studio, which the Mac runs use.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - name: Probe
+        run: |
+          R=app/src/main/kotlin/cooking/zap/app/relay/RelayPool.kt
+          G=app/src/test/kotlin/cooking/zap/app/repo/GroceryLoadTest.kt
+          if [ "${{ matrix.what }}" = count ]; then
+            if [ "${{ matrix.when }}" = before ]; then sed -i 's/synchronized(connectedCountLock) {/run {/' $R; fi
+            git diff --stat
+            T='*ThrowawayConnectedCountTest'
+          else
+            # Stretch the gap between "the signer was asked" and waiting for the cook.
+            sed -i 's/^            encrypting.complete(Unit)$/            encrypting.complete(Unit); kotlinx.coroutines.delay(200)/' $G
+            if [ "${{ matrix.when }}" = before ]; then sed -i '/kotlinx.coroutines.delay(200)/{n;s/hold/slow/}' $G; fi
+            git diff
+            T='*GroceryLoadTest'
+          fi
+          ./gradlew --console=plain -i testPlayDebugUnitTest --rerun --tests "$T" > log.txt 2>&1 || true
+          grep -E 'PROBE|^e: |BUILD ' log.txt || true
+          python3 .github/scripts/unit_test_summary.py testPlayDebugUnitTest || true
   unit-tests:
     name: Android unit tests (${{ matrix.flavor }} ${{ matrix.n }})
     runs-on: ubuntu-24.04
