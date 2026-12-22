@@ -90,6 +90,10 @@ class ZapSender(
         extraRelayHints: List<String> = emptyList(),
         eventCreatedAt: Long? = null
     ): Result<Unit> {
+        if (amountMsats !in 1..Bolt11.MAX_SATS * 1000) {
+            return Result.failure(ZapRefusedException("Amount out of range (1-${Bolt11.MAX_SATS} sats)"))
+        }
+
         // 1. LNURL discovery
         val payInfo = Nip57.resolveLud16(recipientLud16, httpClient)
             ?: return Result.failure(Exception("Could not resolve lightning address"))
@@ -197,9 +201,9 @@ class ZapSender(
             }
         }
 
-        // 3. Fetch invoice from LNURL callback
+        // 3. Fetch invoice from LNURL callback. It has to be for exactly this amount.
         val bolt11 = Nip57.fetchInvoice(payInfo.callback, amountMsats, zapRequest, httpClient)
-            ?: return Result.failure(Exception("Could not get invoice from lightning provider"))
+            .getOrElse { return Result.failure(it) }
 
         // 4. Record zap recipient for transaction history display
         recordZap(bolt11, recipientPubkey)

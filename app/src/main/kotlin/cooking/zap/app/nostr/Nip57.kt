@@ -330,48 +330,47 @@ object Nip57 {
         return runCatching { NostrEvent.fromJson(description) }.getOrNull()
     }
 
+    /**
+     * Asks an LNURL-pay callback for an invoice for exactly [amountMsats]. Fails with
+     * [InvoiceMismatchException] when the invoice that comes back is for anything else.
+     */
     suspend fun fetchSimpleInvoice(
         callbackUrl: String,
         amountMsats: Long,
         httpClient: OkHttpClient
-    ): String? {
-        return withContext(Dispatchers.IO) {
-            try {
-                val separator = if (callbackUrl.contains("?")) "&" else "?"
-                val url = "${callbackUrl}${separator}amount=$amountMsats"
-                val request = Request.Builder().url(url).build()
-                val response = httpClient.newCall(request).execute()
-                if (!response.isSuccessful) return@withContext null
-                val body = response.body?.string() ?: return@withContext null
-                val obj = json.parseToJsonElement(body).jsonObject
-                obj["pr"]?.jsonPrimitive?.content
-            } catch (_: Exception) {
-                null
-            }
-        }
-    }
+    ): Result<String> = fetchCheckedInvoice(callbackUrl, "amount=$amountMsats", amountMsats, httpClient)
 
+    /** [fetchSimpleInvoice] with a zap request attached. */
     suspend fun fetchInvoice(
         callbackUrl: String,
         amountMsats: Long,
         zapRequest: NostrEvent,
         httpClient: OkHttpClient
-    ): String? {
-        return withContext(Dispatchers.IO) {
+    ): Result<String> {
+        val encoded = URLEncoder.encode(zapRequest.toJson(), "UTF-8")
+        return fetchCheckedInvoice(callbackUrl, "amount=$amountMsats&nostr=$encoded", amountMsats, httpClient)
+    }
+
+    private suspend fun fetchCheckedInvoice(
+        callbackUrl: String,
+        query: String,
+        amountMsats: Long,
+        httpClient: OkHttpClient
+    ): Result<String> {
+        if (amountMsats <= 0) return Result.failure(InvoiceMismatchException())
+        val invoice = withContext(Dispatchers.IO) {
             try {
-                val zapRequestJson = zapRequest.toJson()
-                val encoded = URLEncoder.encode(zapRequestJson, "UTF-8")
                 val separator = if (callbackUrl.contains("?")) "&" else "?"
-                val url = "${callbackUrl}${separator}amount=$amountMsats&nostr=$encoded"
-                val request = Request.Builder().url(url).build()
+                val request = Request.Builder().url("$callbackUrl$separator$query").build()
                 val response = httpClient.newCall(request).execute()
                 if (!response.isSuccessful) return@withContext null
                 val body = response.body?.string() ?: return@withContext null
-                val obj = json.parseToJsonElement(body).jsonObject
-                obj["pr"]?.jsonPrimitive?.content
+                json.parseToJsonElement(body).jsonObject["pr"]?.jsonPrimitive?.content
             } catch (_: Exception) {
                 null
             }
-        }
+        } ?: return Result.failure(Exception("Could not get invoice from lightning provider"))
+        return if (InvoiceAmountCheck.passes(invoice, amountMsats)) Result.success(invoice)
+        else Result.failure(InvoiceMismatchException())
     }
 }
