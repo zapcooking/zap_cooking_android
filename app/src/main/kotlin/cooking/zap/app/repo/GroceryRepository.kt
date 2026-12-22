@@ -458,18 +458,21 @@ class GroceryRepository(
     }
 
     /**
-     * Puts the changes in [stored] together with [current], the list on screen. Where both
-     * changed the same thing, the change on screen is the later one, so it stays. Call with
+     * Puts the changes in [stored] together with [current], the list on screen: first onto the
+     * version relays have, then the changes made here since on top, so those win. What neither
+     * changed, like fields this app doesn't know, stays as the relays have it. Call with
      * [stateLock] held.
      */
     private fun addStored(state: ListState, current: GroceryList, stored: UnsentList) {
+        val loaded = state.base ?: current
         // The last version that both were changed from.
-        val base = GroceryCombine.baseFor(state.shown.id, state.base ?: current, stored.base, stored.sent)
-        val combined = GroceryCombine.combine(base, mine = current, newer = stored.mine)
+        val base = GroceryCombine.baseFor(state.shown.id, loaded, stored.base, stored.sent)
+        val before = GroceryCombine.combine(base, mine = stored.mine, newer = loaded)
+        val combined = GroceryCombine.combine(loaded, mine = current, newer = before.list)
         state.keptAfter = maxOf(state.keptAfter, stored.keptAfter)
         state.sent = (stored.sent.filter { it.version.isNewerThan(state.shown) } + state.sent).takeLast(SENT_KEPT)
         if (combined.list.copy(updatedAt = current.updatedAt) == current) return
-        state.keptItems += stored.keptItems + combined.kept
+        state.keptItems += stored.keptItems + before.kept + combined.kept
         state.edits++
         state.merges++
         put(combined.list)

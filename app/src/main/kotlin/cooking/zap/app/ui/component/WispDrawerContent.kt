@@ -702,9 +702,9 @@ fun WispDrawerContent(
                             Spacer(Modifier.width(10.dp))
                             Text(
                                 if (canSign)
-                                    "Back up your private key before logging out. Without it, your Nostr account cannot be recovered."
+                                    stringResource(R.string.logout_backup_key)
                                 else
-                                    "Sign back in with your npub anytime.",
+                                    stringResource(R.string.logout_watch_only),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -720,7 +720,7 @@ fun WispDrawerContent(
                                 )
                                 Spacer(Modifier.width(10.dp))
                                 Text(
-                                    "Back up your wallet recovery phrase. Without it, your funds cannot be recovered.",
+                                    stringResource(R.string.logout_backup_wallet),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )

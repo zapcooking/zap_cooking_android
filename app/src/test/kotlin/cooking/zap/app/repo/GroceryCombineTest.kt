@@ -3,6 +3,9 @@ package cooking.zap.app.repo
 import cooking.zap.app.nostr.GroceryEvents.GroceryItem
 import cooking.zap.app.nostr.GroceryEvents.GroceryList
 import cooking.zap.app.relay.SilentRelays
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -141,6 +144,83 @@ class GroceryCombineTest {
         }
     }
 
+    // ---- fields web saved that this app doesn't know ------------------------------------
+
+    private fun fields(json: String): JsonObject = Json.parseToJsonElement(json).jsonObject
+    private fun GroceryItem.with(json: String) = copy(extras = fields(json))
+    private fun GroceryList.with(json: String) = copy(extras = fields(json))
+
+    private val flour = item("Flour", "2 cups", recipe = "r")
+        .with("""{"origin":"recipe","sources":[{"recipeId":"r","quantity":"2 cups"}],"unit":"cup","normalizedName":"flour","future":1}""")
+    private val moreFlour = flour.copy(quantity = "3 cups")
+        .with("""{"origin":"recipe","sources":[{"recipeId":"r","quantity":"3 cups"}],"unit":"cup","normalizedName":"flour","future":2,"pantryOverride":true}""")
+
+    /** The list as the cook leaves it after editing Flour here, as the app does it. */
+    private fun edited(change: GroceryItem.() -> GroceryItem) = GroceryMutations.editItem(list(flour), flour.change())
+
+    @Test
+    fun unknownFields_comeFromTheNewerVersion() {
+        val base = list(flour).with("""{"sourceWeekId":"w1","future":{"a":1}}""")
+        val mine = base.copy(items = base.items.map { it.copy(checked = true) } + item("Tea"))
+        val newer = list(flour.with("""{"future":[2]}"""), item("Oil").with("""{"x":1}""")).with("""{"sourceWeekId":"w2","other":null}""")
+        val result = combine(base, mine, newer).list
+        assertEquals(newer.extras, result.extras)
+        assertEquals(newer.items.map { it.extras } + item("Tea").extras, result.items.map { it.extras })
+        assertTrue(result.items.first().checked)
+    }
+
+    @Test
+    fun onlyUnknownFieldsChangedThere_nothingToSave() {
+        val base = list(flour)
+        val newer = list(moreFlour.copy(quantity = flour.quantity)).with("""{"future":1}""")
+        val result = combine(base, base, newer)
+        assertFalse(result.changed)
+        assertEquals(newer, result.list)
+    }
+
+    /** Web would add the amount up from its recipes again, over what the cook typed. */
+    @Test
+    fun nameOrAmountEditedHere_staysTheCooks_andKeepsTheOtherFields() {
+        val cooks = fields("""{"origin":"manual","future":2,"pantryOverride":true}""")
+        val amount = combine(list(flour), edited { copy(quantity = "1 bag") }, list(moreFlour)).list.items.single()
+        assertEquals(moreFlour.copy(quantity = "1 bag", extras = cooks), amount)
+        val name = combine(list(flour), edited { copy(name = "Rye") }, list(moreFlour)).list.items.single()
+        assertEquals(moreFlour.copy(name = "Rye", extras = cooks), name)
+    }
+
+    @Test
+    fun tickOrCategoryChangedHere_keepsItsRecipes() {
+        val mine = GroceryMutations.setChecked(edited { copy(category = "pantry") }, "Flour", true)
+        val same = flour.with("""{"origin":"recipe","sources":[],"future":2}""")
+        assertEquals(same.copy(category = "pantry", checked = true), combine(list(flour), mine, list(same)).list.items.single())
+    }
+
+    @Test
+    fun editedThere_tickedHere_staysTheirs() {
+        val theirs = GroceryMutations.editItem(list(flour), flour.copy(name = "Rye"))
+        val mine = list(flour.copy(checked = true))
+        assertEquals(theirs.items.single().copy(checked = true), combine(list(flour), mine, theirs).list.items.single())
+    }
+
+    /** A rename in this app drops `unit`. The text still says cups, so the tick stands. */
+    @Test
+    fun unitIsNotCompared() {
+        val noUnit = flour.copy(extras = JsonObject(flour.extras - "unit"))
+        val ticked = flour.copy(checked = true)
+        assertTrue(combine(list(flour), list(ticked), list(noUnit)).list.items.single().checked)
+        assertTrue(combine(list(flour), list(noUnit), list(ticked)).list.items.single().checked)
+        val result = combine(list(flour), list(), list(noUnit))
+        assertEquals("not a change, so it stays removed", emptyList<GroceryItem>(), result.list.items)
+        assertTrue(result.kept.isEmpty())
+        assertEquals(emptyList<GroceryItem>(), combine(list(flour), list(noUnit), list()).list.items)
+    }
+
+    @Test
+    fun editedHere_removedThere_comesBackWithItsFields() {
+        val mine = edited { copy(quantity = "1 bag") }
+        assertEquals(mine.items, combine(list(flour), mine, list()).list.items)
+    }
+
     // ---- what the newer version was built on ----------------------------------------
 
     private val milk = list(item("Milk"))
@@ -250,9 +330,10 @@ class GroceryCombineTest {
 
     @Test
     fun unsentChanges_areTheSameWhenReadBack() {
-        val mine = list(item("Milk", "2", checked = true, recipe = "r"), notes = "n", links = listOf("r"))
+        val mine = list(item("Milk", "2", checked = true, recipe = "r"), flour, notes = "n", links = listOf("r"))
+            .with("""{"sourceWeekId":"w","future":{"a":[1,null,"x"]}}""")
         val unsent = UnsentList(
-            mine, list(item("Milk")), ListVersion(5, "v"),
+            mine, list(item("Milk").with("""{"unit":"l"}""")).with("""{"stats":{"addedCount":1}}"""), ListVersion(5, "v"),
             listOf(SentList(ListVersion(6, "w"), mine, added = listOf("Milk"))), keptAfter = 4, keptItems = listOf("Milk"),
         )
         val new = UnsentList(list(), null, ListVersion.NONE, emptyList(), 0, emptyList())

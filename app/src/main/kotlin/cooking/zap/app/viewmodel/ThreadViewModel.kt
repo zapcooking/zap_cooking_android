@@ -207,6 +207,8 @@ class ThreadViewModel : ViewModel() {
         val cachedComments = eventRepo.getCachedCommentsRootedOn(rootId)
         for (event in cachedEvents + cachedComments) {
             if (threadEvents.containsKey(event.id)) continue
+            // Posts cached before the block. Dropped, with no "View" row to reveal them.
+            if (MuteRepository.isAppBlocked(event.pubkey)) continue
             threadEvents[event.id] = event
             if (event.id == rootId) _rootEvent.value = event
         }

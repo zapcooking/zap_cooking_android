@@ -7,10 +7,12 @@ import cooking.zap.app.fresh.FeedRelay
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.repo.DiagnosticLogger
+import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.RelayMessage
 import cooking.zap.app.nostr.RelayMessage.Auth
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -275,6 +277,7 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
         onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST
     )
 
+    private val connectedCountLock = Any()
     private val _connectedCount = MutableStateFlow(0)
     val connectedCount: StateFlow<Int> = _connectedCount
 
@@ -373,6 +376,10 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
                     activeSubscriptions.getOrPut(url) { java.util.concurrent.ConcurrentHashMap() }
                         .putAll(templateSubs)
                 }
+                // A temporary connection to it would take the messages meant for this one,
+                // and its cleanup would drop this one from the index.
+                ephemeralRelays.remove(url)?.disconnect()
+                ephemeralLastUsed.remove(url)
                 val relay = Relay(RelayConfig(url, read = true, write = true), client, scope)
                 wireByteTracking(relay)
                 dmRelays.add(relay)
@@ -452,7 +459,8 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
         relayJobs[relay.config.url]?.cancel()
         relayJobs[relay.config.url] = parentJob
 
-        scope.launch(parentJob) {
+        // Listening before the caller connects: whatever a relay sends first is lost otherwise.
+        scope.launch(parentJob, start = CoroutineStart.UNDISPATCHED) {
             relay.messages.collect { msg ->
                 when (msg) {
                     is RelayMessage.EventMsg -> {
@@ -463,7 +471,11 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
                             if (it.endsWith("-")) msg.subscriptionId.startsWith(it)
                             else msg.subscriptionId == it || msg.subscriptionId.startsWith(it)
                         }
-                        val shouldEmit = if (bypassDedup) {
+                        // Accounts the app blocks for everyone never reach a screen, so
+                        // screens that don't check mutes (profiles, comments) need no check.
+                        val shouldEmit = if (MuteRepository.isAppBlocked(msg.event)) {
+                            false
+                        } else if (bypassDedup) {
                             true
                         } else {
                             // Atomic check-then-put to prevent duplicate events from concurrent relays
@@ -671,16 +683,22 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
         }
     }
 
+    /**
+     * Relays connect on different threads. One counts and writes at a time, or an older count
+     * could be written over a newer one, and stay until the next relay connects or drops.
+     */
     private fun updateConnectedCount() {
-        val permanent = relays.count { it.isConnected }
-        val dm = dmRelays.count { it.isConnected }
-        val group = groupRelays.values.count { it.isConnected }
-        val ephemeral = ephemeralRelays.values.count { it.isConnected }
-        val total = permanent + dm + group + ephemeral
-        val prev = _connectedCount.value
-        _connectedCount.value = total
-        if (total != prev) {
-            Log.d("RLC", "[Pool] connectedCount $prev → $total (persistent=$permanent/${relays.size} dm=$dm/${dmRelays.size} group=$group/${groupRelays.size} ephemeral=$ephemeral/${ephemeralRelays.size}) appIsActive=$appIsActive")
+        synchronized(connectedCountLock) {
+            val permanent = relays.count { it.isConnected }
+            val dm = dmRelays.count { it.isConnected }
+            val group = groupRelays.values.count { it.isConnected }
+            val ephemeral = ephemeralRelays.values.count { it.isConnected }
+            val total = permanent + dm + group + ephemeral
+            val prev = _connectedCount.value
+            _connectedCount.value = total
+            if (total != prev) {
+                Log.d("RLC", "[Pool] connectedCount $prev → $total (persistent=$permanent/${relays.size} dm=$dm/${dmRelays.size} group=$group/${groupRelays.size} ephemeral=$ephemeral/${ephemeralRelays.size}) appIsActive=$appIsActive")
+            }
         }
     }
 
@@ -1398,6 +1416,11 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
         return relayIndex[url]?.awaitConnected(timeoutMs) ?: false
     }
 
+    /** Ask the signer for a login to [url] again, unless it's logged in already. */
+    fun askForLoginAgain(url: String) {
+        if (!isAuthenticated(url)) relayIndex[url]?.repeatChallenge()
+    }
+
     /** Clear cooldown for a specific relay so it can be retried immediately. */
     fun clearCooldown(url: String) {
         relayCooldowns.remove(url)
@@ -1440,6 +1463,6 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
         subscriptionTracker.clear()
         activeSubscriptions.clear()
         unsupportedCounts.clear()
-        _connectedCount.value = 0
+        synchronized(connectedCountLock) { _connectedCount.value = 0 }
     }
 }

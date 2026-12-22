@@ -2,6 +2,7 @@ package cooking.zap.app.db
 
 import android.util.Log
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.repo.MuteRepository
 import io.objectbox.Box
 import io.objectbox.query.QueryBuilder.StringOrder
 import kotlinx.coroutines.CoroutineScope
@@ -13,13 +14,37 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.encodeToString
 
+private val json = Json { ignoreUnknownKeys = true }
+
+/**
+ * Every read of a saved event goes through here. Null for one that can't be read, and for one
+ * by an account the app blocks for everyone, which may have been saved before the block.
+ */
+internal fun EventEntity.toNostrEvent(): NostrEvent? {
+    if (MuteRepository.isAppBlocked(pubkey)) return null
+    return try {
+        val parsedTags: List<List<String>> = json.decodeFromString(tags)
+        NostrEvent(
+            id = eventId,
+            pubkey = pubkey,
+            created_at = createdAt,
+            kind = kind,
+            content = content,
+            tags = parsedTags,
+            sig = sig
+        )
+    } catch (e: Exception) {
+        Log.w("EventPersistence", "Failed to deserialize event $eventId: ${e.message}")
+        null
+    }
+}
+
 class EventPersistence(
     var currentUserPubkey: String?
 ) {
     private val box: Box<EventEntity> = WispObjectBox.store.boxFor(EventEntity::class.java)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val writeChannel = Channel<NostrEvent>(Channel.BUFFERED)
-    private val json = Json { ignoreUnknownKeys = true }
 
     init {
         // Batched write-behind loop: collects events over a 200ms window then bulk-writes
@@ -41,8 +66,7 @@ class EventPersistence(
                     }
                 }
                 try {
-                    val entities = batch.map { it.toEntity() }
-                    box.put(entities)
+                    write(batch)
                 } catch (e: Exception) {
                     Log.w("EventPersistence", "Batch write failed: ${e.message}")
                 }
@@ -56,6 +80,19 @@ class EventPersistence(
         if (event.pubkey == currentUserPubkey) return true
         // Persist notes (kind 1), profiles (kind 0), reactions (kind 7), zap receipts (kind 9735)
         return event.kind in PERSISTED_KINDS
+    }
+
+    /**
+     * Event ids are unique in the box, and one that is already there makes the whole
+     * batch fail. Leave those out, so the new ones are still stored.
+     */
+    private fun write(events: List<NostrEvent>) {
+        WispObjectBox.store.runInTx {
+            val new = events.associateBy { it.id }
+            val stored = box.query(EventEntity_.eventId.oneOf(new.keys.toTypedArray())).build()
+                .use { query -> query.find().mapTo(HashSet()) { it.eventId } }
+            box.put(new.values.filter { it.id !in stored }.map { it.toEntity() })
+        }
     }
 
     fun persistEvent(event: NostrEvent) {
@@ -277,24 +314,6 @@ class EventPersistence(
             tags = tagsJson,
             sig = sig
         )
-    }
-
-    private fun EventEntity.toNostrEvent(): NostrEvent? {
-        return try {
-            val parsedTags: List<List<String>> = json.decodeFromString(tags)
-            NostrEvent(
-                id = eventId,
-                pubkey = pubkey,
-                created_at = createdAt,
-                kind = kind,
-                content = content,
-                tags = parsedTags,
-                sig = sig
-            )
-        } catch (e: Exception) {
-            Log.w("EventPersistence", "Failed to deserialize event $eventId: ${e.message}")
-            null
-        }
     }
 
     companion object {

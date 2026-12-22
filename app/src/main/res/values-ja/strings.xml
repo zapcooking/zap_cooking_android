@@ -136,6 +136,8 @@
     <string name="btn_receive">受信</string>
     <string name="btn_next">次へ</string>
     <string name="btn_logout">ログアウト</string>
+    <!-- Log-out dialog warnings -->
+    <string name="logout_watch_only">npubでいつでも再ログインできます。</string>
     <string name="btn_use_as_feed">フィードとして使用</string>
     <string name="btn_follow_all_members">全員をフォロー</string>
     <string name="btn_copy_list_json">リストJSONをコピー</string>

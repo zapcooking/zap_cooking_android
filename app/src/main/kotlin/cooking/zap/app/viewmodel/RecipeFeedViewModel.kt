@@ -4,17 +4,34 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cooking.zap.app.api.ZapCookingApi
 import cooking.zap.app.nostr.RecipeParser
+import cooking.zap.app.repo.RecipeFeedSource
 import cooking.zap.app.repo.RecipeRepository
 import cooking.zap.app.repo.RecipeTrendCache
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 
 /**
  * The Recipes feed — recipe cards ONLY (kind 30023 `#t zapcooking`/
- * `nostrcooking`). A thin observer over [RecipeRepository] (concern 1.2),
- * which owns the `ARTICLES_RELAYS` union read and the `kind:author:dTag`
- * newest-wins dedup.
+ * `nostrcooking`). An observer over [RecipeRepository] (concern 1.2), which
+ * owns the `ARTICLES_RELAYS` union read and the `kind:author:dTag` newest-wins
+ * dedup. This class spreads each author through the grid.
+ *
+ * The author limit ([RecipeFeedSpread]) is applied here and not in the
+ * repository, whose list and paging cursor stay complete. A recipe over the
+ * limit is held until a later block has room for it. While any are held:
+ *  - older pages keep loading, one at a time, when the end of the grid is on
+ *    screen or fewer than one block of cards is showing. No card appears for a
+ *    page that adds only held recipes, so scrolling alone would never ask again.
+ *  - they are released, in ranking order, when the catalog runs out, when a
+ *    finished page adds nothing, or when [OPENING_PAGE_LIMIT] pages haven't
+ *    filled the first block. Scrolling can still ask for more after that.
+ *
+ * Cards already shown don't move on load more, though the repository sorts by
+ * `publishedAt` and pages by `created_at`: an older page goes after them.
  *
  * Social `#foodstr` notes are deliberately NOT here — they live in the
  * OnlyFood feed ([OnlyFoodFeedViewModel], concern 1.6). Recipes and notes are
@@ -52,32 +69,120 @@ class RecipeFeedViewModel : ViewModel() {
     private val _trend = MutableStateFlow(seedFrom(RecipeTrendCache.shared))
     val trend: StateFlow<RecipeTrendState> = _trend
 
-    private var repo: RecipeRepository? = null
+    private var repo: RecipeFeedSource? = null
     private var started = false
+
+    private val order = RecipeFeedOrder<RecipeParser.Recipe>(
+        key = { "${it.author}:${it.dTag}" },
+        author = { it.author },
+    )
+    /** The newest window is loading, or has loaded and isn't arranged yet. */
+    private var arrangeFromTop = true
+    private var lastPageSeen = 0
+    private var openingPages = 0
+    private var lastVisibleIndex = -1
+    private var placeJob: Job? = null
 
     private var trendApi: ZapCookingApi? = null
     private var trendCache: RecipeTrendCache = RecipeTrendCache.shared
     private var trendStarted = false
 
-    fun load(recipeRepo: RecipeRepository) {
+    fun load(source: RecipeFeedSource) {
         if (started) return
         started = true
-        repo = recipeRepo
-        viewModelScope.launch { recipeRepo.recipes.collect { _recipes.value = it } }
-        viewModelScope.launch { recipeRepo.isLoading.collect { _isLoading.value = it } }
-        viewModelScope.launch { recipeRepo.isLoadingMore.collect { _isLoadingMore.value = it } }
-        viewModelScope.launch { recipeRepo.exhausted.collect { _exhausted.value = it } }
-        viewModelScope.launch { recipeRepo.isRefreshing.collect { _isRefreshing.value = it } }
-        recipeRepo.loadFeed()
+        repo = source
+        lastPageSeen = source.lastPage.value.number
+        source.loadFeed()
+        viewModelScope.launch {
+            merge(
+                source.recipes, source.isLoading, source.isRefreshing,
+                source.isLoadingMore, source.exhausted, source.lastPage,
+            ).collect { update(source) }
+        }
     }
 
     /**
-     * Fetch the next (older) page. Safe to call repeatedly from the grid's
-     * scroll-end trigger — the repository is single-flight and no-ops once
-     * exhausted.
+     * The last grid item on screen, or -1 when the grid isn't showing. Near the
+     * end, this fetches the next (older) page. Safe to call repeatedly: pages
+     * load one at a time, and none after the catalog runs out.
      */
-    fun loadMore() {
-        repo?.loadMore()
+    fun onLastVisible(index: Int) {
+        lastVisibleIndex = index
+        val source = repo ?: return
+        if (isEndVisible()) loadMore(source)
+    }
+
+    private fun isEndVisible(): Boolean =
+        order.cards.isNotEmpty() && lastVisibleIndex >= order.cards.size - LOAD_MORE_PREFETCH
+
+    private fun loadMore(source: RecipeFeedSource) {
+        if (!isIdle(source) || source.exhausted.value) return
+        if (order.cards.size < RecipeFeedSpread.BLOCK) openingPages++
+        source.loadMore()
+    }
+
+    private fun isIdle(source: RecipeFeedSource): Boolean =
+        !source.isLoading.value && !source.isRefreshing.value && !source.isLoadingMore.value
+
+    private fun update(source: RecipeFeedSource) {
+        // The flags before the list: once a load reads as finished, the list
+        // read after it has everything that load found.
+        val isLoading = source.isLoading.value
+        val isRefreshing = source.isRefreshing.value
+        val isLoadingMore = source.isLoadingMore.value
+        val exhausted = source.exhausted.value
+        val page = source.lastPage.value
+        val ranked = source.recipes.value
+
+        val pageFinished = page.number != lastPageSeen
+        lastPageSeen = page.number
+        val release = exhausted || (pageFinished && !page.addedRecipes)
+        val newestWindow = isLoading || isRefreshing
+
+        if (arrangeFromTop || newestWindow) {
+            placeJob?.cancel()
+            order.arrangeFromTop(ranked)
+            arrangeFromTop = newestWindow
+        } else if (pageFinished || release || order.cards.isEmpty() || !order.hasNew(ranked)) {
+            placeJob?.cancel()
+            order.keepShown(ranked, releaseHeld = release)
+        } else {
+            placeWhenQuiet(source)
+        }
+
+        _recipes.value = order.cards
+        _isLoading.value = isLoading
+        _isLoadingMore.value = isLoadingMore
+        _exhausted.value = exhausted
+        _isRefreshing.value = isRefreshing
+        loadForHeld(source)
+    }
+
+    /**
+     * Relays answer a page one recipe at a time and in any order. Wait for a
+     * pause so each batch is placed in ranking order, but not for the whole page:
+     * one relay that never answers would hold everyone's recipes for seconds.
+     */
+    private fun placeWhenQuiet(source: RecipeFeedSource) {
+        placeJob?.cancel()
+        placeJob = viewModelScope.launch {
+            delay(PLACE_DELAY_MS)
+            order.keepShown(source.recipes.value)
+            _recipes.value = order.cards
+            loadForHeld(source)
+        }
+    }
+
+    /** While recipes are held, load the next page or give up on the first block. */
+    private fun loadForHeld(source: RecipeFeedSource) {
+        if (order.held.isEmpty() || !isIdle(source)) return
+        val openingShort = order.cards.size < RecipeFeedSpread.BLOCK
+        if (openingShort && openingPages >= OPENING_PAGE_LIMIT) {
+            order.keepShown(source.recipes.value, releaseHeld = true)
+            _recipes.value = order.cards
+        } else if (openingShort || isEndVisible()) {
+            loadMore(source)
+        }
     }
 
     /**
@@ -129,7 +234,19 @@ class RecipeFeedViewModel : ViewModel() {
         }
     }
 
-    private companion object {
+    internal companion object {
+        /**
+         * Fetch the next page once a card this close to the end is on screen.
+         * About one row at the widest column count, so it starts a bit early.
+         */
+        const val LOAD_MORE_PREFETCH = 6
+
+        /** How many pages may be loaded to fill the first block. Same as web. */
+        const val OPENING_PAGE_LIMIT = 8
+
+        /** How long relays must be quiet before a page's recipes so far are placed. */
+        const val PLACE_DELAY_MS = 400L
+
         /**
          * Initial trend state for a given cache: [RecipeTrendState.Visible]
          * when a good value is already retained, otherwise
@@ -141,7 +258,7 @@ class RecipeFeedViewModel : ViewModel() {
          * has even run would reintroduce the reflow the reservation exists to
          * prevent.
          */
-        fun seedFrom(cache: RecipeTrendCache): RecipeTrendState =
+        private fun seedFrom(cache: RecipeTrendCache): RecipeTrendState =
             cache.peek()
                 ?.let { RecipeTrendState.reduce(it, RecipeTrendState.Loading) }
                 ?: RecipeTrendState.Loading
@@ -149,7 +266,10 @@ class RecipeFeedViewModel : ViewModel() {
 
     /** Pull-to-refresh: re-pull the newest window; new recipes surface at top. */
     fun refresh() {
-        repo?.refresh()
+        openingPages = 0
+        arrangeFromTop = true
+        // Updated here too: with no relay to ask, a refresh ends before anything sees it start.
+        repo?.let { it.refresh(); update(it) }
         // Refreshed alongside the feed, not as part of it: an explicit user
         // refresh bypasses the trend's TTL, but the two run independently and
         // neither awaits the other.
