@@ -56,6 +56,26 @@ import kotlin.coroutines.CoroutineContext
  */
 private const val EOSE_GRACE_MS = 2_000L
 
+/** What the Recipes grid reads from [RecipeRepository]. Tests stand in for it. */
+interface RecipeFeedSource {
+    val recipes: StateFlow<List<RecipeParser.Recipe>>
+    val isLoading: StateFlow<Boolean>
+    val isLoadingMore: StateFlow<Boolean>
+    val isRefreshing: StateFlow<Boolean>
+    val exhausted: StateFlow<Boolean>
+    val lastPage: StateFlow<FinishedPage>
+
+    fun loadFeed(limit: Int = 100)
+    fun refresh(limit: Int = 100)
+    fun loadMore(pageSize: Int = 50)
+}
+
+/**
+ * The last load-more page to finish, whether or not every relay answered.
+ * [number] goes up by one each time, so two pages with the same outcome differ.
+ */
+data class FinishedPage(val number: Int = 0, val addedRecipes: Boolean = false)
+
 class RecipeRepository(
     private val relayPool: RelayPool,
     private val eventRepo: EventRepository,
@@ -64,7 +84,7 @@ class RecipeRepository(
     private val processingContext: CoroutineContext = Dispatchers.Default,
     /** Resolves the signed-in user's kind-10002 READ relays for the read union. */
     private val userReadRelaysProvider: () -> List<String> = { emptyList() },
-) {
+) : RecipeFeedSource {
     /** Newest event per addressable coordinate ("kind:author:dTag"). */
     private val byCoordinate = LinkedHashMap<String, NostrEvent>()
 
@@ -78,22 +98,29 @@ class RecipeRepository(
 
     private val _recipes = MutableStateFlow<List<RecipeParser.Recipe>>(emptyList())
     /** The deduped, `publishedAt`-desc recipe feed. Single source of truth. */
-    val recipes: StateFlow<List<RecipeParser.Recipe>> = _recipes.asStateFlow()
+    override val recipes: StateFlow<List<RecipeParser.Recipe>> = _recipes.asStateFlow()
 
     private val _isLoading = MutableStateFlow(false)
-    val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
+    override val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
     private val _isLoadingMore = MutableStateFlow(false)
     /** A follow-up (older) page is in flight. */
-    val isLoadingMore: StateFlow<Boolean> = _isLoadingMore.asStateFlow()
+    override val isLoadingMore: StateFlow<Boolean> = _isLoadingMore.asStateFlow()
 
     private val _exhausted = MutableStateFlow(false)
     /** True once a full-EOSE page returned nothing older — stop paging. */
-    val exhausted: StateFlow<Boolean> = _exhausted.asStateFlow()
+    override val exhausted: StateFlow<Boolean> = _exhausted.asStateFlow()
+
+    private val _lastPage = MutableStateFlow(FinishedPage())
+    /**
+     * Unlike [exhausted], this also reports a page some relays never answered.
+     * A page cancelled by a refresh isn't reported.
+     */
+    override val lastPage: StateFlow<FinishedPage> = _lastPage.asStateFlow()
 
     private val _isRefreshing = MutableStateFlow(false)
     /** A pull-to-refresh (newest-window re-pull) is in flight. */
-    val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+    override val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
 
     private var loadJob: Job? = null
     private var loadMoreJob: Job? = null
@@ -238,7 +265,7 @@ class RecipeRepository(
      * collect the newest window, dedup by coordinate, and publish to [recipes].
      * Cancels any in-flight load/refresh/page and resets pagination.
      */
-    fun loadFeed(limit: Int = 100) {
+    override fun loadFeed(limit: Int) {
         loadJob?.cancel()
         refreshJob?.cancel()
         // A fresh feed resets pagination state and invalidates any in-flight page.
@@ -262,7 +289,7 @@ class RecipeRepository(
      * in-flight [loadMore] can't flip [exhausted] after the reset, and cancels
      * any in-flight page.
      */
-    fun refresh(limit: Int = 100) {
+    override fun refresh(limit: Int) {
         if (_isRefreshing.value) return
         // Supersede any in-flight initial load — both are newest-window queries;
         // running two concurrently would duplicate the fanout. Its finally sets
@@ -288,7 +315,7 @@ class RecipeRepository(
      * (partial EOSE) with zero new does NOT exhaust — a slow relay may still
      * hold older recipes — so the next scroll retries.
      */
-    fun loadMore(pageSize: Int = 50) {
+    override fun loadMore(pageSize: Int) {
         // Don't overlap the initial load (it shares byCoordinate), don't
         // double-page, and stop once exhausted.
         if (_isLoading.value || _isRefreshing.value || _isLoadingMore.value || _exhausted.value) return
@@ -349,6 +376,10 @@ class RecipeRepository(
                     if (epoch == startedEpoch && eoseCount >= sent && newCoordinates == 0) {
                         _exhausted.value = true
                     }
+                }
+                // Before isLoadingMore drops, so whoever sees it drop can read this.
+                if (epoch == startedEpoch) {
+                    _lastPage.value = FinishedPage(_lastPage.value.number + 1, newCoordinates > 0)
                 }
             } finally {
                 collector.cancel()
