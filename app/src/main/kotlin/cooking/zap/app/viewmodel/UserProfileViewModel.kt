@@ -25,6 +25,7 @@ import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.DiscoveryState
 import cooking.zap.app.repo.ExtendedNetworkRepository
 import cooking.zap.app.repo.KeyRepository
+import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.RecipeRepository
 import cooking.zap.app.repo.RelayHintStore
 import cooking.zap.app.repo.RelayListRepository
@@ -224,7 +225,8 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
         _recipes.value = emptyList()
         _recipesLoading.value = false
         requestedRecipePubkey = null
-        _profile.value = eventRepo.getProfileData(pubkey)
+        // A name and picture cached before the block don't show either.
+        _profile.value = if (MuteRepository.isAppBlocked(pubkey)) null else eventRepo.getProfileData(pubkey)
         _relayHints.value = relayHintStore?.getHints(pubkey) ?: emptySet()
         _isFollowing.value = contactRepo.isFollowing(pubkey)
         extendedNetworkRepoRef = extendedNetworkRepo
@@ -416,6 +418,7 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
                             if (event.content.isNotBlank()) {
                                 try {
                                     val inner = NostrEvent.fromJson(event.content)
+                                    if (MuteRepository.isAppBlocked(inner.pubkey)) return@collect
                                     eventRepo.cacheEvent(inner)
                                     _repostAuthors[inner.id] = event.pubkey
                                     _repostSortTime[inner.id] = event.created_at
@@ -680,7 +683,7 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
      * requested for this pubkey; [loadProfile] re-arms it per profile.
      */
     fun requestRecipes() {
-        val pubkey = targetPubkey.trim().takeIf { it.isNotEmpty() } ?: return
+        val pubkey = targetPubkey.trim().takeIf { it.isNotEmpty() && !MuteRepository.isAppBlocked(it) } ?: return
         val repo = recipeRepoRef ?: return
         if (pubkey == requestedRecipePubkey) return
         requestedRecipePubkey = pubkey

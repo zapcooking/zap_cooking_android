@@ -7,6 +7,7 @@ import cooking.zap.app.fresh.FeedRelay
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.repo.DiagnosticLogger
+import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.RelayMessage
 import cooking.zap.app.nostr.RelayMessage.Auth
@@ -467,7 +468,11 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
                             if (it.endsWith("-")) msg.subscriptionId.startsWith(it)
                             else msg.subscriptionId == it || msg.subscriptionId.startsWith(it)
                         }
-                        val shouldEmit = if (bypassDedup) {
+                        // Accounts the app blocks for everyone never reach a screen, so
+                        // screens that don't check mutes (profiles, comments) need no check.
+                        val shouldEmit = if (MuteRepository.isAppBlocked(msg.event.pubkey)) {
+                            false
+                        } else if (bypassDedup) {
                             true
                         } else {
                             // Atomic check-then-put to prevent duplicate events from concurrent relays

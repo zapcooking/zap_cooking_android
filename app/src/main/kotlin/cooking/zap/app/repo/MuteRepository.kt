@@ -113,7 +113,8 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
         saveToPrefs()
     }
 
-    fun isBlocked(pubkey: String): Boolean = blockedSet.contains(pubkey)
+    /** Blocked by the member, or for everyone by the app ([APP_BLOCKED_PUBKEYS]). */
+    fun isBlocked(pubkey: String): Boolean = blockedSet.contains(pubkey) || isAppBlocked(pubkey)
 
     fun addMutedWord(word: String) {
         wordSet = wordSet + word.lowercase()
@@ -212,6 +213,20 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
     }
 
     companion object {
+        /**
+         * Accounts blocked everywhere in the app, for every member. Kept apart from the
+         * member's own [blockedSet]: that one is saved, published as their mute list and
+         * shown on the Safety screen, and these must never be.
+         */
+        internal val APP_BLOCKED_PUBKEYS: Set<String> = setOf(
+            // Three spam accounts, blocked 2026-12-21
+            "3c0102537468870c595b65aac0e15869d18e268c055ad044c0aa40db5222b903",
+            "22cdf49c0c0b39ab4d7eafb500e1ca69efa7a0c91edf418d9a848b6f18997a67",
+            "e859f7912433cf3d3551e07dc31f9c964d4b464e3ff1449ddf0c2fbf8abc8d7f",
+        )
+
+        fun isAppBlocked(pubkey: String): Boolean = pubkey in APP_BLOCKED_PUBKEYS
+
         private fun prefsName(pubkeyHex: String?): String =
             if (pubkeyHex != null) "wisp_mutes_$pubkeyHex" else "wisp_mutes"
     }
