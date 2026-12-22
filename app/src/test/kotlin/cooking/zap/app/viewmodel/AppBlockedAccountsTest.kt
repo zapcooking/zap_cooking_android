@@ -9,6 +9,7 @@ import cooking.zap.app.db.toNostrEvent
 import cooking.zap.app.fresh.FreshFeedWiring
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.DmMessage
+import cooking.zap.app.nostr.DmReaction
 import cooking.zap.app.nostr.DmZap
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Keys
@@ -292,6 +293,49 @@ class AppBlockedAccountsTest {
         dms.addZap("chat", "r", DmZap(spam, 21, now))
         dms.addZap("chat", "r", DmZap("d".repeat(64), 21, now))
         assertEquals(listOf("d".repeat(64)), dms.getConversation("chat").single().zaps.map { it.zapperPubkey })
+    }
+
+    @Test fun `a reaction from them on a private message isn't shown`() {
+        val dms = DmRepository(pubkeyHex = cook)
+        dms.addMessage(DmMessage("m", cook, "hello", now, "wrap", rumorId = "r"), "chat")
+        dms.addReaction("chat", "r", DmReaction(spam, "+", now))
+        dms.addReaction("chat", "r", DmReaction("d".repeat(64), "+", now))
+        assertEquals(listOf("d".repeat(64)), dms.getConversation("chat").single().reactions.map { it.authorPubkey })
+    }
+
+    @Test fun `private messages saved on the phone skip them`() {
+        val friend = "d".repeat(64)
+        val dms = DmRepository(pubkeyHex = cook)
+        fun saved(id: String, from: String, vararg with: String) = DmMessage(
+            id, from, "made-up message", now, "wrap-$id", rumorId = "r-$id", participants = with.toList(),
+            reactions = listOf(DmReaction(spam, "+", now), DmReaction(friend, "+", now)),
+            zaps = listOf(DmZap(spam, 21, now), DmZap(friend, 21, now)),
+        )
+        dms.seed(listOf(
+            "theirs" to saved("1", spam, spam),
+            "group" to saved("2", friend, friend, spam),
+            "friend" to saved("3", friend, friend),
+            "sent" to saved("4", cook, friend),
+        ))
+        assertEquals(setOf("friend", "sent"), dms.conversationList.value.map { it.conversationKey }.toSet())
+        assertEquals(setOf(friend), dms.dmNotifications.value.map { it.actorPubkey }.toSet())
+        val sent = dms.getConversation("sent").single()
+        assertEquals(listOf(friend), sent.reactions.map { it.authorPubkey })
+        assertEquals(listOf(friend), sent.zaps.map { it.zapperPubkey })
+        // Hidden, not erased: saving the message again keeps what was on the phone.
+        val again = dms.forSaving(sent)
+        assertEquals(setOf(spam, friend), again.reactions.map { it.authorPubkey }.toSet())
+        assertEquals(setOf(spam, friend), again.zaps.map { it.zapperPubkey }.toSet())
+    }
+
+    @Test fun `a hidden saved message leaves no unread mark`() {
+        val friend = "d".repeat(64)
+        fun unread(from: String) = DmRepository(pubkeyHex = cook).run {
+            seed(listOf("c" to DmMessage("m", from, "made-up message", now, "wrap", participants = listOf(from))))
+            hasUnreadDms.value to dmNotifications.value.size
+        }
+        assertEquals(false to 0, unread(spam))
+        assertEquals(true to 1, unread(friend))
     }
 
     @Test fun `a zap from them isn't shown in live chat`() {
