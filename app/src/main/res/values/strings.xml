@@ -683,6 +683,12 @@
     <string name="wallet_connect_lightning">Connect a Lightning wallet to send and receive sats. Paste a NWC connection string from your wallet provider.</string>
     <string name="wallet_recommended">Recommended wallets</string>
     <string name="wallet_connecting">Connecting…</string>
+    <string name="wallet_cant_connect_title">Couldn\'t connect to your wallet</string>
+    <string name="wallet_cant_connect_body">Your wallet is still saved on this phone. Check your connection and try again.</string>
+    <string name="wallet_cant_connect_try_again">Try again</string>
+    <string name="wallet_set_up_another">Set up another wallet</string>
+    <string name="wallet_set_up_another_note">If you set up another wallet, this one\'s recovery phrase stays on this phone, but the app can\'t show it to you yet.</string>
+    <string name="wallet_cant_open_body">The app can\'t open the wallet saved on this phone.</string>
     <string name="wallet_lightning_address_setup">Set up your Lightning Address</string>
     <string name="wallet_get_username">Get a username@sats.zap.cooking address</string>
     <string name="wallet_tap_to_reveal">Tap to reveal</string>

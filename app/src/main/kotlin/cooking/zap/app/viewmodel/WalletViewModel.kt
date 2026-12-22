@@ -27,6 +27,7 @@ import cooking.zap.app.repo.NwcLiveness
 import cooking.zap.app.repo.NwcRepository
 import cooking.zap.app.repo.SparkRepository
 import cooking.zap.app.repo.StableBalanceState
+import cooking.zap.app.repo.StoredPhrase
 import cooking.zap.app.repo.WalletMode
 import cooking.zap.app.repo.WalletModeRepository
 import cooking.zap.app.repo.WalletProvider
@@ -41,7 +42,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -104,6 +107,24 @@ sealed class FeeState {
     object Loading : FeeState()
     data class Estimated(val feeSats: Long) : FeeState()
     object Unavailable : FeeState()
+}
+
+/** What the Wallet tab shows for the built-in (Spark) wallet stored on this phone. */
+enum class StoredWallet {
+    /** Nothing: no Spark wallet in use, or it is connected. */
+    NONE,
+    CONNECTING,
+    CANT_CONNECT,
+    /** Its phrase is stored, but this phone can't read it. Connecting can't work. */
+    CANT_OPEN,
+}
+
+internal fun storedWallet(mode: WalletMode, phrase: StoredPhrase, state: WalletState): StoredWallet = when {
+    mode != WalletMode.SPARK || state is WalletState.Connected -> StoredWallet.NONE
+    phrase == StoredPhrase.NONE -> StoredWallet.NONE
+    phrase == StoredPhrase.UNREADABLE -> StoredWallet.CANT_OPEN
+    state is WalletState.Connecting -> StoredWallet.CONNECTING
+    else -> StoredWallet.CANT_CONNECT
 }
 
 sealed class WalletPage {
@@ -488,6 +509,33 @@ class WalletViewModel(
         }
     }
 
+    // --- Stored Spark wallet that isn't connected ---
+
+    fun storedWallet(): StoredWallet =
+        storedWallet(_walletMode.value, sparkRepo.storedPhrase(), _walletState.value)
+
+    fun retryStoredWallet() {
+        if (sparkRepo.isConnected.value) {
+            // Connected, but its balance couldn't be read.
+            _walletState.value = WalletState.Connecting
+            refreshBalance()
+        } else {
+            connectSparkWallet()
+        }
+    }
+
+    /**
+     * Open the setup choices while a stored wallet can't connect. Its messages stop here, or they
+     * would look like the new setup had failed. If it still connects, the tab goes straight to it.
+     */
+    fun setUpAnotherWallet() {
+        connectJob?.cancel()
+        statusCollectJob?.cancel()
+        _statusLines.value = emptyList()
+        _walletState.value = WalletState.NotConnected
+        navigateTo(WalletPage.ModeSelection)
+    }
+
     // --- Navigation ---
 
     fun navigateTo(page: WalletPage) {
@@ -565,6 +613,8 @@ class WalletViewModel(
         _isDefaultWallet.value = computeIsDefaultWallet()
         skipAutoCreate = false
         walletModeRepo.setAutoCreateSkipped(false)
+        // Setup is done. Home shows it connecting, and what to do if it can't.
+        navigateHome()
         connectSparkWallet()
         return true
     }
@@ -914,6 +964,8 @@ class WalletViewModel(
     }
 
     private fun connectSparkWallet(silent: Boolean = false) {
+        // Its verdict is about the NWC wallet, and would replace this one's state.
+        livenessProbeJob?.cancel()
         walletModeRepo.setMode(WalletMode.SPARK)
         _walletMode.value = WalletMode.SPARK
 
@@ -960,10 +1012,13 @@ class WalletViewModel(
         connectJob?.cancel()
         val timeoutMs = if (_walletMode.value == WalletMode.SPARK) 60_000L else 20_000L
         connectJob = viewModelScope.launch {
+            // Spark says when an attempt has failed, so there is no need to wait out the timeout.
+            val failed = if (provider === sparkRepo) sparkRepo.connectFailed else flowOf(false)
             val connected = kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
-                provider.isConnected.first { it }
+                combine(provider.isConnected, failed) { up, down -> up to down }
+                    .first { (up, down) -> up || down }.first
             }
-            if (connected == null && _walletState.value !is WalletState.Connected) {
+            if (connected != true && _walletState.value !is WalletState.Connected) {
                 _statusLines.value = _statusLines.value + "Connection timed out"
                 _walletState.value = WalletState.Error("Connection timed out")
             }
@@ -1043,6 +1098,7 @@ class WalletViewModel(
         connectJob?.cancel()
         statusCollectJob?.cancel()
         connectionMonitorJob?.cancel()
+        livenessProbeJob?.cancel()
 
         val wasSpark = _walletMode.value == WalletMode.SPARK
 
@@ -1086,15 +1142,22 @@ class WalletViewModel(
     /**
      * Cancel on the NWC page. While a Spark wallet is still connecting the page offers Cancel for
      * that too, and [disconnectWallet] would delete its phrase: only leave the page then.
+     *
+     * A Spark wallet still stored on this phone is the wallet in use again.
      */
     fun cancelNwcSetup() {
         if (_walletMode.value == WalletMode.NWC) disconnectWallet() else navigateHome()
+        if (_walletMode.value == WalletMode.NONE && sparkRepo.storedPhrase() != StoredPhrase.NONE) {
+            walletModeRepo.setMode(WalletMode.SPARK)
+            refreshState()
+        }
     }
 
     fun disconnectWallet() {
         connectJob?.cancel()
         statusCollectJob?.cancel()
         connectionMonitorJob?.cancel()
+        livenessProbeJob?.cancel()
 
         when (_walletMode.value) {
             WalletMode.NWC -> {
@@ -1126,6 +1189,7 @@ class WalletViewModel(
         connectJob?.cancel()
         statusCollectJob?.cancel()
         connectionMonitorJob?.cancel()
+        livenessProbeJob?.cancel()
 
         when (_walletMode.value) {
             WalletMode.NWC -> nwcRepo.disconnect()
@@ -1138,6 +1202,7 @@ class WalletViewModel(
         _connectionString.value = ""
         _statusLines.value = emptyList()
         clearWalletDisplayState()
+        navigateHome()
     }
 
     fun refreshState() {
@@ -1181,7 +1246,8 @@ class WalletViewModel(
         } else {
             when (mode) {
                 WalletMode.NWC -> connectNwcWallet(nwcRepo.getConnectionString() ?: "")
-                WalletMode.SPARK -> connectSparkWallet()
+                // Not while another wallet is being set up, see [setUpAnotherWallet].
+                WalletMode.SPARK -> if (WalletPage.ModeSelection !in pageStack) connectSparkWallet()
                 WalletMode.NONE -> {}
             }
         }

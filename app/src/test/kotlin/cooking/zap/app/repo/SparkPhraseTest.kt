@@ -144,6 +144,29 @@ class SparkPhraseTest {
         assertTrue(prefs.values.isEmpty())
     }
 
+    @Test
+    fun `a phrase that can't be read is reported, not thrown`() {
+        assertEquals(StoredPhrase.NONE, storedPhrase(prefs))
+        replacePhrase(prefs, "first phrase")
+        assertEquals(StoredPhrase.READABLE, storedPhrase(prefs))
+        assertEquals("first phrase", readPhrase(prefs))
+
+        val unreadable = Unreadable(prefs, "spark_mnemonic")
+
+        assertEquals(StoredPhrase.UNREADABLE, storedPhrase(unreadable))
+        assertEquals(null, readPhrase(unreadable))
+    }
+
+    @Test
+    fun `the default never replaces a phrase that can't be read`() {
+        replacePhrase(prefs, "first phrase")
+        val before = HashMap(prefs.values)
+
+        assertTrue(runCatching { storedOrDefaultPhrase(Unreadable(prefs, "spark_mnemonic")) { "default phrase" } }.isFailure)
+
+        assertEquals(before, prefs.values)
+    }
+
     private fun String.body(from: String, to: String): String {
         val start = indexOf(from)
         assertTrue(from, start >= 0)
@@ -191,5 +214,41 @@ class SparkPhraseTest {
         val generate = spark.body("fun generateDefaultFromPrivkey(", "fun defaultMnemonic(")
         assertTrue(generate.contains("storedOrDefaultPhrase(encPrefs)"))
         assertFalse(generate.contains("saveMnemonic("))
+    }
+
+    /** NWC has its own storage, so only the wallet's own code could touch the phrase. */
+    @Test
+    fun `connecting and disconnecting NWC leaves the stored phrase alone`() {
+        val wallet = File(mainDir, "viewmodel/WalletViewModel.kt").readText()
+        assertFalse(wallet.body("fun connectNwcWallet(", "\n    }\n").contains("sparkRepo"))
+        for (name in listOf("fun disconnectWallet(", "fun deleteWallet(")) {
+            val body = wallet.body(name, "\n    }\n")
+            assertFalse(name, body.body("WalletMode.NWC -> {", "}").contains("sparkRepo"))
+            assertEquals("$name only for a Spark wallet", 2, body.split("sparkRepo.clearMnemonic()").size)
+            assertTrue(name, body.body("WalletMode.SPARK -> {", "}").contains("sparkRepo.clearMnemonic()"))
+        }
+        val cancel = wallet.body("fun cancelNwcSetup(", "\n    }\n")
+        assertFalse(cancel.contains("clearMnemonic("))
+        assertTrue("back to the stored wallet", cancel.contains("walletModeRepo.setMode(WalletMode.SPARK)"))
+        val nwc = File(mainDir, "repo/NwcRepository.kt").readText()
+        assertFalse(nwc.contains("wisp_spark") || nwc.contains("spark_mnemonic"))
+    }
+
+    /** Its late verdict used to replace the state of the wallet in use by then. */
+    @Test
+    fun `leaving an NWC wallet stops its check`() {
+        val wallet = File(mainDir, "viewmodel/WalletViewModel.kt").readText()
+        for (name in listOf(
+            "fun disconnectWallet(", "fun deleteWallet(", "fun suspendForAccountSwitch(", "private fun connectSparkWallet("
+        )) {
+            assertTrue(name, wallet.body(name, "\n    }\n").contains("livenessProbeJob?.cancel()"))
+        }
+    }
+
+    /** A read that throws here would stop the app as the feed or the Wallet tab opens. */
+    @Test
+    fun `the wallet only reads the phrase through the safe readers`() {
+        val repo = File(mainDir, "repo/SparkRepository.kt").readText()
+        assertFalse(repo.contains("encPrefs.getString("))
     }
 }
