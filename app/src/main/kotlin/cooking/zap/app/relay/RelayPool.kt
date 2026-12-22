@@ -275,7 +275,6 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
         onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST
     )
 
-    private val connectedCountLock = Any()
     private val _connectedCount = MutableStateFlow(0)
     val connectedCount: StateFlow<Int> = _connectedCount
 
@@ -676,22 +675,16 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
         }
     }
 
-    /**
-     * Relays connect on different threads. One counts and writes at a time, or an older count
-     * could be written over a newer one, and stay until the next relay connects or drops.
-     */
     private fun updateConnectedCount() {
-        synchronized(connectedCountLock) {
-            val permanent = relays.count { it.isConnected }
-            val dm = dmRelays.count { it.isConnected }
-            val group = groupRelays.values.count { it.isConnected }
-            val ephemeral = ephemeralRelays.values.count { it.isConnected }
-            val total = permanent + dm + group + ephemeral
-            val prev = _connectedCount.value
-            _connectedCount.value = total
-            if (total != prev) {
-                Log.d("RLC", "[Pool] connectedCount $prev → $total (persistent=$permanent/${relays.size} dm=$dm/${dmRelays.size} group=$group/${groupRelays.size} ephemeral=$ephemeral/${ephemeralRelays.size}) appIsActive=$appIsActive")
-            }
+        val permanent = relays.count { it.isConnected }
+        val dm = dmRelays.count { it.isConnected }
+        val group = groupRelays.values.count { it.isConnected }
+        val ephemeral = ephemeralRelays.values.count { it.isConnected }
+        val total = permanent + dm + group + ephemeral
+        val prev = _connectedCount.value
+        _connectedCount.value = total
+        if (total != prev) {
+            Log.d("RLC", "[Pool] connectedCount $prev → $total (persistent=$permanent/${relays.size} dm=$dm/${dmRelays.size} group=$group/${groupRelays.size} ephemeral=$ephemeral/${ephemeralRelays.size}) appIsActive=$appIsActive")
         }
     }
 
@@ -1456,6 +1449,6 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
         subscriptionTracker.clear()
         activeSubscriptions.clear()
         unsupportedCounts.clear()
-        synchronized(connectedCountLock) { _connectedCount.value = 0 }
+        _connectedCount.value = 0
     }
 }
