@@ -237,6 +237,19 @@ class OnlyFoodFilterTest {
     }
 
     @Test
+    fun blocks_the_three_spam_accounts() {
+        val f = filterFor(Config())
+        for (pubkey in listOf(
+            "3c0102537468870c595b65aac0e15869d18e268c055ad044c0aa40db5222b903",
+            "22cdf49c0c0b39ab4d7eafb500e1ca69efa7a0c91edf418d9a848b6f18997a67",
+            "e859f7912433cf3d3551e07dc31f9c964d4b464e3ff1449ddf0c2fbf8abc8d7f",
+        )) {
+            assertEquals(OnlyFoodFilter.Decision.BLOCKED_PUBKEY, f.decideKind1(ev("spam", pubkey = pubkey, content = "food")))
+            assertEquals(OnlyFoodFilter.Decision.BLOCKED_PUBKEY, f.decideKind1(ev("spam", pubkey = pubkey.uppercase(), content = "food")))
+        }
+    }
+
+    @Test
     fun structuralSpam_boundaries() {
         val f = filterFor(Config())
         val p = { n: Int -> (0 until n).map { listOf("p", "p$it") } }
