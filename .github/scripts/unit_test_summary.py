@@ -7,6 +7,7 @@ Exits 1 if any task has no test results, or any test failed.
 """
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -21,6 +22,13 @@ def tested_commits():
     if len(parents) == 2:
         return f"PR commit `{parents[1]}` merged into base commit `{parents[0]}`"
     return f"commit `{git('rev-parse', 'HEAD')}`"
+
+
+def where(trace, name):
+    """The lines of the test's own file in a stack trace, innermost first."""
+    test_class = next((part for part in name.split(".") if part[:1].isupper()), "")
+    lines = list(dict.fromkeys(re.findall(rf"\(({re.escape(test_class)}\.kt:\d+)\)", trace)))
+    return f" [{', '.join(lines[:5])}]" if lines else ""
 
 
 def main(tasks):
@@ -39,8 +47,9 @@ def main(tasks):
             if problem is None:
                 problem = case.find("error")
             if problem is not None:
-                reason = (problem.get("message") or problem.text or "").strip().splitlines()
-                failed.append(f"{name}: {reason[0][:300] if reason else 'no message'}")
+                trace = problem.text or ""
+                reason = (problem.get("message") or trace).strip().splitlines()
+                failed.append(f"{name}: {reason[0][:300] if reason else 'no message'}{where(trace, name)}")
             elif case.find("skipped") is not None:
                 skipped.append(name)
         passed = len(cases) - len(failed) - len(skipped)
