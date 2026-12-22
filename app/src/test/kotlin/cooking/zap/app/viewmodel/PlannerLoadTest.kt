@@ -781,6 +781,13 @@ class PlannerLoadTest {
         assertEquals(null, vm.unsaved.value[week])
     }
 
+    /**
+     * Relays connecting makes the app send what's unsaved again, 1.5 seconds later. If they
+     * already hold it, that finds it there and clears [PlannerViewModel.unsaved], which a slow
+     * machine can miss. After this, only the test's own saves are left.
+     */
+    private suspend fun afterTheFirstResend() = delay(2_500)
+
     private suspend fun awaitWhy(vm: PlannerViewModel, why: NotSaved) {
         withTimeoutOrNull(10_000) { vm.unsaved.first { it[week] == why } }
         assertEquals(why, vm.unsaved.value[week])
@@ -1411,6 +1418,7 @@ class PlannerLoadTest {
         save(plan(1_760_000_000, me, "mon" to "Cod"))
         val vm = planner()
         open(vm)
+        afterTheFirstResend()
         quietAboutSaves += urls
         assertTrue(add(vm, "tue", "Soup"))
         saveNow(vm)
@@ -1429,6 +1437,7 @@ class PlannerLoadTest {
         save(plan(1_760_000_000, me, "mon" to "Cod"))
         val vm = planner()
         open(vm)
+        afterTheFirstResend()
         refuseEvents += urls
         storeAnyway += urls
         assertTrue(add(vm, "tue", "Soup"))
