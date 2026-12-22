@@ -387,6 +387,9 @@ class RecipeRepository internal constructor(
                 return
             }
             if (events.put(event.id, event) != null || RecipeFormats.forEvent(event) == null) return
+            // This listener gets events before the pool drops blocked accounts. Theirs are left
+            // out only after being counted above, or a full page would look short.
+            if (MuteRepository.isAppBlocked(event)) return
             recipes += event
             eventRepo.cacheEvent(event)
             eventRepo.requestProfileIfMissing(event.pubkey)

@@ -280,6 +280,44 @@ class RecipeFeedGapTest {
         assertEquals((0 until 500).toSet(), repo.indexes)
     }
 
+    // ---- Accounts the app blocks for everyone
+
+    /**
+     * NOS has one recipe by a blocked account in every page, and PRIMAL has a single very
+     * old one. If the blocked recipe weren't counted, the old one would be the last of a
+     * full page, and everything in between would look fetched.
+     */
+    private fun relaysHoldWithBlockedOnes(until: Int) {
+        val blocked = MuteRepository.APP_BLOCKED_PUBKEYS.toList()
+        relays.events.clear()
+        relays.events.addAll((0 until until).map {
+            NOS to if (it % 50 == 25) recipe(it).copy(pubkey = blocked[it / 50 % blocked.size]) else recipe(it)
+        })
+        relaysHold(listOf(VERY_OLD), PRIMAL)
+    }
+
+    private fun allowed(until: Int) = (0 until until).filter { it % 50 != 25 }.toSet() + VERY_OLD
+
+    @Test
+    fun blockedAccountsRecipes_areNeverShownOrSaved_andSkipNothing() = runBlocking {
+        relaysHoldWithBlockedOnes(500)
+        val repo = open()
+        assertEquals((0 until 100).filter { it % 50 != 25 }.toSet() + VERY_OLD, repo.indexes)
+        repo.loadToTheEnd()
+        assertEquals(allowed(500), repo.indexes)
+        assertEquals(allowed(500), phone.indexes)
+    }
+
+    /** The same while filling the gap down to stored recipes, which waits before it's shown. */
+    @Test
+    fun blockedAccountsRecipes_inAFill_areNeverShownOrSaved_andSkipNothing() = runBlocking {
+        phoneHas(499..499)
+        relaysHoldWithBlockedOnes(500)
+        val repo = open()
+        assertEquals(allowed(500), repo.indexes)
+        assertEquals(allowed(500), phone.indexes)
+    }
+
     // ---- Carrying on
 
     /**
@@ -520,5 +558,6 @@ class RecipeFeedGapTest {
     private companion object {
         const val NOS = "nos.lol"
         const val PRIMAL = "relay.primal.net"
+        const val VERY_OLD = 9_000
     }
 }
