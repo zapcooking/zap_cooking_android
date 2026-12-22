@@ -1934,4 +1934,18 @@
     <string name="profile_restore">Restore</string>
     <string name="cd_profile_restore">Restore your follows, mutes, profile, or bookmarks from relay history</string>
 
+    <!-- Private message inbox: the relay most members used shut down -->
+    <string name="inbox_closed_title">Your message inbox has closed</string>
+    <string name="inbox_closed_title_one_of">One of your message inboxes has closed</string>
+    <string name="inbox_closed_body">auth.nostr1.com has shut down, so private messages sent there won\'t reach you. Move to the Zap Cooking inbox to keep getting them. Your messages stay encrypted, so Zap Cooking can\'t read them.</string>
+    <string name="inbox_closed_others_stay">Your other inboxes stay as they are.</string>
+    <string name="inbox_move">Move my inbox</string>
+    <string name="inbox_try_again">Try again</string>
+    <string name="inbox_not_now">Not now</string>
+    <string name="inbox_moving">Moving your inbox…</string>
+    <string name="inbox_moved">Your inbox has moved.</string>
+    <string name="inbox_problem_list_unknown">We couldn\'t load your current inbox settings, so nothing was changed. Check your connection and try again.</string>
+    <string name="inbox_problem_relay_failed">We couldn\'t check the new inbox, so nothing was changed. Try again in a few minutes. If your signer app asks you to log in, approve it.</string>
+    <string name="inbox_problem_not_signed">Your new inbox setting wasn\'t approved, so nothing was changed. Try again and approve it.</string>
+    <string name="inbox_problem_not_saved">We couldn\'t confirm that your new inbox setting was saved. Try again.</string>
 </resources>

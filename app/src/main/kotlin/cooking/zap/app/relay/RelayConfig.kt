@@ -40,10 +40,14 @@ data class RelayConfig(
          */
         const val MEMBERS_RELAY = "wss://pantry.zap.cooking"
 
+        /** Our relay for private messages (NIP-17). Only the recipient can read them from it. */
+        const val INBOX_RELAY = "wss://inbox.zap.cooking"
+
+        /** Shut down in December 2026. This app gave it to every new account until then. */
+        const val CLOSED_INBOX_RELAY = "wss://auth.nostr1.com"
+
         /** Default DM relays applied when a user has no DM relay set (kind 10050). */
-        val DEFAULT_DM_RELAYS = listOf(
-            "wss://auth.nostr1.com"
-        )
+        val DEFAULT_DM_RELAYS = listOf(INBOX_RELAY)
 
         /**
          * The `articles` relay set — recipe (kind 30023) READS target these,

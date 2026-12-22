@@ -38,6 +38,15 @@ internal class FakeRelays : AutoCloseable {
     /** Host to event, for everything the app published. */
     val published = CopyOnWriteArrayList<Pair<String, NostrEvent>>()
 
+    /** Whether a host takes an event. Taken ones are kept in [events]. Null, the default, is no answer. */
+    @Volatile var takes: (String, NostrEvent) -> Boolean? = { _, _ -> null }
+
+    /** Requests for this kind get no answer, on any host. */
+    @Volatile var silentKind: Int? = null
+
+    /** Hosts that want a login before a request, and repeat one challenge per connection, like our inbox. */
+    val wantsLogin = CopyOnWriteArrayList<String>()
+
     private val server = MockWebServer()
     val pool: RelayPool
 
@@ -48,10 +57,30 @@ internal class FakeRelays : AutoCloseable {
                 Thread.sleep(connectMs)
                 if (mode(host) == Mode.DOWN) return MockResponse().setResponseCode(503)
                 return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                    private val challenge = "challenge-${System.nanoTime()}"
+                    private var loggedIn = false
+
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         val m = Json.parseToJsonElement(text).jsonArray
-                        if (m[0].jsonPrimitive.content == "EVENT") published += host to NostrEvent.fromJson(m[1].toString())
+                        if (m[0].jsonPrimitive.content == "EVENT") {
+                            val event = NostrEvent.fromJson(m[1].toString())
+                            published += host to event
+                            takes(host, event)?.let {
+                                if (it) events += host to event
+                                webSocket.send("""["OK","${event.id}",$it,""]""")
+                            }
+                        }
+                        if (m[0].jsonPrimitive.content == "AUTH") {
+                            val login = NostrEvent.fromJson(m[1].toString())
+                            if (listOf("challenge", challenge) in login.tags) loggedIn = true
+                        }
                         if (m[0].jsonPrimitive.content != "REQ") return
+                        if (host in wantsLogin && !loggedIn) {
+                            webSocket.send("[\"AUTH\",\"$challenge\"]")
+                            webSocket.send("[\"CLOSED\",${m[1]},\"auth-required: log in first\"]")
+                            return
+                        }
+                        if (m.drop(2).any { f -> f.jsonObject["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == silentKind } == true }) return
                         when (mode(host)) {
                             Mode.ANSWERS -> {
                                 for ((on, event) in events) {
@@ -87,6 +116,8 @@ internal class FakeRelays : AutoCloseable {
         fun tag(name: String) = event.tags.filter { it[0] == name }.map { it[1] }
         return (filter["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == event.kind } ?: true) &&
             (list("authors")?.contains(event.pubkey) ?: true) &&
+            (list("ids")?.contains(event.id) ?: true) &&
+            (list("#p")?.any { it in tag("p") } ?: true) &&
             (list("#d")?.any { it in tag("d") } ?: true) &&
             (list("#t")?.any { it in tag("t") } ?: true)
     }

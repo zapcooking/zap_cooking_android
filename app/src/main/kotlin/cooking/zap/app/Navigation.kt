@@ -2079,6 +2079,7 @@ fun WispNavHost(
                     feedViewModel.metadataFetcher.queueProfileFetch(pubkey)
                 }
             }
+            val inboxNotice by feedViewModel.inboxMover.notice.collectAsState()
             DmListScreen(
                 viewModel = dmListViewModel,
                 groupListViewModel = groupListViewModel,
@@ -2096,6 +2097,9 @@ fun WispNavHost(
                 onNewDm = {
                     navController.navigate(Routes.CONTACT_PICKER)
                 },
+                inboxNotice = inboxNotice,
+                onMoveInbox = feedViewModel::moveInbox,
+                onHideInboxNotice = feedViewModel.inboxMover::dismiss,
                 onGroupRoom = { relayUrl, groupId ->
                     val encoded = android.util.Base64.encodeToString(
                         relayUrl.toByteArray(Charsets.UTF_8),

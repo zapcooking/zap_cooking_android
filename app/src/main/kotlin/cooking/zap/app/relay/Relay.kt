@@ -238,6 +238,14 @@ class Relay(
         } ?: false
     }
 
+    /**
+     * Ask for a login again on this connection. A relay repeats one challenge for as long as
+     * it's connected, and a repeated one is ignored, so a declined login would stay declined.
+     */
+    fun repeatChallenge() {
+        if (isConnected) lastChallenge?.let { _authChallenges.tryEmit(it) }
+    }
+
     private fun drainPendingMessages(ws: WebSocket) {
         synchronized(sendLock) {
             var count = 0

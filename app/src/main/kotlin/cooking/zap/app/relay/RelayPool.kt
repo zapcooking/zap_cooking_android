@@ -373,6 +373,10 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
                     activeSubscriptions.getOrPut(url) { java.util.concurrent.ConcurrentHashMap() }
                         .putAll(templateSubs)
                 }
+                // A temporary connection to it would take the messages meant for this one,
+                // and its cleanup would drop this one from the index.
+                ephemeralRelays.remove(url)?.disconnect()
+                ephemeralLastUsed.remove(url)
                 val relay = Relay(RelayConfig(url, read = true, write = true), client, scope)
                 wireByteTracking(relay)
                 dmRelays.add(relay)
@@ -1396,6 +1400,11 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
         }
         connectEphemeralRelay(url)
         return relayIndex[url]?.awaitConnected(timeoutMs) ?: false
+    }
+
+    /** Ask the signer for a login to [url] again, unless it's logged in already. */
+    fun askForLoginAgain(url: String) {
+        if (!isAuthenticated(url)) relayIndex[url]?.repeatChallenge()
     }
 
     /** Clear cooldown for a specific relay so it can be retried immediately. */
