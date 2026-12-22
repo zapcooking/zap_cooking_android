@@ -265,12 +265,7 @@ class PlannerLoadTest {
         RelayPool::class.java.getDeclaredField("client").apply { isAccessible = true }.set(pool, client)
         pool.updateRelays(RelayConfig.DEFAULTS)
         val up = urls.count { modes[it] != Mode.DOWN }
-        try {
-            withTimeout(10_000) { pool.connectedCount.first { it == up } }
-        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-            cooking.zap.app.relay.ThrowawayDiag.dump("connect up=$up", pool, urls, server.requestCount)
-            throw e
-        }
+        withTimeout(10_000) { pool.connectedCount.first { it == up } }
     }
 
     // ---- the app ------------------------------------------------------------
@@ -780,12 +775,6 @@ class PlannerLoadTest {
 
     private suspend fun awaitSaved(vararg meals: String, signer: TestSigner = me) {
         withTimeoutOrNull(15_000) { while (saved(signer) != meals.toList()) delay(50) }
-        val held = urls.associateWith { saved(signer, it) }
-        if (held[urls[0]] != meals.toList()) {
-            val vm = viewModels.last()
-            cooking.zap.app.relay.ThrowawayDiag.dump("awaitSaved wanted=${meals.toList()}", pool, urls, server.requestCount,
-                "held=$held unsaved=${vm.unsaved.value} dirty=${vm.isDirty(week)} saving=${vm.savingWeeks.value} stale=${vm.staleWeeks.value} refreshing=${vm.refreshingWeeks.value} approvals=${me.approvals.get()} modes=$modes")
-        }
         assertEquals("on relays", meals.toList(), saved(signer))
     }
 

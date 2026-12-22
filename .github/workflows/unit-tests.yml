@@ -16,62 +16,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  count:
-    name: Count test, before and after
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      # The default checkout is the PR merged into its base. Depth 2 brings in
-      # both parents, so the summary can name the two commits that were tested.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      # 21 is the JDK inside Android Studio, which the Mac runs use.
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: '21'
-          cache: gradle
-      - name: Before and after
-        run: |
-          R=app/src/main/kotlin/cooking/zap/app/relay/RelayPool.kt
-          for when in before after; do
-            echo "== $when"
-            if [ $when = before ]; then sed -i 's/synchronized(connectedCountLock) {/run {/' $R; else git checkout -- $R; fi
-            git diff --stat
-            ./gradlew --console=plain testPlayDebugUnitTest --rerun --tests '*ConnectedCountTest' > log.txt 2>&1 || true
-            grep -E '^e: ' log.txt || true
-            python3 .github/scripts/unit_test_summary.py testPlayDebugUnitTest || true
-          done
-  full:
-    name: Everything with the count fix (${{ matrix.flavor }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        flavor: [Zapstore, Play]
-    steps:
-      # The default checkout is the PR merged into its base. Depth 2 brings in
-      # both parents, so the summary can name the two commits that were tested.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      # 21 is the JDK inside Android Studio, which the Mac runs use.
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: '21'
-          cache: gradle
-      - name: Run
-        run: |
-          ./gradlew --console=plain test${{ matrix.flavor }}DebugUnitTest > log.txt 2>&1 || true
-          grep -E 'DIAG|^e: ' log.txt || true
-          python3 .github/scripts/unit_test_summary.py test${{ matrix.flavor }}DebugUnitTest
   unit-tests:
-    name: Android unit tests (${{ matrix.flavor }} ${{ matrix.n }})
+    name: Android unit tests (${{ matrix.flavor }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -79,7 +25,6 @@ jobs:
       fail-fast: false
       matrix:
         flavor: [Zapstore, Play]
-        n: [1, 2, 3, 4, 5]
     steps:
       # The default checkout is the PR merged into its base. Depth 2 brings in
       # both parents, so the summary can name the two commits that were tested.
@@ -93,10 +38,10 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: gradle
-      - name: Repeat the relay tests
-        run: |
-          for i in 1 2 3; do
-            ./gradlew --console=plain -i test${{ matrix.flavor }}DebugUnitTest --rerun --tests '*PlannerLoadTest' --tests '*CouldNotLoadTest' --tests '*GroceryLoadTest' --tests '*InboxMoverTest' > log.txt 2>&1 || true
-            grep -E 'DIAG|^e: ' log.txt || true
-            python3 .github/scripts/unit_test_summary.py test${{ matrix.flavor }}DebugUnitTest || true
-          done
+      - name: Run the tests
+        run: ./gradlew --no-daemon --console=plain test${{ matrix.flavor }}DebugUnitTest
+      - name: Count the tests
+        # Also fails the job when there are no results, which Gradle can
+        # report as a success.
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/unit_test_summary.py test${{ matrix.flavor }}DebugUnitTest

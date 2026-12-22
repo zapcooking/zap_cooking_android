@@ -256,12 +256,7 @@ class GroceryLoadTest {
         RelayPool::class.java.getDeclaredField("client").apply { isAccessible = true }.set(pool, client)
         pool.updateRelays(RelayConfig.DEFAULTS)
         val up = urls.count { modes[it] != Mode.DOWN }
-        try {
-            withTimeout(10_000) { pool.connectedCount.first { it == up } }
-        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-            cooking.zap.app.relay.ThrowawayDiag.dump("connect up=$up", pool, urls, server.requestCount)
-            throw e
-        }
+        withTimeout(10_000) { pool.connectedCount.first { it == up } }
     }
 
     // ---- the app ------------------------------------------------------------
