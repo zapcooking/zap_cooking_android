@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   unit-tests:
-    name: Android unit tests (${{ matrix.flavor }})
+    name: Android unit tests (${{ matrix.flavor }} ${{ matrix.n }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -25,6 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         flavor: [Zapstore, Play]
+        n: [1, 2, 3, 4, 5]
     steps:
       # The default checkout is the PR merged into its base. Depth 2 brings in
       # both parents, so the summary can name the two commits that were tested.
