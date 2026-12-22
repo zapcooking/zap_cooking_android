@@ -91,6 +91,7 @@ class GroceryLoadTest {
 
     /** A signer that can be slow, or say no. */
     private class TestSigner(val inner: NostrSigner) : NostrSigner by inner {
+        // Each is read before the test hears that the signer was asked: the test may then set the next one.
         @Volatile var slow: CompletableDeferred<Unit>? = null
         @Volatile var encrypting = CompletableDeferred<Unit>()
         @Volatile var deniesSaves = false
@@ -110,24 +111,27 @@ class GroceryLoadTest {
         override suspend fun signEvent(kind: Int, content: String, tags: List<List<String>>, createdAt: Long): NostrEvent {
             if (kind == 5) {
                 if (deniesDeletes) throw SignerCancelledException("no")
+                val hold = slowDelete
                 deleting.complete(Unit)
-                slowDelete?.await()
+                hold?.await()
             }
             return inner.signEvent(kind, content, tags, createdAt)
         }
 
         override suspend fun nip44Encrypt(plaintext: String, peerPubkeyHex: String): String {
             if (deniesSaves) throw SignerCancelledException("no")
+            val hold = slow
             encrypting.complete(Unit)
-            slow?.await()
+            hold?.await()
             return inner.nip44Encrypt(plaintext, peerPubkeyHex)
         }
 
         override suspend fun nip44Decrypt(ciphertext: String, peerPubkeyHex: String): String {
             asked += ciphertext
             if (ciphertext in locked) throw SignerCancelledException("no")
+            val hold = slowUnlock
             unlocking.complete(Unit)
-            slowUnlock?.await()
+            hold?.await()
             return inner.nip44Decrypt(ciphertext, peerPubkeyHex)
         }
     }
