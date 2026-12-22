@@ -55,20 +55,64 @@ import java.security.SecureRandom
 private const val KEY_MNEMONIC = "spark_mnemonic"
 private const val KEY_SEED_ACKED = "seed_backup_acked"
 
-/** Save [mnemonic] over whatever is stored. The backup ack was for the old phrase, so it goes too. */
-internal fun storePhrase(prefs: SharedPreferences, mnemonic: String) {
-    prefs.edit()
-        .putString(KEY_MNEMONIC, mnemonic)
-        .remove(KEY_SEED_ACKED)
-        .apply()
+/** Phrases a later one took the place of, oldest first, one per line. In the same file as the current one. */
+private const val KEY_KEPT_PHRASES = "spark_kept_mnemonics"
+
+private fun normalizePhrase(phrase: String): String =
+    phrase.trim().lowercase().replace(Regex("\\s+"), " ")
+
+/**
+ * Make [mnemonic] the current phrase. A different phrase already stored may be the only copy of a
+ * wallet's money, so it is kept, in the same write. The backup ack was for the old phrase, so it goes.
+ *
+ * False if the old phrase can't be read or either one can't be saved. Then nothing has changed.
+ */
+internal fun replacePhrase(prefs: SharedPreferences, mnemonic: String): Boolean {
+    val old: String?
+    val oldKept: String?
+    val oldAcked: Boolean
+    try {
+        old = prefs.getString(KEY_MNEMONIC, null)
+        oldKept = prefs.getString(KEY_KEPT_PHRASES, null)
+        oldAcked = prefs.getBoolean(KEY_SEED_ACKED, false)
+    } catch (e: Exception) {
+        return false // stored, but it can't be decrypted
+    }
+    val kept = (oldKept.orEmpty().lines() + listOfNotNull(old).map(::normalizePhrase))
+        .filter { it.isNotBlank() && it != normalizePhrase(mnemonic) }
+        .distinct()
+        .joinToString("\n")
+        .ifEmpty { null }
+
+    fun write(phrase: String?, keptPhrases: String?, acked: Boolean): Boolean = try {
+        val edit = prefs.edit()
+            .putOrRemove(KEY_MNEMONIC, phrase)
+            .putOrRemove(KEY_KEPT_PHRASES, keptPhrases)
+        if (acked) edit.putBoolean(KEY_SEED_ACKED, true) else edit.remove(KEY_SEED_ACKED)
+        // commit, not apply: only commit says whether it reached the disk.
+        edit.commit() &&
+            prefs.getString(KEY_MNEMONIC, null) == phrase &&
+            prefs.getString(KEY_KEPT_PHRASES, null) == keptPhrases
+    } catch (e: Exception) {
+        false
+    }
+
+    if (write(mnemonic, kept, acked = false)) return true
+    // A commit that fails has still changed the copy in memory, so put that back.
+    write(old, oldKept, oldAcked)
+    return false
 }
+
+private fun SharedPreferences.Editor.putOrRemove(key: String, value: String?): SharedPreferences.Editor =
+    if (value != null) putString(key, value) else remove(key)
 
 /**
  * The phrase stored in [prefs], or if there is none, the one from [derive], which is then saved.
  * A stored phrase may be the only copy of a wallet's money, so a default never replaces it.
  */
 internal fun storedOrDefaultPhrase(prefs: SharedPreferences, derive: () -> String): String =
-    prefs.getString(KEY_MNEMONIC, null) ?: derive().also { storePhrase(prefs, it) }
+    prefs.getString(KEY_MNEMONIC, null)
+        ?: derive().also { check(replacePhrase(prefs, it)) { "Could not save the default wallet" } }
 
 class SparkRepository(
     private val context: Context,
@@ -223,12 +267,14 @@ class SparkRepository(
      * banner by tapping it / acknowledging in the seed-view page.
      *
      * Never replaces a phrase already stored for this account: it returns that one instead.
-     * A caller that means to replace it calls [clearMnemonic] first.
+     * To switch to the default wallet, pass [defaultMnemonic] to [saveMnemonic].
      */
     fun generateDefaultFromPrivkey(privkey: ByteArray): String =
-        storedOrDefaultPhrase(encPrefs) {
-            entropyToMnemonic(Keys.deriveSparkEntropy(privkey), requireWordlist())
-        }
+        storedOrDefaultPhrase(encPrefs) { defaultMnemonic(privkey) }
+
+    /** The phrase of this key's default wallet. Saves nothing. */
+    fun defaultMnemonic(privkey: ByteArray): String =
+        entropyToMnemonic(Keys.deriveSparkEntropy(privkey), requireWordlist())
 
     private fun requireWordlist(): List<String> {
         val wordlist = BIP39_WORDS
@@ -302,11 +348,20 @@ class SparkRepository(
      * treated as un-acked so the welcome / backup banner renders for
      * the new seed. Mirrors iOS `SparkWallet.saveMnemonic` which clears
      * the equivalent `spark_seed_acked_<pubkey>` UserDefaults key.
+     *
+     * A different phrase already stored is kept, see [replacePhrase]. Also stops the old wallet.
+     * False if the phrase couldn't be saved: then the old phrase and wallet are as they were.
      */
-    fun saveMnemonic(mnemonic: String) = storePhrase(encPrefs, mnemonic)
+    fun saveMnemonic(mnemonic: String): Boolean {
+        if (!replacePhrase(encPrefs, mnemonic)) return false
+        disconnect()
+        _balance.value = null
+        return true
+    }
 
     fun getMnemonic(): String? = encPrefs.getString(KEY_MNEMONIC, null)
 
+    /** Remove the current phrase. Phrases kept by [saveMnemonic] stay. */
     fun clearMnemonic() {
         encPrefs.edit()
             .remove(KEY_MNEMONIC)
@@ -335,11 +390,8 @@ class SparkRepository(
         val wordlist = BIP39_WORDS
         if (wordlist.size < 2048) return false
         val derived = entropyToMnemonic(Keys.deriveSparkEntropy(privkey), wordlist)
-        return normalizeMnemonic(current) == normalizeMnemonic(derived)
+        return normalizePhrase(current) == normalizePhrase(derived)
     }
-
-    private fun normalizeMnemonic(mnemonic: String): String =
-        mnemonic.trim().lowercase().replace(Regex("\\s+"), " ")
 
     fun isSeedBackupAcknowledged(): Boolean =
         encPrefs.getBoolean(KEY_SEED_ACKED, false)

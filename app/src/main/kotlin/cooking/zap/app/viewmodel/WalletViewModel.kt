@@ -270,6 +270,10 @@ class WalletViewModel(
     private val _restoreMnemonic = MutableStateFlow("")
     val restoreMnemonic: StateFlow<String> = _restoreMnemonic
 
+    /** The last create, restore or default couldn't save its phrase, so nothing was changed. */
+    private val _phraseNotSaved = MutableStateFlow(false)
+    val phraseNotSaved: StateFlow<Boolean> = _phraseNotSaved
+
     // Lightning address
     private val _lightningAddress = MutableStateFlow<String?>(null)
     val lightningAddress: StateFlow<String?> = _lightningAddress
@@ -367,9 +371,9 @@ class WalletViewModel(
      * transactions / pagination / lightning address into the new
      * wallet's UI. Mirrors iOS `WalletStore.clearDisplayState`.
      *
-     * The repo-side `_balance` flow is cleared inside `clearMnemonic` /
-     * by the new wallet's first balance fetch — only ViewModel-side
-     * display state needs explicit clearing here.
+     * The repo-side `_balance` flow is cleared inside `clearMnemonic` and
+     * `saveMnemonic` — only ViewModel-side display state needs explicit
+     * clearing here.
      */
     private fun clearWalletDisplayState() {
         _transactions.value = emptyList()
@@ -487,6 +491,8 @@ class WalletViewModel(
     // --- Navigation ---
 
     fun navigateTo(page: WalletPage) {
+        _phraseNotSaved.value = false
+        if (page is WalletPage.SparkRestoreSeed || page is WalletPage.RestoreFromRelay) _sendError.value = null
         pageStack.add(page)
         _currentPage.value = page
         // Auto-check relay backup statuses when entering Settings.
@@ -502,6 +508,7 @@ class WalletViewModel(
 
     fun navigateBack(): Boolean {
         if (pageStack.size <= 1) return false
+        _phraseNotSaved.value = false
         val leaving = pageStack.removeAt(pageStack.lastIndex)
         if (leaving is WalletPage.SendConfirm) clearFeeState()
         _currentPage.value = pageStack.last()
@@ -516,6 +523,7 @@ class WalletViewModel(
         _sendInput.value = ""
         _sendAmount.value = ""
         _sendError.value = null
+        _phraseNotSaved.value = false
         _receiveAmount.value = ""
         _restoreMnemonic.value = ""
         _lightningAddressError.value = null
@@ -525,35 +533,40 @@ class WalletViewModel(
     /**
      * Public action for the SparkSetup screen's "Use my default wallet" CTA.
      * Re-derives the nsec-tied wallet after the user previously disconnected.
+     *
+     * The seed backup is not auto-acked — iOS leaves it false so the
+     * "default wallet is secured by your key" welcome banner can render,
+     * and Android should match. The user dismisses it by tapping through
+     * to the seed view.
      */
     fun useDefaultWallet() {
-        if (!keyRepo.hasKeypair()) return
-        // Replace any existing wallet (the user explicitly chose to switch)
-        if (sparkRepo.hasMnemonic()) {
-            sparkRepo.disconnect()
-            sparkRepo.clearMnemonic()
-        }
-        clearWalletDisplayState()
-        startDefaultWallet()
+        val keypair = keyRepo.getKeypair() ?: return
+        switchSparkWallet { sparkRepo.defaultMnemonic(keypair.privkey) }
     }
 
-    private fun startDefaultWallet() {
-        val keypair = keyRepo.getKeypair() ?: return
-        sparkRepo.generateDefaultFromPrivkey(keypair.privkey)
-        _isDefaultWallet.value = true
-        // Don't auto-ack the seed backup here — iOS leaves it false so
-        // the "default wallet is secured by your key" welcome banner can
-        // render, and Android should match. The user dismisses it by
-        // tapping through to the seed view.
-        _seedBackupAcked.value = false
+    /**
+     * Save the phrase from [mnemonic] and connect its wallet. A different phrase already stored is
+     * kept. False if it couldn't be saved: nothing has changed, and [phraseNotSaved] says so.
+     */
+    private fun switchSparkWallet(mnemonic: () -> String): Boolean {
+        val saved = try {
+            sparkRepo.saveMnemonic(mnemonic())
+        } catch (e: Exception) {
+            Log.e("WalletVM", "could not make the phrase: ${e::class.simpleName}")
+            false
+        }
+        _sendError.value = null
+        _phraseNotSaved.value = !saved
+        if (!saved) return false
+        clearWalletDisplayState()
+        // Computed, not assumed: a user restoring their nsec-derived default
+        // via NIP-78 should still light up the "default wallet" surface
+        // (and skip the non-default backup nag).
+        _isDefaultWallet.value = computeIsDefaultWallet()
         skipAutoCreate = false
         walletModeRepo.setAutoCreateSkipped(false)
-        // Show SparkSetup's Connecting state instead of a brief ModeSelection flicker.
-        if (_currentPage.value !is WalletPage.SparkSetup) {
-            pageStack.add(WalletPage.SparkSetup)
-            _currentPage.value = WalletPage.SparkSetup
-        }
         connectSparkWallet()
+        return true
     }
 
     val isOnHome: Boolean get() = pageStack.size <= 1
@@ -874,39 +887,26 @@ class WalletViewModel(
     // --- Spark Connection ---
 
     fun generateSparkWallet() {
-        clearWalletDisplayState()
-        val mnemonic = sparkRepo.newMnemonic()
-        sparkRepo.saveMnemonic(mnemonic)
-        _isDefaultWallet.value = false
-        skipAutoCreate = false
-        walletModeRepo.setAutoCreateSkipped(false)
-        connectSparkWallet()
+        switchSparkWallet { sparkRepo.newMnemonic() }
     }
 
     fun updateRestoreMnemonic(value: String) {
         _restoreMnemonic.value = value
     }
 
-    fun restoreSparkWallet(mnemonic: String = _restoreMnemonic.value) {
+    /** False if the phrase isn't valid or couldn't be saved. The wallet is then unchanged. */
+    fun restoreSparkWallet(mnemonic: String = _restoreMnemonic.value): Boolean {
         val trimmed = mnemonic.trim().lowercase()
         Log.d("WalletBackup", "restoreSparkWallet: validating ${trimmed.split(" ").size} words")
         val validationError = sparkRepo.validateMnemonic(trimmed)
         if (validationError != null) {
             Log.e("WalletVM", "restoreSparkWallet: validation failed: $validationError")
+            _phraseNotSaved.value = false
             _sendError.value = validationError
-            return
+            return false
         }
         Log.d("WalletBackup", "restoreSparkWallet: saving and connecting")
-        clearWalletDisplayState()
-        sparkRepo.saveMnemonic(trimmed)
-        // Compute isDefaultWallet from the restored mnemonic rather than
-        // hard-coding false — a user restoring their nsec-derived default
-        // via NIP-78 should still light up the "default wallet" surface
-        // (and skip the non-default backup nag).
-        _isDefaultWallet.value = computeIsDefaultWallet()
-        skipAutoCreate = false
-        walletModeRepo.setAutoCreateSkipped(false)
-        connectSparkWallet()
+        return switchSparkWallet { trimmed }
     }
 
     fun confirmSparkBackup() {
@@ -1081,6 +1081,14 @@ class WalletViewModel(
         } else {
             _currentPage.value = WalletPage.Home
         }
+    }
+
+    /**
+     * Cancel on the NWC page. While a Spark wallet is still connecting the page offers Cancel for
+     * that too, and [disconnectWallet] would delete its phrase: only leave the page then.
+     */
+    fun cancelNwcSetup() {
+        if (_walletMode.value == WalletMode.NWC) disconnectWallet() else navigateHome()
     }
 
     fun disconnectWallet() {
@@ -2105,7 +2113,7 @@ class WalletViewModel(
         Log.d("WalletBackup", "restoreFromRelayBackup: status=${status::class.simpleName}")
         if (status !is RestoreFromRelayStatus.Found) return
         Log.d("WalletBackup", "restoreFromRelayBackup: restoring wallet ${status.walletId}, ${status.mnemonic.split(" ").size} words")
-        restoreSparkWallet(status.mnemonic)
+        if (!restoreSparkWallet(status.mnemonic)) return // stay on the page, which shows why
         _restoreFromRelayStatus.value = RestoreFromRelayStatus.Idle
         navigateHome()
     }
