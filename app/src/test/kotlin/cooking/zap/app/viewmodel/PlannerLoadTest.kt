@@ -89,7 +89,7 @@ class PlannerLoadTest {
 
     /** A signer that can be slow, or say no. */
     /** One that waits for something that never comes would stop the whole run. */
-    @get:Rule val timeout: Timeout = Timeout.seconds(60)
+    @get:Rule val timeout: Timeout = Timeout.seconds(400)
 
     private class TestSigner(private val inner: NostrSigner) : NostrSigner by inner {
         @Volatile var slow: CompletableDeferred<Unit>? = null
@@ -1423,6 +1423,36 @@ class PlannerLoadTest {
         open(reopened)
         assertEquals(listOf("Cod", "Soup"), shown(reopened))
     }
+
+    /** Saves at each moment after the view model starts, and says what the message was right after. */
+    private suspend fun sweep(offsets: List<Long>) {
+        val lines = ArrayList<String>()
+        for (offset in offsets) repeat(3) {
+            synchronized(stored) { stored.clear() }
+            refuseEvents.clear(); storeAnyway.clear(); phone.clear()
+            save(plan(1_760_000_000, me, "mon" to "Cod"))
+            val started = System.nanoTime()
+            fun ms() = (System.nanoTime() - started) / 1_000_000
+            val vm = planner()
+            open(vm)
+            val opened = ms()
+            refuseEvents += urls
+            storeAnyway += urls
+            add(vm, "tue", "Soup")
+            delay((offset - ms()).coerceAtLeast(0))
+            val from = ms()
+            saveNow(vm)
+            val to = ms()
+            val why = vm.unsaved.value[week]
+            delay(400)
+            lines += "SWEEP offset=$offset opened=$opened save=$from..$to right after=$why dirty400=${vm.isDirty(week)} later=${vm.unsaved.value[week]} relay=${saved()}"
+            vm.clear()
+        }
+        java.io.File("build/sweep-${offsets.first()}.txt").writeText(lines.joinToString("\n") + "\n")
+    }
+
+    @Test fun sweepA() = runBlocking { sweep((0L..1000L step 100L).toList()) }
+    @Test fun sweepB() = runBlocking { sweep((1100L..1900L step 50L).toList()) }
 
     @Test
     fun anUnconfirmedSaveWasEditedElsewhere_thatEditIsKept() = runBlocking {

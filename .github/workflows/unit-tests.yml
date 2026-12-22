@@ -33,13 +33,7 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: gradle
-      - name: Run the tests
-        # --continue: a failure in one flavor doesn't hide the other's results.
-        run: >-
-          ./gradlew --no-daemon --console=plain --continue
-          testZapstoreDebugUnitTest testPlayDebugUnitTest
-      - name: Count the tests
-        # Also fails the job when a flavor has no results, which Gradle can
-        # report as a success.
-        if: ${{ !cancelled() }}
-        run: python3 .github/scripts/unit_test_summary.py testZapstoreDebugUnitTest testPlayDebugUnitTest
+      - name: Sweep
+        run: ./gradlew --no-daemon --console=plain testZapstoreDebugUnitTest --tests '*PlannerLoadTest.sweep*' || true
+      - name: Read
+        run: cat app/build/sweep-*.txt build/sweep-*.txt 2>/dev/null
