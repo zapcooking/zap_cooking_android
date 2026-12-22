@@ -9,6 +9,9 @@ Copied from zapcooking/frontend `src/test/fixtures/*.vectors.json`.
 | `mealplan-schema.vectors.json` | `d8a34927d30a8a636bbc84ed3a384ee5f975d65827ae3302aceffb0239373e18` |
 | `grocery-generation.vectors.json` | `090faff2b486886c0c14fe83e3a4fe48f2b3de8ddff375f18f1e5c1d125508d0` |
 
+`grocery-list.vectors.json` (`e95d042007ca6f2f81638b4aa30ed16149336a9df915505504a3d4ef3724001c`) is the shared
+grocery list format, release 1. It was written here first; the web PR adds the same file. See zapcooking/frontend#549.
+
 **Source:** zapcooking/frontend PR #550 (`test/cross-platform-contract-fixtures`), commit `b5a297dfe0fffc53c6d2ef7cca98ca5227b6aff7` (checksums unchanged since extraction; update this SHA when #550 merges if tip moves).
 
 **Rule:** fixture changes require a matching update here; [ContractFixtureChecksumTest] fails on unilateral drift.

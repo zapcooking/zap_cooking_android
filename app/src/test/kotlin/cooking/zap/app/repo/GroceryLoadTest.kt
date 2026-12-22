@@ -1378,6 +1378,81 @@ class GroceryLoadTest {
         assertNull("nothing is left waiting", phone[me.pubkeyHex])
     }
 
+    /** A list as web saves it, with fields this app doesn't know. */
+    private suspend fun webList(at: Long, week: String, vararg items: String): NostrEvent {
+        val text = """{"id":"a","title":"List a","items":[${items.joinToString()}],"recipeLinks":[],"sourceWeekId":"$week",""" +
+            """"future":{"from":"$week"},"createdAt":1,"updatedAt":$at}"""
+        return me.inner.signEvent(
+            GroceryEvents.KIND, me.inner.nip44Encrypt(text, me.pubkeyHex),
+            listOf(listOf("d", "grocery-a"), listOf("client", "Zap Cooking")), at,
+        )
+    }
+
+    private fun webItem(name: String, quantity: String) =
+        """{"id":"$name","name":"$name","quantity":"$quantity","category":"pantry","checked":false,"addedAt":1,""" +
+            """"origin":"recipe","unit":"cup","normalizedName":"$name","sources":[{"occurrenceId":"mon","quantity":"$quantity","x":1}],"future":"$quantity"}"""
+
+    /** The whole payload a relay holds. */
+    private suspend fun savedPayload(): JsonObject {
+        val e = synchronized(stored) { stored[urls[0]]!!["${me.pubkeyHex}|grocery-a"]!! }
+        return Json.parseToJsonElement(me.readDirectly(e["content"]!!.jsonPrimitive.content, me.pubkeyHex)).jsonObject
+    }
+
+    private fun JsonObject.item(name: String) = this["items"]!!.jsonArray.map { it.jsonObject }
+        .single { it["name"]!!.jsonPrimitive.content == name }
+
+    /** Ticks Oats and changes the amount of Flour with no relay answering, then the app is closed. */
+    private suspend fun changeWebListOffline() {
+        save(webList(1_760_000_000, "w1", webItem("Flour", "2 cups"), webItem("Oats", "1 cup")))
+        open(); load()
+        setAll(Mode.SILENT)
+        repo.setChecked("a", "Oats", true)
+        repo.editItem("a", repo.lists.value.single().items.first { it.name == "Flour" }.copy(quantity = "1 bag"))
+        repo.saveNow("a")
+        assertEquals(NotSaved.UNCONFIRMED, notice()!!.why)
+        reopen()
+    }
+
+    private val typedIn = setOf("sources", "unit", "normalizedName")
+
+    @Test
+    fun savedAfterBeingOffline_fieldsWebSavedAreKept() = runBlocking {
+        val before = Json.parseToJsonElement(webItem("Flour", "2 cups")).jsonObject
+        changeWebListOffline()
+        setAll(Mode.ANSWERS)
+        repo.resume()
+        awaitSaved("Flour", "Oats")
+        val after = savedPayload()
+        assertEquals("\"w1\"", after["sourceWeekId"].toString())
+        assertEquals("""{"from":"w1"}""", after["future"].toString())
+        val oats = Json.parseToJsonElement(webItem("Oats", "1 cup")).jsonObject
+        assertEquals(oats - "checked", after.item("Oats") - "checked")
+        assertEquals("true", after.item("Oats")["checked"].toString())
+        assertEquals(before - typedIn - "quantity" - "origin", after.item("Flour") - "quantity" - "origin")
+        assertEquals("\"1 bag\"", after.item("Flour")["quantity"].toString())
+        assertEquals("\"manual\"", after.item("Flour")["origin"].toString())
+    }
+
+    @Test
+    fun savedAfterBeingOffline_onTopOfANewerWebVersion_itsFieldsAreKept() = runBlocking {
+        changeWebListOffline()
+        save(webList(1_760_000_100, "w2", webItem("Flour", "3 cups"), webItem("Oats", "1 cup"), webItem("Salt", "1 tsp")))
+        setAll(Mode.ANSWERS)
+        repo.resume()
+        awaitSaved("Flour", "Oats", "Salt")
+        val after = savedPayload()
+        assertEquals("\"w2\"", after["sourceWeekId"].toString())
+        assertEquals("""{"from":"w2"}""", after["future"].toString())
+        assertEquals(Json.parseToJsonElement(webItem("Salt", "1 tsp")), after.item("Salt"))
+        assertEquals("true", after.item("Oats")["checked"].toString())
+        assertTrue("sources" in after.item("Oats"))
+        val flour = after.item("Flour")
+        assertEquals("\"1 bag\"", flour["quantity"].toString())
+        assertEquals("\"manual\"", flour["origin"].toString())
+        assertEquals("the newer version's", "\"3 cups\"", flour["future"].toString())
+        assertTrue("the cook's own, so web must not add it up again", typedIn.none { it in flour })
+    }
+
     @Test
     fun restoredChangesAreShown_whenNoRelayAnswers() = runBlocking {
         save(list(1_760_000_000, "Milk"))
@@ -1540,6 +1615,64 @@ class GroceryLoadTest {
         phoneUnreadable = false
         load()
         assertEquals(listOf("Milk", "Eggs"), shown())
+    }
+
+    /**
+     * Flour's amount is changed and Oats are ticked, but not saved. After a restart the phone
+     * can't read that back, and web has saved a newer version meanwhile.
+     */
+    private suspend fun webSavedWhileUnreadable() {
+        save(webList(1_760_000_000, "w1", webItem("Flour", "2 cups"), webItem("Oats", "1 cup")))
+        open(); load()
+        refuseEvents += urls
+        repo.setChecked("a", "Oats", true)
+        editAmount("1 bag")
+        phoneUnreadable = true
+        reopen()
+        save(webList(1_760_000_100, "w2", webItem("Flour", "3 cups"), webItem("Oats", "1 cup"), webItem("Salt", "1 tsp")))
+        load()
+        assertEquals(listOf("Flour", "Oats", "Salt"), shown())
+    }
+
+    private fun editAmount(quantity: String) =
+        repo.editItem("a", repo.lists.value.single().items.first { it.name == "Flour" }.copy(quantity = quantity))
+
+    /** The phone can be read again, and everything is saved. */
+    private suspend fun readableAgain(): JsonObject {
+        phoneUnreadable = false
+        refuseEvents.clear()
+        repo.resume()
+        withTimeout(20_000) { while (repo.isDirty("a") || !savedPayload().item("Oats")["checked"].toString().toBoolean()) delay(50) }
+        return savedPayload()
+    }
+
+    private fun assertNewestWebFields(saved: JsonObject, amount: String) {
+        assertEquals("\"w2\"", saved["sourceWeekId"].toString())
+        assertEquals("""{"from":"w2"}""", saved["future"].toString())
+        assertEquals(Json.parseToJsonElement(webItem("Salt", "1 tsp")), saved.item("Salt"))
+        assertTrue("sources" in saved.item("Oats"))
+        val flour = saved.item("Flour")
+        assertEquals("\"$amount\"", flour["quantity"].toString())
+        assertEquals("\"manual\"", flour["origin"].toString())
+        assertEquals("web's newest", "\"3 cups\"", flour["future"].toString())
+        assertTrue("the cook's own, so web must not add it up again", typedIn.none { it in flour })
+    }
+
+    @Test
+    fun phoneCouldNotBeReadAtFirst_webSavedMeanwhile_itsFieldsAndTheUnsentEditsAreKept() = runBlocking {
+        webSavedWhileUnreadable()
+        assertNewestWebFields(readableAgain(), amount = "1 bag")
+    }
+
+    @Test
+    fun phoneCouldNotBeReadAtFirst_webSavedMeanwhile_theLatestEditStays() = runBlocking {
+        webSavedWhileUnreadable()
+        editAmount("2 bags")
+        add("Jam")
+        val saved = readableAgain()
+        assertNewestWebFields(saved, amount = "2 bags")
+        saved.item("Jam")
+        Unit
     }
 
     @Test

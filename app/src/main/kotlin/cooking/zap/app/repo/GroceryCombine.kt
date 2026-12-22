@@ -29,7 +29,8 @@ data class SentList(
  *
  * Their changes are the difference between `base`, the version they started from, and
  * `mine`. Items are matched by their fixed id, so doing this twice changes nothing. Always
- * builds on the newer version, so whatever it holds that isn't compared here is kept.
+ * builds on the newer version, so whatever it holds that isn't compared here is kept, and so
+ * are fields this app doesn't know.
  */
 object GroceryCombine {
 
@@ -43,7 +44,10 @@ object GroceryCombine {
 
     private fun sameText(a: String?, b: String?) = a.orEmpty().trim() == b.orEmpty().trim()
 
-    /** A tick only means anything for the amount it was made on. */
+    /**
+     * A tick only means anything for the amount it was made on. `unit` isn't compared: the
+     * text already has it, and an edit drops the field, which would clear a tick for no reason.
+     */
     private fun sameAmount(a: GroceryItem, b: GroceryItem) = sameText(a.quantity, b.quantity)
 
     /** Its name, its amount or its recipe changed. A tick, a category or a date isn't a change. */
@@ -54,7 +58,9 @@ object GroceryCombine {
     private fun applyEdit(was: GroceryItem?, mine: GroceryItem, theirs: GroceryItem): GroceryItem {
         // Nothing to compare with, so nothing says the cook changed it.
         if (was == null) return theirs
-        val item = theirs.copy(
+        // An edited name or amount is the cook's own, so web's sums for it don't come back.
+        val isEdited = !sameText(was.name, mine.name) || !sameAmount(was, mine)
+        val item = (if (isEdited) GroceryMutations.withEditedFields(theirs, mine) else theirs).copy(
             name = if (sameText(was.name, mine.name)) theirs.name else mine.name,
             quantity = if (sameAmount(was, mine)) theirs.quantity else mine.quantity,
             category = if (was.category == mine.category) theirs.category else mine.category,
