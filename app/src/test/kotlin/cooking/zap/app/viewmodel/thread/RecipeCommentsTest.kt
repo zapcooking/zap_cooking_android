@@ -41,7 +41,8 @@ class RecipeCommentsTest {
     @Test fun `long threads aren't folded away`() {
         val many = (1L..30).map { comment("$it", 100 + it, bob, first) }
         val deep = (1L..12).runningFold(second) { parent, i -> comment("deep $i", 200 + i, ann, parent) }
-        assertEquals(43, RecipeComments.arrange(many + deep + first).size)
+        // 30 replies to one comment, a chain of 12 under another, and those two.
+        assertEquals(30 + 12 + 2, RecipeComments.arrange(many + deep + first).size)
     }
 
     @Test fun `a comment belongs only to the recipe it names`() {
