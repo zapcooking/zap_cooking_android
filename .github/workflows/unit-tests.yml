@@ -11,25 +11,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        v: [as-is-1, as-is-2, as-is-3, no-block, block-before-count, end-date-not-checked]
+        v: [main-1, main-2, pr-1, pr-2, names-1, names-2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '21'
           cache: gradle
       - name: Change the app
-        run: python3 .github/scripts/probe.py ${{ matrix.v }}
+        run: |
+          case "${{ matrix.v }}" in main*) rm -rf app/src; git checkout 80673eeac36379e34c0c321b288a9ec2d6ad14b1 -- app;; esac
+          git status --short | head -40
+          python3 .github/scripts/probe.py ${{ matrix.v }}
       - name: Run
         run: |
-          n=3
-          case "${{ matrix.v }}" in as-is*) n=10; for i in 1 2 3 4; do (while :; do :; done) & done;; esac
           mkdir -p /tmp/logs
-          for i in $(seq $n); do
-            rm -rf app/build/test-results
-            timeout 1200 ./gradlew --console=plain testPlayDebugUnitTest --rerun --tests '*RecipeFeedGapTest' --tests '*PostReaderTest' --tests '*PostRelaysFeedsTest' --tests '*AppBlockedAccountsTest' --tests '*CouldNotLoadTest' --tests '*RecipeFeedAuthorLimitTest' > /tmp/logs/$i.txt 2>&1 || true
-            python3 .github/scripts/count.py $i || tail -40 /tmp/logs/$i.txt
-          done
+          for i in 1 2 3 4; do (while :; do :; done) & done
+          timeout 2700 ./gradlew --console=plain testPlayDebugUnitTest --tests 'ProbeLoopTest' > /tmp/logs/g.txt 2>&1 || tail -60 /tmp/logs/g.txt
+          cat /tmp/logs/loop.txt
