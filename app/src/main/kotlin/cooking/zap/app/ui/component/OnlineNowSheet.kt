@@ -39,7 +39,6 @@ import cooking.zap.app.ui.theme.WispThemeColors
 @Composable
 fun OnlineNowSheet(
     onlinePubkeys: List<String>,
-    globalOnlineCount: Int?,
     profileProvider: (String) -> ProfileData?,
     onProfileClick: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -69,18 +68,6 @@ fun OnlineNowSheet(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
-            }
-            if (globalOnlineCount != null) {
-                Spacer(Modifier.height(4.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Canvas(modifier = Modifier.size(8.dp)) { drawCircle(color = greenColor) }
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        stringResource(R.string.online_all_nostr, globalOnlineCount),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                }
             }
             Spacer(Modifier.height(16.dp))
             FlowRow(

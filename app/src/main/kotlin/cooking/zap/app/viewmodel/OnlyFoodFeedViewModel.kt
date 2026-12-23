@@ -7,6 +7,9 @@ import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.FoodHashtags
 import cooking.zap.app.nostr.MemoizedFoodContentScorer
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.relay.PostPages
+import cooking.zap.app.relay.PostReader
+import cooking.zap.app.relay.PostRelays
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.ContactRepository
 import cooking.zap.app.repo.EventRepository
@@ -17,7 +20,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
@@ -25,12 +27,10 @@ import kotlinx.coroutines.channels.consumeEach
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 
@@ -40,9 +40,10 @@ import kotlin.coroutines.EmptyCoroutineContext
  * `authors` filter from the kind-3 contacts). Members + replies deferred.
  * Filtering is mute-only (matches the web + `HashtagFeedViewModel`).
  *
- * **Per-mode cache — DON'T re-query on toggle.** `search.nostrarchives.com`
- * rate-limits repeated queries per connection: the first identical query
- * returns ~99 events, a repeat ~12s later returns 0. So each mode is queried
+ * Posts come from [PostRelays.HASHTAGS] together, so either relay can be down.
+ *
+ * **Per-mode cache — DON'T re-query on toggle.** Relays rate-limit repeated
+ * queries. So each mode is queried
  * **once** and its results cached in a [ModeState]; toggling [setMode] swaps
  * the visible list to the target mode's cache **instantly, with no relay
  * query**. The only path that re-queries a loaded mode is explicit
@@ -68,6 +69,22 @@ class OnlyFoodFeedViewModel : ViewModel() {
         var loaded = false
         var endReached = false
         var emptyFollows = false
+        // No relay could be reached the last time: an empty list doesn't mean no posts.
+        var failed = false
+        /** How far back each relay has been read. */
+        val pages = PostPages()
+
+        /**
+         * The posts to show: only as far back as every answering relay has been read. One
+         * relay's first page can reach hours further than another's; those posts wait until
+         * the other gets there, or a newer post would later land below them. Everything while
+         * no relay has answered yet, and at the end.
+         */
+        fun visible(): Collection<NostrEvent> {
+            val below = pages.nextUntil()
+            if (below == null || endReached) return seen.values
+            return seen.values.filter { it.created_at > below }
+        }
         // false = still loading/refreshing → flush rebuilds order from `seen`.
         // true  = post-EOSE → flush appends, so a late straggler never reorders rows
         //         already on screen.
@@ -116,6 +133,9 @@ class OnlyFoodFeedViewModel : ViewModel() {
 
     private val _emptyFollows = MutableStateFlow(false)
     val emptyFollows: StateFlow<Boolean> = _emptyFollows
+
+    private val _loadFailed = MutableStateFlow(false)
+    val loadFailed: StateFlow<Boolean> = _loadFailed
 
     // OnlyFood posts dropped by the WoT filter since the last (re)load — mirrors the
     // home feed's EventRepository.onlyFoodWotDropped so a sparse feed can later be
@@ -181,7 +201,7 @@ class OnlyFoodFeedViewModel : ViewModel() {
         viewModelScope.launchFeedCoalescer(flushSignal, SETTLE_WINDOW_MS, feedDispatcher) { emitCurrentMode() }
         // Seed GLOBAL from cache so cached food renders before the live query.
         seedGlobalFromCache()
-        // Auto-recover: re-issue when the search relay (re)connects while the
+        // Auto-recover: re-issue when one of the relays (re)connects while the
         // current mode hasn't reached a genuine EOSE. Started before the initial
         // submit so a connect that lands during the first query is observed.
         observeReconnect()
@@ -218,6 +238,7 @@ class OnlyFoodFeedViewModel : ViewModel() {
                 // rebuilds-from-(empty)-seen. Either way, the order matches a live flush.
                 emitCurrentMode()
                 _emptyFollows.value = st.emptyFollows
+                _loadFailed.value = st.failed
                 _isPaging.value = false
                 _isRefreshing.value = false
                 if (st.loaded) _isLoading.value = false
@@ -260,7 +281,7 @@ class OnlyFoodFeedViewModel : ViewModel() {
             // an unbounded scroll session can't grow seen/ordered/placedIds without limit.
             // Evicting instead would corrupt the paging cursor (derived from the oldest
             // retained event) and disturb the viewport, so we cap rather than evict.
-            if (st.seen.size >= MAX_RETAINED_EVENTS) {
+            if (st.ordered.size >= MAX_RETAINED_EVENTS) {
                 st.endReached = true
                 return@launch
             }
@@ -268,9 +289,11 @@ class OnlyFoodFeedViewModel : ViewModel() {
             // candidates (no `#t`) must not perturb it, or a recent-but-older keyword
             // note would jump `until` past unfetched hashtag history. See
             // [oldestPageableCreatedAt].
-            val oldest = oldestPageableCreatedAt(st.seen.values) ?: return@launch
-            val bounds = pageBoundsBehind(oldest)
-            submit(mode, st, Load.PAGE, since = bounds.since, until = bounds.until)
+            // Only until a relay has answered: after that, go by how far each one was read
+            // ([PostPages]), or posts only one of them has would be skipped.
+            val until = st.pages.nextUntil()
+                ?: pageBoundsBehind(oldestPageableCreatedAt(st.seen.values) ?: return@launch).until
+            submit(mode, st, Load.PAGE, since = null, until = until)
         }
     }
 
@@ -283,8 +306,8 @@ class OnlyFoodFeedViewModel : ViewModel() {
      * MUST be called from a [feedDispatcher] coroutine: the `previous`/`activeJob`
      * read-modify-write below runs on the caller thread, and `activeJob` is part of
      * the confined state. Every caller (init, setMode, refresh, loadMore,
-     * observeReconnect) marshals onto [feedDispatcher]. The launched job and its
-     * nested `collector`/`eoseAwaiter` inherit [feedDispatcher], so [ingestEvent]
+     * observeReconnect) marshals onto [feedDispatcher]. The launched job and
+     * the [PostReader] callbacks inherit [feedDispatcher], so [ingestEvent]
      * (and the [OnlyFoodFilter] decision inside it) runs confined.
      */
     private fun submit(mode: Mode, state: ModeState, load: Load, since: Long?, until: Long?) {
@@ -314,8 +337,10 @@ class OnlyFoodFeedViewModel : ViewModel() {
             if (follows != null && follows.isEmpty()) {
                 state.loaded = true
                 state.emptyFollows = true
+                state.failed = false
                 if (_mode.value == mode) {
                     _emptyFollows.value = true
+                    _loadFailed.value = false
                     clearIndicators()
                 }
                 return@launch
@@ -323,6 +348,7 @@ class OnlyFoodFeedViewModel : ViewModel() {
             state.emptyFollows = false
             if (_mode.value == mode) {
                 _emptyFollows.value = false
+                _loadFailed.value = false
                 when (load) {
                     Load.INITIAL -> _isLoading.value = true
                     Load.PAGE -> _isPaging.value = true
@@ -330,148 +356,75 @@ class OnlyFoodFeedViewModel : ViewModel() {
                 }
             }
 
-            val searchRelay = SearchViewModel.DEFAULT_SEARCH_RELAY
-            // Pull-to-refresh must punch through a stale cooldown so it never
-            // silently no-ops. INITIAL/auto-recover must NOT clear it — that would
-            // fight a genuine 429 backoff from the rate-limit-prone search relay.
-            if (load == Load.REFRESH) d.relayPool.clearCooldown(searchRelay)
-
+            val filter = Filter(
+                kinds = listOf(1),
+                tTags = FoodHashtags.ALL,
+                since = since,
+                until = until,
+                limit = 100,
+            )
+            val filters = follows?.chunked(AUTHOR_CHUNK)?.map { filter.copy(authors = it) } ?: listOf(filter)
             val base = "onlyfood-${SUB_SEQ.incrementAndGet()}"
-            val opened = mutableListOf<String>()
-            var received = 0
-            var collector: Job? = null
-            // Pin while the read is in flight so the LRU cap can't evict the
-            // search ephemeral mid-handshake; unpinned in finally.
-            d.relayPool.pinEphemeral(searchRelay)
             try {
-                // Gate the REQ on a LIVE socket. Connect budget is separate from
-                // the EOSE budget — we don't race one 8s timeout across a cold
-                // connect AND the EOSE.
-                val connected = d.relayPool.awaitRelayConnected(searchRelay, CONNECT_TIMEOUT_MS)
-                if (!connected) {
-                    // Connect timed out. A queued send would drain only after this
-                    // collector is gone (relayEvents has replay=0) → events arrive
-                    // into the void, recreating the original bug. So do NOT send;
-                    // leave loaded=false for auto-recover/refresh to retry.
-                    if (_mode.value == mode) clearIndicators()
-                    return@launch
+                // Runs on [feedDispatcher], and so do its callbacks: the dedup check, the
+                // `seen` insert and the shared [OnlyFoodFilter] decision inside [accept] stay
+                // confined to the single serial thread.
+                val reads = PostReader(d.relayPool).read(
+                    base, PostRelays.HASHTAGS, filters,
+                    // Pull-to-refresh must get past a relay's cooldown so it never silently
+                    // no-ops. INITIAL/auto-recover must NOT: that would fight a genuine 429.
+                    retry = load == Load.REFRESH,
+                ) { event ->
+                    if (event.kind != 1) return@read
+                    ingestEvent(
+                        event = event,
+                        seen = state.seen,
+                        accept = { accept(it, d, follows) },
+                        onAccepted = {
+                            d.eventRepo.cacheEvent(it)
+                            d.eventRepo.requestProfileIfMissing(it.pubkey)
+                        },
+                        // Coalesce: signal a flush instead of emitting per event.
+                        // Only for the visible mode — a background load fills its
+                        // `seen` and rebuilds its order lazily on toggle/EOSE.
+                        signalFlush = { if (_mode.value == mode) flushSignal.trySend(Unit) },
+                    )
                 }
-
-                // Subscribe the event collector AND the EOSE awaiter, and wait
-                // until BOTH are actively collecting before sending — relayEvents
-                // and eoseSignals both have replay=0, so a send that races ahead of
-                // subscription drops its events/EOSE on the floor.
-                val collectorReady = CompletableDeferred<Unit>()
-                collector = launch {
-                    d.relayPool.relayEvents
-                        .onSubscription { collectorReady.complete(Unit) }
-                        .collect { relayEvent ->
-                            if (!relayEvent.subscriptionId.startsWith(base)) return@collect
-                            val event = relayEvent.event
-                            if (event.kind != 1) return@collect
-                            // Suspension-free per-event ingest (dedup → accept → insert →
-                            // cache/profile → coalesced flush), extracted to the shared
-                            // [ingestEvent]. This nested launch inherits [feedDispatcher]
-                            // from submit's coroutine, so the dedup check, the `seen`
-                            // insert, AND the shared [OnlyFoodFilter] decision inside
-                            // [accept] all run confined to the single serial thread.
-                            val inserted = ingestEvent(
-                                event = event,
-                                seen = state.seen,
-                                accept = { accept(it, d, follows) },
-                                onAccepted = {
-                                    d.eventRepo.cacheEvent(it)
-                                    d.eventRepo.requestProfileIfMissing(it.pubkey)
-                                },
-                                // Coalesce: signal a flush instead of emitting per event.
-                                // Only for the visible mode — a background load fills its
-                                // `seen` and rebuilds its order lazily on toggle/EOSE.
-                                signalFlush = { if (_mode.value == mode) flushSignal.trySend(Unit) },
-                            )
-                            if (inserted) received++
-                        }
-                }
-                val eoseReady = CompletableDeferred<Unit>()
-                val eoseAwaiter = async {
-                    withTimeoutOrNull(EOSE_TIMEOUT_MS) {
-                        d.relayPool.eoseSignals
-                            .onSubscription { eoseReady.complete(Unit) }
-                            .first { it.startsWith(base) }
-                    }
-                }
-                collectorReady.await()
-                eoseReady.await()
-
-                val filter = Filter(
-                    kinds = listOf(1),
-                    tTags = FoodHashtags.ALL,
-                    since = since,
-                    until = until,
-                    limit = 100,
-                )
-                var anySent = false
-                if (follows == null) {
-                    opened.add(base)
-                    if (d.relayPool.sendToRelayOrEphemeral(searchRelay, ClientMessage.req(base, filter))) {
-                        anySent = true
-                    }
-                } else {
-                    follows.toList().chunked(AUTHOR_CHUNK).forEachIndexed { i, chunk ->
-                        val subId = "$base-$i"
-                        opened.add(subId)
-                        if (d.relayPool.sendToRelayOrEphemeral(
-                                searchRelay,
-                                ClientMessage.req(subId, filter.copy(authors = chunk)),
-                            )
-                        ) {
-                            anySent = true
-                        }
-                    }
-                }
-
-                if (!anySent) {
-                    // Every send was dropped (cooldown / no capacity). Don't await
-                    // an EOSE that can't arrive; leave loaded=false to retry.
-                    eoseAwaiter.cancel()
-                    if (_mode.value == mode) clearIndicators()
-                    return@launch
-                }
-
-                // Latch ONLY on a genuine EOSE (even at 0 events). A timeout leaves
-                // loaded=false so auto-recover/refresh can retry — no empty latch.
-                // By here connected and anySent are both true (the paths above
-                // early-returned otherwise); [shouldLatchLoaded] is the single
-                // source of truth for the rule, unit-tested across all three cases.
-                val eose = eoseAwaiter.await()
-                val eoseFired = eose != null
-                if (shouldLatchLoaded(connected = true, anySent = true, eoseFired = eoseFired)) {
+                // Latch ONLY when a relay really answered (even with 0 events). A failure
+                // leaves loaded=false so auto-recover/refresh can retry — no empty latch.
+                val answered = reads.values.any { it.finished }
+                // A refresh starts at the top again. Older posts already here come back page by
+                // page, together with any that were missed in between.
+                if (load != Load.PAGE && answered) state.pages.clear()
+                state.pages.record(reads)
+                state.failed = !answered
+                if (shouldLatchLoaded(connected = answered, anySent = answered, eoseFired = answered)) {
                     state.loaded = true
-                    // Gated on a genuine EOSE (a timeout never end-reaches): a PAGE
-                    // that returned zero strictly-older events has hit the floor.
-                    if (load == Load.PAGE && pageEndReached(received)) state.endReached = true
+                    // The same page would be next again when one relay has no more and the other
+                    // is down. The list's end stays on screen, so without this it would be asked
+                    // for over and over. A refresh tries both again.
+                    if (load == Load.PAGE && (state.pages.atEnd() || state.pages.nextUntil() == until)) state.endReached = true
                 }
-                // INITIAL/REFRESH freeze: on a genuine EOSE, rebuild this load's display
+                // INITIAL/REFRESH freeze: once every relay is done, rebuild this load's display
                 // cache from `seen` (full sort, unsettled semantics) so it is complete
                 // and correctly ordered — for the visible AND a background mode
                 // (Correction 3) — THEN flip `settled` so later stragglers append
                 // instead of re-sorting rows already on screen.
-                if (eoseFired && (load == Load.INITIAL || load == Load.REFRESH)) {
-                    mergeFeedOrder(state.ordered, state.placedIds, state.seen.values, settled = false)
+                if (answered && (load == Load.INITIAL || load == Load.REFRESH)) {
+                    mergeFeedOrder(state.ordered, state.placedIds, state.visible(), settled = false)
                     state.settled = true
                 }
+                if (load == Load.PAGE && !answered) delay(FAILED_PAGE_PAUSE_MS)
                 // Single compute-display-list path (Correction 2): the direct post-EOSE
                 // emit and the coalescer are both just callers of emitCurrentMode(), so
                 // they can never disagree on order and flicker.
                 if (_mode.value == mode) {
+                    _loadFailed.value = state.failed
                     emitCurrentMode()
                     clearIndicators()
                 }
-                if (eose != null) delay(6_000) // collect stragglers, then tear down
             } finally {
-                collector?.cancel()
-                d.relayPool.unpinEphemeral(searchRelay)
-                // Close ONLY the subIds we actually opened (not a base-0..39 sweep).
-                for (subId in opened) d.relayPool.closeOnAllRelays(subId)
+                for (subId in PostReader.subIds(base, filters)) d.relayPool.closeOnAllRelays(subId)
             }
         }
     }
@@ -512,8 +465,7 @@ class OnlyFoodFeedViewModel : ViewModel() {
      * as food ([foodContentScorer]) but carry NO food `#t` tag, so the hashtag REQ in
      * [submit] never sees them. Mirrors the web's `fetchNotesWithoutHashtags`
      * (`FoodstrFeedOptimized.svelte`): a broad kind-1 firehose with **no `#t`**,
-     * floored to a recent window, fanned across the persistent default relays (NOT
-     * the throttle-prone search relay), scored **strictly** client-side before merge.
+     * floored to a recent window, fanned across the persistent default relays, scored **strictly** client-side before merge.
      *
      * **GLOBAL only** and **fire-and-forget by design**: it feeds candidates into
      * GLOBAL's `seen` through the SAME [ingestEvent] → [accept] choke-point (so mute /
@@ -578,9 +530,9 @@ class OnlyFoodFeedViewModel : ViewModel() {
 
     /**
      * Auto-recover: each [RelayPool.connectedCount] change is a cheap "re-check"
-     * tick. Re-derive `isRelayConnected(searchRelay)` fresh each time (the search
-     * ephemeral is evicted/recreated, so a held per-URL flow would observe a dead
-     * Relay). Re-issue ONLY when the search relay is connected, the current mode
+     * tick. Re-derive `isRelayConnected` fresh each time (an ephemeral relay
+     * is evicted/recreated, so a held per-URL flow would observe a dead
+     * Relay). Re-issue ONLY when one of the relays is connected, the current mode
      * has NOT reached a genuine EOSE (`!loaded`), and nothing is in flight.
      *
      * Keying on `!loaded` (not `notes.isEmpty()`) is deliberate: a legitimately
@@ -596,7 +548,7 @@ class OnlyFoodFeedViewModel : ViewModel() {
         // and (via submit) RMWs `activeJob` — all confined state.
         viewModelScope.launch(feedDispatcher) {
             d.relayPool.connectedCount.collect {
-                if (!d.relayPool.isRelayConnected(SearchViewModel.DEFAULT_SEARCH_RELAY)) return@collect
+                if (PostRelays.HASHTAGS.none { d.relayPool.isRelayConnected(it) }) return@collect
                 val mode = _mode.value
                 val st = stateOf(mode)
                 if (st.loaded || activeJob?.isActive == true) return@collect
@@ -614,7 +566,7 @@ class OnlyFoodFeedViewModel : ViewModel() {
      */
     private fun emitCurrentMode() {
         val st = stateOf(_mode.value)
-        _notes.value = mergeFeedOrder(st.ordered, st.placedIds, st.seen.values, st.settled)
+        _notes.value = mergeFeedOrder(st.ordered, st.placedIds, st.visible(), st.settled)
     }
 
     private fun clearIndicators() {
@@ -664,16 +616,13 @@ class OnlyFoodFeedViewModel : ViewModel() {
         private const val AUTHOR_CHUNK = 500
         /** Per-mode in-memory retention cap; paging stops here to bound memory. */
         private const val MAX_RETAINED_EVENTS = 3000
-        /** Budget to bring the search ephemeral's socket up before sending. */
-        private const val CONNECT_TIMEOUT_MS = 8_000L
-        /** Budget to await EOSE, measured only AFTER the socket is connected. */
-        private const val EOSE_TIMEOUT_MS = 8_000L
+        /** Between tries for an older page while no relay answers, with the list's end on screen. */
+        private const val FAILED_PAGE_PAUSE_MS = 3_000L
 
         /**
          * Keyword-only firehose ([discoverContentOnlyFood]) source relays: the
-         * persistent default relays (already connected, no ephemeral churn, and —
-         * unlike the search relay — not rate-limit-prone). Mirrors the web's broad
-         * discovery pools without reusing the throttled `search.nostrarchives.com`.
+         * persistent default relays (already connected, no ephemeral churn).
+         * Mirrors the web's broad discovery pools.
          */
         private val CONTENT_DISCOVERY_RELAYS = listOf(
             "wss://nos.lol", "wss://relay.primal.net", "wss://relay.nostr.net",
@@ -708,7 +657,7 @@ class OnlyFoodFeedViewModel : ViewModel() {
  * @param signalFlush request a coalesced emission (caller gates it to the visible
  *   mode); runs exactly once per newly inserted event.
  * @return true iff the event was newly accepted and inserted, so the caller can
- *   count it toward paging exhaustion ([pageEndReached]).
+ *   tell a new post from one it already had.
  */
 internal inline fun ingestEvent(
     event: NostrEvent,
@@ -802,19 +751,10 @@ internal data class PageBounds(val since: Long?, val until: Long)
  * stretches instead of a fixed time window ending the feed at the first gap.
  * `until = oldestCreatedAt - 1` excludes the boundary second, so each non-empty
  * page strictly lowers `oldest` → the next `until` strictly decreases → no two
- * page queries are identical (search-relay throttle-safe).
+ * page queries are identical (throttle-safe).
  */
 internal fun pageBoundsBehind(oldestCreatedAt: Long): PageBounds =
     PageBounds(since = null, until = oldestCreatedAt - 1)
-
-/**
- * Paging exhaustion rule: a backward page has hit the floor ONLY when it added
- * zero strictly-older events. Because `until = oldest - 1` excludes everything at
- * or above `oldest`, every returned event is genuinely new, so [receivedNew] == 0
- * means the relay holds nothing older — a real end, not an empty intermediate
- * window. Always evaluated behind a genuine EOSE (a timeout never end-reaches).
- */
-internal fun pageEndReached(receivedNew: Int): Boolean = receivedNew == 0
 
 /**
  * The oldest event the backward hashtag PAGE can actually reach: the minimum
@@ -831,9 +771,7 @@ internal fun pageEndReached(receivedNew: Int): Boolean = receivedNew == 0
  * "firehose id" set — and that is deliberately stronger. Every food-TAGGED event stays
  * counted here, *including any the firehose happened to also grab*, so the cursor is the
  * min over all hashtag-reachable events. A PAGE then queries strictly below the cursor,
- * so it can never re-receive a firehose-inserted tagged event and undercount `received`
- * into a premature [pageEndReached]. An id-set that excluded *all* firehose events would
- * reintroduce exactly that undercount for tagged events the firehose grabbed.
+ * so it can never re-receive a firehose-inserted tagged event.
  *
  * Returns null when no hashtag-reachable event exists (nothing for the hashtag REQ to
  * page), so [loadMore] no-ops rather than paging off keyword-only anchors.

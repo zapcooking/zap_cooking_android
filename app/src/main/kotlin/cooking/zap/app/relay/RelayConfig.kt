@@ -71,7 +71,6 @@ data class RelayConfig(
             "wss://indexer.coracle.social",
             "wss://relay.nos.social",
             "wss://nos.lol",
-            "wss://indexer.nostrarchives.com",
             "wss://relay.primal.net"
         )
 
