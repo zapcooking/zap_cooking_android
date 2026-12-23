@@ -125,10 +125,11 @@ class PostReaderTest {
 
     @Test fun `one request ending twice doesn't cut the others short`() {
         relays.endsTwice = true
-        val bread = post(now - 10, "bread")
-        hold("*", post(now), bread)
+        val bread = post(now, "bread")
+        hold("*", post(now - 10), bread)
         val got = read(listOf(filter, filter.copy(tTags = listOf("bread"))))
         assertTrue(bread.id in got.posts)
+        // A relay whose bread post was missed would only go back to the soup post.
         assertEquals(both.associateWith { true to now }, got.reads.mapValues { it.value.finished to it.value.oldest })
     }
 
