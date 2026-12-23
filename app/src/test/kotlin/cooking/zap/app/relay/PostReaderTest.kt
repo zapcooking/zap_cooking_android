@@ -119,7 +119,8 @@ class PostReaderTest {
         hold("*", post(now), post(now - 50), post(now - 10, "bread"))
         val got = read(listOf(filter, filter.copy(tTags = listOf("bread"))))
         assertEquals(3, got.posts.size)
-        assertEquals(now - 10, got.reads.getValue(PostRelays.DITTO).oldest)
+        // Not the count: the pool can ask twice as a relay connects.
+        assertEquals(both.associateWith { true to now - 10 }, got.reads.mapValues { it.value.finished to it.value.oldest })
     }
 
     @Test fun `one request ending twice doesn't cut the others short`() {
@@ -128,7 +129,7 @@ class PostReaderTest {
         hold("*", post(now), bread)
         val got = read(listOf(filter, filter.copy(tTags = listOf("bread"))))
         assertTrue(bread.id in got.posts)
-        assertTrue(got.reads.values.all { it.finished && it.count == 2 })
+        assertEquals(both.associateWith { true to now }, got.reads.mapValues { it.value.finished to it.value.oldest })
     }
 
     @Test fun `a relay that ignores the end date can't be paged forever`() {
