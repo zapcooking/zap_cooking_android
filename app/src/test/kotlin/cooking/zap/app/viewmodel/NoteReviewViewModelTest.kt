@@ -890,7 +890,7 @@ class NoteReviewViewModelTest {
     fun fastSettle_leavesNoTimeoutBehind() {
         // The 30s race must clean up when the wallet answers fast — no
         // late flip to the fallback after the window would have elapsed.
-        landUpsell(pollIntervalMs = 60_000, inAppPayTimeoutMs = 150)
+        landUpsell(pollIntervalMs = 60_000, inAppPayTimeoutMs = 2_000)
         val wallet = FakeWalletProvider { Result.success("instant") }
         server.enqueue(invoiceResponse())
         server.enqueue(statusResponse("pending"))
@@ -899,7 +899,7 @@ class NoteReviewViewModelTest {
         awaitState { it.inAppPayAttempted }
         awaitCondition { wallet.paidInvoices.isNotEmpty() }
 
-        Thread.sleep(400) // well past the 150ms window
+        Thread.sleep(2_500) // well past the window
         val s = vm.state.value
         assertEquals(NoteReview.Phase.PAYING, s.phase)
         assertFalse("a leaked timeout flipped the state", s.inAppPayFailed)
@@ -1136,9 +1136,9 @@ class NoteReviewViewModelTest {
         // S1's ViewModel half (the Navigation switch handlers call this):
         // close cancels the wallet attempt and the poll; nothing flips the
         // closed session's state afterwards.
-        landUpsell(pollIntervalMs = 60_000, inAppPayTimeoutMs = 150)
+        landUpsell(pollIntervalMs = 60_000, inAppPayTimeoutMs = 2_000)
         val wallet = FakeWalletProvider {
-            kotlinx.coroutines.delay(300)
+            kotlinx.coroutines.delay(2_300)
             Result.success("late")
         }
         server.enqueue(invoiceResponse())
@@ -1148,7 +1148,9 @@ class NoteReviewViewModelTest {
         awaitState { it.inAppPayAttempted }
 
         vm.onSheetClosed()
-        Thread.sleep(500) // past the timeout AND the wallet settle
+        // The window is long enough that a slow machine still closes inside it.
+        assertFalse("the window ended before the sheet closed", vm.state.value.inAppPayFailed)
+        Thread.sleep(2_800) // past the timeout AND the wallet settle
 
         val s = vm.state.value
         assertFalse("a cancelled session must not flip to fallback", s.inAppPayFailed)
