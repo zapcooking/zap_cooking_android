@@ -141,6 +141,7 @@ internal class FakeRelays : AutoCloseable {
             (list("authors")?.contains(event.pubkey) ?: true) &&
             (list("ids")?.contains(event.id) ?: true) &&
             (list("#p")?.any { it in tag("p") } ?: true) &&
+            (list("#A")?.any { it in tag("A") } ?: true) &&
             (list("#d")?.any { it in tag("d") } ?: true) &&
             (list("#t")?.any { it in tag("t") } ?: true)
     }

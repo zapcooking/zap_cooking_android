@@ -401,6 +401,14 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     /** zap.cooking backend client (membership today; Phase 2 AI endpoints). */
     val zapCookingApi = cooking.zap.app.api.ZapCookingApi()
 
+    /** The site's block lists, for recipe comments. The same for every account on this phone. */
+    val commentBlockList by lazy {
+        cooking.zap.app.repo.CommentBlockList(
+            getApplication<Application>().getSharedPreferences("comment_block_list", android.content.Context.MODE_PRIVATE),
+            zapCookingApi::getBlockLists,
+        )
+    }
+
     /** Keeps the cook's private message inbox (kind 10050) on a relay that exists. */
     val inboxMover: cooking.zap.app.repo.InboxMover = cooking.zap.app.repo.InboxMover(
         relayPool, outboxRouter,

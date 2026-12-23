@@ -115,6 +115,16 @@ class ZapCookingApi(
     }
 
     /**
+     * `GET /api/reads/moderation`: the site's block lists, public and the same for
+     * everyone. The request says nothing about the account or what it's reading.
+     */
+    suspend fun getBlockLists(): BlockLists =
+        getJson(
+            baseUrl.toHttpUrl().newBuilder().addPathSegments("api/reads/moderation").build(),
+            BlockLists.serializer(),
+        )
+
+    /**
      * `POST /api/membership/check-status` — NIP-98 verified owner lookup.
      * Signs the request with [signer]; the backend returns the full
      * owner record only when the signature is valid AND the signing pubkey
@@ -1270,6 +1280,14 @@ data class MembershipStatus(
 /** Non-2xx response from the zap.cooking backend. */
 class ZapCookingApiException(val code: Int, val body: String) :
     Exception("zap.cooking API error $code: $body")
+
+/**
+ * The site's block lists (`GET /api/reads/moderation`), without its keywords and article
+ * addresses, which don't apply to comments. No defaults on purpose: an answer without
+ * these lists is a failure, not an empty list.
+ */
+@Serializable
+data class BlockLists(val blockedPubkeys: List<String>, val blockedEventIds: List<String>)
 
 // --- Weekly new-recipe stats (`GET /api/pantry/recipes-by-week`) ---
 

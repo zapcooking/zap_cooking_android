@@ -201,7 +201,7 @@ class RecipeRepository(
      * De-duplicated (trailing slash normalized) so no relay is queried twice.
      * Only WHERE we read widens — paging, dedup, and display are unchanged.
      */
-    private fun readRelays(): List<String> {
+    internal fun readRelays(): List<String> {
         val union = LinkedHashSet<String>()
         fun add(url: String) { union.add(url.trim().trimEnd('/')) }
         RelayConfig.ARTICLES_RELAYS.forEach(::add)

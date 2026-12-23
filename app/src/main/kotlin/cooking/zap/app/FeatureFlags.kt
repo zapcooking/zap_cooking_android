@@ -51,4 +51,12 @@ object FeatureFlags {
      * feed land on OnlyFood, and no socket to the feed relay is ever opened.
      */
     const val FRESH_FEED_ENABLED = true
+
+    /**
+     * Recipe comments (#291): the comment thread on the recipe screen AND replies to
+     * recipes going out as comments (kind 1111) instead of ordinary posts. One switch
+     * for both, so no version sends comments it can't show. Off until Auditor has
+     * passed both parts and Seth has said yes.
+     */
+    const val RECIPE_COMMENTS_ENABLED = false
 }
