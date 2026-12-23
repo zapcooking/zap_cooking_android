@@ -8,9 +8,15 @@
 
 👋 Gone for now — Trending accounts, sorting on profiles, the Followers tab and the total number of people online came from the same service, and we have no replacement yet.
 
+🚪 No more stuck start — If Trending was the last thing you had open, the app could stay on "Subscribing to feed…". It now opens.
+
+📬 Your message inbox — auth.nostr1.com, the private message inbox many accounts used, is closing. If it was your only inbox, the app moves you to the Zap Cooking inbox. If you have other inboxes or use a signer app, open Messages to move. Old messages left on auth.nostr1.com can't be copied.
+
+🛠️ Plus: Some recipes that closed the app or said "not found" when you opened them now open.
+
 ## [1.9.1]
 
-📬 Your message inbox — auth.nostr1.com, the private message inbox many accounts used, has shut down. If it was your only inbox, the app moves you to the Zap Cooking inbox. If you have other inboxes or use a signer app, open Messages to move. Old messages left on auth.nostr1.com can't be copied.
+📬 Your message inbox — auth.nostr1.com, the private message inbox many accounts used, is closing. If it was your only inbox, the app moves you to the Zap Cooking inbox. If you have other inboxes or use a signer app, open Messages to move. Old messages left on auth.nostr1.com can't be copied.
 
 🛠️ Plus: Some recipes that closed the app or said "not found" when you opened them, from a link or inside the app, now open.
 
