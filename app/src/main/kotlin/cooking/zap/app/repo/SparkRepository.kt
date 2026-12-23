@@ -1023,6 +1023,16 @@ class SparkRepository(
         }
     }
 
+    /** Like [getLightningAddress], but says when it couldn't find out. */
+    suspend fun readLightningAddress(): Result<String?> = withContext(Dispatchers.IO) {
+        try {
+            val instance = sdk ?: return@withContext Result.failure(Exception("Not connected"))
+            Result.success(instance.getLightningAddress()?.lightningAddress)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     suspend fun checkLightningAddressAvailable(username: String): Result<Boolean> =
         withContext(Dispatchers.IO) {
             try {

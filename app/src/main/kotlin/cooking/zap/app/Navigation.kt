@@ -178,6 +178,7 @@ import cooking.zap.app.viewmodel.LazarusViewModel
 import cooking.zap.app.lazarus.LazarusLocalStores
 import cooking.zap.app.viewmodel.SearchViewModel
 import cooking.zap.app.viewmodel.HashtagFeedViewModel
+import cooking.zap.app.viewmodel.FinishedProfile
 import cooking.zap.app.viewmodel.OnboardingViewModel
 import cooking.zap.app.viewmodel.PowStatus
 import cooking.zap.app.viewmodel.SplashViewModel
@@ -5109,6 +5110,34 @@ fun WispNavHost(
                     }
                 }
             }
+            // An account that isn't new goes where signing in goes, and keeps all it has.
+            val continueAsExisting: () -> Unit = {
+                if (!leaving) {
+                    leaving = true
+                    onboardingViewModel.cancelDiscovery()
+                    feedViewModel.sparkRepo.disconnect()
+                    authViewModel.isAddingAccount = false
+                    authViewModel.previousAccountPubkey = null
+                    feedViewModel.reloadForNewAccount()
+                    relayViewModel.reload()
+                    blossomServersViewModel.reload()
+                    composeViewModel.reloadBlossomRepo()
+                    feedViewModel.initRelays()
+                    walletViewModel.refreshState()
+                    authViewModel.keyRepo.markOnboardingComplete()
+                    navController.navigate(
+                        if (authViewModel.keyRepo.isReadOnly()) Routes.WATCH_ONLY_ONBOARDING
+                        else Routes.EXISTING_USER_ONBOARDING
+                    ) {
+                        popUpTo(Routes.ONBOARDING_PROFILE) { inclusive = true }
+                    }
+                }
+            }
+            val forThisAccount = remember { onboardingViewModel.isForActiveAccount() }
+            if (!forThisAccount) {
+                LaunchedEffect(Unit) { continueAsExisting() }
+                return@composable
+            }
             val scope = rememberCoroutineScope()
             BackHandler(onBack = onBack)
             LaunchedEffect(Unit) {
@@ -5118,12 +5147,14 @@ fun WispNavHost(
                 viewModel = onboardingViewModel,
                 onContinue = {
                     finishJob = scope.launch {
-                        if (onboardingViewModel.finishProfile(
-                                feedViewModel.relayPool,
-                                sparkRepo = feedViewModel.sparkRepo,
-                                walletModeRepo = feedViewModel.walletModeRepo,
-                                signer = activeSigner
-                            ) && !leaving) {
+                        val finished = onboardingViewModel.finishProfile(
+                            feedViewModel.relayPool,
+                            sparkRepo = feedViewModel.sparkRepo,
+                            walletModeRepo = feedViewModel.walletModeRepo,
+                            signer = activeSigner
+                        )
+                        if (finished == FinishedProfile.ALREADY_AN_ACCOUNT) continueAsExisting()
+                        if (finished == FinishedProfile.PUBLISHED && !leaving) {
                             // Re-key all per-account state to the new pubkey now, BEFORE
                             // the Topics step publishes its interest set. reloadForNewAccount()
                             // runs clearAll() + switches contactRepo/interestRepo to the

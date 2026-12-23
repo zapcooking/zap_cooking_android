@@ -38,17 +38,32 @@ enum class SignUpExit {
     KEPT
 }
 
+/** Where the active account came from. See [KeyRepository.accountOrigin]. */
+enum class AccountOrigin {
+    /** Sign-up made its key a moment ago, and the app hasn't closed since. */
+    MADE_JUST_NOW,
+
+    /** Sign-up made its key on this phone, but it may have been used since. */
+    MADE_EARLIER,
+
+    /** Signed in, already set up, or no longer known to come from a sign-up. */
+    NOT_FROM_SIGN_UP
+}
+
 /**
  * Every account's private key lives in [encPrefs]. Nothing here clears that store as a whole:
  * a key is only ever removed by account, in [removeAccount].
  */
 class KeyRepository internal constructor(
     private val encPrefs: SharedPreferences,
+    /** Different each time the app starts. */
+    private val appRun: String = APP_RUN,
+    private val now: () -> Long = System::currentTimeMillis,
     private val openPrefs: (String) -> SharedPreferences
 ) {
     constructor(context: Context) : this(
         openKeyStore(context),
-        { name -> context.getSharedPreferences(name, Context.MODE_PRIVATE) }
+        openPrefs = { name -> context.getSharedPreferences(name, Context.MODE_PRIVATE) }
     )
 
     private var prefs: SharedPreferences = openPrefs(prefsName(getPubkeyHex()))
@@ -227,7 +242,22 @@ class KeyRepository internal constructor(
             .forgetSignUp()
             .putString(SIGN_UP_PUBKEY, keypair.pubkey.toHex())
             .putString(SIGN_UP_PREVIOUS, previous)
+            .putString(SIGN_UP_RUN, appRun)
+            .putLong(SIGN_UP_AT, now())
             .apply()
+    }
+
+    /**
+     * Whether [pubkeyHex] is the account of the sign-up in progress, and if so, how sure it is
+     * that nobody has used its key yet. Without a sign-up record it counts as someone's account.
+     */
+    fun accountOrigin(pubkeyHex: String): AccountOrigin {
+        if (encPrefs.getString(SIGN_UP_PUBKEY, null) != pubkeyHex || hasFinishedOnboarding(pubkeyHex)) {
+            return AccountOrigin.NOT_FROM_SIGN_UP
+        }
+        val age = now() - encPrefs.getLong(SIGN_UP_AT, 0L)
+        val justNow = encPrefs.getString(SIGN_UP_RUN, null) == appRun && age in 0..JUST_NOW_MS
+        return if (justNow) AccountOrigin.MADE_JUST_NOW else AccountOrigin.MADE_EARLIER
     }
 
     /**
@@ -268,6 +298,7 @@ class KeyRepository internal constructor(
 
     private fun SharedPreferences.Editor.forgetSignUp(): SharedPreferences.Editor =
         remove(SIGN_UP_PUBKEY).remove(SIGN_UP_PREVIOUS).remove(SIGN_UP_KEPT)
+            .remove(SIGN_UP_RUN).remove(SIGN_UP_AT)
 
     fun updateAccountMetadata(pubkeyHex: String, displayName: String?, picture: String?) {
         val accounts = loadAccountList().toMutableList()
@@ -494,6 +525,13 @@ class KeyRepository internal constructor(
         private const val SIGN_UP_PUBKEY = "sign_up_pubkey"
         private const val SIGN_UP_PREVIOUS = "sign_up_previous_pubkey"
         private const val SIGN_UP_KEPT = "sign_up_key_kept"
+        private const val SIGN_UP_RUN = "sign_up_app_run"
+        private const val SIGN_UP_AT = "sign_up_at"
+
+        private val APP_RUN = java.util.UUID.randomUUID().toString()
+
+        /** Long enough to back up a key and fill in a profile. */
+        private const val JUST_NOW_MS = 60 * 60 * 1000L
 
         private fun openKeyStore(context: Context): SharedPreferences = EncryptedSharedPreferences.create(
             context,

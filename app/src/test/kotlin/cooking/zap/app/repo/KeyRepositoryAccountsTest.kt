@@ -26,9 +26,16 @@ class KeyRepositoryAccountsTest {
     private val signer = "b".repeat(64)
     private val watched = "c".repeat(64)
 
-    private fun open() = KeyRepository(store) { name -> files.getOrPut(name) { FakeSharedPreferences() } }
+    /** Each restart of the app is a new run. */
+    private var run = 0
+    private var now = 1_800_000_000_000
+
+    private fun open() = KeyRepository(store, appRun = "run $run", now = { now }) { name ->
+        files.getOrPut(name) { FakeSharedPreferences() }
+    }
 
     private fun reopen() {
+        run++
         repo = open()
     }
 
@@ -318,6 +325,83 @@ class KeyRepositoryAccountsTest {
 
         assertKept(created)
         assertKept(other)
+    }
+
+    // --- Which accounts sign-up may give a profile, relay list and lightning address ---
+
+    private fun origin(keypair: Keys.Keypair) = repo.accountOrigin(keypair.hex)
+
+    @Test
+    fun `a key sign-up just made is new`() {
+        importKey()
+        val created = signUp()
+        assertEquals(AccountOrigin.MADE_JUST_NOW, origin(created))
+        // A photo upload, or a Continue that failed, doesn't change that.
+        repo.keepSignUpKey()
+        assertEquals(AccountOrigin.MADE_JUST_NOW, origin(created))
+    }
+
+    @Test
+    fun `a sign-up from before the app closed may have been used since`() {
+        val created = signUp()
+        reopen()
+        assertEquals(AccountOrigin.MADE_EARLIER, origin(created))
+    }
+
+    @Test
+    fun `a sign-up left open for a long time may have been used since`() {
+        val created = signUp()
+        now += 2 * 60 * 60 * 1000L
+        assertEquals(AccountOrigin.MADE_EARLIER, origin(created))
+    }
+
+    @Test
+    fun `a clock moved back doesn't make a key new`() {
+        val created = signUp()
+        now -= 1
+        assertEquals(AccountOrigin.MADE_EARLIER, origin(created))
+    }
+
+    @Test
+    fun `a sign-up started in an older version of the app may have been used since`() {
+        val created = signUp()
+        store.edit().remove("sign_up_app_run").remove("sign_up_at").apply()
+        assertEquals(AccountOrigin.MADE_EARLIER, origin(created))
+    }
+
+    @Test
+    fun `an imported, signer, watch-only or older account is never new`() {
+        val imported = Keys.generate().also { repo.saveKeypair(it) }
+        reopen()
+        assertFalse(repo.isOnboardingComplete())
+        assertEquals(AccountOrigin.NOT_FROM_SIGN_UP, origin(imported))
+        addSigner()
+        assertEquals(AccountOrigin.NOT_FROM_SIGN_UP, repo.accountOrigin(signer))
+        addWatchOnly()
+        assertEquals(AccountOrigin.NOT_FROM_SIGN_UP, repo.accountOrigin(watched))
+    }
+
+    @Test
+    fun `a generated key that was signed in with, switched away from or set up isn't new`() {
+        val other = importKey()
+        val signedIn = signUp().also { repo.saveKeypair(it) }
+        assertEquals(AccountOrigin.NOT_FROM_SIGN_UP, origin(signedIn))
+
+        val left = signUp()
+        repo.switchToAccount(other.hex)
+        repo.switchToAccount(left.hex)
+        assertEquals(AccountOrigin.NOT_FROM_SIGN_UP, origin(left))
+
+        val done = signUp().also { repo.markOnboardingComplete() }
+        assertEquals(AccountOrigin.NOT_FROM_SIGN_UP, origin(done))
+    }
+
+    @Test
+    fun `only the newest sign-up's key is new`() {
+        val first = signUp()
+        val second = signUp()
+        assertEquals(AccountOrigin.NOT_FROM_SIGN_UP, origin(first))
+        assertEquals(AccountOrigin.MADE_JUST_NOW, origin(second))
     }
 
     // --- Signing in to an account that is already here ---
