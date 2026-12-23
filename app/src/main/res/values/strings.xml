@@ -385,7 +385,7 @@
     <string name="tab_live_video">Live Video</string>
     <string name="trending_hot">Hot</string>
     <string name="trending_top">Top</string>
-    <string name="posts_not_loaded">Couldn\'t load posts. Check your connection and try again.</string>
+    <string name="posts_not_loaded">Couldn\'t load posts. Please try again in a little while.</string>
     <string name="hashtag_no_posts">No posts yet</string>
     <string name="feed_onlyfood_empty">No food posts yet — pull to refresh</string>
     <plurals name="feed_onlyfood_wot_hidden">
