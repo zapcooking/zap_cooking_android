@@ -137,6 +137,9 @@ class NoteReviewViewModel @JvmOverloads constructor(
     private var inAppPayJob: Job? = null
     private var resumeJob: Job? = null
 
+    /** Goes up with every opened sheet and every purchase, so a late invoice can tell it's no longer the newest. */
+    private var purchase = 0
+
     /** Rotation memory so consecutive dead-ends never repeat verbatim. */
     private var lastDeadEndLine: String? = null
 
@@ -161,6 +164,7 @@ class NoteReviewViewModel @JvmOverloads constructor(
         prefs: PendingInvoiceStore? = null,
     ) {
         cancelAllWork()
+        purchase++
         _state.value = UiState(parent = parent, imageUrls = imageUrls)
         if (api != null && signer != null && prefs != null) {
             resumePendingInvoice(api, signer, prefs)
@@ -322,6 +326,7 @@ class NoteReviewViewModel @JvmOverloads constructor(
         }
 
         payJob?.cancel()
+        val thisPurchase = ++purchase
         payJob = viewModelScope.launch {
             // Resolve any outstanding invoice BEFORE minting (web
             // `startPayment` parity) — an overwrite would orphan a
@@ -364,25 +369,35 @@ class NoteReviewViewModel @JvmOverloads constructor(
 
             // The mint and its persistence run NonCancellable (audit S2):
             // Back or sheet-close mid-mint must not discard a server-minted
-            // invoice — once the response exists it is ALWAYS recorded, so
-            // the resume/reuse paths can find it. Bounded by the HTTP
+            // invoice — once the response exists it is recorded, so the
+            // resume/reuse paths can find it. The one exception is when a
+            // later purchase has saved its own. Bounded by the HTTP
             // client's timeouts.
+            val savedBefore = prefs?.loadPendingInvoice(signer.pubkeyHex)
             val result = withContext(NonCancellable) {
                 val minted = api.requestCreditInvoice(signer)
                 if (minted is CreditInvoiceResult.Success) {
-                    _state.update {
-                        it.copy(
-                            invoice = LiveInvoice(minted.invoiceId, minted.bolt11, minted.expiresAtMillis),
+                    // A late invoice belongs to the sheet and purchase that asked for it:
+                    // it's saved, but never shown in, or saved over, a newer one.
+                    val newest = thisPurchase == purchase
+                    if (newest) {
+                        _state.update {
+                            it.copy(
+                                invoice = LiveInvoice(minted.invoiceId, minted.bolt11, minted.expiresAtMillis),
+                            )
+                        }
+                    }
+                    val savedNow = prefs?.loadPendingInvoice(signer.pubkeyHex)
+                    if (newest || savedNow == null || savedNow == savedBefore) {
+                        prefs?.storePendingInvoice(
+                            StoredInvoice(minted.invoiceId, minted.bolt11, minted.expiresAtMillis, signer.pubkeyHex),
                         )
                     }
-                    prefs?.storePendingInvoice(
-                        StoredInvoice(minted.invoiceId, minted.bolt11, minted.expiresAtMillis, signer.pubkeyHex),
-                    )
                 }
                 minted
             }
-            // The invoice is saved. If the sheet was closed or left meanwhile, stop here:
-            // no wallet payment and no status checks.
+            // If the sheet was closed or left meanwhile, stop here: no wallet
+            // payment and no status checks.
             ensureActive()
             when (result) {
                 is CreditInvoiceResult.Success -> {
