@@ -43,7 +43,6 @@ class FreshFeedSwitchTest {
         Live(FeedType.LIST, "feed-4", "relay-feed", "feed-4"),
         Live(FeedType.RELAY, "feed-3", "relay-feed-2", "relay-feed-2"),
         Live(FeedType.TRENDING, "feed-3", "trending-feed-5", "trending-feed-5"),
-        Live(FeedType.TRENDING, "feed-3", "trending-users-6", "trending-users-6"),
         Live(FeedType.ONLY_FOOD, "feed", "onlyfood-feed-1", "onlyfood-feed-1"),
     )
 

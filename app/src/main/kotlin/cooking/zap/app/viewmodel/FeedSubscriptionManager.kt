@@ -6,11 +6,13 @@ import cooking.zap.app.FeatureFlags
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.NostrEvent
-import cooking.zap.app.nostr.ProfileData
 import cooking.zap.app.relay.ConsoleLogType
 import cooking.zap.app.relay.OutboxRouter
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayHealthTracker
+import cooking.zap.app.relay.PostPages
+import cooking.zap.app.relay.PostReader
+import cooking.zap.app.relay.PostRelays
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.relay.RelayScoreBoard
 import cooking.zap.app.relay.SubscriptionManager
@@ -34,11 +36,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.CoroutineContext
 
 enum class FeedContentFilter { ALL, TEXT_ONLY, GALLERY_ONLY, POLLS_ONLY }
@@ -84,15 +83,12 @@ class FeedSubscriptionManager(
         val ONLY_FOOD_KINDS = listOf(1, 6, Nip88.KIND_POLL)
 
         /**
-         * OnlyFood relays: nostrarchives (efficient #t indexing, primary) plus the
-         * web feed's standard set as supplementary. Deduped, order-preserved.
+         * OnlyFood asks the same relays as hashtag pages.
          */
-        val ONLY_FOOD_RELAYS = listOf(
-            SearchViewModel.DEFAULT_SEARCH_RELAY,
-            "wss://nos.lol",
-            "wss://relay.primal.net",
-        ).distinct()
+        val ONLY_FOOD_RELAYS = PostRelays.HASHTAGS
         private const val HASHTAG_BATCH_SIZE = 10
+        /** Longer than [EventRepository] takes to put posts it was given on screen. */
+        private const val RELAY_FEED_SETTLE_MS = 300L
     }
 
     init {
@@ -101,7 +97,6 @@ class FeedSubscriptionManager(
         relayPool.registerDedupBypass("relay-feed-")
         relayPool.registerDedupBypass("relay-loadmore")
         relayPool.registerDedupBypass("trending-feed-")
-        relayPool.registerDedupBypass("trending-users-")
     }
 
     private val _feedType = MutableStateFlow(FeedType.FOR_YOU)
@@ -113,20 +108,11 @@ class FeedSubscriptionManager(
     private val _selectedRelaySet = MutableStateFlow<RelaySet?>(null)
     val selectedRelaySet: StateFlow<RelaySet?> = _selectedRelaySet
 
-    private val _trendingMetric = MutableStateFlow(TrendingMetric.REACTIONS)
-    val trendingMetric: StateFlow<TrendingMetric> = _trendingMetric
+    private val _trendingSort = MutableStateFlow(TrendingSort.HOT)
+    val trendingSort: StateFlow<TrendingSort> = _trendingSort
 
     private val _trendingTimeframe = MutableStateFlow(TrendingTimeframe.TODAY)
     val trendingTimeframe: StateFlow<TrendingTimeframe> = _trendingTimeframe
-
-    private val _trendingMode = MutableStateFlow(TrendingMode.NOTES)
-    val trendingMode: StateFlow<TrendingMode> = _trendingMode
-
-    private val _trendingUsers = MutableStateFlow<List<ProfileData>>(emptyList())
-    val trendingUsers: StateFlow<List<ProfileData>> = _trendingUsers
-
-    private val _trendingUsersLoading = MutableStateFlow(false)
-    val trendingUsersLoading: StateFlow<Boolean> = _trendingUsersLoading
 
     private val _feedContentFilter = MutableStateFlow(FeedContentFilter.ALL)
     val feedContentFilter: StateFlow<FeedContentFilter> = _feedContentFilter
@@ -167,6 +153,10 @@ class FeedSubscriptionManager(
     private var relayFeedEoseJob: Job? = null
     private var relayStatusMonitorJob: Job? = null
     private var isLoadingMore = false
+
+    private val postReader = PostReader(relayPool)
+    /** How far back each relay has been read for OnlyFood. */
+    private val onlyFoodPages = PostPages()
 
     // Batched engagement state (Steps 2-4)
     private var engagementGeneration = 0
@@ -246,7 +236,7 @@ class FeedSubscriptionManager(
 
     /** Resolve indexer relays: user's search relays (kind 10007) with default fallback. */
     private fun getIndexerRelays(): List<String> {
-        val userSearchRelays = keyRepo.getSearchRelays()
+        val userSearchRelays = keyRepo.getSearchRelays().filterNot(PostRelays::isClosed)
         return userSearchRelays.ifEmpty { RelayConfig.DEFAULT_INDEXER_RELAYS }
     }
 
@@ -339,11 +329,7 @@ class FeedSubscriptionManager(
             }
             FeedType.TRENDING -> {
                 eventRepo.clearRelayFeed()
-                if (_trendingMode.value == TrendingMode.USERS) {
-                    subscribeTrendingUsers()
-                } else {
-                    subscribeTrendingFeed()
-                }
+                subscribeTrendingFeed()
             }
             FeedType.ONLY_FOOD -> {
                 eventRepo.clearRelayFeed()
@@ -503,23 +489,18 @@ class FeedSubscriptionManager(
      * path. The subscribe methods do not self-clear, so [clear]=false is a pure
      * merge-on-top. No-op for author feeds.
      *
-     * [trendingMode] is captured by the caller so the (re)subscribe choice and any
-     * completion signal it awaits stay consistent even if the user flips Trending
-     * mode mid-refresh.
+     * Trending always clears: it shows the relay's ranking, and new posts merged into
+     * the old list would land below it.
      */
-    private fun restartRelayFeed(clear: Boolean, trendingMode: TrendingMode = _trendingMode.value) {
+    private fun restartRelayFeed(clear: Boolean) {
         when (_feedType.value) {
             FeedType.RELAY -> {
                 if (clear) eventRepo.clearRelayFeed()
                 subscribeRelayFeed()
             }
             FeedType.TRENDING -> {
-                if (clear) eventRepo.clearRelayFeed()
-                if (trendingMode == TrendingMode.USERS) {
-                    subscribeTrendingUsers()
-                } else {
-                    subscribeTrendingFeed()
-                }
+                eventRepo.clearRelayFeed()
+                subscribeTrendingFeed()
             }
             FeedType.ONLY_FOOD -> {
                 if (clear) eventRepo.clearRelayFeed()
@@ -547,24 +528,13 @@ class FeedSubscriptionManager(
 
         // Relay-backed feeds: re-subscribe WITHOUT clearing (merge-on-top, no blank),
         // then flip the spinner off once fresh results land — EOSE-count on the new
-        // sub with a hard timeout, no fixed delay. Capture the Trending mode once so
-        // the (re)subscribe and the completion signal can't disagree if the user
-        // flips mode mid-refresh.
-        val mode = _trendingMode.value
+        // sub with a hard timeout, no fixed delay.
         _isRefreshing.value = true
-        restartRelayFeed(clear = false, trendingMode = mode)
+        restartRelayFeed(clear = false)
         val newSubId = relayFeedSubId
         scope.launch {
             try {
-                if (type == FeedType.TRENDING && mode == TrendingMode.USERS) {
-                    // Trending-users completes via its streaming collector, signalled
-                    // by trendingUsersLoading flipping false (hard-timeout backstop).
-                    withTimeoutOrNull(8_000) {
-                        _trendingUsersLoading.filter { !it }.first()
-                    }
-                } else {
-                    subManager.awaitEoseCount(newSubId, expectedCount = 1, timeoutMs = 8_000)
-                }
+                subManager.awaitEoseCount(newSubId, expectedCount = 1, timeoutMs = 8_000)
             } finally {
                 _isRefreshing.value = false
             }
@@ -795,19 +765,8 @@ class FeedSubscriptionManager(
                 }
             }
             FeedType.ONLY_FOOD -> {
-                val oldest = eventRepo.getOldestRelayFeedTimestamp() ?: run { isLoadingMore = false; return }
-                val filter = Filter(
-                    kinds = ONLY_FOOD_KINDS,
-                    tTags = FoodHashtags.ALL,
-                    until = oldest - 1,
-                    limit = 50,
-                )
-                val msg = ClientMessage.req("relay-loadmore", filter)
-                var sentAny = false
-                for (url in ONLY_FOOD_RELAYS) {
-                    if (relayPool.sendToRelayOrEphemeral(url, msg, skipBadCheck = true)) sentAny = true
-                }
-                if (!sentAny) { isLoadingMore = false; return }
+                loadMoreOnlyFood()
+                return
             }
             FeedType.LIST -> {
                 val oldest = eventRepo.getOldestTimestamp() ?: run { isLoadingMore = false; return }
@@ -853,8 +812,8 @@ class FeedSubscriptionManager(
             FeedType.LIVE_VIDEO -> return  // paged by live discovery, not notes
         }
 
-        // RELAY and ONLY_FOOD both page the isolated relay feed via "relay-loadmore".
-        val loadMoreSubId = if (_feedType.value == FeedType.RELAY || _feedType.value == FeedType.ONLY_FOOD) "relay-loadmore" else "loadmore"
+        // RELAY pages the isolated relay feed via "relay-loadmore", as ONLY_FOOD does in loadMoreOnlyFood.
+        val loadMoreSubId = if (_feedType.value == FeedType.RELAY) "relay-loadmore" else "loadmore"
         scope.launch {
             val feedBefore = if (isRelayBackedFeed()) {
                 eventRepo.relayFeed.value.toList()
@@ -883,6 +842,28 @@ class FeedSubscriptionManager(
         }
     }
 
+    private fun loadMoreOnlyFood() {
+        val until = onlyFoodPages.nextUntil() ?: eventRepo.getOldestRelayFeedTimestamp()?.minus(1)
+        if (until == null || onlyFoodPages.atEnd()) { isLoadingMore = false; return }
+        val filter = Filter(kinds = ONLY_FOOD_KINDS, tTags = FoodHashtags.ALL, until = until, limit = 50)
+        val gen = relayFeedGeneration
+        scope.launch {
+            val before = eventRepo.relayFeed.value.map { it.id }.toSet()
+            try {
+                val reads = postReader.read("relay-loadmore", ONLY_FOOD_RELAYS, listOf(filter))
+                if (gen != relayFeedGeneration) return@launch
+                for ((url, read) in reads) onlyFoodPages.record(url, read)
+                delay(RELAY_FEED_SETTLE_MS)
+                val new = eventRepo.relayFeed.value.filter { it.id !in before }
+                if (new.isNotEmpty()) subscribeEngagementForEvents(new)
+                if (reads.values.none { it.finished }) delay(3_000) // don't hammer relays that are down
+            } finally {
+                subManager.closeSubscription("relay-loadmore")
+                isLoadingMore = false
+            }
+        }
+    }
+
     fun pauseEngagement() {
         for (subId in activeEngagementSubIds) relayPool.closeOnAllRelays(subId)
         activeEngagementSubIds.clear()
@@ -900,11 +881,8 @@ class FeedSubscriptionManager(
 
     // -- Trending feed --
 
-    fun setTrendingMetric(metric: TrendingMetric) {
-        if (_trendingMode.value == TrendingMode.USERS) {
-            _trendingMode.value = TrendingMode.NOTES
-        }
-        _trendingMetric.value = metric
+    fun setTrendingSort(sort: TrendingSort) {
+        _trendingSort.value = sort
         if (_feedType.value == FeedType.TRENDING) {
             eventRepo.clearRelayFeed()
             subscribeTrendingFeed()
@@ -913,25 +891,9 @@ class FeedSubscriptionManager(
 
     fun setTrendingTimeframe(timeframe: TrendingTimeframe) {
         _trendingTimeframe.value = timeframe
-        if (_feedType.value == FeedType.TRENDING && _trendingMode.value == TrendingMode.NOTES) {
+        if (_feedType.value == FeedType.TRENDING) {
             eventRepo.clearRelayFeed()
             subscribeTrendingFeed()
-        }
-    }
-
-    fun setTrendingMode(mode: TrendingMode) {
-        if (_trendingMode.value == mode) return
-        _trendingMode.value = mode
-        if (_feedType.value == FeedType.TRENDING) {
-            if (mode == TrendingMode.USERS) {
-                unsubscribeRelayFeed()
-                subscribeTrendingUsers()
-            } else {
-                _trendingUsers.value = emptyList()
-                _trendingUsersLoading.value = false
-                eventRepo.clearRelayFeed()
-                subscribeTrendingFeed()
-            }
         }
     }
 
@@ -942,134 +904,24 @@ class FeedSubscriptionManager(
         relayPool.closeOnAllRelays(oldSubId)
         relayFeedEoseJob?.cancel()
         relayStatusMonitorJob?.cancel()
-
-        val url = buildTrendingRelayUrl(_trendingMetric.value, _trendingTimeframe.value)
         _relayFeedStatus.value = RelayFeedStatus.Connecting
 
-        val filter = Filter(kinds = FEED_KINDS, limit = 100)
-        val currentGen = relayFeedGeneration
+        val filter = trendingFilter(_trendingSort.value, _trendingTimeframe.value)
         val subId = relayFeedSubId
+        val url = PostRelays.TRENDING
 
         relayFeedEoseJob = scope.launch {
-            // The relay may already be pre-connecting (via onPreReconnect) or may
-            // need to be created fresh. sendToRelayOrEphemeral handles both cases
-            // and queues the REQ as a pending message if the WebSocket isn't open yet.
-            // If the relay fails to connect (stale DNS after sleep, etc.), retry with
-            // a fresh ephemeral connection.
-            var connected = false
-            for (attempt in 0..2) {
-                if (relayFeedGeneration != currentGen) return@launch
-                if (attempt > 0) {
+            var answered = false
+            for (attempt in 0..1) {
+                // A socket that went quiet, as after sleep, looks connected: start a new one.
+                // Not if the cook uses this relay themselves: that would take it off their list.
+                if (attempt > 0 && url !in relayPool.getRelayUrls() && url !in relayPool.getDmRelayUrls()) {
                     relayPool.disconnectRelay(url)
-                    delay(1500L)
                 }
-                val msg = ClientMessage.req(subId, filter)
-                relayPool.sendToRelayOrEphemeral(url, msg, skipBadCheck = true)
-
-                // Wait for relay to connect — pending messages drain on WebSocket open
-                val deadline = System.currentTimeMillis() + 5_000
-                while (System.currentTimeMillis() < deadline) {
-                    if (relayFeedGeneration != currentGen) return@launch
-                    if (relayPool.isRelayConnected(url)) {
-                        connected = true
-                        break
-                    }
-                    delay(200)
-                }
-                if (connected) break
+                answered = postReader.read(subId, listOf(url), listOf(filter), retry = true).getValue(url).finished
+                if (answered) break
             }
-            if (!connected) {
-                _relayFeedStatus.value = RelayFeedStatus.ConnectionFailed("Failed to connect to trending relay")
-                return@launch
-            }
-
-            subManager.awaitEoseCount(subId, 1)
-            onRelayFeedEose()
-            subscribeEngagementForFeed()
-            withContext(processingContext) {
-                metadataFetcher.sweepMissingProfiles()
-            }
-        }
-    }
-
-    private fun subscribeTrendingUsers() {
-        val oldSubId = relayFeedSubId
-        relayFeedGeneration++
-        relayFeedSubId = "trending-users-$relayFeedGeneration"
-        relayPool.closeOnAllRelays(oldSubId)
-        relayFeedEoseJob?.cancel()
-        relayStatusMonitorJob?.cancel()
-
-        val url = TRENDING_USERS_RELAY_URL
-        _trendingUsersLoading.value = true
-        _trendingUsers.value = emptyList()
-        _relayFeedStatus.value = RelayFeedStatus.Connecting
-
-        val filter = Filter(kinds = listOf(0), limit = 100)
-        val currentGen = relayFeedGeneration
-        val subId = relayFeedSubId
-
-        relayFeedEoseJob = scope.launch {
-            var connected = false
-            for (attempt in 0..2) {
-                if (relayFeedGeneration != currentGen) return@launch
-                if (attempt > 0) {
-                    relayPool.disconnectRelay(url)
-                    delay(1500L)
-                }
-                val msg = ClientMessage.req(subId, filter)
-                relayPool.sendToRelayOrEphemeral(url, msg, skipBadCheck = true)
-
-                val deadline = System.currentTimeMillis() + 5_000
-                while (System.currentTimeMillis() < deadline) {
-                    if (relayFeedGeneration != currentGen) return@launch
-                    if (relayPool.isRelayConnected(url)) {
-                        connected = true
-                        break
-                    }
-                    delay(200)
-                }
-                if (connected) break
-            }
-            if (!connected) {
-                _relayFeedStatus.value = RelayFeedStatus.ConnectionFailed("Failed to connect to trending users relay")
-                _trendingUsersLoading.value = false
-                return@launch
-            }
-
-            _relayFeedStatus.value = RelayFeedStatus.Subscribing
-
-            // Collect kind 0 events as they arrive
-            val collected = mutableListOf<ProfileData>()
-            val seenPubkeys = mutableSetOf<String>()
-            val collectJob = launch {
-                relayPool.relayEvents.collect { relayEvent ->
-                    if (relayEvent.subscriptionId != subId) return@collect
-                    if (relayFeedGeneration != currentGen) return@collect
-                    val event = relayEvent.event
-                    if (event.kind == 0 && seenPubkeys.add(event.pubkey)) {
-                        val profile = ProfileData.fromEvent(event)
-                        if (profile != null) {
-                            profileRepo.updateFromEvent(event)
-                            collected.add(profile)
-                            _trendingUsers.value = collected.toList()
-                            if (collected.size == 1) {
-                                _relayFeedStatus.value = RelayFeedStatus.Streaming
-                            }
-                        }
-                    }
-                }
-            }
-
-            subManager.awaitEoseCount(subId, 1)
-            collectJob.cancel()
-
-            if (collected.isEmpty()) {
-                _relayFeedStatus.value = RelayFeedStatus.NoEvents
-            } else {
-                _relayFeedStatus.value = RelayFeedStatus.Streaming
-            }
-            _trendingUsersLoading.value = false
+            finishRelayFeed(answered, "Couldn't load trending posts")
         }
     }
 
@@ -1095,23 +947,39 @@ class FeedSubscriptionManager(
         scope.launch { extendedNetworkRepo.ensureFoodSeedLoaded() }
 
         val filter = Filter(kinds = ONLY_FOOD_KINDS, tTags = FoodHashtags.ALL, limit = 100)
-        val msg = ClientMessage.req(relayFeedSubId, filter)
-        val sentUrls = mutableSetOf<String>()
-        for (url in ONLY_FOOD_RELAYS) {
-            if (relayPool.sendToRelayOrEphemeral(url, msg, skipBadCheck = true)) sentUrls.add(url)
-        }
-        if (sentUrls.isEmpty()) {
-            _relayFeedStatus.value = RelayFeedStatus.ConnectionFailed("Failed to connect to any OnlyFood relay")
-            return
-        }
+        val subId = relayFeedSubId
+        onlyFoodPages.clear()
         relayFeedEoseJob = scope.launch {
-            val eoseTarget = maxOf(1, (sentUrls.size * 0.3).toInt()).coerceIn(1, sentUrls.size)
-            subManager.awaitEoseCount(relayFeedSubId, eoseTarget)
-            onRelayFeedEose()
-            subscribeEngagementForFeed()
-            withContext(processingContext) {
-                metadataFetcher.sweepMissingProfiles()
-            }
+            var shown = false
+            val reads = postReader.read(
+                subId, ONLY_FOOD_RELAYS, listOf(filter), retry = true,
+                onRelay = { url, read ->
+                    onlyFoodPages.record(url, read)
+                    // Show the first relay's posts without waiting for the other.
+                    if (read.count > 0 && !shown) {
+                        shown = true
+                        launch {
+                            delay(RELAY_FEED_SETTLE_MS)
+                            onRelayFeedEose()
+                            subscribeEngagementForFeed()
+                        }
+                    }
+                },
+            )
+            finishRelayFeed(reads.values.any { it.finished }, "Couldn't load food posts")
+        }
+    }
+
+    /** Every relay asked has answered or failed: say which, if there is nothing to show. */
+    private suspend fun finishRelayFeed(answered: Boolean, failure: String) {
+        delay(RELAY_FEED_SETTLE_MS)
+        onRelayFeedEose()
+        if (eventRepo.relayFeed.value.isEmpty()) {
+            _relayFeedStatus.value = if (answered) RelayFeedStatus.NoEvents else RelayFeedStatus.ConnectionFailed(failure)
+        }
+        subscribeEngagementForFeed()
+        withContext(processingContext) {
+            metadataFetcher.sweepMissingProfiles()
         }
     }
 
@@ -1546,11 +1414,9 @@ class FeedSubscriptionManager(
         _initLoadingState.value = InitLoadingState.SearchingProfile
         _selectedRelay.value = null
         _selectedRelaySet.value = null
-        _trendingMetric.value = TrendingMetric.REACTIONS
+        _trendingSort.value = TrendingSort.HOT
         _trendingTimeframe.value = TrendingTimeframe.TODAY
-        _trendingMode.value = TrendingMode.NOTES
-        _trendingUsers.value = emptyList()
-        _trendingUsersLoading.value = false
+        onlyFoodPages.clear()
         isLoadingMore = false
         hasResolvedInitialFeed = false
     }
@@ -1572,16 +1438,15 @@ class FeedSubscriptionManager(
 
     /**
      * Fires the two supplementary event sources that make FOR_YOU feel more diverse than the
-     * plain follow/extended feed: (1) top-reactions and top-replies trending notes (fast), and
-     * (2) notes for all followed hashtags via the search relay (slow, batched). All events
+     * plain follow/extended feed: (1) the trending relay's hot posts of the last day, and
+     * (2) notes for all followed hashtags via [PostRelays.HASHTAGS] (batched). All events
      * funnel through eventRepo.addEvent() so dedup + binary insert by created_at are free.
      */
     private fun startForYouSupplementaryFetches() {
         forYouSupplementaryJob?.cancel()
         val gen = ++forYouGeneration
         forYouSupplementaryJob = scope.launch {
-            launch { fetchTrendingForForYou(TrendingMetric.REACTIONS, gen) }
-            launch { fetchTrendingForForYou(TrendingMetric.REPLIES, gen) }
+            launch { fetchTrendingForForYou(gen) }
 
             val hashtags = interestRepo.getAllHashtags().toList()
             if (hashtags.isEmpty()) {
@@ -1596,48 +1461,27 @@ class FeedSubscriptionManager(
         }
     }
 
-    private suspend fun fetchTrendingForForYou(metric: TrendingMetric, gen: Long) {
-        val url = buildTrendingRelayUrl(metric, TrendingTimeframe.TODAY)
-        val subId = "foryou-trending-${metric.slug}-$gen"
-        val filter = Filter(kinds = FEED_KINDS, limit = 100)
-        val collector = scope.launch {
-            relayPool.relayEvents.collect { re ->
-                if (re.subscriptionId == subId && gen == forYouGeneration) {
-                    eventRepo.addEvent(re.event)
-                    eventRepo.requestProfileIfMissing(re.event.pubkey)
-                }
-            }
-        }
-        try {
-            relayPool.sendToRelayOrEphemeral(url, ClientMessage.req(subId, filter), skipBadCheck = true)
-            subManager.awaitEoseWithTimeout(subId, timeoutMs = 10_000)
-            delay(1_500)
-        } finally {
-            collector.cancel()
-            subManager.closeSubscription(subId)
-        }
+    private suspend fun fetchTrendingForForYou(gen: Long) {
+        val since = System.currentTimeMillis() / 1000 - 24 * 3600
+        val filter = trendingFilter(TrendingSort.HOT, TrendingTimeframe.TODAY).copy(since = since)
+        fetchForForYou("foryou-trending-$gen", listOf(PostRelays.TRENDING), filter, gen)
     }
 
     private suspend fun fetchHashtagChunkForForYou(chunk: List<String>, since: Long, gen: Long, idx: Int) {
-        val subId = "foryou-hashtags-$gen-$idx"
         val filter = Filter(kinds = listOf(1), tTags = chunk, since = since, limit = 100)
-        val collector = scope.launch {
-            relayPool.relayEvents.collect { re ->
-                if (re.subscriptionId == subId && gen == forYouGeneration && re.event.kind == 1) {
-                    eventRepo.addEvent(re.event)
-                    eventRepo.requestProfileIfMissing(re.event.pubkey)
+        fetchForForYou("foryou-hashtags-$gen-$idx", PostRelays.HASHTAGS, filter, gen)
+    }
+
+    /** Posts go in through [EventRepository.addEvent], which applies mutes. `EventRouter` leaves these alone. */
+    private suspend fun fetchForForYou(subId: String, relays: List<String>, filter: Filter, gen: Long) {
+        try {
+            postReader.read(subId, relays, listOf(filter)) { event ->
+                if (gen == forYouGeneration && event.kind == 1) {
+                    eventRepo.addEvent(event)
+                    eventRepo.requestProfileIfMissing(event.pubkey)
                 }
             }
-        }
-        try {
-            relayPool.sendToRelayOrEphemeral(
-                SearchViewModel.DEFAULT_SEARCH_RELAY,
-                ClientMessage.req(subId, filter)
-            )
-            subManager.awaitEoseWithTimeout(subId, timeoutMs = 15_000)
-            delay(2_000)
         } finally {
-            collector.cancel()
             subManager.closeSubscription(subId)
         }
     }
