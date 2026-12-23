@@ -20,6 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -330,6 +331,9 @@ class NoteReviewViewModel @JvmOverloads constructor(
                     ?.let { LiveInvoice(it.invoiceId, it.bolt11, it.expiresAtMillis) }
             if (prior != null) {
                 val status = api.checkCreditStatus(signer, prior.invoiceId)
+                // A check that fails after a close or Back comes back as an ordinary
+                // error, which counts as pending below: without this it would pay.
+                ensureActive()
                 if (status is CreditStatusResult.Success &&
                     NoteReview.pollActionForStatus(status.status) == NoteReview.PollAction.CREDITED
                 ) {
@@ -377,17 +381,15 @@ class NoteReviewViewModel @JvmOverloads constructor(
                 }
                 minted
             }
+            // The invoice is saved. If the sheet was closed or left meanwhile, stop here:
+            // no wallet payment and no status checks.
+            ensureActive()
             when (result) {
                 is CreditInvoiceResult.Success -> {
-                    // Only continue into polling/payment if the member is
-                    // still on the payment screen — a Back during the mint
-                    // leaves the invoice stored for reuse, nothing more.
-                    if (_state.value.phase == NoteReview.Phase.PAYING) {
-                        // Poll first (invariant 4) — payment routing and the
-                        // QR/copy/intent affordances come strictly after.
-                        startPoll(api, signer, result.invoiceId, prefs)
-                        routePayment(result.bolt11, wallet)
-                    }
+                    // Poll first (invariant 4) — payment routing and the
+                    // QR/copy/intent affordances come strictly after.
+                    startPoll(api, signer, result.invoiceId, prefs)
+                    routePayment(result.bolt11, wallet)
                 }
                 CreditInvoiceResult.SignFailed -> _state.update {
                     it.copy(phase = NoteReview.Phase.UPSELL, payError = NoteReview.SIGN_FAILED_LINE)

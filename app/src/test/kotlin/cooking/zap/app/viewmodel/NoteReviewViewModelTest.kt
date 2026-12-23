@@ -1166,6 +1166,94 @@ class NoteReviewViewModelTest {
         assertEquals(NoteReview.Phase.PAYING, s.phase) // frozen, awaiting the next open()
     }
 
+    // --- Closing the sheet, or Back, stops the payment ---
+
+    @Test
+    fun aNormalPurchase_asksTheWalletOnce() {
+        landUpsell(pollIntervalMs = 60_000)
+        val wallet = FakeWalletProvider { Result.success("paid") }
+        server.enqueue(invoiceResponse(bolt11 = "lnbc-once"))
+        server.enqueue(statusResponse("pending"))
+
+        vm.startPayment(api, signer, prefs = FakeInvoiceStore(), wallet = wallet)
+        awaitPayJob()
+        awaitCondition { wallet.paidInvoices.isNotEmpty() }
+        Thread.sleep(150)
+
+        assertEquals(listOf("lnbc-once"), wallet.paidInvoices)
+    }
+
+    @Test
+    fun closeWhileTheInvoiceIsMade_savesIt_andNeverAsksTheWallet() {
+        landUpsell(pollIntervalMs = 60_000)
+        val wallet = FakeWalletProvider { Result.success("paid") }
+        val store = FakeInvoiceStore()
+        server.enqueue(invoiceResponse(bolt11 = "lnbc-closed").setBodyDelay(400, java.util.concurrent.TimeUnit.MILLISECONDS))
+        server.enqueue(statusResponse("pending"))
+
+        vm.startPayment(api, signer, prefs = store, wallet = wallet)
+        awaitRequests(2) // choose + the invoice, still on its way
+        vm.onSheetClosed()
+        assertNull("the invoice arrived before the sheet closed", store.stored)
+
+        assertStoppedWithoutPaying(wallet, requests = 2)
+        assertEquals("lnbc-closed", store.stored?.bolt11)
+    }
+
+    @Test
+    fun closeWhileAnEarlierInvoiceIsChecked_keepsIt_andNeverAsksTheWallet() {
+        landUpsell(pollIntervalMs = 60_000)
+        val wallet = FakeWalletProvider { Result.success("paid") }
+        val store = FakeInvoiceStore(stored = storedInvoice)
+        // The check fails after the close. A failed check counts as "still unpaid", so
+        // the app would go on to pay the earlier invoice.
+        val impatient = ZapCookingApi(
+            baseUrl = server.url("/").toString().trimEnd('/'),
+            client = OkHttpClient.Builder().readTimeout(600, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .retryOnConnectionFailure(false).build(),
+            nip98Cache = Nip98HeaderCache(),
+        )
+        server.enqueue(MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.NO_RESPONSE))
+        server.enqueue(statusResponse("pending"))
+
+        vm.startPayment(impatient, signer, prefs = store, wallet = wallet)
+        awaitRequests(2) // choose + the check, unanswered
+        vm.onSheetClosed()
+
+        assertStoppedWithoutPaying(wallet, requests = 2)
+        assertEquals(storedInvoice, store.stored)
+    }
+
+    @Test
+    fun backWhileTheInvoiceIsMade_thenBuyAgain_paysOnlyOnce() {
+        landUpsell(pollIntervalMs = 60_000)
+        val wallet = FakeWalletProvider { Result.success("paid") }
+        val first = FakeInvoiceStore()
+        server.enqueue(invoiceResponse(bolt11 = "lnbc-first").setBodyDelay(800, java.util.concurrent.TimeUnit.MILLISECONDS))
+        server.enqueue(invoiceResponse(bolt11 = "lnbc-second"))
+        server.enqueue(statusResponse("pending"))
+        server.enqueue(statusResponse("pending"))
+
+        vm.startPayment(api, signer, prefs = first, wallet = wallet)
+        awaitRequests(2)
+        vm.backFromPaying()
+        vm.startPayment(api, signer, prefs = FakeInvoiceStore(), wallet = wallet)
+        awaitPayJob()
+        awaitCondition { first.stored != null } // the first invoice lands late
+        Thread.sleep(300)
+
+        assertEquals(listOf("lnbc-second"), wallet.paidInvoices)
+    }
+
+    /** After a close: the purchase has ended, with no wallet payment and no request beyond [requests]. */
+    private fun assertStoppedWithoutPaying(wallet: FakeWalletProvider, requests: Int) {
+        awaitPayJob()
+        assertFalse("a wallet payment was started after the close", vm.state.value.inAppPayAttempted)
+        Thread.sleep(300)
+        assertEquals("the wallet was asked after the close", emptyList<String>(), wallet.paidInvoices)
+        assertEquals("a request was sent after the close", requests, server.requestCount)
+    }
+
     // --- Audit NOTE pins ---
 
     @Test
