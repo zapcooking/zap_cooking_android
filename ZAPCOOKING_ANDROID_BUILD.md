@@ -130,6 +130,14 @@ Membership:
   `nostr.wine`, `eden.nostr.land`, `relay.noswhere.com`
 - `feed` (**Fresh**): `wss://feed.zap.cooking` — read-only, curated, its
   own socket, never authenticated. See "Fresh feed relay" below.
+- `hashtags` (hashtag pages, OnlyFood, For You's hashtags):
+  `relay.primal.net` and `relay.ditto.pub` together, `PostRelays.HASHTAGS`.
+  `trending`: `relay.ditto.pub`, which ranks posts itself (NIP-50
+  `sort:hot` / `sort:top`). Read them with `PostReader`, which tells a relay
+  that is down from one with no posts, and page with `PostPages`.
+  These replaced nostrarchives.com in 1.9.2, after it stopped working. Trending
+  accounts, sorted profile tabs, followers and the global online count had
+  no other source and were removed. Mentions of it further down are history.
 - **Recipes live on the public article relays, not on Pantry.** Adding
   Pantry as the members relay is correct; replacing the aggregators is
   not — it breaks recipe loading. Leave `RelayProber.BOOTSTRAP` and the

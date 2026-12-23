@@ -43,7 +43,6 @@ class FreshFeedSwitchTest {
         Live(FeedType.LIST, "feed-4", "relay-feed", "feed-4"),
         Live(FeedType.RELAY, "feed-3", "relay-feed-2", "relay-feed-2"),
         Live(FeedType.TRENDING, "feed-3", "trending-feed-5", "trending-feed-5"),
-        Live(FeedType.TRENDING, "feed-3", "trending-users-6", "trending-users-6"),
         Live(FeedType.ONLY_FOOD, "feed", "onlyfood-feed-1", "onlyfood-feed-1"),
     )
 
@@ -75,7 +74,7 @@ class FreshFeedSwitchTest {
     @Test
     fun `every subscription id the router puts into a feed list is closed or moved on`() {
         val router = File(mainDir, "viewmodel/EventRouter.kt").readText()
-        val isFeedSub = router.substring(router.indexOf("val isFeedSub ="), router.indexOf("if (isRelayFeedSub &&"))
+        val isFeedSub = router.substring(router.indexOf("val isFeedSub ="), router.indexOf("if (isRelayFeedSub) {"))
         val fixed = Regex("""subscriptionId == "([^"]+)"""").findAll(isFeedSub).map { it.groupValues[1] }.toList()
         assertEquals(listOf("loadmore", "feed-backfill", "relay-loadmore"), fixed)
         assertTrue(FreshFeedSwitch.FIXED_FEED_SUB_IDS.containsAll(fixed))

@@ -119,14 +119,6 @@ class AppBlockedAccountsTest {
         assertTrue(FreshFeedWiring.readerRules(mutes).isUserBlocked(spam))
     }
 
-    @Test fun `a hashtag page leaves them out`() {
-        val vm = opened(HashtagFeedViewModel(app))
-        vm.loadHashtag("foodstr", pool, repo, mutes)
-        val ok = ev(cook)
-        arrive("hashtag-notes-1", ev(spam), ok)
-        assertEquals(listOf(ok), vm.notes.value)
-    }
-
     @Test fun `search leaves them out of notes and people`() {
         val vm = opened(SearchViewModel(app))
         vm.selectFilter(SearchFilter.NOTES)

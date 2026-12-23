@@ -48,6 +48,7 @@ import cooking.zap.app.nostr.Nip69
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.ui.component.NoteActions
 import cooking.zap.app.ui.component.PostCard
+import cooking.zap.app.ui.component.PostsNotLoaded
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.Nip05Repository
 import cooking.zap.app.repo.TranslationRepository
@@ -79,6 +80,7 @@ fun HashtagFeedScreen(
     val setName by viewModel.setName.collectAsState()
     val notes by viewModel.notes.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
+    val loadFailed by viewModel.loadFailed.collectAsState()
 
     val profileVersion by eventRepo.profileVersion.collectAsState()
     val reactionVersion by eventRepo.reactionVersion.collectAsState()
@@ -161,6 +163,15 @@ fun HashtagFeedScreen(
                 contentAlignment = Alignment.Center
             ) {
                 CircularProgressIndicator(modifier = Modifier.size(32.dp))
+            }
+        } else if (notes.isEmpty() && loadFailed) {
+            PostsNotLoaded(onRetry = { viewModel.retry() }, modifier = Modifier.fillMaxSize().padding(innerPadding))
+        } else if (notes.isEmpty()) {
+            Box(
+                modifier = Modifier.fillMaxSize().padding(innerPadding),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(stringResource(R.string.hashtag_no_posts), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         } else {
             val listState = remember(hashtag) { LazyListState() }

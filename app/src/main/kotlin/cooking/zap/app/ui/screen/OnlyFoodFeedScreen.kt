@@ -43,6 +43,7 @@ import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.ui.component.NoteActions
 import cooking.zap.app.ui.component.PostCard
+import cooking.zap.app.ui.component.PostsNotLoaded
 import cooking.zap.app.viewmodel.OnlyFoodFeedViewModel
 import cooking.zap.app.viewmodel.OnlyFoodFeedViewModel.Mode
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -76,6 +77,7 @@ fun OnlyFoodFeedScreen(
     val isPaging by viewModel.isPaging.collectAsState()
     val isRefreshing by viewModel.isRefreshing.collectAsState()
     val emptyFollows by viewModel.emptyFollows.collectAsState()
+    val loadFailed by viewModel.loadFailed.collectAsState()
 
     val listState = rememberLazyListState()
     // Stick-to-top landing: re-pin to the newest note while the user is following the
@@ -191,6 +193,9 @@ fun OnlyFoodFeedScreen(
                             Box(Modifier.fillParentMaxSize(), contentAlignment = Alignment.Center) {
                                 CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                             }
+                        }
+                        notes.isEmpty() && loadFailed -> item(key = "failed") {
+                            PostsNotLoaded(onRetry = { viewModel.refresh() }, modifier = Modifier.fillParentMaxSize())
                         }
                         notes.isEmpty() -> item(key = "empty") {
                             FullPageMessage(
