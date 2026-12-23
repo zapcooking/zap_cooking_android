@@ -1,47 +1,47 @@
-# Runs the hermetic JVM unit suite for both store flavors on every pull request.
-# No secrets, no signing, nothing is published. Live-network tests stay skipped
-# (they need ZAPCOOKING_SCHEDULE_LIVE / FRESH_RELAY_LIVE), and emulator tests
-# (app/src/androidTest) are not run here.
-name: Unit tests
-
+# THROWAWAY, never merged: shows that the new test fails when an upload skips the cleaning.
+name: Probe
 on:
-  # No branch filter, so PRs stacked on another branch are tested too.
   pull_request:
-
 permissions:
   contents: read
-
-concurrency:
-  group: unit-tests-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
 jobs:
-  unit-tests:
-    name: Android unit tests (${{ matrix.flavor }})
+  probe:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 20
     strategy:
-      # A failure in one flavor doesn't hide the other's results.
       fail-fast: false
       matrix:
-        flavor: [Zapstore, Play]
+        include:
+          - {name: nothing broken, at: "0"}
+          - {name: public upload not cleaned, at: "1"}
+          - {name: private message not cleaned, at: "2"}
     steps:
-      # The default checkout is the PR merged into its base. Depth 2 brings in
-      # both parents, so the summary can name the two commits that were tested.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
           persist-credentials: false
-      # 21 is the JDK inside Android Studio, which the Mac runs use.
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
-      - name: Run the tests
-        run: ./gradlew --no-daemon --console=plain test${{ matrix.flavor }}DebugUnitTest
-      - name: Count the tests
-        # Also fails the job when there are no results, which Gradle can
-        # report as a success.
-        if: ${{ !cancelled() }}
-        run: python3 .github/scripts/unit_test_summary.py test${{ matrix.flavor }}DebugUnitTest
+      - run: |
+          python3 - <<'PY'
+          n = int("${{ matrix.at }}")
+          p = "app/src/main/kotlin/cooking/zap/app/repo/BlossomRepository.kt"
+          s = open(p).read(); call = "val clean = cleaned(sourceBytes, sourceMime)"
+          parts = s.split(call); assert len(parts) == 3
+          if n:
+              calls = [call, call]; calls[n - 1] = "val clean = MediaCleaner.Clean(sourceBytes, sourceMime)"
+              open(p, "w").write(parts[0] + calls[0] + parts[1] + calls[1] + parts[2])
+          PY
+          git diff --stat
+          set -f
+          for t in 1 2 3; do ./gradlew --no-daemon --console=plain compileZapstoreDebugUnitTestKotlin > build.log 2>&1 && break; tail -30 build.log; test $t = 3 && exit 1; sleep 20; done
+          ./gradlew --console=plain testZapstoreDebugUnitTest --tests '*BlossomRepositoryTest*' > run.log 2>&1 || true
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as E
+          for f in pathlib.Path("app/build/test-results").rglob("*BlossomRepositoryTest.xml"):
+              for c in E.parse(f).getroot().iter("testcase"):
+                  p = c.find("failure")
+                  print("RESULT", "FAIL" if p is not None else "ok  ", c.get("name"), "" if p is None else (p.get("message") or "")[:150])
+          PY
