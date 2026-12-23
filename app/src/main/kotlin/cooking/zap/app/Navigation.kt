@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.ime
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
@@ -101,6 +103,8 @@ import cooking.zap.app.ui.screen.SocialGraphScreen
 import cooking.zap.app.ui.screen.BookmarkSetScreen
 import cooking.zap.app.ui.screen.ArticleScreen
 import cooking.zap.app.ui.screen.VideoScreen
+import cooking.zap.app.ui.screen.COOKING_CONTROLS_HEIGHT
+import cooking.zap.app.ui.screen.CookingScreen
 import cooking.zap.app.ui.screen.RecipeDetailScreen
 import cooking.zap.app.ui.screen.RecipeComposeScreen
 import cooking.zap.app.ui.screen.GroceryListDetailScreen
@@ -193,6 +197,7 @@ import cooking.zap.app.ui.component.FloatingTimerBar
 import cooking.zap.app.ui.component.TimerCompletionOverlay
 import cooking.zap.app.ui.component.groceryProblemText
 import cooking.zap.app.viewmodel.CookingTimerViewModel
+import cooking.zap.app.viewmodel.CookingViewModel
 import android.widget.Toast
 
 object Routes {
@@ -257,6 +262,8 @@ object Routes {
     const val VIDEO = "video/{kind}/{author}/{dTag}?relayHint={relayHint}"
     const val LIVE_STREAM = "live_stream/{hostPubkey}/{dTag}?relayHint={relayHint}"
     const val RECIPE_DETAIL = "recipe/{author}/{dTag}"
+    /** Only ever opened from [RECIPE_DETAIL], whose page holds the session. */
+    const val COOKING = "cooking"
     const val RECIPE_PACK_DETAIL = "recipe_pack/{author}/{dTag}"
     const val RECIPE_COLLECTION = "recipe_collection/{dTag}"
     const val GROCERY_LIST = "grocery_list/{listId}"
@@ -683,7 +690,7 @@ fun WispNavHost(
     }
 
     val nonAppRoutes = setOf(Routes.SPLASH, Routes.AUTH, Routes.GOOGLE_AUTH, Routes.LOADING, Routes.BACKUP_KEY, Routes.ONBOARDING_PROFILE, Routes.ONBOARDING_SUGGESTIONS, Routes.ONBOARDING_TOPICS, Routes.ONBOARDING_SAVE_RECIPES, Routes.ONBOARDING_FIRST_POST, Routes.EXISTING_USER_ONBOARDING, Routes.WATCH_ONLY_ONBOARDING)
-    val hideBottomBarRoutes = nonAppRoutes + Routes.DM_CONVERSATION + Routes.DM_CONVERSATION_GROUP + Routes.CONTACT_PICKER + Routes.GROUP_ROOM + Routes.GROUP_DETAIL + Routes.REPORTS + Routes.LIVE_STREAM
+    val hideBottomBarRoutes = nonAppRoutes + Routes.DM_CONVERSATION + Routes.DM_CONVERSATION_GROUP + Routes.CONTACT_PICKER + Routes.GROUP_ROOM + Routes.GROUP_DETAIL + Routes.REPORTS + Routes.LIVE_STREAM + Routes.COOKING
     val socialGraphDiscoveryState by feedViewModel.extendedNetworkRepo.discoveryState.collectAsState()
     val socialGraphComputing = currentRoute == Routes.SOCIAL_GRAPH && (
         socialGraphDiscoveryState is cooking.zap.app.repo.DiscoveryState.FetchingFollowLists ||
@@ -962,6 +969,7 @@ fun WispNavHost(
     val drawerOnlinePubkeys by feedViewModel.eventRepo.onlinePubkeys.collectAsState()
     var showOnlineNowSheet by remember { mutableStateOf(false) }
     var showCookingUtilitiesSheet by remember { mutableStateOf(false) }
+    var utilitiesOpenOnTimers by remember { mutableStateOf(false) }
 
     // Active account still needs to back up its key — drives the drawer dot + feed banner.
     val keyBackupNudge by authViewModel.keyBackupNudge.collectAsState()
@@ -1139,8 +1147,10 @@ fun WispNavHost(
         CookingUtilitiesSheet(
             timerViewModel = cookingTimerViewModel,
             onMinimize = { showCookingUtilitiesSheet = false },
-            onDismiss = { showCookingUtilitiesSheet = false }
+            onDismiss = { showCookingUtilitiesSheet = false },
+            openOnTimers = utilitiesOpenOnTimers,
         )
+        DisposableEffect(Unit) { onDispose { utilitiesOpenOnTimers = false } }
     }
 
     // Global surface for rejected recipe-bookmark writes (cold-cache relay check
@@ -1241,7 +1251,8 @@ fun WispNavHost(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
             Column {
-                FloatingTimerBar(
+                // The cooking screen has its own row for it.
+                if (currentRoute != Routes.COOKING) FloatingTimerBar(
                     viewModel = cookingTimerViewModel,
                     isSheetVisible = showCookingUtilitiesSheet,
                     onExpand = { showCookingUtilitiesSheet = true }
@@ -3643,6 +3654,45 @@ fun WispNavHost(
             }
         }
 
+        composable(Routes.COOKING) { entry ->
+            // The recipe page underneath holds the session, so it outlives this
+            // screen and a rebuilt activity. Looked up once: it can be gone
+            // from the stack while this screen animates out.
+            val recipeEntry = remember(entry) {
+                runCatching { navController.getBackStackEntry(Routes.RECIPE_DETAIL) }.getOrNull()
+            }
+            val cookingViewModel: CookingViewModel? = recipeEntry?.let { viewModel(viewModelStoreOwner = it) }
+            val session = cookingViewModel?.session?.collectAsState()?.value
+            // By name, so a second tap can't also close the recipe page.
+            val leave: () -> Unit = { navController.popBackStack(Routes.COOKING, inclusive = true) }
+            if (cookingViewModel == null || session == null) {
+                LaunchedEffect(Unit) { leave() }
+                return@composable
+            }
+            CookingScreen(
+                session = session,
+                onExit = leave,
+                onBack = { cookingViewModel.back() },
+                onNext = { cookingViewModel.next() },
+                onDone = {
+                    cookingViewModel.finish()
+                    leave()
+                },
+                onToggleIngredients = { cookingViewModel.toggleIngredients() },
+                onAddTimer = {
+                    utilitiesOpenOnTimers = true
+                    showCookingUtilitiesSheet = true
+                },
+                timerBar = {
+                    FloatingTimerBar(
+                        viewModel = cookingTimerViewModel,
+                        isSheetVisible = showCookingUtilitiesSheet,
+                        onExpand = { showCookingUtilitiesSheet = true },
+                    )
+                },
+            )
+        }
+
         composable(
             Routes.RECIPE_DETAIL,
             arguments = listOf(
@@ -3654,6 +3704,8 @@ fun WispNavHost(
             // Navigation has already decoded it (see Routes.encodePathArg).
             val dTag = backStackEntry.arguments?.getString("dTag") ?: return@composable
             val recipeDetailViewModel: RecipeDetailViewModel = viewModel()
+            val cookingViewModel: CookingViewModel = viewModel()
+            val recipeMultiplier by cookingViewModel.multiplier.collectAsState()
             LaunchedEffect(author, dTag) {
                 recipeDetailViewModel.load(
                     author, dTag, feedViewModel.recipeRepo,
@@ -3809,8 +3861,14 @@ fun WispNavHost(
                 userPubkey = feedViewModel.getUserPubkey(),
                 resolvedEmojis = recipeResolvedEmojis,
                 unicodeEmojis = recipeUnicodeEmojis,
-                // Cook mode (onStartCooking) lands in 1.4 — null here, so no button renders.
-                onStartCooking = null,
+                multiplier = recipeMultiplier,
+                onMultiplierChange = cookingViewModel::setMultiplier,
+                onStartCooking = if (FeatureFlags.STEP_BY_STEP_COOKING_ENABLED) {
+                    { recipe ->
+                        cookingViewModel.start(recipe)
+                        navController.navigate(Routes.COOKING) { launchSingleTop = true }
+                    }
+                } else null,
                 // PR 10: hidden for signed-out / READ_ONLY (no signer — the
                 // requiresAccount posture, same gate as grocery canWrite) and
                 // until the recipe event resolves.
@@ -5542,7 +5600,10 @@ fun WispNavHost(
             pipFullScreenVideoUrl = url
             pipFullScreenStartPosition = positionMs
         },
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier.fillMaxSize(),
+        bottomClear = if (currentRoute == Routes.COOKING) {
+            COOKING_CONTROLS_HEIGHT + WindowInsets.systemBars.asPaddingValues().calculateBottomPadding()
+        } else 76.dp,
     )
 
     if (pipFullScreenVideoUrl != null) {

@@ -51,4 +51,10 @@ object FeatureFlags {
      * feed land on OnlyFood, and no socket to the feed relay is ever opened.
      */
     const val FRESH_FEED_ENABLED = true
+
+    /**
+     * Step-by-step cooking: the recipe page's Start cooking button and the
+     * screen behind it. Off: no button. Kept after release as the kill switch.
+     */
+    const val STEP_BY_STEP_COOKING_ENABLED = false
 }

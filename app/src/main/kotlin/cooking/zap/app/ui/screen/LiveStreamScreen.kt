@@ -102,6 +102,7 @@ import cooking.zap.app.ui.component.MediaMeta
 import cooking.zap.app.ui.component.PipController
 import cooking.zap.app.ui.component.ProfilePicture
 import cooking.zap.app.ui.component.RichContent
+import cooking.zap.app.ui.component.updateKeepScreenOn
 import cooking.zap.app.viewmodel.LiveStreamViewModel
 import kotlinx.coroutines.launch
 
@@ -180,12 +181,25 @@ fun LiveStreamScreen(
     // The stream's real aspect ratio, reported by the player once the decoder
     // knows it (16:9 until then).
     var pipAspectRatio by remember { mutableFloatStateOf(16f / 9f) }
-    DisposableEffect(context) {
-        val window = context.findHostActivity()?.window
-        window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        onDispose {
-            window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    // The page keeps the screen on until the stream first plays. From then on
+    // only the player's own claim counts, so a paused or ended stream lets the
+    // screen sleep.
+    var streamHasPlayed by remember { mutableStateOf(false) }
+    DisposableEffect(streamPlayer) {
+        val player = streamPlayer ?: return@DisposableEffect onDispose {}
+        val listener = object : androidx.media3.common.Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                if (playing) streamHasPlayed = true
+            }
         }
+        player.addListener(listener)
+        if (player.isPlaying) streamHasPlayed = true
+        onDispose { player.removeListener(listener) }
+    }
+    DisposableEffect(context, streamHasPlayed) {
+        val screenOnOwner = Any()
+        context.updateKeepScreenOn(screenOnOwner, !streamHasPlayed)
+        onDispose { context.updateKeepScreenOn(screenOnOwner, false) }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
