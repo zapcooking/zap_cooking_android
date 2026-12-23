@@ -21,12 +21,14 @@ import cooking.zap.app.repo.LiveChatMessage
 import cooking.zap.app.repo.LiveStreamRepository
 import cooking.zap.app.repo.MentionCandidate
 import cooking.zap.app.repo.MentionSearchRepository
+import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.ProfileRepository
 import cooking.zap.app.repo.RelayListRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Collections
 
 class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
@@ -353,20 +355,12 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         if (chatRelays.isEmpty()) return 0
 
         val subId = "live-chat-hist-$dTag"
-        // Count unique ids, not raw relay copies — this sub bypasses pool
-        // dedup (it rides the "live-chat-" prefix), so every relay's copy
-        // of the same event reaches us.
-        val received = java.util.concurrent.atomic.AtomicInteger(0)
-        val seenIds = Collections.synchronizedSet(HashSet<String>())
-        val counter = viewModelScope.launch(Dispatchers.Default) {
-            pool.relayEvents.collect { relayEvent ->
-                if (relayEvent.subscriptionId == subId && seenIds.add(relayEvent.event.id) &&
-                    (until == null || relayEvent.event.created_at < until)
-                ) {
-                    received.incrementAndGet()
-                }
-            }
-        }
+        // Read from the relays' own answers, in order, so every message is counted before the
+        // page ends. A separate collector could start late or lag, count none, and end the
+        // history early. Unique ids, because every relay sends its own copy.
+        val answers = pool.watchSubscription(subId)
+        val older = HashSet<String>()
+        val finished = HashSet<String>()
         try {
             val filter = Filter(
                 kinds = listOf(1311),
@@ -377,12 +371,22 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
             for (url in chatRelays) {
                 pool.sendToRelayOrEphemeral(url, ClientMessage.req(subId, filter), write = true, autoReconnect = true)
             }
-            manager.awaitEoseCount(subId, chatRelays.size, 8_000)
+            withTimeoutOrNull(8_000) {
+                while (finished.size < chatRelays.size) {
+                    val answer = answers.receive()
+                    val event = answer.event
+                    if (event == null) {
+                        finished += answer.relayUrl
+                    } else if ((until == null || event.created_at < until) && !MuteRepository.isAppBlocked(event)) {
+                        older += event.id
+                    }
+                }
+            }
         } finally {
-            counter.cancel()
+            pool.unwatchSubscription(subId)
             manager.closeSubscription(subId)
         }
-        return received.get()
+        return older.size
     }
 
     /** Loads one older page of chat (scroll-back). Re-entrant calls are cheap no-ops. */
