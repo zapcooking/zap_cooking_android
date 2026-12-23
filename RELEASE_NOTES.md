@@ -2,7 +2,7 @@
 
 ## [1.9.2]
 
-#️⃣ Hashtags, OnlyFood and Trending are back — The service they used has shut down, so pages stayed empty. They now load from two other relays, and tell you when nothing could be reached instead of showing an empty page.
+#️⃣ Hashtags, OnlyFood and Trending are back — The service they used stopped working, so pages stayed empty. They now load from two other relays, and tell you when nothing could be reached instead of showing an empty page.
 
 🔥 Trending has two views — Hot shows what is rising now. Top shows the most popular posts of the day, week, month, year or all time.
 
