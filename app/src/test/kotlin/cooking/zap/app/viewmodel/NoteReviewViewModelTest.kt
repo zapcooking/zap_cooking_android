@@ -1157,6 +1157,47 @@ class NoteReviewViewModelTest {
         assertEquals(NoteReview.Phase.PAYING, s.phase) // frozen, awaiting the next open()
     }
 
+    /** The old 150 ms window, closed [pauseMs] after the wallet was asked. */
+    private fun probeClose(pauseMs: Long): String {
+        landUpsell(pollIntervalMs = 60_000, inAppPayTimeoutMs = 150)
+        val wallet = FakeWalletProvider { kotlinx.coroutines.delay(300); Result.success("late") }
+        server.enqueue(invoiceResponse())
+        server.enqueue(statusResponse("pending"))
+        val before = server.requestCount
+        vm.startPayment(api, signer, prefs = null, wallet = wallet)
+        awaitState { it.inAppPayAttempted }
+        awaitCondition { server.requestCount >= before + 2 } // so no reply is left for the next round
+        val start = System.nanoTime()
+        Thread.sleep(pauseMs)
+        vm.onSheetClosed()
+        val closedAfter = (System.nanoTime() - start) / 1_000_000
+        Thread.sleep(2)
+        val atClose = vm.state.value.inAppPayFailed
+        Thread.sleep(500)
+        val later = vm.state.value.inAppPayFailed
+        println("PROBE note pause=$pauseMs closedAfterMs=$closedAfter failedAtClose=$atClose failedLater=$later flippedAfterClose=${atClose != later}")
+        assertEquals("flipped after the close", atClose, later)
+        return "$atClose"
+    }
+
+    @Test fun probe_close() {
+        for (pause in listOf(0L, 0, 0, 100, 130, 140, 145, 148, 150, 152, 155, 200)) probeClose(pause)
+        assertEquals("a stall past the window gives the CI failure", "true", probeClose(250))
+    }
+
+    @Test fun probe_closeDuringMint_walletIsNotAsked() {
+        landUpsell(pollIntervalMs = 60_000)
+        val wallet = FakeWalletProvider { Result.success("paid") }
+        server.enqueue(invoiceResponse().setBodyDelay(400, java.util.concurrent.TimeUnit.MILLISECONDS))
+        server.enqueue(statusResponse("pending"))
+        vm.startPayment(api, signer, prefs = null, wallet = wallet)
+        awaitCondition { server.requestCount >= 2 }
+        vm.onSheetClosed()
+        Thread.sleep(1_500)
+        println("PROBE mint paidAfterClose=${wallet.paidInvoices.size} requests=${server.requestCount} attempted=${vm.state.value.inAppPayAttempted}")
+        assertEquals("the wallet was asked after the sheet closed", 0, wallet.paidInvoices.size)
+    }
+
     // --- Audit NOTE pins ---
 
     @Test

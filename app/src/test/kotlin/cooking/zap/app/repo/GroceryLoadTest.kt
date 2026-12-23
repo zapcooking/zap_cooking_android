@@ -1723,4 +1723,38 @@ class GroceryLoadTest {
 
     @Test
     fun `a list that saved says so when relays refuse right after`() = runBlocking { relaysStopAfterASave(Mode.REFUSES) }
+
+    private suspend fun probe(newer: Boolean) {
+        save(webList(1_760_000_000, "w1", webItem("Flour", "2 cups"), webItem("Oats", "1 cup")))
+        open(); load()
+        setAll(Mode.SILENT)
+        repo.setChecked("a", "Oats", true)
+        repo.editItem("a", repo.lists.value.single().items.first { it.name == "Flour" }.copy(quantity = "1 bag"))
+        repo.saveNow("a")
+        reopen()
+        val held = phone[me.pubkeyHex] != null
+        val names = if (newer) listOf("Flour", "Oats", "Salt") else listOf("Flour", "Oats")
+        if (newer) save(webList(1_760_000_100, "w2", webItem("Flour", "3 cups"), webItem("Oats", "1 cup"), webItem("Salt", "1 tsp")))
+        setAll(Mode.ANSWERS)
+        val start = System.nanoTime()
+        fun ms() = (System.nanoTime() - start) / 1_000_000
+        repo.resume()
+        val dirtyAtOnce = repo.isDirty("a")
+        withTimeout(20_000) { while (repo.isDirty("a") || saved() != names) delay(50) }
+        val oldWait = ms()
+        val oldWaitSawTick = savedPayload().item("Oats")["checked"].toString()
+        val dirtyThen = repo.isDirty("a")
+        val done = withTimeoutOrNull(20_000) { while (repo.isDirty("a") || phone[me.pubkeyHex] != null) delay(5); true }
+        val after = savedPayload()
+        println(
+            "PROBE grocery newer=$newer heldOnPhone=$held dirtyAtOnce=$dirtyAtOnce oldWaitMs=$oldWait oldWaitSawTick=$oldWaitSawTick " +
+                "dirtyThen=$dirtyThen finished=$done finishedMs=${ms()} finalTick=${after.item("Oats")["checked"]} finalFlour=${after.item("Flour")["quantity"]}",
+        )
+        assertTrue(held)
+        assertEquals("true", after.item("Oats")["checked"].toString())
+        assertEquals("\"1 bag\"", after.item("Flour")["quantity"].toString())
+    }
+
+    @Test fun probe_same() = runBlocking { probe(false) }
+    @Test fun probe_newer() = runBlocking { probe(true) }
 }

@@ -1,47 +1,84 @@
-# Runs the hermetic JVM unit suite for both store flavors on every pull request.
-# No secrets, no signing, nothing is published. Live-network tests stay skipped
-# (they need ZAPCOOKING_SCHEDULE_LIVE / FRESH_RELAY_LIVE), and emulator tests
-# (app/src/androidTest) are not run here.
-name: Unit tests
-
+# THROWAWAY, never merged: repeats a few tests to find why they fail on GitHub.
+name: Probe
 on:
-  # No branch filter, so PRs stacked on another branch are tested too.
   pull_request:
-
 permissions:
   contents: read
-
 concurrency:
-  group: unit-tests-${{ github.event.pull_request.number }}
+  group: probe-${{ github.event.pull_request.number }}
   cancel-in-progress: true
-
 jobs:
-  unit-tests:
-    name: Android unit tests (${{ matrix.flavor }})
+  probe:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
-      # A failure in one flavor doesn't hide the other's results.
       fail-fast: false
       matrix:
-        flavor: [Zapstore, Play]
+        include:
+          - name: main as it is
+            ref: e3cf8519
+            tests: --tests *GroceryLoadTest.savedAfterBeingOffline*
+            runs: 12
+            busy: 0
+          - name: the commit of 341
+            ref: ecaf2646
+            tests: --tests *GroceryLoadTest.savedAfterBeingOffline*
+            runs: 12
+            busy: 0
+          - name: probes
+            ref: probe
+            tests: --tests *GroceryLoadTest.probe* --tests *NoteReviewViewModelTest.probe*
+            runs: 15
+            busy: 0
+          - name: probes, busy machine
+            ref: probe
+            tests: --tests *GroceryLoadTest.probe* --tests *NoteReviewViewModelTest.probe*
+            runs: 15
+            busy: 8
+          - name: fixed tests
+            ref: 44d0a7898e47d502413a724cc543071689e54b8a
+            tests: --tests *GroceryLoadTest --tests *NoteReviewViewModelTest
+            runs: 6
+            busy: 0
+          - name: fixed tests, busy machine
+            ref: 44d0a7898e47d502413a724cc543071689e54b8a
+            tests: --tests *GroceryLoadTest --tests *NoteReviewViewModelTest
+            runs: 5
+            busy: 8
     steps:
-      # The default checkout is the PR merged into its base. Depth 2 brings in
-      # both parents, so the summary can name the two commits that were tested.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
           persist-credentials: false
-      # 21 is the JDK inside Android Studio, which the Mac runs use.
+      - if: matrix.ref != 'probe'
+        run: git checkout --detach ${{ matrix.ref }} && git log -1 --oneline
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
-      - name: Run the tests
-        run: ./gradlew --no-daemon --console=plain test${{ matrix.flavor }}DebugUnitTest
-      - name: Count the tests
-        # Also fails the job when there are no results, which Gradle can
-        # report as a success.
-        if: ${{ !cancelled() }}
-        run: python3 .github/scripts/unit_test_summary.py test${{ matrix.flavor }}DebugUnitTest
+      - name: Repeat
+        run: |
+          set -f
+          ./gradlew --no-daemon --console=plain compileZapstoreDebugUnitTestKotlin > build.log 2>&1 || { tail -60 build.log; exit 1; }
+          for i in $(seq 1 ${{ matrix.busy }}); do (while :; do :; done) & done
+          bad=0
+          for i in $(seq 1 ${{ matrix.runs }}); do
+            ./gradlew --console=plain testZapstoreDebugUnitTest ${{ matrix.tests }} --rerun > run.log 2>&1 && r=ok || { r=FAILED; bad=$((bad+1)); }
+            echo "RUN $i $r"
+            python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as E
+          for f in sorted(pathlib.Path("app/build/test-results/testZapstoreDebugUnitTest").glob("*.xml")):
+              t = E.parse(f).getroot()
+              print("  ", t.get("name").split(".")[-1], "tests", t.get("tests"), "failures", t.get("failures"), "errors", t.get("errors"))
+              for c in t.iter("testcase"):
+                  p = c.find("failure")
+                  if p is not None: print("   FAIL", c.get("name"), (p.get("message") or "")[:200])
+              for l in (t.findtext("system-out") or "").splitlines():
+                  if l.startswith("PROBE"): print("  ", l)
+          PY
+          done
+          echo "TOTAL failed runs $bad of ${{ matrix.runs }}"
+          kill $(jobs -p) 2>/dev/null || true
+          test $bad = 0
