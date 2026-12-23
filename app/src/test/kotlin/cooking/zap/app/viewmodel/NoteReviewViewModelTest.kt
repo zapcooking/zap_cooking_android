@@ -15,6 +15,7 @@ import cooking.zap.app.repo.NoteReviewReplyPublisher
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
@@ -1205,6 +1206,21 @@ class NoteReviewViewModelTest {
         Thread.sleep(1_500)
         println("PROBE mint paidAfterClose=${wallet.paidInvoices.size} requests=${server.requestCount} attempted=${vm.state.value.inAppPayAttempted}")
         assertEquals("the wallet was asked after the sheet closed", 0, wallet.paidInvoices.size)
+    }
+
+    /** Closes on the thread that sets inAppPayAttempted, before it goes on. The window is long, so time isn't the cause. */
+    @Test fun probe_closeInBetween() {
+        landUpsell(pollIntervalMs = 60_000, inAppPayTimeoutMs = 1_000)
+        val wallet = FakeWalletProvider { kotlinx.coroutines.delay(3_000); Result.success("late") }
+        server.enqueue(invoiceResponse())
+        server.enqueue(statusResponse("pending"))
+        val inline = java.util.concurrent.Executor { it.run() }.asCoroutineDispatcher()
+        val closer = CoroutineScope(inline).launch { vm.state.first { it.inAppPayAttempted }; vm.onSheetClosed() }
+        vm.startPayment(api, signer, prefs = null, wallet = wallet)
+        runBlocking { withTimeout(10_000) { closer.join() } }
+        val atClose = vm.state.value.inAppPayFailed
+        Thread.sleep(2_000)
+        println("PROBE between failedAtClose=$atClose failedLater=${vm.state.value.inAppPayFailed}")
     }
 
     // --- Audit NOTE pins ---

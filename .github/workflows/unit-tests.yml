@@ -16,35 +16,30 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: main as it is
-            ref: e3cf8519
-            tests: --tests *GroceryLoadTest.savedAfterBeingOffline*
-            runs: 12
-            busy: 0
-          - name: the commit of 341
-            ref: ecaf2646
-            tests: --tests *GroceryLoadTest.savedAfterBeingOffline*
-            runs: 12
-            busy: 0
-          - name: probes
+          - name: close in between
             ref: probe
-            tests: --tests *GroceryLoadTest.probe* --tests *NoteReviewViewModelTest.probe*
-            runs: 15
+            tests: --tests *NoteReviewViewModelTest.probe_closeInBetween
+            runs: 10
             busy: 0
-          - name: probes, busy machine
-            ref: probe
-            tests: --tests *GroceryLoadTest.probe* --tests *NoteReviewViewModelTest.probe*
-            runs: 15
+          - name: previous fix, busy machine
+            ref: 44d0a7898
+            tests: --tests *NoteReviewViewModelTest.sheetClose*
+            runs: 50
             busy: 8
-          - name: fixed tests
-            ref: 44d0a7898e47d502413a724cc543071689e54b8a
+          - name: new fix, busy machine 1
+            ref: 212587b398371d08fd09fb14fd391caf0b1abc35
+            tests: --tests *NoteReviewViewModelTest.sheetClose* --tests *NoteReviewViewModelTest.fastSettle*
+            runs: 50
+            busy: 8
+          - name: new fix, busy machine 2
+            ref: 212587b398371d08fd09fb14fd391caf0b1abc35
+            tests: --tests *NoteReviewViewModelTest.sheetClose* --tests *NoteReviewViewModelTest.fastSettle*
+            runs: 50
+            busy: 8
+          - name: new fix, both classes, busy machine
+            ref: 212587b398371d08fd09fb14fd391caf0b1abc35
             tests: --tests *GroceryLoadTest --tests *NoteReviewViewModelTest
-            runs: 6
-            busy: 0
-          - name: fixed tests, busy machine
-            ref: 44d0a7898e47d502413a724cc543071689e54b8a
-            tests: --tests *GroceryLoadTest --tests *NoteReviewViewModelTest
-            runs: 5
+            runs: 10
             busy: 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
