@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import cooking.zap.app.R
+import cooking.zap.app.media.uploadErrorText
 import cooking.zap.app.ui.component.AltTextEditorSheet
 import cooking.zap.app.viewmodel.RecipeComposeViewModel
 import cooking.zap.app.viewmodel.RecipeComposeViewModel.ImageItem
@@ -305,6 +306,18 @@ fun RecipeComposeScreen(
                         },
                         onRemove = viewModel::removeImage,
                     )
+                    // Why a photo says "Failed", until it's removed.
+                    val context = LocalContext.current
+                    images.mapNotNull { (it.status as? ImageItem.Status.Failed)?.error }
+                        .map { uploadErrorText(context, it) }
+                        .distinct()
+                        .forEach { why ->
+                            Text(
+                                why,
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
                 }
             }
 

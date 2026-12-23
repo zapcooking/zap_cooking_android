@@ -6,6 +6,7 @@ import android.net.Uri
 import android.webkit.MimeTypeMap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import cooking.zap.app.media.uploadErrorText
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.LocalSigner
@@ -71,6 +72,7 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
     private var refreshJob: Job? = null
 
     fun uploadImage(contentResolver: ContentResolver, uri: Uri, target: ImageTarget, signer: NostrSigner? = null) {
+        _error.value = null // An earlier refusal isn't about this one.
         viewModelScope.launch {
             try {
                 _uploading.value = when (target) {
@@ -92,7 +94,7 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 _uploading.value = null
             } catch (e: Exception) {
-                _error.value = "Upload failed: ${e.message}"
+                _error.value = uploadErrorText(getApplication(), e)
                 _uploading.value = null
             }
         }

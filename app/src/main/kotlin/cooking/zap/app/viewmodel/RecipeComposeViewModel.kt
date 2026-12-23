@@ -42,7 +42,7 @@ class RecipeComposeViewModel : ViewModel() {
         sealed interface Status {
             data object Uploading : Status
             data class Done(val url: String) : Status
-            data class Failed(val message: String) : Status
+            data class Failed(val error: Exception) : Status
         }
     }
 
@@ -386,7 +386,7 @@ class RecipeComposeViewModel : ViewModel() {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    ImageItem.Status.Failed(e.message ?: "Upload failed")
+                    ImageItem.Status.Failed(e)
                 }
                 _images.update { list -> list.map { if (it.id == id) it.copy(status = status) else it } }
             }

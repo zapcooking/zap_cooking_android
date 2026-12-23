@@ -1324,6 +1324,10 @@
     <string name="schedule_error_signer_changed">Your signer changed this post, so it can\'t be scheduled. Try again, or post it now instead.</string>
     <string name="schedule_error_network">Couldn\'t reach Zap Cooking. Check your connection and try again.</string>
     <string name="error_publish_failed">Failed to publish: %s</string>
+    <string name="upload_failed">Upload failed: %s</string>
+    <string name="upload_photo_not_clean">We couldn\'t remove location data from this photo, so it wasn\'t uploaded. Try another photo, or a screenshot of this one.</string>
+    <string name="upload_video_not_clean">We couldn\'t remove location data from this video, so it wasn\'t uploaded. Try another video.</string>
+    <string name="upload_video_format">Videos can be MP4 or MOV. Try another one.</string>
     <string name="error_poll_options">Poll needs at least 2 options</string>
     <string name="error_no_relays_connected">No relays connected — note was not published</string>
     <string name="error_draft_delete_failed">Couldn\'t clear draft</string>
