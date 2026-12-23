@@ -51,6 +51,7 @@ import cooking.zap.app.nostr.Nip71
 import cooking.zap.app.nostr.NostrUriData
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.ProfileData
+import cooking.zap.app.nostr.RelayHints
 import android.app.Activity
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.RemoteSigner
@@ -253,7 +254,7 @@ object Routes {
     const val POW_SETTINGS = "pow_settings"
     const val INTERFACE_SETTINGS = "interface_settings"
     const val RELAY_HEALTH = "relay_health"
-    const val ARTICLE = "article/{kind}/{author}/{dTag}"
+    const val ARTICLE = "article/{kind}/{author}/{dTag}?relayHint={relayHint}"
     const val VIDEO = "video/{kind}/{author}/{dTag}?relayHint={relayHint}"
     const val LIVE_STREAM = "live_stream/{hostPubkey}/{dTag}?relayHint={relayHint}"
     const val RECIPE_DETAIL = "recipe/{author}/{dTag}"
@@ -321,9 +322,16 @@ object Routes {
     fun recipeTag(tag: String): String =
         "recipe_tag/${java.net.URLEncoder.encode(tag.trim().lowercase(), "UTF-8")}"
 
-    /** The plain article route (kind 30023 long-form that isn't a recipe). */
-    fun article(kind: Int, author: String, dTag: String): String =
-        "article/$kind/$author/${encodePathArg(dTag)}"
+    /**
+     * The article route (kind 30023 long-form). A link doesn't say whether it
+     * leads to a recipe, so this screen loads the event and hands a recipe over
+     * to [recipe]. `relayHint` is the relay the link names, where the event may
+     * be when ours don't have it.
+     */
+    fun article(kind: Int, author: String, dTag: String, relayHint: String? = null): String {
+        val route = "article/$kind/$author/${encodePathArg(dTag)}"
+        return if (relayHint != null) "$route?relayHint=${encodePathArg(relayHint)}" else route
+    }
 
     /**
      * Build the video reader route (NIP-71, kinds 21/22/34235/34236), URL-encoding
@@ -386,7 +394,8 @@ fun NostrUriData.toRoute(): String? = when (this) {
     is NostrUriData.NoteRef -> "thread/$eventId"
     is NostrUriData.AddressRef ->
         when {
-            kind == 30023 && author != null -> Routes.article(kind, author, dTag)
+            kind == 30023 && author != null ->
+                Routes.article(kind, author, dTag, relays.firstNotNullOfOrNull { RelayHints.sanitizeOrNull(it) })
             kind != null && Nip71.isVideoKind(kind) && author != null ->
                 Routes.video(kind, author, dTag, relays.firstOrNull())
             else -> null
@@ -3223,16 +3232,37 @@ fun WispNavHost(
             arguments = listOf(
                 navArgument("kind") { type = NavType.IntType },
                 navArgument("author") { type = NavType.StringType },
-                navArgument("dTag") { type = NavType.StringType }
+                navArgument("dTag") { type = NavType.StringType },
+                navArgument("relayHint") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                }
             )
         ) { backStackEntry ->
             val kind = backStackEntry.arguments?.getInt("kind") ?: return@composable
             val author = backStackEntry.arguments?.getString("author") ?: return@composable
             // Navigation has already decoded it (see Routes.encodePathArg).
             val dTag = backStackEntry.arguments?.getString("dTag") ?: return@composable
+            val relayHint = backStackEntry.arguments?.getString("relayHint")
             val articleViewModel: ArticleViewModel = viewModel()
+            val isRecipe by articleViewModel.isRecipe.collectAsState()
+            if (isRecipe) {
+                // Replaces this screen, so Back doesn't return to it. Only while it's
+                // on top: a recipe can still arrive while the screen is closing.
+                LaunchedEffect(Unit) {
+                    if (navController.currentBackStackEntry?.id == backStackEntry.id) {
+                        navController.navigate(Routes.recipe(author, dTag)) {
+                            popUpTo(Routes.ARTICLE) { inclusive = true }
+                        }
+                    }
+                }
+                return@composable
+            }
             LaunchedEffect(kind, author, dTag) {
-                articleViewModel.loadArticle(kind, author, dTag, feedViewModel.eventRepo)
+                articleViewModel.loadArticle(
+                    kind, author, dTag, feedViewModel.eventRepo, feedViewModel.recipeRepo, listOfNotNull(relayHint)
+                )
                 val articleEvent = feedViewModel.eventRepo.findAddressableEvent(kind, author, dTag)
                 articleViewModel.loadComments(
                     author = author,

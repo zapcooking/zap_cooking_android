@@ -8,6 +8,7 @@ import cooking.zap.app.nostr.Nip10
 import cooking.zap.app.nostr.Nip22
 import cooking.zap.app.nostr.Nip57
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.nostr.RecipeParser
 import cooking.zap.app.viewmodel.thread.ThreadFlattener
 import cooking.zap.app.viewmodel.thread.ThreadItem
 import cooking.zap.app.relay.OutboxRouter
@@ -15,6 +16,7 @@ import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.relay.SubscriptionManager
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.MetadataFetcher
+import cooking.zap.app.repo.RecipeRepository
 import cooking.zap.app.repo.RelayHintStore
 import cooking.zap.app.repo.RelayListRepository
 import kotlinx.coroutines.Job
@@ -26,6 +28,10 @@ import kotlinx.coroutines.launch
 class ArticleViewModel : ViewModel() {
     private val _article = MutableStateFlow<NostrEvent?>(null)
     val article: StateFlow<NostrEvent?> = _article
+
+    /** The link led to a recipe, which belongs on the recipe screen. [article] stays empty then. */
+    private val _isRecipe = MutableStateFlow(false)
+    val isRecipe: StateFlow<Boolean> = _isRecipe
 
     private val _isLoading = MutableStateFlow(true)
     val isLoading: StateFlow<Boolean> = _isLoading
@@ -69,7 +75,14 @@ class ArticleViewModel : ViewModel() {
     private val pendingMetadataIds = mutableSetOf<String>()
     private var metadataBatchIndex = 0
 
-    fun loadArticle(kind: Int, author: String, dTag: String, eventRepo: EventRepository) {
+    fun loadArticle(
+        kind: Int,
+        author: String,
+        dTag: String,
+        eventRepo: EventRepository,
+        recipeRepo: RecipeRepository,
+        relayHints: List<String> = emptyList(),
+    ) {
         viewModelScope.launch {
             val cached = eventRepo.findAddressableEvent(kind, author, dTag)
             if (cached != null) {
@@ -77,7 +90,9 @@ class ArticleViewModel : ViewModel() {
                 return@launch
             }
 
-            eventRepo.requestAddressableEvent(kind, author, dTag)
+            eventRepo.requestAddressableEvent(kind, author, dTag, relayHints)
+            // Recipes may only be on the recipe relays. What it finds lands in the same cache.
+            val recipeRequest = launch { recipeRepo.requestRecipe(author, dTag) }
 
             // Poll for arrival with timeout
             var elapsed = 0L
@@ -86,6 +101,7 @@ class ArticleViewModel : ViewModel() {
                 elapsed += 200
                 val event = eventRepo.findAddressableEvent(kind, author, dTag)
                 if (event != null) {
+                    recipeRequest.cancel()
                     parseAndEmit(event)
                     return@launch
                 }
@@ -372,6 +388,10 @@ class ArticleViewModel : ViewModel() {
     }
 
     private fun parseAndEmit(event: NostrEvent) {
+        if (RecipeParser.isRecipe(event)) {
+            _isRecipe.value = true
+            return
+        }
         _article.value = event
         _title.value = event.tags.firstOrNull { it.size >= 2 && it[0] == "title" }?.get(1)
         _coverImage.value = event.tags.firstOrNull { it.size >= 2 && it[0] == "image" }?.get(1)
