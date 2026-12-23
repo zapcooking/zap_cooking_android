@@ -104,6 +104,8 @@ class RecipeCommentsViewModel : ViewModel() {
                 if (event.pubkey == eventRepo.currentUserPubkey) deletions.update { it + (event.pubkey to id) }
             }
         }
+        // One written here shows as soon as a relay has it.
+        viewModelScope.launch { eventRepo.publishedEvents.collect(::take) }
         viewModelScope.launch(Dispatchers.Default) { askAboutNewComments() }
         load(retry = false)
     }

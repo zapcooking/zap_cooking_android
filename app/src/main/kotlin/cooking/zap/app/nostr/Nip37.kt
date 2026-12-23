@@ -110,6 +110,27 @@ object Nip37 {
             val rootHint = RelayHints.sanitize(rootEOrA?.getOrNull(2))
             val rootAuthor = rootScopeTags.firstOrNull { it[0] == "P" }?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
                 ?: rootScopeTags.firstOrNull { it[0] == "E" }?.getOrNull(3)?.trim()?.takeIf { it.isNotEmpty() }
+            // A comment on the recipe itself: the parent is the recipe, not another comment.
+            val address = draft.tags.firstOrNull { it.size >= 2 && it[0] == "a" }?.get(1)?.split(":", limit = 3)
+            if (address?.size == 3 && address[0] == RecipeParser.RECIPE_KIND.toString() &&
+                draft.tags.any { it.size >= 2 && it[0] == "k" && it[1] == address[0] }
+            ) {
+                return ReplyTargetContext(
+                    eventId = eventId,
+                    stubEvent = NostrEvent(
+                        id = eventId,
+                        pubkey = address[1],
+                        created_at = 0L,
+                        kind = RecipeParser.RECIPE_KIND,
+                        tags = listOf(listOf("d", address[2])),
+                        content = "",
+                        sig = "",
+                    ),
+                    replyRelayHint = replyHint,
+                    rootRelayHint = "",
+                    rootAuthorPubkey = null,
+                )
+            }
             val stub = NostrEvent(
                 id = eventId,
                 pubkey = peerPubkey,

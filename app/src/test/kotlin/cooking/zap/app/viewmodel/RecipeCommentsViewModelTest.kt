@@ -133,4 +133,13 @@ class RecipeCommentsViewModelTest {
         open()
         assertEquals(listOf("first"), await { it.status == Status.LOADED && it.comments.size == 1 }.texts())
     }
+
+    @Test fun `a comment sent from this phone shows at once, and only once`() {
+        open()
+        await { it.status == Status.LOADED }
+        events.announcePublished(comment(ann, "other recipe", now, root = "30023:$cook:soup"))
+        events.announcePublished(first)
+        events.announcePublished(first)
+        assertEquals(listOf("first"), await { it.comments.isNotEmpty() }.texts())
+    }
 }

@@ -1,7 +1,14 @@
 package cooking.zap.app.viewmodel
 
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.relay.PublishResult
 import cooking.zap.app.repo.EventRepository
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Send a signed public note and, only if a relay took it, record it: the last step of the
@@ -32,4 +39,49 @@ internal suspend fun sendSignedNote(
     eventRepo?.addEvent(event)
     eventRepo?.announcePublished(event)
     return sentCount
+}
+
+/**
+ * [sendSignedNote] for a recipe comment: it counts as sent, and shows under the recipe, only
+ * once a relay says it took it. 0 means none did in time. Sending the same [event] again is
+ * safe: a relay that already has it accepts it again.
+ */
+internal suspend fun sendRecipeComment(
+    event: NostrEvent,
+    eventRepo: EventRepository?,
+    results: Flow<PublishResult>,
+    send: () -> Int,
+    reconnect: suspend () -> Int,
+    trackPublish: (eventId: String, sentCount: Int) -> Unit,
+    timeoutMs: Long = 15_000,
+): Int = coroutineScope {
+    // Listening before it's sent, so a quick answer isn't missed.
+    val accepted = async(start = CoroutineStart.UNDISPATCHED) {
+        withTimeoutOrNull(timeoutMs) { results.first { it.eventId == event.id && it.accepted } } != null
+    }
+    var sentCount = send()
+    if (sentCount == 0 && reconnect() > 0) sentCount = send()
+    if (sentCount == 0) {
+        accepted.cancel()
+        return@coroutineScope 0
+    }
+    trackPublish(event.id, sentCount)
+    if (!accepted.await()) return@coroutineScope 0
+    eventRepo?.addEvent(event)
+    eventRepo?.announcePublished(event)
+    sentCount
+}
+
+/** A signed recipe comment no relay has taken yet, kept so that trying again can't post it twice. */
+internal class UnsentComment(val event: NostrEvent, tags: List<List<String>>) {
+    private val tags = said(tags)
+
+    /** Whether the cook is sending the same words to the same place again. */
+    fun isSame(pubkey: String, content: String, tags: List<List<String>>) =
+        event.pubkey == pubkey && event.content == content && this.tags == said(tags)
+
+    /** Relay hints can change between two tries. */
+    private fun said(tags: List<List<String>>) = tags.map { tag ->
+        if (tag[0].length == 1) tag.take(2) else tag
+    }
 }

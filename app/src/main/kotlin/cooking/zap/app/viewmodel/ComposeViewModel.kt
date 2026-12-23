@@ -36,6 +36,7 @@ import cooking.zap.app.nostr.Nip88
 import cooking.zap.app.nostr.OnlyFoodCompose
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
+import cooking.zap.app.nostr.RecipeParser
 import cooking.zap.app.nostr.RelayHints
 import cooking.zap.app.nostr.toHex
 import cooking.zap.app.nostr.toNpub
@@ -53,6 +54,7 @@ import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.InterfacePreferences
 import cooking.zap.app.repo.ProfileRepository
 import cooking.zap.app.repo.RelayListRepository
+import cooking.zap.app.FeatureFlags
 import cooking.zap.app.R
 import cooking.zap.app.ui.util.GifToMp4Converter
 import cooking.zap.app.ui.util.MediaCompressor
@@ -90,10 +92,39 @@ internal fun buildDraftReplyTags(
     replyHint: String = "",
     rootRelayHint: String = "",
     rootAuthorPubkey: String? = null,
+    recipeComments: Boolean = FeatureFlags.RECIPE_COMMENTS_ENABLED,
 ): Pair<Int, List<List<String>>> {
-    val commentTags = Nip22.buildReplyTags(replyTo, replyHint, rootRelayHint)
+    val commentTags = buildCommentTags(replyTo, replyHint, rootRelayHint, recipeComments)
     if (commentTags != null) return Nip22.KIND_COMMENT to commentTags
     return 1 to Nip10.buildReplyTags(replyTo, replyHint, rootRelayHint, rootAuthorPubkey)
+}
+
+/**
+ * Tags for a public reply that goes out as a comment (kind 1111): one to a comment, or to a
+ * recipe once [recipeComments] is on. Null for every other reply.
+ */
+internal fun buildCommentTags(
+    replyTo: NostrEvent,
+    replyHint: String,
+    rootRelayHint: String,
+    recipeComments: Boolean = FeatureFlags.RECIPE_COMMENTS_ENABLED,
+): List<List<String>>? =
+    Nip22.buildReplyTags(replyTo, replyHint, rootRelayHint)
+        ?: if (recipeComments) Nip22.buildRecipeCommentTags(replyTo, replyHint) else null
+
+/**
+ * Whether a comment with these [tags] ends up under a recipe. [find] looks up the event at an
+ * address. A recipe that isn't on the phone doesn't count.
+ */
+internal fun isUnderRecipe(
+    replyTo: NostrEvent,
+    tags: List<List<String>>,
+    find: (Int, String, String) -> NostrEvent?,
+): Boolean {
+    if (!Nip22.isComment(replyTo)) return true
+    val address = tags.firstOrNull { it[0] == "A" }?.get(1)?.split(":", limit = 3) ?: return false
+    if (address.size != 3 || address[0] != RecipeParser.RECIPE_KIND.toString()) return false
+    return find(RecipeParser.RECIPE_KIND, address[1], address[2])?.let(RecipeParser::isRecipe) == true
 }
 
 /**
@@ -348,6 +379,9 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
      *  return to scroll to the new reply, since chronological sibling ordering can
      *  place it far below the fold. Not set for PoW-mined or private replies. */
     private var lastPublishedReplyId: String? = null
+
+    /** Outlives the composer, so opening the saved draft and trying again finds it too. */
+    private var unsentComment: UnsentComment? = null
 
     fun consumeLastPublishedReplyId(): String? {
         val id = lastPublishedReplyId
@@ -1537,7 +1571,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         }
         // NIP-22: a reply to a kind-1111 comment must itself be kind 1111,
         // carrying the parent's root scope (E/A/I + K + P) forward verbatim —
-        // NIP-22 forbids answering a comment with a kind-1. Every other reply —
+        // NIP-22 forbids answering a comment with a kind-1. So is a reply to a
+        // recipe, which is where the website looks for it (#291). Every other reply —
         // the default — stays kind 1 with NIP-10 tags, for maximum cross-client
         // visibility; buildReplyTags refuses (returns null) on an unscoped
         // comment parent, which falls back to kind 1 too.
@@ -1555,7 +1590,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             if (inputs.privateReply) {
                 tags.addAll(Nip10.buildReplyTags(replyTo, hints.replyHint, hints.rootHint, hints.rootAuthor))
             } else {
-                val commentTags = Nip22.buildReplyTags(replyTo, hints.replyHint, hints.rootHint)
+                val commentTags = buildCommentTags(replyTo, hints.replyHint, hints.rootHint)
                 if (commentTags != null) {
                     tags.addAll(commentTags)
                     replyingToComment = true
@@ -1776,7 +1811,12 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             return -1
         }
 
-        val event = signer.signEvent(kind = eventKind, content = finalContent, tags = tags)
+        val recipeComment = FeatureFlags.RECIPE_COMMENTS_ENABLED && replyTo != null &&
+            eventKind == Nip22.KIND_COMMENT &&
+            isUnderRecipe(replyTo, tags) { kind, author, dTag -> eventRepo?.findAddressableEvent(kind, author, dTag) }
+        val event = unsentComment?.takeIf { recipeComment && it.isSame(signer.pubkeyHex, finalContent, tags) }?.event
+            ?: signer.signEvent(kind = eventKind, content = finalContent, tags = tags)
+        if (recipeComment) unsentComment = UnsentComment(event, tags)
         android.util.Log.d("GALLERY", "[ComposeVM] publishNote kind=$eventKind id=${event.id.take(12)} content='${finalContent.take(50)}' tags=${tags.size} galleryMode=${inputs.galleryMode} uploadedUrls=${inputs.uploadedUrls.size}")
         val msg = ClientMessage.event(event)
         val send = {
@@ -1786,15 +1826,28 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 relayPool.sendToWriteRelays(msg)
             }
         }
-        val sentCount = sendSignedNote(
-            event = event,
-            eventRepo = eventRepo,
-            send = send,
-            reconnect = { relayPool.ensureWriteRelaysConnected() },
-            trackPublish = relayPool::trackPublish,
-        )
+        val sentCount = if (recipeComment) {
+            sendRecipeComment(
+                event = event,
+                eventRepo = eventRepo,
+                results = relayPool.publishResults,
+                send = send,
+                reconnect = { relayPool.ensureWriteRelaysConnected() },
+                trackPublish = relayPool::trackPublish,
+            )
+        } else {
+            sendSignedNote(
+                event = event,
+                eventRepo = eventRepo,
+                send = send,
+                reconnect = { relayPool.ensureWriteRelaysConnected() },
+                trackPublish = relayPool::trackPublish,
+            )
+        }
         if (sentCount == 0) {
-            _error.value = getApplication<Application>().getString(R.string.error_no_relays_connected)
+            _error.value = getApplication<Application>().getString(
+                if (recipeComment) R.string.recipe_comment_not_sent else R.string.error_no_relays_connected
+            )
             _publishing.value = false
             return 0
         }
@@ -1807,6 +1860,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 eventRepo?.addReplyCount(rootId, event.id)
             }
             lastPublishedReplyId = event.id
+            if (recipeComment) unsentComment = null
         }
         completePublish(owner, relayPool, signer)
         return sentCount
