@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.9.2]
+
+#️⃣ Hashtags, OnlyFood and Trending are back — The service they used has shut down, so pages stayed empty. They now load from two other relays, and tell you when nothing could be reached instead of showing an empty page.
+
+🔥 Trending has two views — Hot shows what is rising now. Top shows the most popular posts of the day, week, month, year or all time.
+
+👋 Gone for now — Trending accounts, sorting on profiles, the Followers tab and the total number of people online came from the same service, and we have no replacement yet.
+
 ## [1.9.1]
 
 📬 Your message inbox — auth.nostr1.com, the private message inbox many accounts used, has shut down. If it was your only inbox, the app moves you to the Zap Cooking inbox. If you have other inboxes or use a signer app, open Messages to move. Old messages left on auth.nostr1.com can't be copied.
