@@ -187,7 +187,9 @@ fun PostCard(
     autoTranslate: Boolean = false,
     quoteDepth: Int = 0,
     modifier: Modifier = Modifier,
-    showDivider: Boolean = true
+    showDivider: Boolean = true,
+    /** Shown under the recipe itself: no card for the recipe, and "Replying to" comes after the author. */
+    inRecipeThread: Boolean = false
 ) {
     val displayName = remember(event.pubkey, profile?.displayString) {
         profile?.displayString
@@ -362,44 +364,48 @@ fun PostCard(
         // comment carries no p-tag recipient, so without the latter the row would
         // render blank and the comment looks like it's replying to nobody.
         val contextLabel = commentingOnLabel
-            ?: replyToName?.let { stringResource(R.string.post_replying_to_prefix) + " " + it }
-        if (contextLabel != null || onHideMuted != null) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(bottom = 4.dp)
-            ) {
-                if (contextLabel != null) {
-                    Icon(
-                        imageVector = if (externalCommentRef != null) Icons.Outlined.Link
-                            else Icons.AutoMirrored.Outlined.Reply,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = if (externalCommentRef != null) "Commenting on $contextLabel" else contextLabel,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        // Yield the tail to the "Hide" control when one is present.
-                        modifier = if (onHideMuted != null) Modifier.weight(1f, fill = false) else Modifier
-                    )
-                }
-                if (onHideMuted != null) {
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        text = stringResource(R.string.thread_tap_to_hide),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .clickable(onClick = onHideMuted)
-                            .padding(start = 8.dp)
-                    )
+            // Under a recipe, only an answer to another comment names someone.
+            ?: replyToName?.takeIf { !inRecipeThread || Nip22.parentKind(event) == Nip22.KIND_COMMENT }?.let { stringResource(R.string.post_replying_to_prefix) + " " + it }
+        val contextRow: @Composable () -> Unit = {
+            if (contextLabel != null || onHideMuted != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(bottom = 4.dp)
+                ) {
+                    if (contextLabel != null) {
+                        Icon(
+                            imageVector = if (externalCommentRef != null) Icons.Outlined.Link
+                                else Icons.AutoMirrored.Outlined.Reply,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (externalCommentRef != null) "Commenting on $contextLabel" else contextLabel,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            // Yield the tail to the "Hide" control when one is present.
+                            modifier = if (onHideMuted != null) Modifier.weight(1f, fill = false) else Modifier
+                        )
+                    }
+                    if (onHideMuted != null) {
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            text = stringResource(R.string.thread_tap_to_hide),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .clickable(onClick = onHideMuted)
+                                .padding(start = 8.dp)
+                        )
+                    }
                 }
             }
         }
+        if (!inRecipeThread) contextRow()
         Row(verticalAlignment = Alignment.CenterVertically) {
             ProfilePicture(
                 url = profile?.picture,
@@ -697,6 +703,7 @@ fun PostCard(
         }
         Spacer(Modifier.height(6.dp))
 
+        if (inRecipeThread) contextRow()
         if (contentWarning != null && !contentRevealed) {
             // Content warning overlay
             Surface(
@@ -746,7 +753,7 @@ fun PostCard(
             // render that subject above the text so the comment reads in context.
             // The card resolves the subject itself and no-ops for any other root
             // kind, so note/poll-rooted comments render without a subject card.
-            eventCommentRef?.let { ref ->
+            eventCommentRef?.takeIf { !inRecipeThread }?.let { ref ->
                 eventRepo?.let { repo ->
                     EventCommentCard(
                         ref = ref,

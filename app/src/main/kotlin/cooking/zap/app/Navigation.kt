@@ -3741,6 +3741,31 @@ fun WispNavHost(
                 )
             }
 
+            val recipeCommentsSection = if (cooking.zap.app.FeatureFlags.RECIPE_COMMENTS_ENABLED) {
+                cooking.zap.app.ui.component.rememberRecipeCommentsSection(
+                    feedViewModel = feedViewModel,
+                    author = author,
+                    dTag = dTag,
+                    zapAnimatingIds = recipeZapAnimatingIds,
+                    onReply = { event ->
+                        replyTarget = event
+                        quoteTarget = null
+                        composeViewModel.clear()
+                        navController.navigate(Routes.COMPOSE)
+                    },
+                    onQuote = { event ->
+                        quoteTarget = event
+                        replyTarget = null
+                        composeViewModel.clear()
+                        navController.navigate(Routes.COMPOSE)
+                    },
+                    onZap = { event -> recipeZapTarget = event },
+                    onAddToList = { eventId -> addToListEventId = eventId },
+                    onArticleClick = { k, a, d -> navController.openArticleOrRecipe(feedViewModel.eventRepo, k, a, d) },
+                    navigate = { route -> navController.navigate(route) },
+                )
+            } else null
+
             val recipeShareContext = LocalContext.current
 
             RecipeDetailScreen(
@@ -3851,6 +3876,7 @@ fun WispNavHost(
                         recipeDetailEvent?.let { navController.navigate(Routes.recipeEdit(it.id)) }
                     }
                 } else null,
+                comments = recipeCommentsSection,
             )
 
             if (showAddToGrocery) {

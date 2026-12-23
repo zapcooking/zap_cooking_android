@@ -57,7 +57,10 @@ import cooking.zap.app.ui.component.NourishCard
 import cooking.zap.app.ui.component.NourishComputePanel
 import cooking.zap.app.ui.component.NourishMessagePanel
 import cooking.zap.app.ui.component.ProfilePicture
+import cooking.zap.app.ui.component.RecipeCommentsSection
 import cooking.zap.app.ui.component.recipeBody
+import cooking.zap.app.ui.component.recipeComments
+import cooking.zap.app.ui.util.LocalCanSign
 import cooking.zap.app.ui.util.noteZapOfferable
 
 /**
@@ -68,8 +71,7 @@ import cooking.zap.app.ui.util.noteZapOfferable
  * appended below the body — zapping a recipe is the core on-brand action. The
  * byline and "Start cooking" button are passed as [recipeBody] header slots.
  *
- * Scope (concern 1.3): the comment THREAD is deferred; cook mode is wired in
- * 1.4 via [onStartCooking] (when null, no button renders).
+ * Cook mode is wired in 1.4 via [onStartCooking] (when null, no button renders).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -111,6 +113,8 @@ fun RecipeDetailScreen(
      * that silently opted out.
      */
     onEdit: (() -> Unit)? = null,
+    /** The comment thread. Null while [cooking.zap.app.FeatureFlags.RECIPE_COMMENTS_ENABLED] is off. */
+    comments: RecipeCommentsSection? = null,
 ) {
     val recipe by viewModel.recipe.collectAsState()
     val event by viewModel.event.collectAsState()
@@ -134,6 +138,7 @@ fun RecipeDetailScreen(
     val authorPubkey = recipe?.author
     val profile = remember(authorPubkey, profileVersion) { authorPubkey?.let { eventRepo.getProfileData(it) } }
 
+    val canSign = LocalCanSign.current
     var multiplier by remember { mutableStateOf(1.0) }
 
     Scaffold(
@@ -308,7 +313,8 @@ fun RecipeDetailScreen(
                     }
 
                     val recipeEvent = event
-                    if (recipeEvent != null) {
+                    // Someone who can't sign gets no way to write, as on posts.
+                    if (recipeEvent != null && (comments == null || canSign)) {
                         item(key = "action-bar") {
                             val likeCount = remember(reactionVersion, recipeEvent.id) { eventRepo.getReactionCount(recipeEvent.id) }
                             val zapSats = remember(zapVersion, recipeEvent.id) { eventRepo.getZapSats(recipeEvent.id) }
@@ -335,6 +341,7 @@ fun RecipeDetailScreen(
                                 isInList = recipeEvent.id in listedIds,
                                 likeCount = likeCount,
                                 repostCount = repostCount,
+                                replyCount = comments?.count ?: 0,
                                 zapSats = zapSats,
                                 isZapAnimating = recipeEvent.id in zapAnimatingIds,
                                 isZapInProgress = recipeEvent.id in zapInProgressIds,
@@ -347,6 +354,8 @@ fun RecipeDetailScreen(
                             )
                         }
                     }
+
+                    comments?.let { recipeComments(it, canWrite = canSign) }
 
                     item(key = "footer") { Spacer(Modifier.height(32.dp)) }
                 }
