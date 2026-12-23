@@ -51,6 +51,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.File
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Accounts the app blocks for everyone show on no screen, and never enter the member's own
@@ -374,34 +375,141 @@ class AppBlockedAccountsTest {
         assertEquals(listOf(ok.id), got)
     }
 
-    @Test fun `older live chat keeps loading past one of their messages`() = runBlocking {
-        val key = "30311:$cook:show"
-        fun chat(by: String, at: Long) = ev(by, 1311, "made-up chat", listOf(listOf("a", key)), at)
-        val all = (1..130L).map { chat(cook, now + it) }
-        relays.pages = true
-        all.forEach { relays.events += "*" to it }
-        relays.events += "*" to chat(spam, now + 60) // inside the second page of 50
+    private val streamKey = "30311:$cook:show"
+    private fun chat(by: String, at: Long) = ev(by, 1311, "made-up chat", listOf(listOf("a", streamKey)), now - 2_000 + at)
 
+    private suspend fun until(what: () -> Boolean) = withTimeout(20_000) { while (!what()) kotlinx.coroutines.delay(20) }
+
+    /** The messages the app has for its streams. They outlast the stream's screen. */
+    private fun liveChats(): LiveStreamRepository {
+        relays.pages = true
         val live = LiveStreamRepository()
         scope.async(Dispatchers.Unconfined) {
             pool.relayEvents.collect { if (it.subscriptionId.startsWith("live-chat-")) live.addChatMessage(it.event) }
         }
+        return live
+    }
+
+    /** Opens the stream's screen, and waits for its first messages. */
+    private suspend fun openStream(live: LiveStreamRepository, hosts: List<String> = listOf("relay.example.com")): LiveStreamViewModel {
         val lists = RelayListRepository(app)
-        lists.updateFromEvent(ev(cook, 10002, "", listOf(listOf("r", "wss://relay.example.com"))))
+        lists.updateFromEvent(ev(cook, 10002, "", listOf(listOf("r", "wss://${hosts[0]}"))))
         val vm = opened(LiveStreamViewModel(app))
+        val loaded = scope.async(Dispatchers.Unconfined) { vm.isLoadingOlder.first { it }; vm.isLoadingOlder.first { !it } }
         vm.init(
             cook, "show", live, pool, lists, relays.outboxRouter(cook), SubscriptionManager(pool),
-            ContactRepository(app), profiles, listOf("wss://relay.example.com"),
+            ContactRepository(app), profiles, hosts.map { "wss://$it" },
         )
-        suspend fun until(what: () -> Boolean) = withTimeout(20_000) { while (!what()) kotlinx.coroutines.delay(20) }
-        until { live.chatMessageCount(key) >= 50 && !vm.isLoadingOlder.value }
-        repeat(10) {
-            if (!vm.hasMoreChatHistory.value) return@repeat
-            vm.loadOlderMessages()
-            until { !vm.isLoadingOlder.value }
+        withTimeout(20_000) { loaded.await() }
+        return vm
+    }
+
+    /** One trip to the top of the chat. */
+    private suspend fun LiveStreamViewModel.scrollUp() {
+        loadOlderMessages()
+        until { !isLoadingOlder.value }
+    }
+
+    /** Opens the stream, waits for [atFirst] messages, then scrolls back to the first one. */
+    private suspend fun scrolledBack(atFirst: Int, hosts: List<String> = listOf("relay.example.com")): LiveStreamRepository {
+        val live = liveChats()
+        val vm = openStream(live, hosts)
+        until { live.chatMessageCount(streamKey) >= atFirst }
+        repeat(10) { if (vm.hasMoreChatHistory.value) vm.scrollUp() }
+        assertFalse("never reached the first message", vm.hasMoreChatHistory.value)
+        return live
+    }
+
+    @Test fun `a stream opened again loads older chat on the first scroll`() = runBlocking {
+        (1..400L).forEach { relays.events += "*" to chat(cook, it) }
+        val live = liveChats()
+        val first = openStream(live)
+        repeat(3) { first.scrollUp() }
+        until { live.chatMessageCount(streamKey) == 197 }
+        first.cleanup(pool)
+
+        val again = openStream(live)
+        for (held in listOf(246, 295, 344, 393, 400)) {
+            again.scrollUp()
+            until { live.chatMessageCount(streamKey) >= held }
+            assertEquals(held, live.chatMessageCount(streamKey))
         }
-        assertFalse(vm.hasMoreChatHistory.value)
-        assertEquals(130, live.chatMessageCount(key))
+    }
+
+    @Test fun `a late answer to a stream's earlier screen hides no messages`() = runBlocking {
+        val before = (1..130L).map { chat(cook, it) }.onEach { relays.events += "*" to it }
+        val live = liveChats()
+        val first = openStream(live)
+        until { live.chatMessageCount(streamKey) == 50 }
+        val name = LiveStreamViewModel::class.java.getDeclaredField("chatHistorySubId").apply { isAccessible = true }.get(first)
+        first.cleanup(pool)
+
+        // Missed while the stream is closed.
+        (131..250L).forEach { relays.events += "*" to chat(cook, it) }
+        // Opened again, the relay first repeats its answer to the earlier screen, then answers this one.
+        val late = AtomicReference(before.takeLast(50).map { """["EVENT","$name",${json(it)}]""" } + """["EOSE","$name"]""")
+        relays.sendsFirst = { if (it.startsWith("live-chat-hist-")) late.getAndSet(emptyList()) else emptyList() }
+        val again = openStream(live)
+        assertTrue(late.get().isEmpty())
+        repeat(10) { if (again.hasMoreChatHistory.value) again.scrollUp() }
+        until { live.chatMessageCount(streamKey) == 250 }
+    }
+
+    @Test fun `chat that arrived live doesn't use up a scroll`() = runBlocking {
+        (1..130L).forEach { relays.events += "*" to chat(cook, it) }
+        val live = liveChats()
+        val first = openStream(live)
+        until { live.chatMessageCount(streamKey) == 50 }
+        fun arriveLive(range: LongRange) = range.map { chat(cook, it) }.forEach {
+            relays.events += "*" to it
+            live.addChatMessage(it)
+        }
+        arriveLive(131..250L)
+        first.cleanup(pool)
+        // Opened again with 81 to 250 already here, so a page down to 54 is the first with older ones.
+        val again = openStream(live)
+        arriveLive(251..310L)
+        assertEquals(230, live.chatMessageCount(streamKey))
+        again.scrollUp()
+        until { live.chatMessageCount(streamKey) >= 257 }
+        assertEquals(257, live.chatMessageCount(streamKey))
+    }
+
+    @Test fun `older live chat keeps loading past one of their messages`() = runBlocking {
+        (1..130L).forEach { relays.events += "*" to chat(cook, it) }
+        relays.events += "*" to chat(spam, 60) // inside the second page of 50
+        assertEquals(130, scrolledBack(atFirst = 50).chatMessageCount(streamKey))
+    }
+
+    @Test fun `older live chat keeps loading past whole pages of their messages`() = runBlocking {
+        (1..40L).forEach { relays.events += "*" to chat(cook, it) }
+        // More pages than are stepped over in one go.
+        (101..1_200L).forEach { relays.events += "*" to chat(spam, it) }
+        (1_301..1_350L).forEach { relays.events += "*" to chat(cook, it) }
+        assertEquals(90, scrolledBack(atFirst = 50).chatMessageCount(streamKey))
+    }
+
+    @Test fun `live chat opens with the newest messages when theirs fill the first pages`() = runBlocking {
+        (1..30L).forEach { relays.events += "*" to chat(cook, it) }
+        (101..220L).forEach { relays.events += "*" to chat(spam, it) }
+        // Before any scrolling: the first page with something to show holds 28 of them.
+        assertEquals(30, scrolledBack(atFirst = 28).chatMessageCount(streamKey))
+    }
+
+    @Test fun `one very old message of theirs on another relay skips no live chat`() = runBlocking {
+        (201..330L).forEach { relays.events += "relay.example.com" to chat(cook, it) }
+        relays.events += "other.example.com" to chat(spam, 1)
+        val live = scrolledBack(atFirst = 50, hosts = listOf("relay.example.com", "other.example.com"))
+        assertEquals(130, live.chatMessageCount(streamKey))
+    }
+
+    @Test fun `the next live chat page starts where every relay is complete`() {
+        assertNull(nextChatPage(emptyList(), 100, 3))
+        assertNull("only the message at the boundary", nextChatPage(listOf(listOf(100L)), 100, 3))
+        assertEquals(80L, nextChatPage(listOf(listOf(100L, 80)), 100, 3))
+        assertEquals("a full page may have more below it", 90L, nextChatPage(listOf(listOf(99L, 95, 90), listOf(5L)), 100, 3))
+        assertEquals("a full page in one second is stepped over", 99L, nextChatPage(listOf(listOf(100L, 100, 100)), 100, 3))
+        assertEquals(90L, nextChatPage(listOf(listOf(99L, 95, 90)), null, 3))
     }
 
     // ---- the member's own list -----------------------------------------------
