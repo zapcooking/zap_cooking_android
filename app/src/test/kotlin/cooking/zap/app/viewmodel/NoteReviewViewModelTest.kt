@@ -628,6 +628,12 @@ class NoteReviewViewModelTest {
     private fun awaitState(predicate: (NoteReviewViewModel.UiState) -> Boolean): NoteReviewViewModel.UiState =
         runBlocking { withTimeout(10_000) { vm.state.first(predicate) } }
 
+    /** Until [NoteReviewViewModel.startPayment] has started everything it starts. */
+    private fun awaitPayJob() = runBlocking {
+        val job = NoteReviewViewModel::class.java.getDeclaredField("payJob").apply { isAccessible = true }.get(vm) as Job
+        withTimeout(10_000) { job.join() }
+    }
+
     private fun awaitCondition(check: () -> Boolean) = runBlocking {
         withTimeout(10_000) {
             while (!check()) kotlinx.coroutines.delay(20)
@@ -1146,6 +1152,9 @@ class NoteReviewViewModelTest {
 
         vm.startPayment(api, signer, prefs = null, wallet = wallet)
         awaitState { it.inAppPayAttempted }
+        // That state shows just before the wallet attempt can be cancelled. In the app both happen on
+        // the main thread, so a close can't come in between. Here it could.
+        awaitPayJob()
 
         vm.onSheetClosed()
         // The window is long enough that a slow machine still closes inside it.
