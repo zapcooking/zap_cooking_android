@@ -32,18 +32,18 @@ jobs:
             runs: 40
             busy: 8
           - name: fix 1
-            ref: 4d06388f4862f1cbe23a9278d7bd92ec6e965227
-            tests: "--tests *AppBlockedAccountsTest.older*"
+            ref: a7b5d92601ffa4f9423e669d1a055713867c5841
+            tests: "--tests *AppBlockedAccountsTest.*live*chat*"
             runs: 40
             busy: 8
           - name: fix 2
-            ref: 4d06388f4862f1cbe23a9278d7bd92ec6e965227
-            tests: "--tests *AppBlockedAccountsTest.older*"
+            ref: a7b5d92601ffa4f9423e669d1a055713867c5841
+            tests: "--tests *AppBlockedAccountsTest.*live*chat*"
             runs: 40
             busy: 8
           - name: fix 3
-            ref: 4d06388f4862f1cbe23a9278d7bd92ec6e965227
-            tests: "--tests *AppBlockedAccountsTest.older*"
+            ref: a7b5d92601ffa4f9423e669d1a055713867c5841
+            tests: "--tests *AppBlockedAccountsTest.*live*chat*"
             runs: 40
             busy: 8
     steps:
@@ -61,7 +61,7 @@ jobs:
       - name: Repeat
         run: |
           set -f
-          ./gradlew --no-daemon --console=plain compileZapstoreDebugUnitTestKotlin > build.log 2>&1 || { tail -60 build.log; exit 1; }
+          for t in 1 2 3; do ./gradlew --no-daemon --console=plain compileZapstoreDebugUnitTestKotlin > build.log 2>&1 && break; tail -40 build.log; test $t = 3 && exit 1; sleep 20; done
           for i in $(seq 1 ${{ matrix.busy }}); do (while :; do :; done) & done
           bad=0
           for i in $(seq 1 ${{ matrix.runs }}); do
