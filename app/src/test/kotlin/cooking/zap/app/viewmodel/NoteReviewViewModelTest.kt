@@ -629,10 +629,12 @@ class NoteReviewViewModelTest {
         runBlocking { withTimeout(10_000) { vm.state.first(predicate) } }
 
     /** Until [NoteReviewViewModel.startPayment] has started everything it starts. */
-    private fun awaitPayJob() = runBlocking {
-        val job = NoteReviewViewModel::class.java.getDeclaredField("payJob").apply { isAccessible = true }.get(vm) as Job
-        withTimeout(10_000) { job.join() }
-    }
+    private fun awaitPayJob() = await(payJob())
+
+    private fun payJob() =
+        NoteReviewViewModel::class.java.getDeclaredField("payJob").apply { isAccessible = true }.get(vm) as Job
+
+    private fun await(job: Job) = runBlocking { withTimeout(10_000) { job.join() } }
 
     private fun awaitCondition(check: () -> Boolean) = runBlocking {
         withTimeout(10_000) {
@@ -1188,13 +1190,14 @@ class NoteReviewViewModelTest {
         landUpsell(pollIntervalMs = 60_000)
         val wallet = FakeWalletProvider { Result.success("paid") }
         val store = FakeInvoiceStore()
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-closed").setBodyDelay(400, java.util.concurrent.TimeUnit.MILLISECONDS))
+        server.enqueue(invoiceResponse(bolt11 = "lnbc-closed"))
         server.enqueue(statusResponse("pending"))
+        val arrives = java.util.concurrent.CountDownLatch(1)
 
-        vm.startPayment(api, signer, prefs = store, wallet = wallet)
+        vm.startPayment(apiHoldingTheFirstInvoice(arrives), signer, prefs = store, wallet = wallet)
         awaitRequests(2) // choose + the invoice, still on its way
         vm.onSheetClosed()
-        assertNull("the invoice arrived before the sheet closed", store.stored)
+        arrives.countDown()
 
         assertStoppedWithoutPaying(wallet, requests = 2)
         assertEquals("lnbc-closed", store.stored?.bolt11)
@@ -1225,24 +1228,109 @@ class NoteReviewViewModelTest {
     }
 
     @Test
-    fun backWhileTheInvoiceIsMade_thenBuyAgain_paysOnlyOnce() {
+    fun backWhileTheInvoiceIsMade_thenBuyAgain_paysOnlyOnce_andKeepsTheSecond() {
         landUpsell(pollIntervalMs = 60_000)
         val wallet = FakeWalletProvider { Result.success("paid") }
-        val first = FakeInvoiceStore()
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-first").setBodyDelay(800, java.util.concurrent.TimeUnit.MILLISECONDS))
+        val store = FakeInvoiceStore()
+        val arrives = java.util.concurrent.CountDownLatch(1)
+        server.enqueue(invoiceResponse(bolt11 = "lnbc-first"))
         server.enqueue(invoiceResponse(bolt11 = "lnbc-second"))
         server.enqueue(statusResponse("pending"))
         server.enqueue(statusResponse("pending"))
 
-        vm.startPayment(api, signer, prefs = first, wallet = wallet)
+        vm.startPayment(apiHoldingTheFirstInvoice(arrives), signer, prefs = store, wallet = wallet)
+        val firstPurchase = payJob()
         awaitRequests(2)
         vm.backFromPaying()
-        vm.startPayment(api, signer, prefs = FakeInvoiceStore(), wallet = wallet)
+        vm.startPayment(api, signer, prefs = store, wallet = wallet)
         awaitPayJob()
-        awaitCondition { first.stored != null } // the first invoice lands late
+        assertEquals("lnbc-second", store.stored?.bolt11)
+        arrives.countDown() // the first invoice lands after the second
+        await(firstPurchase)
+        awaitCondition { wallet.paidInvoices.isNotEmpty() }
         Thread.sleep(300)
 
+        assertEquals("on screen", "lnbc-second", vm.state.value.invoice?.bolt11)
+        assertEquals("saved", "lnbc-second", store.stored?.bolt11)
         assertEquals(listOf("lnbc-second"), wallet.paidInvoices)
+    }
+
+    @Test
+    fun backThenBuyAgain_whenTheFirstInvoiceLandsFirst_stillSavesTheSecond() {
+        landUpsell(pollIntervalMs = 60_000)
+        val store = FakeInvoiceStore()
+        val firstArrives = java.util.concurrent.CountDownLatch(1)
+        val secondArrives = java.util.concurrent.CountDownLatch(1)
+        server.enqueue(invoiceResponse(bolt11 = "lnbc-first"))
+        server.enqueue(invoiceResponse(bolt11 = "lnbc-second"))
+        server.enqueue(statusResponse("pending"))
+
+        vm.startPayment(apiHoldingTheFirstInvoice(firstArrives), signer, prefs = store, wallet = null)
+        val firstPurchase = payJob()
+        awaitRequests(2)
+        vm.backFromPaying()
+        vm.startPayment(apiHoldingTheFirstInvoice(secondArrives), signer, prefs = store, wallet = null)
+        awaitRequests(3)
+        firstArrives.countDown()
+        await(firstPurchase)
+        assertEquals("lnbc-first", store.stored?.bolt11)
+        assertNull("the first invoice isn't shown in the second purchase", vm.state.value.invoice)
+        secondArrives.countDown()
+        awaitPayJob()
+
+        assertEquals("on screen", "lnbc-second", vm.state.value.invoice?.bolt11)
+        assertEquals("saved", "lnbc-second", store.stored?.bolt11)
+    }
+
+    @Test
+    fun aLateInvoice_belongsToTheSheetThatAskedForIt() {
+        landUpsell(pollIntervalMs = 60_000)
+        val wallet = FakeWalletProvider { Result.success("paid") }
+        val store = FakeInvoiceStore()
+        val arrives = java.util.concurrent.CountDownLatch(1)
+        server.enqueue(invoiceResponse(bolt11 = "lnbc-late"))
+        vm.startPayment(apiHoldingTheFirstInvoice(arrives), signer, prefs = store, wallet = wallet)
+        val latePurchase = payJob()
+        awaitRequests(2)
+        vm.onSheetClosed()
+
+        val nextSigner = FakeNip98Signer(pubkeyHex = accountA)
+        val nextWallet = FakeWalletProvider { Result.success("paid") }
+        val nextStore = FakeInvoiceStore()
+        vm.open(parent = parentEvent, imageUrls = listOf(imageUrl))
+        server.enqueue(jsonResponse(403, """{"ok":false,"code":"NOT_MEMBER","error":"members or sats"}"""))
+        vm.choose(NoteReviewMode.COMMENT, api, nextSigner)
+        awaitPhase(NoteReview.Phase.UPSELL)
+        arrives.countDown()
+        await(latePurchase)
+        assertNull("shown in another sheet", vm.state.value.invoice)
+
+        server.enqueue(invoiceResponse(bolt11 = "lnbc-own"))
+        server.enqueue(statusResponse("pending"))
+        vm.startPayment(api, nextSigner, prefs = nextStore, wallet = nextWallet)
+        awaitPayJob()
+        awaitCondition { nextWallet.paidInvoices.isNotEmpty() }
+
+        assertEquals(listOf("lnbc-own"), nextWallet.paidInvoices)
+        assertEquals("lnbc-own", nextStore.stored?.bolt11)
+        assertEquals("lnbc-late", store.stored?.bolt11)
+        assertEquals(emptyList<String>(), wallet.paidInvoices)
+    }
+
+    /** Holds back the first invoice that arrives through it until [arrives] opens. */
+    private fun apiHoldingTheFirstInvoice(arrives: java.util.concurrent.CountDownLatch): ZapCookingApi {
+        val held = java.util.concurrent.atomic.AtomicBoolean(false)
+        return ZapCookingApi(
+            baseUrl = server.url("/").toString().trimEnd('/'),
+            client = OkHttpClient.Builder().addInterceptor { chain ->
+                val response = chain.proceed(chain.request())
+                if (chain.request().url.encodedPath.endsWith("/credit-invoice") && held.compareAndSet(false, true)) {
+                    check(arrives.await(20, java.util.concurrent.TimeUnit.SECONDS)) { "never released" }
+                }
+                response
+            }.build(),
+            nip98Cache = Nip98HeaderCache(),
+        )
     }
 
     /** After a close: the purchase has ended, with no wallet payment and no request beyond [requests]. */
