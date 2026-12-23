@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -1205,26 +1206,34 @@ class NoteReviewViewModelTest {
 
     @Test
     fun closeWhileAnEarlierInvoiceIsChecked_keepsIt_andNeverAsksTheWallet() {
+        // A main thread of its own, as in the app. The usual test dispatcher turns a
+        // check that fails after the close into a cancellation, which hides the problem.
+        val main = java.util.concurrent.Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        Dispatchers.setMain(main)
         landUpsell(pollIntervalMs = 60_000)
         val wallet = FakeWalletProvider { Result.success("paid") }
         val store = FakeInvoiceStore(stored = storedInvoice)
-        // The check fails after the close. A failed check counts as "still unpaid", so
-        // the app would go on to pay the earlier invoice.
-        val impatient = ZapCookingApi(
+        val checking = java.util.concurrent.CountDownLatch(1)
+        val fails = java.util.concurrent.CountDownLatch(1)
+        // A failed check counts as "still unpaid", so the app would go on to pay.
+        val failing = ZapCookingApi(
             baseUrl = server.url("/").toString().trimEnd('/'),
-            client = OkHttpClient.Builder().readTimeout(600, java.util.concurrent.TimeUnit.MILLISECONDS)
-                .retryOnConnectionFailure(false).build(),
+            client = OkHttpClient.Builder().addInterceptor {
+                checking.countDown()
+                fails.await(20, java.util.concurrent.TimeUnit.SECONDS)
+                throw java.io.IOException("no connection")
+            }.build(),
             nip98Cache = Nip98HeaderCache(),
         )
-        server.enqueue(MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.NO_RESPONSE))
-        server.enqueue(statusResponse("pending"))
 
-        vm.startPayment(impatient, signer, prefs = store, wallet = wallet)
-        awaitRequests(2) // choose + the check, unanswered
+        vm.startPayment(failing, signer, prefs = store, wallet = wallet)
+        assertTrue(checking.await(10, java.util.concurrent.TimeUnit.SECONDS))
         vm.onSheetClosed()
+        fails.countDown()
 
-        assertStoppedWithoutPaying(wallet, requests = 2)
+        assertStoppedWithoutPaying(wallet, requests = 1) // only choose
         assertEquals(storedInvoice, store.stored)
+        main.close()
     }
 
     @Test
