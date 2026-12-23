@@ -47,6 +47,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -344,8 +345,12 @@ class GroceryLoadTest {
     private suspend fun awaitWhy(why: NotSaved?, id: String = "a") = withTimeout(20_000) {
         repo.status.first { it.notices[id]?.why == why && (why != null || !repo.isDirty(id)) }
     }
+    /**
+     * The phone's own copy of unsent changes counts too. After the app is opened again they are read
+     * back in the background, and until then the list doesn't look changed.
+     */
     private suspend fun awaitSaved(vararg items: String, id: String = "a") = withTimeout(20_000) {
-        while (repo.isDirty(id) || saved(id) != items.toList()) delay(50)
+        while (repo.isDirty(id) || phone[signedIn.pubkeyHex] != null || saved(id) != items.toList()) delay(50)
     }
     private suspend fun delete(id: String = "a") = repo.deleteList(id)!!.join()
 
@@ -1411,6 +1416,7 @@ class GroceryLoadTest {
         repo.saveNow("a")
         assertEquals(NotSaved.UNCONFIRMED, notice()!!.why)
         reopen()
+        assertNotNull("the phone didn't keep the changes", phone[me.pubkeyHex])
     }
 
     private val typedIn = setOf("sources", "unit", "normalizedName")
