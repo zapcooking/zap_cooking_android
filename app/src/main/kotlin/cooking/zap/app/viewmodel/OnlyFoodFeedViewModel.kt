@@ -73,6 +73,17 @@ class OnlyFoodFeedViewModel : ViewModel() {
         var failed = false
         /** How far back each relay has been read. */
         val pages = PostPages()
+
+        /**
+         * The posts to show: only as far back as every answering relay has been read. One
+         * relay's first page can reach hours further than another's; those posts wait until
+         * the other gets there, or a newer post would later land below them. Everything while
+         * no relay has answered yet.
+         */
+        fun visible(): Collection<NostrEvent> {
+            val below = pages.nextUntil() ?: return seen.values
+            return seen.values.filter { it.created_at > below }
+        }
         // false = still loading/refreshing → flush rebuilds order from `seen`.
         // true  = post-EOSE → flush appends, so a late straggler never reorders rows
         //         already on screen.
@@ -269,7 +280,7 @@ class OnlyFoodFeedViewModel : ViewModel() {
             // an unbounded scroll session can't grow seen/ordered/placedIds without limit.
             // Evicting instead would corrupt the paging cursor (derived from the oldest
             // retained event) and disturb the viewport, so we cap rather than evict.
-            if (st.seen.size >= MAX_RETAINED_EVENTS) {
+            if (st.ordered.size >= MAX_RETAINED_EVENTS) {
                 st.endReached = true
                 return@launch
             }
@@ -378,11 +389,13 @@ class OnlyFoodFeedViewModel : ViewModel() {
                         signalFlush = { if (_mode.value == mode) flushSignal.trySend(Unit) },
                     )
                 }
-                for ((url, read) in reads) state.pages.record(url, read)
-
                 // Latch ONLY when a relay really answered (even with 0 events). A failure
                 // leaves loaded=false so auto-recover/refresh can retry — no empty latch.
                 val answered = reads.values.any { it.finished }
+                // A refresh starts at the top again. Older posts already here come back page by
+                // page, together with any that were missed in between.
+                if (load != Load.PAGE && answered) state.pages.clear()
+                state.pages.record(reads)
                 state.failed = !answered
                 if (shouldLatchLoaded(connected = answered, anySent = answered, eoseFired = answered)) {
                     state.loaded = true
@@ -394,7 +407,7 @@ class OnlyFoodFeedViewModel : ViewModel() {
                 // (Correction 3) — THEN flip `settled` so later stragglers append
                 // instead of re-sorting rows already on screen.
                 if (answered && (load == Load.INITIAL || load == Load.REFRESH)) {
-                    mergeFeedOrder(state.ordered, state.placedIds, state.seen.values, settled = false)
+                    mergeFeedOrder(state.ordered, state.placedIds, state.visible(), settled = false)
                     state.settled = true
                 }
                 if (load == Load.PAGE && !answered) delay(FAILED_PAGE_PAUSE_MS)
@@ -549,7 +562,7 @@ class OnlyFoodFeedViewModel : ViewModel() {
      */
     private fun emitCurrentMode() {
         val st = stateOf(_mode.value)
-        _notes.value = mergeFeedOrder(st.ordered, st.placedIds, st.seen.values, st.settled)
+        _notes.value = mergeFeedOrder(st.ordered, st.placedIds, st.visible(), st.settled)
     }
 
     private fun clearIndicators() {

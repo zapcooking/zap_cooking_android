@@ -2,7 +2,6 @@ package cooking.zap.app.ui.screen
 
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -41,7 +40,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cooking.zap.app.R
@@ -50,6 +48,7 @@ import cooking.zap.app.nostr.Nip69
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.ui.component.NoteActions
 import cooking.zap.app.ui.component.PostCard
+import cooking.zap.app.ui.component.PostsNotLoaded
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.Nip05Repository
 import cooking.zap.app.repo.TranslationRepository
@@ -165,23 +164,14 @@ fun HashtagFeedScreen(
             ) {
                 CircularProgressIndicator(modifier = Modifier.size(32.dp))
             }
+        } else if (notes.isEmpty() && loadFailed) {
+            PostsNotLoaded(onRetry = { viewModel.retry() }, modifier = Modifier.fillMaxSize().padding(innerPadding))
         } else if (notes.isEmpty()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .padding(horizontal = 32.dp),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally
+            Box(
+                modifier = Modifier.fillMaxSize().padding(innerPadding),
+                contentAlignment = Alignment.Center
             ) {
-                Text(
-                    stringResource(if (loadFailed) R.string.posts_not_loaded else R.string.hashtag_no_posts),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
-                if (loadFailed) {
-                    TextButton(onClick = { viewModel.retry() }) { Text(stringResource(R.string.btn_retry)) }
-                }
+                Text(stringResource(R.string.hashtag_no_posts), color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         } else {
             val listState = remember(hashtag) { LazyListState() }

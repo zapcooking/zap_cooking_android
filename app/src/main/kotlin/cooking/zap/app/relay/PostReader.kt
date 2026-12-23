@@ -157,7 +157,7 @@ class PostReader(
  * Where the next older page starts when several relays are read together.
  *
  * Relays hold different amounts: the newest 100 food posts can cover 4 hours on one and 13
- * on another. Starting below the oldest post on screen would skip 9 hours of the first. So
+ * on another. Starting below the oldest post of both would skip 9 hours of the first. So
  * the next page starts where the relay that got least far back stopped. The others send
  * some posts again, which are dropped by id.
  */
@@ -165,39 +165,118 @@ class PostPages {
     private val oldest = HashMap<String, Long>()
     private val ended = HashSet<String>()
     private val failed = HashSet<String>()
+    private var next: Long? = null
 
-    /** Record what one relay sent, for the first page and every one after it. */
+    /** Start here, without having read anything yet. */
     @Synchronized
-    fun record(url: String, read: PostRead) {
-        if (!read.finished) {
-            // Left out until it answers again: it must not hold the others back.
-            failed.add(url)
-            return
+    fun startAt(until: Long) {
+        clear()
+        next = until
+    }
+
+    /** Record what the relays sent for one page. */
+    @Synchronized
+    fun record(reads: Map<String, PostRead>) {
+        for ((url, read) in reads) {
+            if (!read.finished) {
+                // Left out until it answers again: it must not hold the others back.
+                failed.add(url)
+                continue
+            }
+            failed.remove(url)
+            val sent = read.oldest
+            if (sent == null) ended.add(url) else {
+                ended.remove(url)
+                oldest[url] = minOf(oldest[url] ?: sent, sent)
+            }
         }
-        failed.remove(url)
-        val sent = read.oldest
-        if (sent == null) ended.add(url) else {
-            ended.remove(url)
-            oldest[url] = minOf(oldest[url] ?: sent, sent)
+        val more = oldest.filterKeys { it !in ended }
+        val until = more.filterKeys { it !in failed }.ifEmpty { more }.values.maxOrNull()?.minus(1)
+        next = when {
+            // Never back up: pages below this are on screen already.
+            until != null -> minOf(next ?: until, until)
+            // Only the relays that answered have sent everything.
+            failed.isNotEmpty() -> next
+            else -> null
         }
     }
 
     /** Ask for posts up to and including this second. Null when no relay has more. */
     @Synchronized
-    fun nextUntil(): Long? {
-        val more = oldest.filterKeys { it !in ended }
-        // With nobody answering, carry on from where they were.
-        return more.filterKeys { it !in failed }.ifEmpty { more }.values.maxOrNull()?.minus(1)
-    }
+    fun nextUntil(): Long? = next
 
     /** The relays have sent all they have. */
     @Synchronized
-    fun atEnd(): Boolean = ended.isNotEmpty() && nextUntil() == null
+    fun atEnd(): Boolean = ended.isNotEmpty() && next == null
 
     @Synchronized
     fun clear() {
         oldest.clear()
         ended.clear()
         failed.clear()
+        next = null
+    }
+}
+
+/**
+ * Older pages for a feed that can start with saved posts on screen, and is sorted by date.
+ *
+ * Pages continue below the oldest post shown. The newest posts from the relays may not reach
+ * down to the saved ones, so each time the hours in between are read a page further as well.
+ */
+class SavedPostPages {
+    private val below = PostPages()
+    private val between = PostPages()
+    /** The hours in between go down to here. */
+    private var gapEnd: Long? = null
+
+    fun clear() {
+        below.clear()
+        between.clear()
+        gapEnd = null
+    }
+
+    /** Whether [loadOlder] knows where to start. */
+    fun started() = below.nextUntil() != null || below.atEnd()
+
+    /** The newest posts were read, at the start or in a refresh. [shown] is the oldest post on screen. */
+    fun newestRead(reads: Map<String, PostRead>, shown: Long?) {
+        between.clear()
+        between.record(reads)
+        val sent = reads.values.filter { it.finished }.mapNotNull { it.oldest }.minOrNull()
+        if (!started() && shown != null && (sent == null || shown < sent)) {
+            below.startAt(shown - 1)
+        }
+        val reached = between.nextUntil()
+        val start = below.nextUntil()
+        if (!started() || (reached != null && start != null && reached <= start)) below.record(reads)
+        gapEnd = below.nextUntil() ?: shown
+    }
+
+    /**
+     * Read until a post lands below the oldest one on screen, then read one page of the hours
+     * in between. False when no relay answered.
+     *
+     * @param shown the oldest post on screen now.
+     * @param read asks the relays for one page, until and since these dates, and shows it.
+     */
+    suspend fun loadOlder(shown: () -> Long?, read: suspend (until: Long, since: Long?) -> Map<String, PostRead>): Boolean {
+        val before = shown()
+        for (i in 0 until MAX_PAGES) {
+            val reads = read(below.nextUntil() ?: break, null)
+            if (reads.values.none { it.finished }) return false
+            below.record(reads)
+            // One relay can still be filling in hours that another already covered.
+            val now = shown()
+            if (now != null && (before == null || now < before)) break
+        }
+        val until = between.nextUntil()
+        val end = gapEnd
+        if (until != null && end != null && until > end) between.record(read(until, end))
+        return true
+    }
+
+    private companion object {
+        const val MAX_PAGES = 5
     }
 }
