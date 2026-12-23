@@ -122,6 +122,15 @@ class PostReaderTest {
         assertEquals(now - 10, got.reads.getValue(PostRelays.DITTO).oldest)
     }
 
+    @Test fun `one request ending twice doesn't cut the others short`() {
+        relays.endsTwice = true
+        val bread = post(now - 10, "bread")
+        hold("*", post(now), bread)
+        val got = read(listOf(filter, filter.copy(tTags = listOf("bread"))))
+        assertTrue(bread.id in got.posts)
+        assertTrue(got.reads.values.all { it.finished && it.count == 2 })
+    }
+
     @Test fun `a relay that ignores the end date can't be paged forever`() {
         // Without `pages` the made-up relays send everything they hold.
         hold("*", post(now))

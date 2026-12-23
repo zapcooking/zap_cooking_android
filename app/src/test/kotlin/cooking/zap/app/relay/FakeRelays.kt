@@ -48,6 +48,9 @@ internal class FakeRelays : AutoCloseable {
     /** Host to subscription, for every request that arrived. */
     val requests = CopyOnWriteArrayList<Pair<String, String>>()
 
+    /** End every request twice, as when the pool asks twice while a relay connects. */
+    @Volatile var endsTwice = false
+
     /** Requests for this kind get no answer, on any host. */
     @Volatile var silentKind: Int? = null
 
@@ -105,7 +108,7 @@ internal class FakeRelays : AutoCloseable {
                                     val json = Json.parseToJsonElement(ClientMessage.event(event)).jsonArray[1]
                                     webSocket.send("""["EVENT",${m[1]},$json]""")
                                 }
-                                webSocket.send("""["EOSE",${m[1]}]""")
+                                repeat(if (endsTwice) 2 else 1) { webSocket.send("""["EOSE",${m[1]}]""") }
                             }
                             Mode.REFUSES -> webSocket.send("""["CLOSED",${m[1]},"error: try later"]""")
                             else -> Unit

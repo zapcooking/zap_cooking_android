@@ -49,14 +49,15 @@ class PostReader(
     private val timeoutMs: Long = 10_000,
     private val isGenuine: (NostrEvent) -> Boolean = NostrEvent::verifySignature,
 ) {
-    private class Progress(private val filters: Int) {
-        var waitingFor = filters
+    private class Progress(filters: Int) {
+        /** By filter: the pool can send one twice as a relay connects, which then ends it twice. */
+        val done = BooleanArray(filters)
         @Volatile var failed = false
         var count = 0
         val oldest = arrayOfNulls<Long>(filters)
         var reported = false
-        val ended get() = failed || waitingFor <= 0
-        fun result() = PostRead(finished = !failed && waitingFor <= 0, count = count, oldest = oldest.filterNotNull().maxOrNull())
+        val ended get() = failed || done.all { it }
+        fun result() = PostRead(finished = !failed && done.all { it }, count = count, oldest = oldest.filterNotNull().maxOrNull())
     }
 
     /**
@@ -90,7 +91,7 @@ class PostReader(
             val event = answer.event
             when {
                 answer.refused -> relay.failed = true
-                event == null -> relay.waitingFor--
+                event == null -> relay.done[i] = true
                 // A relay that ignores `until` would be paged through forever.
                 until != null && event.created_at > until -> Unit
                 else -> {
