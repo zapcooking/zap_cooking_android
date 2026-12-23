@@ -35,6 +35,8 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private const val CHAT_PAGE_SIZE = 50
+        /** How many pages with nothing to show are stepped over in one go. */
+        private const val CHAT_PAGES_AT_ONCE = 20
         private const val ZAP_SCAN_PAGE_SIZE = 1000
 
         /**
@@ -168,6 +170,10 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
     private val _isLoadingOlder = MutableStateFlow(false)
     val isLoadingOlder: StateFlow<Boolean> = _isLoadingOlder
     private val _hasMoreChatHistory = MutableStateFlow(true)
+    /** Where the next older page starts. Can be older than the oldest message on screen. */
+    @Volatile private var chatHistoryReached: Long? = null
+    /** Messages that history pages have brought. One page at a time uses it. */
+    private val loadedChatIds = Collections.synchronizedSet(HashSet<String>())
     val hasMoreChatHistory: StateFlow<Boolean> = _hasMoreChatHistory
 
     private val _activity = MutableStateFlow<Nip53.LiveActivity?>(null)
@@ -221,6 +227,8 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         this.outboxRouter = outboxRouter
         this.subManager = subManager
         this.contactRepo = contactRepo
+        chatHistoryReached = null
+        loadedChatIds.clear()
         if (mentionSearchRepo == null) {
             mentionSearchRepo = MentionSearchRepository(
                 profileRepo, contactRepo, relayPool, KeyRepository(getApplication())
@@ -307,7 +315,7 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
             // under the same subscription id.
             _isLoadingOlder.value = true
             try {
-                fetchChatHistoryPage(until = null)
+                loadChatHistory(from = null)
             } finally {
                 _isLoadingOlder.value = false
             }
@@ -343,23 +351,33 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * One page of older messages. [shown] counts the ones that weren't loaded before and aren't
+     * by an account the app blocks. [next] is where the page after it starts, or null when relays
+     * have nothing older.
+     */
+    private class ChatPage(val shown: Int, val next: Long?)
+
+    /**
      * One-shot kind-1311 page across the chat relays. Events route to the repo
      * through EventRouter via the shared "live-chat-" prefix (pool dedup is
      * bypassed for it; the repo dedupes the overlap). `until` is inclusive so
      * boundary-second messages aren't skipped. Null [until] fetches the newest
-     * page; returns how many messages it brought that are older than [until].
+     * page.
      */
-    private suspend fun fetchChatHistoryPage(until: Long?): Int {
-        val pool = relayPool ?: return 0
-        val manager = subManager ?: return 0
-        if (chatRelays.isEmpty()) return 0
+    private suspend fun fetchChatHistoryPage(until: Long?): ChatPage {
+        val nothing = ChatPage(0, null)
+        val pool = relayPool ?: return nothing
+        val manager = subManager ?: return nothing
+        if (chatRelays.isEmpty()) return nothing
 
         val subId = "live-chat-hist-$dTag"
         // Read from the relays' own answers, in order, so every message is counted before the
         // page ends. A separate collector could start late or lag, count none, and end the
-        // history early. Unique ids, because every relay sends its own copy.
+        // history early.
         val answers = pool.watchSubscription(subId)
-        val older = HashSet<String>()
+        var shown = 0
+        /** By relay, the date of each message it sent, by id. */
+        val sent = HashMap<String, HashMap<String, Long>>()
         val finished = HashSet<String>()
         try {
             val filter = Filter(
@@ -377,32 +395,52 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
                     val event = answer.event
                     if (event == null) {
                         finished += answer.relayUrl
-                    } else if ((until == null || event.created_at < until) && !MuteRepository.isAppBlocked(event)) {
-                        older += event.id
+                        continue
                     }
+                    if (until != null && event.created_at > until) continue
+                    // Blocked accounts' messages count for how far the page reached, or a page of
+                    // only theirs would look like the end.
+                    sent.getOrPut(answer.relayUrl) { HashMap() }[event.id] = event.created_at
+                    if (!MuteRepository.isAppBlocked(event) && loadedChatIds.add(event.id)) shown++
                 }
             }
         } finally {
             pool.unwatchSubscription(subId)
             manager.closeSubscription(subId)
         }
-        return older.size
+        return ChatPage(shown, nextChatPage(sent.values.map { it.values }, until, CHAT_PAGE_SIZE))
+    }
+
+    /**
+     * Loads older messages, from [from] down, until there is something new to show. Pages of only
+     * blocked accounts' messages are stepped over, since the screen asks again only when it has a
+     * new oldest message. After [CHAT_PAGES_AT_ONCE] it stops, and the next scroll carries on.
+     */
+    private suspend fun loadChatHistory(from: Long?) {
+        var until = from
+        repeat(CHAT_PAGES_AT_ONCE) {
+            val page = fetchChatHistoryPage(until)
+            if (page.next == null) {
+                // Not on opening: messages can still arrive, and then the scroll asks again.
+                if (from != null) _hasMoreChatHistory.value = false
+                return
+            }
+            until = page.next
+            chatHistoryReached = until
+            if (page.shown > 0) return
+        }
     }
 
     /** Loads one older page of chat (scroll-back). Re-entrant calls are cheap no-ops. */
     fun loadOlderMessages() {
         if (_isLoadingOlder.value || !_hasMoreChatHistory.value || chatRelays.isEmpty()) return
         val repo = liveStreamRepo ?: return
-        val oldest = repo.oldestChatMessageCreatedAt(aTagValue) ?: return
+        val from = chatHistoryReached ?: repo.oldestChatMessageCreatedAt(aTagValue) ?: return
         _isLoadingOlder.value = true
         viewModelScope.launch(Dispatchers.Default) {
             try {
-                // Not "fewer than a page": blocked accounts' messages are dropped before
-                // they're counted, so a full page can look short.
-                val older = fetchChatHistoryPage(until = oldest)
-                if (older == 0 ||
-                    repo.chatMessageCount(aTagValue) >= LiveStreamRepository.MAX_CHAT_MESSAGES
-                ) {
+                loadChatHistory(from)
+                if (repo.chatMessageCount(aTagValue) >= LiveStreamRepository.MAX_CHAT_MESSAGES) {
                     _hasMoreChatHistory.value = false
                 }
             } finally {
@@ -555,4 +593,18 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         relayPool.releaseEphemeralRelays(chatRelays)
         relayPool.releaseEphemeralRelays(zapScanRelays)
     }
+}
+
+/**
+ * Where the next older page starts, or null when nothing older came back. [sent] has each relay's
+ * dates. A relay that sent a full page may have more just below its last one, so the next page
+ * starts at the newest of those. A relay with a short page has sent everything it has.
+ */
+internal fun nextChatPage(sent: List<Collection<Long>>, until: Long?, limit: Int): Long? {
+    val oldest = sent.mapNotNull { it.minOrNull() }
+    val oldestOfFull = sent.filter { it.size >= limit }.maxOfOrNull { it.min() }
+    val reach = oldestOfFull ?: oldest.minOrNull() ?: return null
+    if (until == null || reach < until) return reach
+    // A full page within one second can't be paged through, so step over it.
+    return if (oldestOfFull != null) until - 1 else null
 }
