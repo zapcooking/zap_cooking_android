@@ -8,6 +8,8 @@ import android.webkit.MimeTypeMap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import android.graphics.BitmapFactory
+import cooking.zap.app.media.MediaNotCleanException
+import cooking.zap.app.media.uploadErrorText
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.DmMessage
 import cooking.zap.app.nostr.DmReaction
@@ -303,6 +305,7 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun uploadMedia(uris: List<Uri>, contentResolver: ContentResolver, relayPool: RelayPool, signer: NostrSigner? = null) {
+        _sendError.value = null // An earlier refusal isn't about these.
         viewModelScope.launch(Dispatchers.Default) {
             val total = uris.size
             for ((index, uri) in uris.withIndex()) {
@@ -321,9 +324,12 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
                     val dimensions = dimsTagFor(bytes, mimeType)
 
                     val result = blossomRepo.uploadEncryptedMedia(bytes, mimeType, signer)
-                    sendFileMessage(result, mimeType, dimensions, bytes.size.toLong(), relayPool, signer)
+                    sendFileMessage(result, result.mimeType, dimensions, result.originalSize, relayPool, signer)
+                } catch (e: MediaNotCleanException) {
+                    // Keep going: the others can still be sent.
+                    _sendError.value = uploadErrorText(getApplication(), e)
                 } catch (e: Exception) {
-                    _sendError.value = "Upload failed: ${e.message}"
+                    _sendError.value = uploadErrorText(getApplication(), e)
                     break
                 }
             }

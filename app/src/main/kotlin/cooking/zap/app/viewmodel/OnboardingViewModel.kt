@@ -7,6 +7,7 @@ import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import cooking.zap.app.media.uploadErrorText
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Keys
@@ -158,6 +159,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
     fun updateAbout(value: String) { _about.value = value }
 
     fun uploadImage(contentResolver: ContentResolver, uri: Uri, signer: NostrSigner? = null) {
+        _error.value = null // An earlier refusal isn't about this one.
         // The upload is signed with the new key, so it counts as publishing: Back keeps the key.
         keyRepo.keepSignUpKey()
         uploadJob?.cancel()
@@ -175,7 +177,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _error.value = "Upload failed: ${e.message}"
+                _error.value = uploadErrorText(getApplication(), e)
                 _uploading.value = null
             }
         }

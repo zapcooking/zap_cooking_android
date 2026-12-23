@@ -46,7 +46,17 @@ object MediaCompressor {
             return@withContext Result(bytes, sourceMime, "gif")
         }
 
-        val decoded = decode(bytes, maxDim) ?: return@withContext Result(bytes, sourceMime, extensionFor(sourceMime))
+        // Android can't read it. The upload step cleans it another way, or refuses it.
+        redraw(bytes, maxDim, quality) ?: Result(bytes, sourceMime, extensionFor(sourceMime))
+    }
+
+    /** A JPEG with nothing in it but the picture, or null if Android can't read [bytes]. */
+    suspend fun redraw(
+        bytes: ByteArray,
+        maxDim: Int = CONTENT_MAX_DIM,
+        quality: Int = CONTENT_QUALITY,
+    ): Result? = withContext(Dispatchers.Default) {
+        val decoded = decode(bytes, maxDim) ?: return@withContext null
 
         // ImageDecoder (API 28+) already applies EXIF orientation. BitmapFactory does not — rotate manually.
         val oriented = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
