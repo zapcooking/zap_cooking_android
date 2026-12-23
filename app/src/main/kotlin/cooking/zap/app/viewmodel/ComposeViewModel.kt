@@ -17,6 +17,8 @@ import cooking.zap.app.api.ScheduleEventResult
 import cooking.zap.app.api.ScheduleFailure
 import cooking.zap.app.api.ScheduleRelays
 import cooking.zap.app.api.ScheduleSignResult
+import cooking.zap.app.media.MediaNotCleanException
+import cooking.zap.app.media.uploadErrorText
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Keys
@@ -1063,6 +1065,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     }
 
     fun uploadMedia(uris: List<Uri>, contentResolver: ContentResolver, signer: NostrSigner? = null) {
+        _error.value = null // An earlier refusal isn't about these.
         viewModelScope.launch {
             val total = uris.size
             for ((index, uri) in uris.withIndex()) {
@@ -1093,8 +1096,11 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                     _uploadProgress.value = if (total > 1) "Uploading ${index + 1}/$total..." else "Uploading..."
                     val (rawBytes, rawMime, rawExt) = readFileFromUri(contentResolver, uri)
                     processAndUploadBytes(rawBytes, rawMime, rawExt, signer)
+                } catch (e: MediaNotCleanException) {
+                    // Keep going: the others can still be uploaded.
+                    _error.value = uploadErrorText(getApplication(), e)
                 } catch (e: Exception) {
-                    _error.value = "Upload failed: ${e.message}"
+                    _error.value = uploadErrorText(getApplication(), e)
                     break
                 }
             }

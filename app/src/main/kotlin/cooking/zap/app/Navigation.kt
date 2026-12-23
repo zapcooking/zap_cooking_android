@@ -14,6 +14,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
+import cooking.zap.app.media.MediaNotCleanException
+import cooking.zap.app.media.uploadErrorText
+import cooking.zap.app.ui.component.UploadProblemDialog
 import cooking.zap.app.ui.screen.BroadcastStatusBar
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.Composable
@@ -957,7 +960,6 @@ fun WispNavHost(
     // hosted here so it survives the chip removal.
     val drawerConnectedCount by feedViewModel.relayPool.connectedCount.collectAsState()
     val drawerOnlinePubkeys by feedViewModel.eventRepo.onlinePubkeys.collectAsState()
-    val drawerGlobalOnlineCount by feedViewModel.globalOnlineCount.collectAsState()
     var showOnlineNowSheet by remember { mutableStateOf(false) }
     var showCookingUtilitiesSheet by remember { mutableStateOf(false) }
 
@@ -1124,7 +1126,6 @@ fun WispNavHost(
     if (showOnlineNowSheet) {
         cooking.zap.app.ui.component.OnlineNowSheet(
             onlinePubkeys = drawerOnlinePubkeys,
-            globalOnlineCount = drawerGlobalOnlineCount,
             profileProvider = { pk -> feedViewModel.eventRepo.getProfileData(pk) },
             onProfileClick = { pk ->
                 showOnlineNowSheet = false
@@ -1186,6 +1187,10 @@ fun WispNavHost(
             }
         }
     }
+    // Why a photo or video wasn't uploaded, where the screen has no place of its own for it.
+    var uploadProblem by rememberSaveable { mutableStateOf<String?>(null) }
+    uploadProblem?.let { UploadProblemDialog(it, onDismiss = { uploadProblem = null }) }
+
     stoppedDeletes.firstOrNull()?.let { why ->
         GroceryDeleteStoppedDialog(why, onDismiss = { stoppedDeletes = stoppedDeletes.drop(1) })
     }
@@ -2399,6 +2404,8 @@ fun WispNavHost(
                                 val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin"
                                 val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, activeSigner)
                                 groupRoomViewModel.appendToText(url)
+                            } catch (e: MediaNotCleanException) {
+                                uploadProblem = uploadErrorText(context, e)
                             } catch (_: Exception) { }
                         }
                         groupRoomUploadProgress = null
@@ -2438,6 +2445,8 @@ fun WispNavHost(
                                 val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin"
                                 val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, activeSigner)
                                 onUrl(url)
+                            } catch (e: MediaNotCleanException) {
+                                uploadProblem = uploadErrorText(context, e)
                             } catch (_: Exception) { }
                         }
                         groupRoomUploadProgress = null
@@ -2582,6 +2591,9 @@ fun WispNavHost(
                         val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "jpg"
                         val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, activeSigner)
                         callback(url)
+                    } catch (e: MediaNotCleanException) {
+                        uploadProblem = uploadErrorText(context, e)
+                        callback("")
                     } catch (_: Exception) { callback("") }
                 }
             }
@@ -4766,6 +4778,9 @@ fun WispNavHost(
                             val ext = mimeType.substringAfter("/", "png")
                             val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, feedViewModel.signer)
                             onResult(url)
+                        } catch (e: MediaNotCleanException) {
+                            uploadProblem = uploadErrorText(context, e)
+                            onResult("")
                         } catch (e: Exception) {
                             android.util.Log.e("CustomEmoji", "Upload failed: ${e.message}")
                             onResult("")
@@ -5441,6 +5456,8 @@ fun WispNavHost(
                                 val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin"
                                 val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, activeSigner)
                                 onUrl(url)
+                            } catch (e: MediaNotCleanException) {
+                                uploadProblem = uploadErrorText(context, e)
                             } catch (_: Exception) {}
                         }
                     }

@@ -2,10 +2,12 @@ package cooking.zap.app.repo
 
 import android.content.Context
 import android.content.SharedPreferences
+import cooking.zap.app.media.MediaCleaner
 import cooking.zap.app.nostr.Blossom
 import cooking.zap.app.nostr.EncryptedMedia
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
+import cooking.zap.app.ui.util.MediaCompressor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -77,12 +79,26 @@ class BlossomRepository(private val context: Context, pubkeyHex: String? = null)
 
     private fun loadServers(): List<String> = readServersFromPrefs(context, activePubkey)
 
+    /** Every upload passes through here or [uploadEncryptedMedia], so this is where the location goes. */
+    private suspend fun cleaned(bytes: ByteArray, mimeType: String): MediaCleaner.Clean =
+        withContext(Dispatchers.Default) {
+            MediaCleaner.clean(bytes, mimeType) { MediaCompressor.redraw(it)?.bytes }
+        }
+
+    /**
+     * Uploads a photo or video without its location. Throws a
+     * `MediaNotCleanException`, sending nothing, if it can't be removed. A video's
+     * [sourceBytes] are changed in the process.
+     */
     suspend fun uploadMedia(
-        fileBytes: ByteArray,
-        mimeType: String,
+        sourceBytes: ByteArray,
+        sourceMime: String,
         ext: String,
         signer: NostrSigner? = null
     ): String = withContext(Dispatchers.IO) {
+        val clean = cleaned(sourceBytes, sourceMime)
+        val fileBytes = clean.bytes
+        val mimeType = clean.mimeType
         val sha256Hex = Blossom.sha256Hex(fileBytes)
         val authHeader = if (signer != null) {
             Blossom.createUploadAuth(signer, sha256Hex)
@@ -152,18 +168,23 @@ class BlossomRepository(private val context: Context, pubkeyHex: String? = null)
         val nonceHex: String,
         val originalSha256Hex: String,
         val encryptedSha256Hex: String,
-        val originalSize: Long
+        val originalSize: Long,
+        /** What was encrypted, which can differ from what was passed in. */
+        val mimeType: String
     )
 
     /**
      * Encrypt a file with AES-256-GCM and upload the encrypted blob to Blossom.
      * Always uses /upload (not /media) since media processing would corrupt the ciphertext.
+     * The location is removed first, as in [uploadMedia]: the person receiving it would get it.
      */
     suspend fun uploadEncryptedMedia(
-        fileBytes: ByteArray,
-        mimeType: String,
+        sourceBytes: ByteArray,
+        sourceMime: String,
         signer: NostrSigner? = null
     ): EncryptedUploadResult = withContext(Dispatchers.IO) {
+        val clean = cleaned(sourceBytes, sourceMime)
+        val fileBytes = clean.bytes
         val encrypted = EncryptedMedia.encryptFile(fileBytes)
         val sha256Hex = encrypted.encryptedSha256Hex
         val authHeader = if (signer != null) {
@@ -191,7 +212,8 @@ class BlossomRepository(private val context: Context, pubkeyHex: String? = null)
                     nonceHex = encrypted.nonceHex,
                     originalSha256Hex = encrypted.originalSha256Hex,
                     encryptedSha256Hex = encrypted.encryptedSha256Hex,
-                    originalSize = fileBytes.size.toLong()
+                    originalSize = fileBytes.size.toLong(),
+                    mimeType = clean.mimeType
                 )
             } catch (e: Exception) {
                 lastException = e

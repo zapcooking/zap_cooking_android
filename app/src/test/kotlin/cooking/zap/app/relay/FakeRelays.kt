@@ -45,6 +45,15 @@ internal class FakeRelays : AutoCloseable {
     /** Honor a request's `since` too, and always send newest first. `until` and `limit` count either way. */
     @Volatile var pages = false
 
+    /** Host to subscription, for every request that arrived. */
+    val requests = CopyOnWriteArrayList<Pair<String, String>>()
+
+    /** End every request twice, as when the pool asks twice while a relay connects. */
+    @Volatile var endsTwice = false
+
+    /** What to send just before the answer to a request with this name, such as a late answer to an earlier one. */
+    @Volatile var sendsFirst: (String) -> List<String> = { emptyList() }
+
     /** Requests for this kind get no answer, on any host. */
     @Volatile var silentKind: Int? = null
 
@@ -80,6 +89,7 @@ internal class FakeRelays : AutoCloseable {
                             if (listOf("challenge", challenge) in login.tags) loggedIn = true
                         }
                         if (m[0].jsonPrimitive.content != "REQ") return
+                        requests += host to m[1].jsonPrimitive.content
                         if (host in wantsLogin && !loggedIn) {
                             webSocket.send("[\"AUTH\",\"$challenge\"]")
                             webSocket.send("[\"CLOSED\",${m[1]},\"auth-required: log in first\"]")
@@ -88,12 +98,13 @@ internal class FakeRelays : AutoCloseable {
                         if (m.drop(2).any { f -> f.jsonObject["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == silentKind } == true }) return
                         when (mode(host)) {
                             Mode.ANSWERS, Mode.IGNORES_UNTIL -> {
+                                sendsFirst(m[1].jsonPrimitive.content).forEach { webSocket.send(it) }
                                 val held = events.filter { (on, _) -> on == "*" || on == host }.map { it.second }
                                 for (event in m.drop(2).flatMap { newest(held, asRead(host, it.jsonObject)) }.distinct()) {
                                     val json = Json.parseToJsonElement(ClientMessage.event(event)).jsonArray[1]
                                     webSocket.send("""["EVENT",${m[1]},$json]""")
                                 }
-                                webSocket.send("""["EOSE",${m[1]}]""")
+                                repeat(if (endsTwice) 2 else 1) { webSocket.send("""["EOSE",${m[1]}]""") }
                             }
                             Mode.REFUSES -> webSocket.send("""["CLOSED",${m[1]},"error: try later"]""")
                             else -> Unit

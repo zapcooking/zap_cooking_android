@@ -1546,6 +1546,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     fun addTrendingFeedEvent(event: NostrEvent) {
         if (event.created_at > System.currentTimeMillis() / 1000 + 30) return
         if (muteRepo?.isBlocked(event.pubkey) == true) return
+        if (muteRepo?.containsMutedWord(event.content) == true) return
         if (deletedEventsRepo?.isDeleted(event.id) == true) return
 
         when (event.kind) {
