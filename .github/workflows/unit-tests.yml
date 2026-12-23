@@ -16,31 +16,24 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: cause 1
-            ref: 97dd3ec9
-            tests: "--tests *AppBlockedAccountsTest.chat*arrived*live*"
-            runs: 40
+          - name: late answer on the old app code
+            ref: cf340a84fe829f4f37f5bfac5560abb1a00923b9
+            tests: "--tests *AppBlockedAccountsTest.*live* --tests *AppBlockedAccountsTest.*stream*"
+            runs: 3
             busy: 8
-          - name: cause 2
-            ref: 97dd3ec9
-            tests: "--tests *AppBlockedAccountsTest.chat*arrived*live*"
-            runs: 40
-            busy: 8
+            old: '97dd3ec9'
           - name: new 1
-            ref: 4f4224b8d7dd146f44deabe44a88a885d974ff9e
+            ref: cf340a84fe829f4f37f5bfac5560abb1a00923b9
             tests: "--tests *AppBlockedAccountsTest.*live* --tests *AppBlockedAccountsTest.*stream*"
             runs: 30
             busy: 8
+            old: ''
           - name: new 2
-            ref: 4f4224b8d7dd146f44deabe44a88a885d974ff9e
+            ref: cf340a84fe829f4f37f5bfac5560abb1a00923b9
             tests: "--tests *AppBlockedAccountsTest.*live* --tests *AppBlockedAccountsTest.*stream*"
             runs: 30
             busy: 8
-          - name: new 3
-            ref: 4f4224b8d7dd146f44deabe44a88a885d974ff9e
-            tests: "--tests *AppBlockedAccountsTest.*live* --tests *AppBlockedAccountsTest.*stream*"
-            runs: 30
-            busy: 8
+            old: ''
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,16 +48,7 @@ jobs:
           java-version: '21'
       - name: Repeat
         run: |
-          python3 - <<'PY'
-          p = "app/src/test/kotlin/cooking/zap/app/viewmodel/AppBlockedAccountsTest.kt"
-          s = open(p).read()
-          i = s.index("arrived live doesn't use up a scroll"); mark = "        arriveLive(251..310L)\n"
-          assert s.count(mark) == 1 and s.index(mark) > i
-          s = s.replace(mark, """        LiveStreamViewModel::class.java.getDeclaredField("chatHistoryReached").apply { isAccessible = true }.let { println("PROBE next page starts at " + it.get(again)?.let { d -> (d as Long) - (now - 2_000) }) }
-          """.rstrip(" ") + mark)
-          s = s.replace("        assertEquals(257, live.chatMessageCount(streamKey))", "        println(\"PROBE count \" + live.chatMessageCount(streamKey))\n        assertEquals(257, live.chatMessageCount(streamKey))")
-          open(p, "w").write(s)
-          PY
+          if [ -n '${{ matrix.old }}' ]; then git checkout ${{ matrix.old }} -- app/src/main; fi
           set -f
           for t in 1 2 3; do ./gradlew --no-daemon --console=plain compileZapstoreDebugUnitTestKotlin > build.log 2>&1 && break; tail -40 build.log; test $t = 3 && exit 1; sleep 20; done
           for i in $(seq 1 ${{ matrix.busy }}); do (while :; do :; done) & done
