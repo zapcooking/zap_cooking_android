@@ -217,6 +217,16 @@ class PostRelaysFeedsTest {
         assertEquals((busy.take(100) + sparse.filter { it.created_at >= busy[99].created_at }).sortedByDescending { it.created_at }, vm.notes.value)
         scrollToEnd(vm)
         assertEquals((busy + sparse).sortedByDescending { it.created_at }, vm.notes.value)
+
+        // Both have sent everything, so the end of the list on screen asks for nothing more.
+        fun asked() = relays.requests.count { (_, sub) -> sub.startsWith("onlyfood-") && !sub.startsWith("onlyfood-disc-") }
+        val before = asked()
+        repeat(5) {
+            vm.loadMore()
+            runBlocking { delay(100) }
+            until("nothing loading") { !vm.isPaging.value }
+        }
+        assertEquals("requests after the end", 0, asked() - before)
     }
 
     @Test fun `OnlyFood keeps date order and every post with 24 hours saved, and after a refresh`() {
