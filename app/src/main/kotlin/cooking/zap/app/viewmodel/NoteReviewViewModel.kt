@@ -20,6 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -136,6 +137,9 @@ class NoteReviewViewModel @JvmOverloads constructor(
     private var inAppPayJob: Job? = null
     private var resumeJob: Job? = null
 
+    /** Goes up with every opened sheet and every purchase, so a late invoice can tell it's no longer the newest. */
+    private var purchase = 0
+
     /** Rotation memory so consecutive dead-ends never repeat verbatim. */
     private var lastDeadEndLine: String? = null
 
@@ -160,6 +164,7 @@ class NoteReviewViewModel @JvmOverloads constructor(
         prefs: PendingInvoiceStore? = null,
     ) {
         cancelAllWork()
+        purchase++
         _state.value = UiState(parent = parent, imageUrls = imageUrls)
         if (api != null && signer != null && prefs != null) {
             resumePendingInvoice(api, signer, prefs)
@@ -321,6 +326,7 @@ class NoteReviewViewModel @JvmOverloads constructor(
         }
 
         payJob?.cancel()
+        val thisPurchase = ++purchase
         payJob = viewModelScope.launch {
             // Resolve any outstanding invoice BEFORE minting (web
             // `startPayment` parity) — an overwrite would orphan a
@@ -330,6 +336,9 @@ class NoteReviewViewModel @JvmOverloads constructor(
                     ?.let { LiveInvoice(it.invoiceId, it.bolt11, it.expiresAtMillis) }
             if (prior != null) {
                 val status = api.checkCreditStatus(signer, prior.invoiceId)
+                // A check that fails after a close or Back comes back as an ordinary
+                // error, which counts as pending below: without this it would pay.
+                ensureActive()
                 if (status is CreditStatusResult.Success &&
                     NoteReview.pollActionForStatus(status.status) == NoteReview.PollAction.CREDITED
                 ) {
@@ -360,34 +369,42 @@ class NoteReviewViewModel @JvmOverloads constructor(
 
             // The mint and its persistence run NonCancellable (audit S2):
             // Back or sheet-close mid-mint must not discard a server-minted
-            // invoice — once the response exists it is ALWAYS recorded, so
-            // the resume/reuse paths can find it. Bounded by the HTTP
+            // invoice — once the response exists it is recorded, so the
+            // resume/reuse paths can find it. The one exception is when a
+            // later purchase has saved its own. Bounded by the HTTP
             // client's timeouts.
+            val savedBefore = prefs?.loadPendingInvoice(signer.pubkeyHex)
             val result = withContext(NonCancellable) {
                 val minted = api.requestCreditInvoice(signer)
                 if (minted is CreditInvoiceResult.Success) {
-                    _state.update {
-                        it.copy(
-                            invoice = LiveInvoice(minted.invoiceId, minted.bolt11, minted.expiresAtMillis),
+                    // A late invoice belongs to the sheet and purchase that asked for it:
+                    // it's saved, but never shown in, or saved over, a newer one.
+                    val newest = thisPurchase == purchase
+                    if (newest) {
+                        _state.update {
+                            it.copy(
+                                invoice = LiveInvoice(minted.invoiceId, minted.bolt11, minted.expiresAtMillis),
+                            )
+                        }
+                    }
+                    val savedNow = prefs?.loadPendingInvoice(signer.pubkeyHex)
+                    if (newest || savedNow == null || savedNow == savedBefore) {
+                        prefs?.storePendingInvoice(
+                            StoredInvoice(minted.invoiceId, minted.bolt11, minted.expiresAtMillis, signer.pubkeyHex),
                         )
                     }
-                    prefs?.storePendingInvoice(
-                        StoredInvoice(minted.invoiceId, minted.bolt11, minted.expiresAtMillis, signer.pubkeyHex),
-                    )
                 }
                 minted
             }
+            // If the sheet was closed or left meanwhile, stop here: no wallet
+            // payment and no status checks.
+            ensureActive()
             when (result) {
                 is CreditInvoiceResult.Success -> {
-                    // Only continue into polling/payment if the member is
-                    // still on the payment screen — a Back during the mint
-                    // leaves the invoice stored for reuse, nothing more.
-                    if (_state.value.phase == NoteReview.Phase.PAYING) {
-                        // Poll first (invariant 4) — payment routing and the
-                        // QR/copy/intent affordances come strictly after.
-                        startPoll(api, signer, result.invoiceId, prefs)
-                        routePayment(result.bolt11, wallet)
-                    }
+                    // Poll first (invariant 4) — payment routing and the
+                    // QR/copy/intent affordances come strictly after.
+                    startPoll(api, signer, result.invoiceId, prefs)
+                    routePayment(result.bolt11, wallet)
                 }
                 CreditInvoiceResult.SignFailed -> _state.update {
                     it.copy(phase = NoteReview.Phase.UPSELL, payError = NoteReview.SIGN_FAILED_LINE)
