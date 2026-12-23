@@ -45,6 +45,9 @@ internal class FakeRelays : AutoCloseable {
     /** Answer like a real relay: newest first, and no more than a request's `since`, `until` and `limit` allow. */
     @Volatile var pages = false
 
+    /** What to send just before the answer to a request with this name, such as a late answer to an earlier one. */
+    @Volatile var sendsFirst: (String) -> List<String> = { emptyList() }
+
     /** Requests for this kind get no answer, on any host. */
     @Volatile var silentKind: Int? = null
 
@@ -87,6 +90,7 @@ internal class FakeRelays : AutoCloseable {
                         if (m.drop(2).any { f -> f.jsonObject["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == silentKind } == true }) return
                         when (mode(host)) {
                             Mode.ANSWERS -> {
+                                sendsFirst(m[1].jsonPrimitive.content).forEach { webSocket.send(it) }
                                 val filters = m.drop(2).map { it.jsonObject }
                                 var held = events.filter { (on, event) ->
                                     (on == "*" || on == host) && filters.any { matches(event, it) }

@@ -51,6 +51,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.File
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Accounts the app blocks for everyone show on no screen, and never enter the member's own
@@ -435,13 +436,23 @@ class AppBlockedAccountsTest {
         }
     }
 
-    @Test fun `a stream opened again doesn't take an answer meant for its earlier screen`() = runBlocking {
-        relays.events += "*" to chat(cook, 1)
+    @Test fun `a late answer to a stream's earlier screen hides no messages`() = runBlocking {
+        val before = (1..130L).map { chat(cook, it) }.onEach { relays.events += "*" to it }
         val live = liveChats()
-        // An answer is told apart by the name of its request.
-        val request = LiveStreamViewModel::class.java.getDeclaredField("chatHistorySubId").apply { isAccessible = true }
-        val names = List(2) { openStream(live).let { screen -> request.get(screen).also { screen.cleanup(pool) } } }
-        assertEquals("$names", 2, names.filterNotNull().toSet().size)
+        val first = openStream(live)
+        until { live.chatMessageCount(streamKey) == 50 }
+        val name = LiveStreamViewModel::class.java.getDeclaredField("chatHistorySubId").apply { isAccessible = true }.get(first)
+        first.cleanup(pool)
+
+        // Missed while the stream is closed.
+        (131..250L).forEach { relays.events += "*" to chat(cook, it) }
+        // Opened again, the relay first repeats its answer to the earlier screen, then answers this one.
+        val late = AtomicReference(before.takeLast(50).map { """["EVENT","$name",${json(it)}]""" } + """["EOSE","$name"]""")
+        relays.sendsFirst = { if (it.startsWith("live-chat-hist-")) late.getAndSet(emptyList()) else emptyList() }
+        val again = openStream(live)
+        assertTrue(late.get().isEmpty())
+        repeat(10) { if (again.hasMoreChatHistory.value) again.scrollUp() }
+        until { live.chatMessageCount(streamKey) == 250 }
     }
 
     @Test fun `chat that arrived live doesn't use up a scroll`() = runBlocking {
