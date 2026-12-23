@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.ime
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
@@ -101,6 +103,7 @@ import cooking.zap.app.ui.screen.SocialGraphScreen
 import cooking.zap.app.ui.screen.BookmarkSetScreen
 import cooking.zap.app.ui.screen.ArticleScreen
 import cooking.zap.app.ui.screen.VideoScreen
+import cooking.zap.app.ui.screen.COOKING_CONTROLS_HEIGHT
 import cooking.zap.app.ui.screen.CookingScreen
 import cooking.zap.app.ui.screen.RecipeDetailScreen
 import cooking.zap.app.ui.screen.RecipeComposeScreen
@@ -5597,7 +5600,10 @@ fun WispNavHost(
             pipFullScreenVideoUrl = url
             pipFullScreenStartPosition = positionMs
         },
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier.fillMaxSize(),
+        bottomClear = if (currentRoute == Routes.COOKING) {
+            COOKING_CONTROLS_HEIGHT + WindowInsets.systemBars.asPaddingValues().calculateBottomPadding()
+        } else 76.dp,
     )
 
     if (pipFullScreenVideoUrl != null) {

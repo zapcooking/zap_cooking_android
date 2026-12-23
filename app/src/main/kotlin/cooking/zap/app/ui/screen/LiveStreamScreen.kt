@@ -181,9 +181,24 @@ fun LiveStreamScreen(
     // The stream's real aspect ratio, reported by the player once the decoder
     // knows it (16:9 until then).
     var pipAspectRatio by remember { mutableFloatStateOf(16f / 9f) }
-    DisposableEffect(context) {
+    // The page keeps the screen on until the stream first plays. From then on
+    // only the player's own claim counts, so a paused or ended stream lets the
+    // screen sleep.
+    var streamHasPlayed by remember { mutableStateOf(false) }
+    DisposableEffect(streamPlayer) {
+        val player = streamPlayer ?: return@DisposableEffect onDispose {}
+        val listener = object : androidx.media3.common.Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                if (playing) streamHasPlayed = true
+            }
+        }
+        player.addListener(listener)
+        if (player.isPlaying) streamHasPlayed = true
+        onDispose { player.removeListener(listener) }
+    }
+    DisposableEffect(context, streamHasPlayed) {
         val screenOnOwner = Any()
-        context.updateKeepScreenOn(screenOnOwner, true)
+        context.updateKeepScreenOn(screenOnOwner, !streamHasPlayed)
         onDispose { context.updateKeepScreenOn(screenOnOwner, false) }
     }
 

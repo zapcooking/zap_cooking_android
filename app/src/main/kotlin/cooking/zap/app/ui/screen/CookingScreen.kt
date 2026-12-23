@@ -62,6 +62,10 @@ private val SHORT_SCREEN = 480.dp
 private val BIG_BUTTON = 56.dp
 private val SWIPE_DISTANCE = 56.dp
 
+/** Room for the ingredients handle and the Back and Next row, with a little to
+ *  spare. The floating video stays above it. */
+internal val COOKING_CONTROLS_HEIGHT = 144.dp
+
 /**
  * One recipe step at a time, readable from the counter, with the screen on
  * until the cook leaves. The step and the ingredients scroll inside their own

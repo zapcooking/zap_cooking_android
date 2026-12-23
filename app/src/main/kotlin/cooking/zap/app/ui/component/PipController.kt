@@ -46,6 +46,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import android.view.TextureView
 import androidx.compose.ui.platform.LocalContext
@@ -131,7 +132,10 @@ fun FloatingVideoPlayer(
     /** A live stream minimized with its [PipStreamRef]: tap returns to the
      * stream page (player + chat) instead of the bare fullscreen player. */
     onReturnToStream: ((hostPubkey: String, dTag: String, relayHint: String?) -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    /** Kept free at the bottom. The default clears the bottom navigation bar,
+     * which this overlays. */
+    bottomClear: Dp = 76.dp,
 ) {
     val state by PipController.pipState.collectAsState()
     val currentState = state
@@ -175,8 +179,7 @@ fun FloatingVideoPlayer(
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val density = LocalDensity.current
             val marginPx = with(density) { 12.dp.roundToPx() }
-            // Clears the bottom navigation bar, which overlays this Box.
-            val bottomClearPx = with(density) { 76.dp.roundToPx() }
+            val bottomClearPx = with(density) { bottomClear.roundToPx() }
             val playerW = with(density) { pipWidth.roundToPx() }
             val playerH = with(density) { pipHeight.roundToPx() }
             val tabW = with(density) { tabWidth.roundToPx() }
@@ -224,7 +227,7 @@ fun FloatingVideoPlayer(
                     modifier = Modifier
                         .offset { IntOffset(tabOffset.x, tabOffset.y) }
                         .size(tabWidth, tabHeight)
-                        .pointerInput(Unit) {
+                        .pointerInput(maxTabY) {
                             // Vertical-only slide: x stays docked to the edge.
                             detectDragGestures { change, dragAmount ->
                                 change.consume()
@@ -287,13 +290,14 @@ fun FloatingVideoPlayer(
 
                 Box(
                     modifier = Modifier
-                        .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+                        // Clamped here too: the space can shrink while it's open.
+                        .offset { clampToScreen(IntOffset(offsetX.roundToInt(), offsetY.roundToInt())) }
                         .width(pipWidth)
                         .height(pipHeight)
                         .shadow(8.dp, RoundedCornerShape(12.dp))
                         .clip(RoundedCornerShape(12.dp))
                         .background(Color.Black)
-                        .pointerInput(pipState.url) {
+                        .pointerInput(pipState.url, maxX, maxY) {
                             // Free drag, clamped on-screen (see clampToScreen
                             // and the coerce bounds below).
                             detectDragGestures { change, dragAmount ->
