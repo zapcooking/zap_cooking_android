@@ -1963,4 +1963,13 @@
     <string name="inbox_problem_relay_failed">We couldn\'t check the new inbox, so nothing was changed. Try again in a few minutes. If your signer app asks you to log in, approve it.</string>
     <string name="inbox_problem_not_signed">Your new inbox setting wasn\'t approved, so nothing was changed. Try again and approve it.</string>
     <string name="inbox_problem_not_saved">We couldn\'t confirm that your new inbox setting was saved. Try again.</string>
+
+    <!-- Step-by-step cooking. Same words as the iOS and web apps. -->
+    <string name="cooking_exit">Exit</string>
+    <string name="cooking_step_position">Step %1$d of %2$d</string>
+    <string name="cooking_add_timer">Add timer</string>
+    <string name="cooking_ingredients">Ingredients</string>
+    <string name="cooking_ingredients_count">Ingredients · %1$d</string>
+    <string name="cooking_servings">Servings: %1$s</string>
+    <string name="cooking_no_ingredients">No ingredients</string>
 </resources>

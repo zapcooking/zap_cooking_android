@@ -68,8 +68,8 @@ import cooking.zap.app.ui.util.noteZapOfferable
  * appended below the body — zapping a recipe is the core on-brand action. The
  * byline and "Start cooking" button are passed as [recipeBody] header slots.
  *
- * Scope (concern 1.3): the comment THREAD is deferred; cook mode is wired in
- * 1.4 via [onStartCooking] (when null, no button renders).
+ * Scope (concern 1.3): the comment THREAD is deferred. [onStartCooking] opens
+ * step-by-step cooking (when null, no button renders).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -77,6 +77,8 @@ fun RecipeDetailScreen(
     viewModel: cooking.zap.app.viewmodel.RecipeDetailViewModel,
     eventRepo: EventRepository,
     onBack: () -> Unit,
+    multiplier: Double,
+    onMultiplierChange: (Double) -> Unit,
     onShare: (() -> Unit)? = null,
     onProfileClick: (String) -> Unit = {},
     onHashtagClick: ((String) -> Unit)? = null,
@@ -133,8 +135,6 @@ fun RecipeDetailScreen(
 
     val authorPubkey = recipe?.author
     val profile = remember(authorPubkey, profileVersion) { authorPubkey?.let { eventRepo.getProfileData(it) } }
-
-    var multiplier by remember { mutableStateOf(1.0) }
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -259,7 +259,7 @@ fun RecipeDetailScreen(
                     recipeBody(
                         recipe = current,
                         multiplier = multiplier,
-                        onMultiplierChange = { multiplier = it },
+                        onMultiplierChange = onMultiplierChange,
                         onHashtagClick = onHashtagClick,
                         heroAlt = heroAlt,
                         headerAuthorSlot = {
@@ -281,7 +281,7 @@ fun RecipeDetailScreen(
                             }
                         },
                         headerTrailingSlot = {
-                            if (onStartCooking != null && current.content.directions.isNotEmpty()) {
+                            if (onStartCooking != null && hasSteps(current)) {
                                 Spacer(Modifier.height(12.dp))
                                 androidx.compose.material3.Button(onClick = { onStartCooking(current) }) {
                                     Text("Start cooking")
@@ -398,3 +398,5 @@ fun RecipeDetailScreen(
     }
 }
 
+/** Start cooking shows only for a recipe with at least one direction. */
+internal fun hasSteps(recipe: RecipeParser.Recipe): Boolean = recipe.content.directions.isNotEmpty()

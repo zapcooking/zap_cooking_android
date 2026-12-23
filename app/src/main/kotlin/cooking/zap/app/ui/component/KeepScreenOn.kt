@@ -5,6 +5,12 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.view.Window
 import android.view.WindowManager
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.WeakHashMap
@@ -60,4 +66,31 @@ private val windowClaims = ScreenOnClaims<Window> { window, on ->
  */
 internal fun Context.updateKeepScreenOn(owner: Any, wanted: Boolean) {
     findHostActivity()?.window?.let { windowClaims.update(it, owner, wanted) }
+}
+
+/** [claim] is true from ON_START to ON_STOP: shown, with the app in front. */
+internal fun screenOnWhileShown(claim: (Boolean) -> Unit) = LifecycleEventObserver { _, event ->
+    when (event) {
+        Lifecycle.Event.ON_START -> claim(true)
+        Lifecycle.Event.ON_STOP -> claim(false)
+        else -> Unit
+    }
+}
+
+/** Keeps the screen on while the calling screen is shown and the app is in
+ *  front, however the cook leaves it. */
+@Composable
+internal fun KeepScreenOnWhileShown() {
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(context, lifecycle) {
+        val owner = Any()
+        // Added while already started, it is told ON_START right away.
+        val observer = screenOnWhileShown { context.updateKeepScreenOn(owner, it) }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            context.updateKeepScreenOn(owner, false)
+        }
+    }
 }

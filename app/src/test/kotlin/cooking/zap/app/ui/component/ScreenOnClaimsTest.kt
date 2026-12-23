@@ -1,5 +1,8 @@
 package cooking.zap.app.ui.component
 
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -84,5 +87,40 @@ class ScreenOnClaimsTest {
         claims.update(window, cooking, false)
         assertFalse(window.screenOn)
         assertTrue(rebuilt.screenOn)
+    }
+
+    private class FakeScreen : LifecycleOwner {
+        val registry = LifecycleRegistry.createUnsafe(this)
+        override val lifecycle: Lifecycle get() = registry
+    }
+
+    @Test
+    fun `cooking holds the screen on only while the app is in front`() {
+        val screen = FakeScreen()
+        screen.registry.currentState = Lifecycle.State.STARTED
+        screen.registry.addObserver(screenOnWhileShown { claims.update(window, cooking, it) })
+        assertTrue("already shown when it starts watching", window.screenOn)
+        screen.registry.currentState = Lifecycle.State.RESUMED
+        assertTrue(window.screenOn)
+        // To another app and back.
+        screen.registry.currentState = Lifecycle.State.CREATED
+        assertFalse(window.screenOn)
+        screen.registry.currentState = Lifecycle.State.RESUMED
+        assertTrue(window.screenOn)
+        // Exit, Done and the back gesture all end the screen.
+        screen.registry.currentState = Lifecycle.State.DESTROYED
+        assertFalse(window.screenOn)
+    }
+
+    @Test
+    fun `coming back to the app doesn't disturb a video's claim`() {
+        val screen = FakeScreen()
+        screen.registry.addObserver(screenOnWhileShown { claims.update(window, cooking, it) })
+        screen.registry.currentState = Lifecycle.State.RESUMED
+        claims.update(window, video, true)
+        screen.registry.currentState = Lifecycle.State.DESTROYED
+        assertTrue(window.screenOn)
+        claims.update(window, video, false)
+        assertFalse(window.screenOn)
     }
 }
