@@ -3215,7 +3215,7 @@ internal fun InlineVideoPlayerWithFullscreen(
             }
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
-                context.updateKeepScreenOn(playing)
+                context.updateKeepScreenOn(this, playing)
                 if (!playing && player.playbackState == Player.STATE_READY) {
                     userPaused = true
                 }
@@ -3225,6 +3225,9 @@ internal fun InlineVideoPlayerWithFullscreen(
             }
         }
         player.addListener(listener)
+        // A video taken back from the mini player is already playing, so no
+        // change is reported.
+        context.updateKeepScreenOn(listener, player.isPlaying)
         if (playOnCreate) {
             playOnCreate = false
             activeVideoUrl.value = url
@@ -3238,7 +3241,7 @@ internal fun InlineVideoPlayerWithFullscreen(
             resumePositionMs = player.currentPosition
             isPlaying = false
             isBuffering = false
-            context.updateKeepScreenOn(false)
+            context.updateKeepScreenOn(listener, false)
             exoPlayer = null
             // Only release if not handed off to PiP
             if (PipController.pipState.value?.url != url) {
@@ -3571,7 +3574,7 @@ private fun InlineVideoPlayer(url: String, modifier: Modifier = Modifier) {
             }
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
-                context.updateKeepScreenOn(playing)
+                context.updateKeepScreenOn(this, playing)
                 if (!playing && player.playbackState == Player.STATE_READY) {
                     userPaused = true
                 }
@@ -3581,6 +3584,9 @@ private fun InlineVideoPlayer(url: String, modifier: Modifier = Modifier) {
             }
         }
         player.addListener(listener)
+        // A video taken back from the mini player is already playing, so no
+        // change is reported.
+        context.updateKeepScreenOn(listener, player.isPlaying)
         if (playOnCreate) {
             playOnCreate = false
             activeVideoUrl.value = url
@@ -3593,7 +3599,7 @@ private fun InlineVideoPlayer(url: String, modifier: Modifier = Modifier) {
             resumePositionMs = player.currentPosition
             isPlaying = false
             isBuffering = false
-            context.updateKeepScreenOn(false)
+            context.updateKeepScreenOn(listener, false)
             exoPlayer = null
             if (PipController.pipState.value?.url != url) {
                 player.release()

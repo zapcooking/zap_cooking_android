@@ -273,13 +273,15 @@ fun FloatingVideoPlayer(
                     val listener = object : Player.Listener {
                         override fun onIsPlayingChanged(playing: Boolean) {
                             isPlaying = playing
-                            context.updateKeepScreenOn(playing)
+                            context.updateKeepScreenOn(this, playing)
                         }
                     }
                     pipState.player.addListener(listener)
+                    // A handed-over video is already playing, so no change is reported.
+                    context.updateKeepScreenOn(listener, pipState.player.isPlaying)
                     onDispose {
                         pipState.player.removeListener(listener)
-                        context.updateKeepScreenOn(false)
+                        context.updateKeepScreenOn(listener, false)
                     }
                 }
 

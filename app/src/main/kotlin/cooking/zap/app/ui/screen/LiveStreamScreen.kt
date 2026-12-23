@@ -102,6 +102,7 @@ import cooking.zap.app.ui.component.MediaMeta
 import cooking.zap.app.ui.component.PipController
 import cooking.zap.app.ui.component.ProfilePicture
 import cooking.zap.app.ui.component.RichContent
+import cooking.zap.app.ui.component.updateKeepScreenOn
 import cooking.zap.app.viewmodel.LiveStreamViewModel
 import kotlinx.coroutines.launch
 
@@ -181,11 +182,9 @@ fun LiveStreamScreen(
     // knows it (16:9 until then).
     var pipAspectRatio by remember { mutableFloatStateOf(16f / 9f) }
     DisposableEffect(context) {
-        val window = context.findHostActivity()?.window
-        window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        onDispose {
-            window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
+        val screenOnOwner = Any()
+        context.updateKeepScreenOn(screenOnOwner, true)
+        onDispose { context.updateKeepScreenOn(screenOnOwner, false) }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
