@@ -97,6 +97,7 @@ import cooking.zap.app.R
 import cooking.zap.app.ui.component.NoteActions
 import cooking.zap.app.ui.component.IntelligenceMenu
 import cooking.zap.app.ui.component.EmojiLibrarySheet
+import cooking.zap.app.ui.component.PostsNotLoaded
 import cooking.zap.app.ui.component.pendingEmojiReactCallback
 import cooking.zap.app.ui.component.GalleryCard
 import cooking.zap.app.ui.component.isGalleryEvent
@@ -1159,6 +1160,10 @@ fun FeedScreen(
                                     onRetry = { viewModel.retryRelayFeed() }
                                 )
                             }
+                            (feedType == FeedType.TRENDING || feedType == FeedType.ONLY_FOOD) &&
+                                relayFeedStatus is RelayFeedStatus.ConnectionFailed -> {
+                                PostsNotLoaded(onRetry = { viewModel.setFeedType(feedType) })
+                            }
                             feedType == FeedType.TRENDING -> {
                                 RelayFeedEmptyState(
                                     status = relayFeedStatus,
@@ -1168,13 +1173,6 @@ fun FeedScreen(
                             }
                             feedType == FeedType.ONLY_FOOD && relayFeedStatus is RelayFeedStatus.Subscribing -> {
                                 CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                            }
-                            feedType == FeedType.ONLY_FOOD && relayFeedStatus is RelayFeedStatus.ConnectionFailed -> {
-                                RelayFeedEmptyState(
-                                    status = relayFeedStatus,
-                                    relayUrl = "",
-                                    onRetry = { viewModel.setFeedType(FeedType.ONLY_FOOD) }
-                                )
                             }
                             initLoadingState != InitLoadingState.Done -> {
                                 CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)

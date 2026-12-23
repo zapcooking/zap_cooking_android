@@ -191,21 +191,60 @@ class PostRelaysFeedsTest {
         assertEquals(listOf(ok), vm.notes.value)
     }
 
-    @Test fun `scrolling OnlyFood reaches posts only one relay holds`() {
-        // Primal's newest 100 cover 100 minutes. Ditto's cover far more, but it lacks these.
-        val busy = (0 until 160).map { post(now - it * 60L) }
-        val sparse = (0 until 105).map { post(now - it * 600L - 7) }
-        hold(primal, *busy.toTypedArray())
-        hold(ditto, *sparse.toTypedArray())
-        val vm = onlyFood()
-        until("first page") { vm.notes.value.size >= 200 && !vm.isLoading.value }
-        repeat(4) {
+    /** Scrolls until nothing new comes. After each page the list must be in date order, with the old rows unmoved. */
+    private fun scrollToEnd(vm: OnlyFoodFeedViewModel) {
+        repeat(12) {
+            val before = vm.notes.value
             vm.loadMore()
             runBlocking { delay(300) }
             until("page $it") { !vm.isPaging.value }
+            val after = vm.notes.value
+            assertEquals("page $it moved rows", before, after.take(before.size))
+            assertEquals("page $it order", after.sortedByDescending { p -> p.created_at }, after)
         }
-        assertEquals((busy + sparse).map { it.id }.toSet(), vm.notes.value.map { it.id }.toSet())
-        assertEquals(265, vm.notes.value.size)
+    }
+
+    // Primal's newest 100 cover 100 minutes. Ditto's cover far more, but it lacks Primal's.
+    private val busy by lazy { (0 until 160).map { post(now - it * 60L) } }
+    private val sparse by lazy { (0 until 105).map { post(now - it * 600L - 7) } }
+
+    @Test fun `scrolling OnlyFood shows every post of both relays, in date order`() {
+        hold(primal, *busy.toTypedArray())
+        hold(ditto, *sparse.toTypedArray())
+        val vm = onlyFood()
+        until("first page") { busy[0] in vm.notes.value && !vm.isLoading.value }
+        // Only the hours both have covered: Ditto's older posts wait for the next pages.
+        assertEquals((busy.take(100) + sparse.filter { it.created_at >= busy[99].created_at }).sortedByDescending { it.created_at }, vm.notes.value)
+        scrollToEnd(vm)
+        assertEquals((busy + sparse).sortedByDescending { it.created_at }, vm.notes.value)
+    }
+
+    @Test fun `OnlyFood keeps date order and every post with 24 hours saved, and after a refresh`() {
+        hold(primal, *busy.toTypedArray())
+        hold(ditto, *sparse.toTypedArray())
+        val saved = (0 until 48).map { post(now - it * 1800L - 11) }
+        saved.forEach(repo::cacheEvent)
+        val all = (busy + sparse + saved).sortedByDescending { it.created_at }
+        val vm = onlyFood()
+        until("first page") { busy[0] in vm.notes.value && !vm.isLoading.value }
+        scrollToEnd(vm)
+        assertEquals(all, vm.notes.value)
+        vm.refresh()
+        runBlocking { delay(300) }
+        until("refreshed") { !vm.isRefreshing.value }
+        assertEquals(all.take(vm.notes.value.size), vm.notes.value)
+        scrollToEnd(vm)
+        assertEquals(all, vm.notes.value)
+    }
+
+    @Test fun `scrolling OnlyFood goes on with one relay down`() {
+        hold(primal, *busy.toTypedArray())
+        hold(ditto, *sparse.toTypedArray())
+        relays.modes[primal] = FakeRelays.Mode.DOWN
+        val vm = onlyFood()
+        until("first page") { sparse[0] in vm.notes.value && !vm.isLoading.value }
+        scrollToEnd(vm)
+        assertEquals(sparse, vm.notes.value)
     }
 
     // ---- trending ---------------------------------------------------------------

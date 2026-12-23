@@ -141,39 +141,144 @@ class PostReaderTest {
 
     // ---- paging ---------------------------------------------------------------
 
-    private fun PostPages.sent(url: String, oldest: Long?) = record(url, PostRead(true, if (oldest == null) 0 else 100, oldest))
+    private fun PostPages.sent(vararg oldest: Pair<String, Long?>) =
+        record(oldest.associate { (url, at) -> url to PostRead(true, if (at == null) 0 else 100, at) })
 
     @Test fun `the next page starts where the relay that got least far back stopped`() {
         val pages = PostPages()
         assertNull(pages.nextUntil())
         assertFalse(pages.atEnd())
-        pages.sent("a", now - 4 * 3600)
-        pages.sent("b", now - 13 * 3600)
+        pages.sent("a" to now - 4 * 3600, "b" to now - 13 * 3600)
         assertEquals(now - 4 * 3600 - 1, pages.nextUntil())
-        pages.sent("a", now - 8 * 3600)
+        pages.sent("a" to now - 8 * 3600)
         assertEquals(now - 8 * 3600 - 1, pages.nextUntil())
         // Reading the newest posts again doesn't undo that.
-        pages.sent("a", now)
+        pages.sent("a" to now)
         assertEquals(now - 8 * 3600 - 1, pages.nextUntil())
     }
 
     @Test fun `a relay that has no more, or stops answering, doesn't hold the other back`() {
         val pages = PostPages()
-        pages.sent("a", now - 4)
-        pages.sent("b", now - 13)
-        pages.record("a", PostRead(false))
-        assertEquals(now - 14, pages.nextUntil())
-        // Nobody answers: carry on from there later, this isn't the end.
-        pages.record("b", PostRead(false))
-        assertEquals(now - 5, pages.nextUntil())
+        pages.sent("a" to now - 4, "b" to now - 13)
+        pages.record(mapOf("a" to PostRead(false), "b" to PostRead(true, 100, now - 20)))
+        assertEquals(now - 21, pages.nextUntil())
+        // Nobody answers: the same page is asked again later. Not further up, where posts are shown already.
+        pages.record(mapOf("a" to PostRead(false), "b" to PostRead(false)))
+        assertEquals(now - 21, pages.nextUntil())
         assertFalse(pages.atEnd())
-        pages.sent("a", null)
+        pages.sent("a" to null)
         assertFalse(pages.atEnd())
-        assertEquals(now - 14, pages.nextUntil())
-        pages.sent("b", null)
+        assertEquals(now - 21, pages.nextUntil())
+        pages.sent("b" to null)
         assertNull(pages.nextUntil())
         assertTrue(pages.atEnd())
         pages.clear()
         assertFalse(pages.atEnd())
+    }
+
+    @Test fun `one relay with nothing at all isn't the end while the other is down`() {
+        val pages = PostPages()
+        pages.startAt(now)
+        pages.record(mapOf("a" to PostRead(true), "b" to PostRead(false)))
+        assertEquals(now, pages.nextUntil())
+        assertFalse(pages.atEnd())
+    }
+
+    // ---- paging with saved posts on screen ------------------------------------
+
+    /** Two relays, 100 posts a page: 25 an hour on the first, 8 on the second, as measured. Dates are seconds back. */
+    private inner class Tab(hours: Int = 200) {
+        val held = mapOf(
+            "a" to (0 until hours * 25).map { now - it * 144L },
+            "b" to (0 until hours * 8).map { now - it * 450L - 1 },
+        )
+        val down = mutableSetOf<String>()
+        val shown = sortedSetOf<Long>()
+        val pages = SavedPostPages()
+        var asked = 0
+
+        fun read(until: Long, since: Long?): Map<String, PostRead> {
+            asked++
+            return held.mapValues { (url, posts) ->
+                if (url in down) return@mapValues PostRead(false)
+                val sent = posts.filter { it <= until && it >= (since ?: 0) }.take(100)
+                shown += sent
+                PostRead(true, sent.size, sent.lastOrNull())
+            }
+        }
+        fun openOrRefresh() = pages.newestRead(read(now, null), shown.firstOrNull())
+        fun tap() = runBlocking { pages.loadOlder({ shown.firstOrNull() }) { until, since -> read(until, since) } }
+        fun missing(from: Long = shown.first()) = held.filterKeys { it !in down }.values.flatten().filter { it >= from && it !in shown }
+        /** Every tap must show something below what was the oldest post. */
+        fun tapReachesDeeper() {
+            val before = shown.first()
+            assertTrue(tap())
+            assertTrue("nothing new at the bottom", shown.first() < before)
+        }
+    }
+
+    @Test fun `each tap adds posts at the bottom, and no hours are left out`() {
+        val tab = Tab()
+        tab.openOrRefresh()
+        repeat(6) { tab.tapReachesDeeper() }
+        // The deepest hours can still wait for the first relay, so look above where it stopped.
+        assertEquals(emptyList<Long>(), tab.missing(from = now - 24 * 3600))
+    }
+
+    @Test fun `with 24 or 48 hours of saved posts, the first tap continues below them`() {
+        for (hours in listOf(24, 48)) {
+            val tab = Tab()
+            // Saved posts are only some of what the relays hold.
+            tab.shown += tab.held.values.flatten().filter { it >= now - hours * 3600 }.filterIndexed { i, _ -> i % 5 == 0 }
+            tab.openOrRefresh()
+            repeat(15) { tab.tapReachesDeeper() }
+            assertEquals("$hours", emptyList<Long>(), tab.missing(from = now - (hours + 12) * 3600L))
+            assertTrue("${tab.asked} reads", tab.asked <= 1 + 15 * 3)
+        }
+    }
+
+    @Test fun `after a refresh Load more goes on from the bottom`() {
+        val tab = Tab()
+        tab.openOrRefresh()
+        repeat(5) { tab.tapReachesDeeper() }
+        tab.openOrRefresh()
+        repeat(8) { tab.tapReachesDeeper() }
+        assertEquals(emptyList<Long>(), tab.missing(from = now - 40 * 3600))
+    }
+
+    @Test fun `saved posts fewer than the first page change nothing`() {
+        val tab = Tab()
+        tab.shown += tab.held.getValue("a").take(20)
+        tab.openOrRefresh()
+        repeat(6) { tab.tapReachesDeeper() }
+        assertEquals(emptyList<Long>(), tab.missing(from = now - 24 * 3600))
+    }
+
+    @Test fun `a relay that is down or has nothing older doesn't stop the other`() {
+        for (url in listOf("a", "b")) {
+            val tab = Tab()
+            tab.down += url
+            tab.openOrRefresh()
+            repeat(4) { tab.tapReachesDeeper() }
+            assertEquals(url, emptyList<Long>(), tab.missing())
+        }
+        // Both have 20 hours. At the end a tap answers, with nothing more.
+        val tab = Tab(hours = 20)
+        tab.openOrRefresh()
+        repeat(12) { assertTrue(tab.tap()) }
+        assertEquals(emptyList<Long>(), tab.missing(from = 0))
+    }
+
+    @Test fun `nothing reached says so, and paging goes on from saved posts`() {
+        val tab = Tab()
+        tab.shown += tab.held.getValue("a").take(300)
+        tab.down += listOf("a", "b")
+        tab.openOrRefresh()
+        assertFalse(tab.tap())
+        tab.down.clear()
+        tab.tapReachesDeeper()
+        tab.openOrRefresh()
+        repeat(8) { tab.tapReachesDeeper() }
+        assertEquals(emptyList<Long>(), tab.missing(from = now - 20 * 3600))
     }
 }
