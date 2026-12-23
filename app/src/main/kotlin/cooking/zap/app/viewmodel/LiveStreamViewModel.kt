@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
 
 class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -37,6 +38,9 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         private const val CHAT_PAGE_SIZE = 50
         /** How many pages with nothing to show are stepped over in one go. */
         private const val CHAT_PAGES_AT_ONCE = 20
+
+        /** Pages asked for since the app started, on any stream's screen, so no name is used twice. */
+        private val chatPagesAsked = AtomicInteger()
         private const val ZAP_SCAN_PAGE_SIZE = 1000
 
         /**
@@ -172,8 +176,7 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
     private val _hasMoreChatHistory = MutableStateFlow(true)
     /** Where the next older page starts. Can be older than the oldest message on screen. */
     @Volatile private var chatHistoryReached: Long? = null
-    /** How many pages have been asked for, and the name of the latest request. */
-    private var chatPagesAsked = 0
+    /** The name of the latest request for a page. */
     @Volatile private var chatHistorySubId: String? = null
     val hasMoreChatHistory: StateFlow<Boolean> = _hasMoreChatHistory
 
@@ -371,8 +374,9 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         if (chatRelays.isEmpty()) return nothing
 
         // Each page has its own name. A relay can answer a page late, or twice when it has only
-        // just connected, and under one name that answer would end the page after it.
-        val subId = "live-chat-hist-${++chatPagesAsked}-$dTag"
+        // just connected, and under one name that answer would end the page after it, also when
+        // the stream is opened again.
+        val subId = "live-chat-hist-${chatPagesAsked.incrementAndGet()}-$dTag"
         chatHistorySubId = subId
         // Read from the relays' own answers, in order, so every message is counted before the
         // page ends. A separate collector could start late or lag, count none, and end the

@@ -435,6 +435,15 @@ class AppBlockedAccountsTest {
         }
     }
 
+    @Test fun `a stream opened again doesn't take an answer meant for its earlier screen`() = runBlocking {
+        relays.events += "*" to chat(cook, 1)
+        val live = liveChats()
+        // An answer is told apart by the name of its request.
+        val request = LiveStreamViewModel::class.java.getDeclaredField("chatHistorySubId").apply { isAccessible = true }
+        val names = List(2) { openStream(live).let { screen -> request.get(screen).also { screen.cleanup(pool) } } }
+        assertEquals("$names", 2, names.filterNotNull().toSet().size)
+    }
+
     @Test fun `chat that arrived live doesn't use up a scroll`() = runBlocking {
         (1..130L).forEach { relays.events += "*" to chat(cook, it) }
         val live = liveChats()
