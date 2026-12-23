@@ -172,6 +172,9 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
     private val _hasMoreChatHistory = MutableStateFlow(true)
     /** Where the next older page starts. Can be older than the oldest message on screen. */
     @Volatile private var chatHistoryReached: Long? = null
+    /** How many pages have been asked for, and the name of the latest request. */
+    private var chatPagesAsked = 0
+    @Volatile private var chatHistorySubId: String? = null
     /** Messages that history pages have brought. One page at a time uses it. */
     private val loadedChatIds = Collections.synchronizedSet(HashSet<String>())
     val hasMoreChatHistory: StateFlow<Boolean> = _hasMoreChatHistory
@@ -370,7 +373,10 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         val manager = subManager ?: return nothing
         if (chatRelays.isEmpty()) return nothing
 
-        val subId = "live-chat-hist-$dTag"
+        // Each page has its own name. A relay can answer a page late, or twice when it has only
+        // just connected, and under one name that answer would end the page after it.
+        val subId = "live-chat-hist-${++chatPagesAsked}-$dTag"
+        chatHistorySubId = subId
         // Read from the relays' own answers, in order, so every message is counted before the
         // page ends. A separate collector could start late or lag, count none, and end the
         // history early.
@@ -574,13 +580,13 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         val chatSubId = "live-chat-$dTag"
         val reactSubId = "live-react-$dTag"
         val zapSubId = "live-zap-$dTag"
-        val histSubId = "live-chat-hist-$dTag"
+        val histSubId = chatHistorySubId
         val zapScanSubId = "live-zap-scan-$dTag"
         for (url in chatRelays) {
             relayPool.sendToRelay(url, ClientMessage.close(chatSubId))
             relayPool.sendToRelay(url, ClientMessage.close(reactSubId))
             relayPool.sendToRelay(url, ClientMessage.close(zapSubId))
-            relayPool.sendToRelay(url, ClientMessage.close(histSubId))
+            if (histSubId != null) relayPool.sendToRelay(url, ClientMessage.close(histSubId))
         }
         if (zapScanRelays.isNotEmpty()) {
             for (url in zapScanRelays) {
