@@ -206,7 +206,7 @@ class PostReaderTest {
                 PostRead(true, sent.size, sent.lastOrNull())
             }
         }
-        fun openOrRefresh() = pages.newestRead(read(now, null), shown.firstOrNull())
+        fun openOrRefresh() = pages.newestRead(read(now, null))
         fun tap() = runBlocking { pages.loadOlder({ shown.firstOrNull() }) { until, since -> read(until, since) } }
         fun missing(from: Long = shown.first()) = held.filterKeys { it !in down }.values.flatten().filter { it >= from && it !in shown }
         /** Every tap must show something below what was the oldest post. */
@@ -235,6 +235,51 @@ class PostReaderTest {
             assertEquals("$hours", emptyList<Long>(), tab.missing(from = now - (hours + 12) * 3600L))
             assertTrue("${tab.asked} reads", tab.asked <= 1 + 15 * 3)
         }
+    }
+
+    @Test fun `saved posts that appear after the relays answered are continued below too`() {
+        for (taps in listOf(0, 2)) {
+            val tab = Tab()
+            tab.openOrRefresh()
+            repeat(taps) { tab.tapReachesDeeper() }
+            tab.shown += tab.held.values.flatten().filter { it >= now - 40 * 3600 }.filterIndexed { i, _ -> i % 5 == 0 }
+            repeat(12) { tab.tapReachesDeeper() }
+            assertEquals("after $taps", emptyList<Long>(), tab.missing(from = now - 45 * 3600))
+        }
+    }
+
+    @Test fun `with one relay down and the other at its end, a tap asks once`() {
+        val tab = Tab(hours = 20)
+        tab.down += "b"
+        tab.openOrRefresh()
+        repeat(8) { tab.tap() }
+        assertEquals(emptyList<Long>(), tab.missing(from = 0))
+        val asked = tab.asked
+        assertTrue(tab.tap())
+        assertEquals(1, tab.asked - asked)
+        // The one that was down is asked again in a refresh, and its hours are filled in.
+        tab.down.clear()
+        tab.openOrRefresh()
+        repeat(8) { tab.tap() }
+        assertEquals(emptyList<Long>(), tab.missing(from = 0))
+    }
+
+    @Test fun `a refresh while hours in between are loading keeps its own start`() = runBlocking {
+        val tab = Tab()
+        tab.shown += now - 48 * 3600L
+        tab.openOrRefresh()
+        repeat(4) { tab.tapReachesDeeper() }
+        // The refresh finishes while this tap's page of missing hours is on its way.
+        tab.pages.loadOlder({ tab.shown.firstOrNull() }) { until, since ->
+            tab.read(until, since).also { if (since != null) tab.openOrRefresh() }
+        }
+        // Posts of hours the old page never reached are asked for again from the top.
+        val since = mutableListOf<Long>()
+        tab.pages.loadOlder({ tab.shown.firstOrNull() }) { until, from ->
+            if (from != null) since += until
+            tab.read(until, from)
+        }
+        assertEquals(listOf(tab.held.getValue("a")[99] - 1), since)
     }
 
     @Test fun `after a refresh Load more goes on from the bottom`() {

@@ -979,8 +979,7 @@ class FeedSubscriptionManager(
                     }
                 },
             )
-            delay(RELAY_FEED_SETTLE_MS)
-            onlyFoodPages.newestRead(reads, eventRepo.getOldestRelayFeedTimestamp())
+            onlyFoodPages.newestRead(reads)
             finishRelayFeed(reads.values.any { it.finished })
         }
     }

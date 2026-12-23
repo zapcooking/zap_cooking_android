@@ -45,6 +45,9 @@ internal class FakeRelays : AutoCloseable {
     /** Answer like a real relay: newest first, and no more than a request's `since`, `until` and `limit` allow. */
     @Volatile var pages = false
 
+    /** Host to subscription, for every request that arrived. */
+    val requests = CopyOnWriteArrayList<Pair<String, String>>()
+
     /** Requests for this kind get no answer, on any host. */
     @Volatile var silentKind: Int? = null
 
@@ -79,6 +82,7 @@ internal class FakeRelays : AutoCloseable {
                             if (listOf("challenge", challenge) in login.tags) loggedIn = true
                         }
                         if (m[0].jsonPrimitive.content != "REQ") return
+                        requests += host to m[1].jsonPrimitive.content
                         if (host in wantsLogin && !loggedIn) {
                             webSocket.send("[\"AUTH\",\"$challenge\"]")
                             webSocket.send("[\"CLOSED\",${m[1]},\"auth-required: log in first\"]")

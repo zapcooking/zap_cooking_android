@@ -78,10 +78,11 @@ class OnlyFoodFeedViewModel : ViewModel() {
          * The posts to show: only as far back as every answering relay has been read. One
          * relay's first page can reach hours further than another's; those posts wait until
          * the other gets there, or a newer post would later land below them. Everything while
-         * no relay has answered yet.
+         * no relay has answered yet, and at the end.
          */
         fun visible(): Collection<NostrEvent> {
-            val below = pages.nextUntil() ?: return seen.values
+            val below = pages.nextUntil()
+            if (below == null || endReached) return seen.values
             return seen.values.filter { it.created_at > below }
         }
         // false = still loading/refreshing → flush rebuilds order from `seen`.
@@ -399,7 +400,10 @@ class OnlyFoodFeedViewModel : ViewModel() {
                 state.failed = !answered
                 if (shouldLatchLoaded(connected = answered, anySent = answered, eoseFired = answered)) {
                     state.loaded = true
-                    if (load == Load.PAGE && state.pages.atEnd()) state.endReached = true
+                    // The same page would be next again when one relay has no more and the other
+                    // is down. The list's end stays on screen, so without this it would be asked
+                    // for over and over. A refresh tries both again.
+                    if (load == Load.PAGE && (state.pages.atEnd() || state.pages.nextUntil() == until)) state.endReached = true
                 }
                 // INITIAL/REFRESH freeze: once every relay is done, rebuild this load's display
                 // cache from `seen` (full sort, unsettled semantics) so it is complete
