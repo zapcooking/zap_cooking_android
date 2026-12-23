@@ -24,7 +24,7 @@ enum class NewAccount {
  * another app. So the relays are asked first.
  */
 class NewAccountCheck(
-    relayPool: RelayPool,
+    private val relayPool: RelayPool,
     timeouts: OwnRecordReader.Timeouts = OwnRecordReader.Timeouts(),
 ) {
     private val reader = OwnRecordReader(relayPool, timeouts)
@@ -35,11 +35,16 @@ class NewAccountCheck(
             AccountOrigin.MADE_JUST_NOW -> NewAccount.YES
             AccountOrigin.NOT_FROM_SIGN_UP -> NewAccount.NO
             AccountOrigin.MADE_EARLIER -> {
+                val counted = (RelayConfig.DEFAULTS.map { it.url } + RelayConfig.DEFAULT_INDEXER_RELAYS).distinct()
+                val also = savedRelays + ALSO_KEEPS_PROFILES
+                // The pool leaves a relay it couldn't reach alone for minutes. The cook tapped
+                // Continue, perhaps with the connection back, so each one gets another try.
+                (counted + also).forEach(relayPool::clearCooldown)
                 val found = reader.read(
                     "sign-up-check-", pubkey,
                     Filter(kinds = PUBLISHED_AT_SIGN_UP, authors = listOf(pubkey)),
-                    counted = (RelayConfig.DEFAULTS.map { it.url } + RelayConfig.DEFAULT_INDEXER_RELAYS).distinct(),
-                    also = savedRelays + ALSO_KEEPS_PROFILES,
+                    counted = counted,
+                    also = also,
                 )
                 when {
                     found.events.isNotEmpty() -> NewAccount.NO

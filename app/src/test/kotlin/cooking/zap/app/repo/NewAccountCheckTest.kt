@@ -76,6 +76,32 @@ class NewAccountCheckTest {
         }
     }
 
+    @Test fun `Continue works again as soon as the connection is back`() = runBlocking {
+        relays.all = Mode.DOWN
+        assertEquals(NewAccount.UNKNOWN, earlier())
+        relays.all = Mode.ANSWERS
+        assertEquals(NewAccount.YES, earlier())
+    }
+
+    @Test fun `a profile is found once the connection is back`() = runBlocking {
+        has(0)
+        relays.all = Mode.DOWN
+        assertEquals(NewAccount.UNKNOWN, earlier())
+        relays.all = Mode.ANSWERS
+        assertEquals(NewAccount.NO, earlier())
+    }
+
+    @Test fun `relays still connecting from the last tap are waited for`() = runBlocking {
+        // The first tap gives up at 1 second, the relays connect at 1.5, the second tap waits until 2.
+        relays.connectMs = 1_500
+        val patient = NewAccountCheck(
+            relays.pool,
+            OwnRecordReader.Timeouts(connectMs = 1_000, silentMs = 1_000, slowGraceMs = 200, downGraceMs = 100),
+        )
+        assertEquals(NewAccount.UNKNOWN, patient.check(AccountOrigin.MADE_EARLIER, me.pubkeyHex))
+        assertEquals(NewAccount.YES, patient.check(AccountOrigin.MADE_EARLIER, me.pubkeyHex))
+    }
+
     @Test fun `two answers out of five aren't enough`() = runBlocking {
         for (host in listOf("relay.nostr.net", "relay.nos.social", "indexer.coracle.social")) {
             relays.modes[host] = Mode.SILENT

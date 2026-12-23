@@ -251,10 +251,10 @@ class OwnRecordReader(
             }
 
             val deletions = Filter(kinds = listOf(DELETION), authors = listOf(author), aTags = deletionsOf.keys.toList())
-            val req = ClientMessage.req(subId, listOfNotNull(filter, deletions.takeIf { deletionsOf.isNotEmpty() }))
+            val filters = listOfNotNull(filter, deletions.takeIf { deletionsOf.isNotEmpty() })
             // Their own relays are asked even after a bad spell: skipping one would count as no answer.
-            for (url in reads.keys) if (relayPool.sendToRelayOrEphemeral(url, req, skipBadCheck = true)) pending.add(url)
-            for (url in others) if (relayPool.sendToRelayOrEphemeral(url, req)) pending.add(url)
+            for (url in reads.keys) if (relayPool.askRelay(url, subId, filters, skipBadCheck = true)) pending.add(url)
+            for (url in others) if (relayPool.askRelay(url, subId, filters)) pending.add(url)
 
             var enoughSince: Long? = null
             while (pending.isNotEmpty()) {
