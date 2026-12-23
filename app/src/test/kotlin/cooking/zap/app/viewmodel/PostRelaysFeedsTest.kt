@@ -247,6 +247,34 @@ class PostRelaysFeedsTest {
         assertEquals(sparse, vm.notes.value)
     }
 
+    @Test fun `OnlyFood stops asking at the end with one relay down, until a refresh`() {
+        val few = (0 until 5).map { post(now - it * 60L) }
+        val others = (0 until 5).map { post(now - it * 60L - 30) }
+        val saved = post(now - 90_000)
+        hold(primal, *few.toTypedArray())
+        hold(ditto, *others.toTypedArray())
+        repo.cacheEvent(saved)
+        relays.modes[ditto] = FakeRelays.Mode.DOWN
+        val vm = onlyFood()
+        until("first page") { few[0] in vm.notes.value && !vm.isLoading.value }
+        fun pages() = relays.requests.count { (host, sub) -> host == primal && sub.startsWith("onlyfood-") && !sub.startsWith("onlyfood-disc-") }
+        val first = pages()
+        // The screen asks again each time the spinner comes and goes.
+        repeat(20) {
+            vm.loadMore()
+            runBlocking { delay(100) }
+            until("page $it") { !vm.isPaging.value }
+        }
+        assertEquals("requests for older posts", 1, pages() - first)
+        assertEquals(few + saved, vm.notes.value)
+
+        relays.modes.clear()
+        vm.refresh()
+        until("the other relay's posts") { others[0] in vm.notes.value && !vm.isRefreshing.value }
+        scrollToEnd(vm)
+        assertEquals((few + others + saved).sortedByDescending { it.created_at }, vm.notes.value)
+    }
+
     // ---- trending ---------------------------------------------------------------
 
     @Test fun `hot has no dates, and top has the chosen timeframe`() {

@@ -225,32 +225,38 @@ class PostPages {
  * down to the saved ones, so each time the hours in between are read a page further as well.
  */
 class SavedPostPages {
-    private val below = PostPages()
-    private val between = PostPages()
+    // Replaced rather than emptied, so a page still on its way can't move a new start.
+    @Volatile private var below = PostPages()
+    @Volatile private var between = PostPages()
     /** The hours in between go down to here. */
-    private var gapEnd: Long? = null
+    @Volatile private var gapEnd: Long? = null
+    /** The oldest post accounted for. One on screen that is older was saved on the phone. */
+    @Volatile private var deepest: Long? = null
 
     fun clear() {
-        below.clear()
-        between.clear()
+        below = PostPages()
+        between = PostPages()
         gapEnd = null
+        deepest = null
     }
 
     /** Whether [loadOlder] knows where to start. */
     fun started() = below.nextUntil() != null || below.atEnd()
 
-    /** The newest posts were read, at the start or in a refresh. [shown] is the oldest post on screen. */
-    fun newestRead(reads: Map<String, PostRead>, shown: Long?) {
-        between.clear()
-        between.record(reads)
-        val sent = reads.values.filter { it.finished }.mapNotNull { it.oldest }.minOrNull()
-        if (!started() && shown != null && (sent == null || shown < sent)) {
-            below.startAt(shown - 1)
+    /** The newest posts were read, at the start or in a refresh. */
+    fun newestRead(reads: Map<String, PostRead>) {
+        if (reads.values.none { it.finished }) return
+        note(reads)
+        if (!started()) {
+            below.record(reads)
+            return
         }
-        val reached = between.nextUntil()
+        val newest = PostPages().apply { record(reads) }
+        val reached = newest.nextUntil()
         val start = below.nextUntil()
-        if (!started() || (reached != null && start != null && reached <= start)) below.record(reads)
-        gapEnd = below.nextUntil() ?: shown
+        if (reached != null && start != null && reached <= start) below.record(reads)
+        gapEnd = below.nextUntil() ?: deepest
+        between = newest
     }
 
     /**
@@ -262,18 +268,41 @@ class SavedPostPages {
      */
     suspend fun loadOlder(shown: () -> Long?, read: suspend (until: Long, since: Long?) -> Map<String, PostRead>): Boolean {
         val before = shown()
+        if (before != null && before < (deepest ?: Long.MAX_VALUE)) continueBelow(before)
+        val older = below
         for (i in 0 until MAX_PAGES) {
-            val reads = read(below.nextUntil() ?: break, null)
+            val until = older.nextUntil() ?: break
+            val reads = read(until, null)
             if (reads.values.none { it.finished }) return false
-            below.record(reads)
+            older.record(reads)
+            note(reads)
             // One relay can still be filling in hours that another already covered.
             val now = shown()
             if (now != null && (before == null || now < before)) break
+            // One has no more, and the other is down: asking again gives the same answer.
+            if (older.nextUntil() == until) break
         }
+        val gap = between
+        val until = gap.nextUntil()
+        val end = gapEnd
+        if (until != null && end != null && until > end) gap.record(read(until, end))
+        return true
+    }
+
+    /** Saved posts down to [oldest] are on screen. They can appear after the relays have answered. */
+    private fun continueBelow(oldest: Long) {
         val until = between.nextUntil()
         val end = gapEnd
-        if (until != null && end != null && until > end) between.record(read(until, end))
-        return true
+        val filling = until != null && end != null && until > end
+        if (!filling) between = below
+        gapEnd = oldest - 1
+        below = PostPages().apply { startAt(oldest - 1) }
+        deepest = oldest
+    }
+
+    private fun note(reads: Map<String, PostRead>) {
+        val sent = reads.values.filter { it.finished }.mapNotNull { it.oldest }.minOrNull() ?: return
+        deepest = minOf(deepest ?: sent, sent)
     }
 
     private companion object {
