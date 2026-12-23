@@ -435,6 +435,9 @@ fun UserProfileScreen(
     // different tab than the one the user left. The id is stable regardless of
     // position. Default 0 = Notes — Recipes leads the strip but does not land.
     var selectedTabId by rememberSaveable { mutableIntStateOf(0) }
+    // 5 was Followers until 1.9.1. Android can bring it back with a profile left open before
+    // the update, and it would show an empty page.
+    if (selectedTabId == 5) selectedTabId = 0
     val selectedTab = profileTabs.indexOfFirst { it.first == selectedTabId }.coerceAtLeast(0)
 
     // Lazy recipe query; idempotent per pubkey.
