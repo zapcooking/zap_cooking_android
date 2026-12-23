@@ -1077,8 +1077,8 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
      * [sendToRelayOrEphemeral] answers false for a relay another search is still connecting
      * to, though the request is queued, so counting with it can miss every relay.
      */
-    fun askRelay(url: String, subId: String, filters: List<Filter>): Boolean =
-        sendToRelayOrEphemeral(url, ClientMessage.req(subId, filters)) ||
+    fun askRelay(url: String, subId: String, filters: List<Filter>, skipBadCheck: Boolean = false): Boolean =
+        sendToRelayOrEphemeral(url, ClientMessage.req(subId, filters), skipBadCheck = skipBadCheck) ||
             activeSubscriptions[url]?.containsKey(subId) == true
 
     private fun cooldownForFailure(httpCode: Int?): Long {

@@ -90,7 +90,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import cooking.zap.app.nostr.FollowSet
 import cooking.zap.app.nostr.toNpub
-import cooking.zap.app.nostr.Nip05
 import cooking.zap.app.nostr.Nip10
 import cooking.zap.app.nostr.Nip69
 import cooking.zap.app.nostr.NostrEvent
@@ -108,6 +107,7 @@ import cooking.zap.app.ui.component.RelayIcon
 import cooking.zap.app.ui.component.ZapDialog
 import cooking.zap.app.repo.RelayInfoRepository
 import cooking.zap.app.repo.EventRepository
+import cooking.zap.app.relay.PostRelays
 import cooking.zap.app.relay.ScoredRelay
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Arrangement
@@ -125,18 +125,13 @@ import cooking.zap.app.viewmodel.FreshFeedSwitch
 import cooking.zap.app.viewmodel.InitLoadingState
 import cooking.zap.app.viewmodel.PowStatus
 import cooking.zap.app.viewmodel.RelayFeedStatus
-import cooking.zap.app.viewmodel.TrendingMetric
-import cooking.zap.app.viewmodel.TrendingMode
+import cooking.zap.app.viewmodel.TrendingSort
 import cooking.zap.app.viewmodel.TrendingTimeframe
-import cooking.zap.app.viewmodel.buildTrendingRelayUrl
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.lazy.itemsIndexed
 import cooking.zap.app.ui.theme.WispThemeColors
-import androidx.compose.material.icons.automirrored.outlined.Reply
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.automirrored.outlined.Article
 import androidx.compose.material.icons.outlined.Apps
@@ -144,17 +139,10 @@ import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Hub
-import androidx.compose.material.icons.outlined.Person
-import androidx.compose.material.icons.outlined.Repeat
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
-import cooking.zap.app.nostr.ProfileData
-import cooking.zap.app.ui.component.FollowButton
-import cooking.zap.app.viewmodel.TRENDING_USERS_RELAY_URL
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -262,38 +250,32 @@ fun FeedScreen(
     }
     val userPubkey = viewModel.getUserPubkey()
     val selectedList by viewModel.selectedList.collectAsState()
-    val trendingMetric by viewModel.trendingMetric.collectAsState()
+    val trendingSort by viewModel.trendingSort.collectAsState()
     val trendingTimeframe by viewModel.trendingTimeframe.collectAsState()
-    val trendingMode by viewModel.trendingMode.collectAsState()
-    val trendingUsers by viewModel.trendingUsers.collectAsState()
-    val trendingUsersLoading by viewModel.trendingUsersLoading.collectAsState()
     // Jump to top only when feed type, selected list, selected relay, or trending filters actually change
     // (not on recomposition after back-navigation from thread/compose)
     var prevFeedType by rememberSaveable { mutableStateOf(feedType.name) }
     var prevSelectedListId by rememberSaveable { mutableStateOf(selectedList?.dTag) }
     var prevSelectedRelay by rememberSaveable { mutableStateOf(selectedRelay) }
     var prevSelectedRelaySet by rememberSaveable { mutableStateOf(selectedRelaySet?.name) }
-    var prevTrendingMetric by rememberSaveable { mutableStateOf(trendingMetric.name) }
+    var prevTrendingSort by rememberSaveable { mutableStateOf(trendingSort.name) }
     var prevTrendingTimeframe by rememberSaveable { mutableStateOf(trendingTimeframe.name) }
-    var prevTrendingMode by rememberSaveable { mutableStateOf(trendingMode.name) }
 
-    LaunchedEffect(feedType, selectedList, selectedRelay, selectedRelaySet, trendingMetric, trendingTimeframe, trendingMode) {
+    LaunchedEffect(feedType, selectedList, selectedRelay, selectedRelaySet, trendingSort, trendingTimeframe) {
         val feedTypeChanged = feedType.name != prevFeedType
         val listChanged = selectedList?.dTag != prevSelectedListId
         val relayChanged = selectedRelay != prevSelectedRelay
         val relaySetChanged = selectedRelaySet?.name != prevSelectedRelaySet
-        val metricChanged = trendingMetric.name != prevTrendingMetric
+        val sortChanged = trendingSort.name != prevTrendingSort
         val timeframeChanged = trendingTimeframe.name != prevTrendingTimeframe
-        val modeChanged = trendingMode.name != prevTrendingMode
 
-        if (feedTypeChanged || listChanged || relayChanged || relaySetChanged || metricChanged || timeframeChanged || modeChanged) {
+        if (feedTypeChanged || listChanged || relayChanged || relaySetChanged || sortChanged || timeframeChanged) {
             prevFeedType = feedType.name
             prevSelectedListId = selectedList?.dTag
             prevSelectedRelay = selectedRelay
             prevSelectedRelaySet = selectedRelaySet?.name
-            prevTrendingMetric = trendingMetric.name
+            prevTrendingSort = trendingSort.name
             prevTrendingTimeframe = trendingTimeframe.name
-            prevTrendingMode = trendingMode.name
             autoFollowTop = true
             listState.scrollToItem(0)
         }
@@ -1021,12 +1003,10 @@ fun FeedScreen(
             }
             if (feedType == FeedType.TRENDING) {
                 TrendingFilterBar(
-                    metric = trendingMetric,
+                    sort = trendingSort,
                     timeframe = trendingTimeframe,
-                    mode = trendingMode,
-                    onMetricChange = { viewModel.setTrendingMetric(it) },
-                    onTimeframeChange = { viewModel.setTrendingTimeframe(it) },
-                    onModeChange = { viewModel.setTrendingMode(it) }
+                    onSortChange = { viewModel.setTrendingSort(it) },
+                    onTimeframeChange = { viewModel.setTrendingTimeframe(it) }
                 )
             }
             // One feed row: an article card for long-form, the note card for the
@@ -1105,17 +1085,6 @@ fun FeedScreen(
                             top = if (hasFixedHeaderBar) 0.dp else padding.calculateTopPadding()
                         )
                     )
-                } else if (feedType == FeedType.TRENDING && trendingMode == TrendingMode.USERS) {
-                    TrendingUsersContent(
-                        users = trendingUsers,
-                        isLoading = trendingUsersLoading,
-                        relayFeedStatus = relayFeedStatus,
-                        contactRepo = viewModel.contactRepo,
-                        onProfileClick = onProfileClick,
-                        onToggleFollow = { viewModel.toggleFollow(it) },
-                        onFollowAll = { viewModel.followAll(it) },
-                        onRetry = { viewModel.setTrendingMode(TrendingMode.USERS) }
-                    )
                 } else if (feedType == FeedType.FRESH) {
                     // Fresh draws its own states and list (FreshFeed.kt). Its state
                     // is collected only here, so no other feed observes it.
@@ -1193,8 +1162,18 @@ fun FeedScreen(
                             feedType == FeedType.TRENDING -> {
                                 RelayFeedEmptyState(
                                     status = relayFeedStatus,
-                                    relayUrl = buildTrendingRelayUrl(trendingMetric, trendingTimeframe),
+                                    relayUrl = PostRelays.TRENDING,
                                     onRetry = { viewModel.setFeedType(FeedType.TRENDING) }
+                                )
+                            }
+                            feedType == FeedType.ONLY_FOOD && relayFeedStatus is RelayFeedStatus.Subscribing -> {
+                                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                            }
+                            feedType == FeedType.ONLY_FOOD && relayFeedStatus is RelayFeedStatus.ConnectionFailed -> {
+                                RelayFeedEmptyState(
+                                    status = relayFeedStatus,
+                                    relayUrl = "",
+                                    onRetry = { viewModel.setFeedType(FeedType.ONLY_FOOD) }
                                 )
                             }
                             initLoadingState != InitLoadingState.Done -> {
@@ -2554,22 +2533,11 @@ private fun NewNotesButton(
 
 @Composable
 private fun TrendingFilterBar(
-    metric: TrendingMetric,
+    sort: TrendingSort,
     timeframe: TrendingTimeframe,
-    mode: TrendingMode,
-    onMetricChange: (TrendingMetric) -> Unit,
-    onTimeframeChange: (TrendingTimeframe) -> Unit,
-    onModeChange: (TrendingMode) -> Unit
+    onSortChange: (TrendingSort) -> Unit,
+    onTimeframeChange: (TrendingTimeframe) -> Unit
 ) {
-    val metricIcon = @Composable { m: TrendingMetric ->
-        when (m) {
-            TrendingMetric.REACTIONS -> Icon(Icons.Outlined.FavoriteBorder, contentDescription = m.label, modifier = Modifier.size(16.dp))
-            TrendingMetric.REPLIES -> Icon(Icons.AutoMirrored.Outlined.Reply, contentDescription = m.label, modifier = Modifier.size(16.dp))
-            TrendingMetric.REPOSTS -> Icon(Icons.Outlined.Repeat, contentDescription = m.label, modifier = Modifier.size(16.dp))
-            TrendingMetric.ZAPS -> Icon(painter = androidx.compose.ui.res.painterResource(cooking.zap.app.R.drawable.ic_bolt), contentDescription = m.label, modifier = Modifier.size(14.dp))
-        }
-    }
-
     var showTimeframeDropdown by remember { mutableStateOf(false) }
 
     Surface(color = MaterialTheme.colorScheme.surface) {
@@ -2581,42 +2549,20 @@ private fun TrendingFilterBar(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                FilterChip(
-                    selected = mode == TrendingMode.USERS,
-                    onClick = { onModeChange(TrendingMode.USERS) },
-                    label = { Icon(Icons.Outlined.Person, contentDescription = "People", modifier = Modifier.size(16.dp)) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primary,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-                        selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimary
-                    )
-                )
-                // Vertical divider
-                Box(
-                    modifier = Modifier
-                        .width(1.dp)
-                        .height(20.dp)
-                        .padding(vertical = 2.dp)
-                ) {
-                    Surface(
-                        modifier = Modifier.fillMaxSize(),
-                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                    ) {}
-                }
-                TrendingMetric.entries.forEach { m ->
+                TrendingSort.entries.forEach { s ->
                     FilterChip(
-                        selected = mode == TrendingMode.NOTES && m == metric,
-                        onClick = { onMetricChange(m) },
-                        label = { metricIcon(m) },
+                        selected = s == sort,
+                        onClick = { onSortChange(s) },
+                        label = { Text(stringResource(s.labelRes)) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = MaterialTheme.colorScheme.primary,
-                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-                            selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimary
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary
                         )
                     )
                 }
                 Spacer(Modifier.weight(1f))
-                AnimatedVisibility(visible = mode == TrendingMode.NOTES) {
+                // Hot is what is rising now, so it has no timeframe
+                AnimatedVisibility(visible = sort == TrendingSort.TOP) {
                     Box {
                         Surface(
                             onClick = { showTimeframeDropdown = true },
@@ -2662,145 +2608,6 @@ private fun TrendingFilterBar(
                 }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
-        }
-    }
-}
-
-@Composable
-private fun TrendingUsersContent(
-    users: List<ProfileData>,
-    isLoading: Boolean,
-    relayFeedStatus: RelayFeedStatus,
-    contactRepo: cooking.zap.app.repo.ContactRepository,
-    onProfileClick: (String) -> Unit,
-    onToggleFollow: (String) -> Unit,
-    onFollowAll: (Set<String>) -> Unit,
-    onRetry: () -> Unit
-) {
-    if (isLoading && users.isEmpty()) {
-        Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center
-        ) {
-            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-        }
-        return
-    }
-
-    if (users.isEmpty()) {
-        Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center
-        ) {
-            RelayFeedEmptyState(
-                status = relayFeedStatus,
-                relayUrl = TRENDING_USERS_RELAY_URL,
-                onRetry = onRetry
-            )
-        }
-        return
-    }
-
-    val followList by contactRepo.followList.collectAsState()
-    val followingPubkeys = remember(followList) {
-        followList.map { it.pubkey }.toSet()
-    }
-    val unfollowedPubkeys = remember(users, followingPubkeys) {
-        users.map { it.pubkey }.filter { it !in followingPubkeys }.toSet()
-    }
-
-    LazyColumn(modifier = Modifier.fillMaxSize()) {
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "Up & Coming",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                if (unfollowedPubkeys.isNotEmpty()) {
-                    FilledTonalButton(
-                        onClick = { onFollowAll(unfollowedPubkeys) }
-                    ) {
-                        Text("Follow All (${unfollowedPubkeys.size})")
-                    }
-                }
-            }
-        }
-
-        itemsIndexed(
-            items = users,
-            key = { _, profile -> profile.pubkey }
-        ) { index, profile ->
-            AnimatedVisibility(
-                visible = true,
-                enter = fadeIn(tween(300, delayMillis = index * 50)) +
-                        slideInVertically(tween(300, delayMillis = index * 50)) { it / 2 }
-            ) {
-                val isFollowing = profile.pubkey in followingPubkeys
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
-                        .clickable { onProfileClick(profile.pubkey) },
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        ProfilePicture(
-                            url = profile.picture,
-                            size = 56,
-                            onClick = { onProfileClick(profile.pubkey) }
-                        )
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                profile.displayString,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (!profile.nip05.isNullOrBlank()) {
-                                Text(
-                                    Nip05.formatForDisplay(profile.nip05),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            if (!profile.about.isNullOrBlank()) {
-                                Text(
-                                    profile.about,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(top = 2.dp)
-                                )
-                            }
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        FollowButton(
-                            isFollowing = isFollowing,
-                            onClick = { onToggleFollow(profile.pubkey) }
-                        )
-                    }
-                }
-            }
-        }
-
-        item {
-            Spacer(Modifier.height(80.dp).navigationBarsPadding())
         }
     }
 }

@@ -1,5 +1,6 @@
 package cooking.zap.app.ui.screen
 
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +25,7 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -38,7 +40,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import cooking.zap.app.R
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.ui.component.NoteActions
@@ -76,6 +80,7 @@ fun OnlyFoodFeedScreen(
     val isPaging by viewModel.isPaging.collectAsState()
     val isRefreshing by viewModel.isRefreshing.collectAsState()
     val emptyFollows by viewModel.emptyFollows.collectAsState()
+    val loadFailed by viewModel.loadFailed.collectAsState()
 
     val listState = rememberLazyListState()
     // Stick-to-top landing: re-pin to the newest note while the user is following the
@@ -190,6 +195,21 @@ fun OnlyFoodFeedScreen(
                         notes.isEmpty() && isLoading -> item(key = "loading") {
                             Box(Modifier.fillParentMaxSize(), contentAlignment = Alignment.Center) {
                                 CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                        notes.isEmpty() && loadFailed -> item(key = "failed") {
+                            Column(
+                                Modifier.fillParentMaxSize().padding(32.dp),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.posts_not_loaded),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                )
+                                TextButton(onClick = { viewModel.refresh() }) { Text(stringResource(R.string.btn_retry)) }
                             }
                         }
                         notes.isEmpty() -> item(key = "empty") {

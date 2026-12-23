@@ -957,7 +957,6 @@ fun WispNavHost(
     // hosted here so it survives the chip removal.
     val drawerConnectedCount by feedViewModel.relayPool.connectedCount.collectAsState()
     val drawerOnlinePubkeys by feedViewModel.eventRepo.onlinePubkeys.collectAsState()
-    val drawerGlobalOnlineCount by feedViewModel.globalOnlineCount.collectAsState()
     var showOnlineNowSheet by remember { mutableStateOf(false) }
     var showCookingUtilitiesSheet by remember { mutableStateOf(false) }
 
@@ -1124,7 +1123,6 @@ fun WispNavHost(
     if (showOnlineNowSheet) {
         cooking.zap.app.ui.component.OnlineNowSheet(
             onlinePubkeys = drawerOnlinePubkeys,
-            globalOnlineCount = drawerGlobalOnlineCount,
             profileProvider = { pk -> feedViewModel.eventRepo.getProfileData(pk) },
             onProfileClick = { pk ->
                 showOnlineNowSheet = false
