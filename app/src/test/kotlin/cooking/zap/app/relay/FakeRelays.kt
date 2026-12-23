@@ -45,6 +45,12 @@ internal class FakeRelays : AutoCloseable {
     /** Answer like a real relay: newest first, and no more than a request's `since`, `until` and `limit` allow. */
     @Volatile var pages = false
 
+    /** Host to subscription, for every request that arrived. */
+    val requests = CopyOnWriteArrayList<Pair<String, String>>()
+
+    /** End every request twice, as when the pool asks twice while a relay connects. */
+    @Volatile var endsTwice = false
+
     /** What to send just before the answer to a request with this name, such as a late answer to an earlier one. */
     @Volatile var sendsFirst: (String) -> List<String> = { emptyList() }
 
@@ -82,6 +88,7 @@ internal class FakeRelays : AutoCloseable {
                             if (listOf("challenge", challenge) in login.tags) loggedIn = true
                         }
                         if (m[0].jsonPrimitive.content != "REQ") return
+                        requests += host to m[1].jsonPrimitive.content
                         if (host in wantsLogin && !loggedIn) {
                             webSocket.send("[\"AUTH\",\"$challenge\"]")
                             webSocket.send("[\"CLOSED\",${m[1]},\"auth-required: log in first\"]")
@@ -105,7 +112,7 @@ internal class FakeRelays : AutoCloseable {
                                     val json = Json.parseToJsonElement(ClientMessage.event(event)).jsonArray[1]
                                     webSocket.send("""["EVENT",${m[1]},$json]""")
                                 }
-                                webSocket.send("""["EOSE",${m[1]}]""")
+                                repeat(if (endsTwice) 2 else 1) { webSocket.send("""["EOSE",${m[1]}]""") }
                             }
                             Mode.REFUSES -> webSocket.send("""["CLOSED",${m[1]},"error: try later"]""")
                             else -> Unit

@@ -4,6 +4,8 @@ import android.app.Application
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import cooking.zap.app.R
+import cooking.zap.app.relay.PostRelays
 import cooking.zap.app.fresh.FreshFeedController
 import cooking.zap.app.fresh.FreshFeedState
 import cooking.zap.app.fresh.FreshFeedWiring
@@ -65,10 +67,6 @@ import cooking.zap.app.nostr.RelaySet
 import android.content.Context
 import cooking.zap.app.nostr.Filter
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -89,27 +87,31 @@ enum class FeedType {
     FRESH,
 }
 
-enum class TrendingMode { NOTES, USERS }
-
-enum class TrendingMetric(val slug: String, val label: String) {
-    REACTIONS("reactions", "Reactions"),
-    REPLIES("replies", "Replies"),
-    REPOSTS("reposts", "Reposts"),
-    ZAPS("zaps", "Zaps")
+/** How the trending relay ranks posts: rising now, or most popular within a [TrendingTimeframe]. */
+enum class TrendingSort(val search: String, val labelRes: Int) {
+    HOT("sort:hot", R.string.trending_hot),
+    TOP("sort:top", R.string.trending_top),
 }
 
-enum class TrendingTimeframe(val slug: String, val label: String) {
-    TODAY("today", "Today"),
-    WEEK("7d", "7d"),
-    MONTH("30d", "30d"),
-    YEAR("1y", "1y"),
-    ALL("all", "All")
+enum class TrendingTimeframe(val label: String, val days: Int?) {
+    TODAY("Today", 1),
+    WEEK("7d", 7),
+    MONTH("30d", 30),
+    YEAR("1y", 365),
+    ALL("All", null)
 }
 
-const val TRENDING_USERS_RELAY_URL = "wss://feeds.nostrarchives.com/users/upandcoming"
-
-fun buildTrendingRelayUrl(metric: TrendingMetric, timeframe: TrendingTimeframe): String =
-    "wss://feeds.nostrarchives.com/notes/trending/${metric.slug}/${timeframe.slug}"
+/** The request for [PostRelays.TRENDING]. It answers in rank order, which the feed keeps. */
+fun trendingFilter(
+    sort: TrendingSort,
+    timeframe: TrendingTimeframe,
+    nowSeconds: Long = System.currentTimeMillis() / 1000,
+): Filter = Filter(
+    kinds = listOf(1),
+    search = sort.search,
+    since = if (sort == TrendingSort.TOP) timeframe.days?.let { nowSeconds - it * 86_400L } else null,
+    limit = 100,
+)
 
 sealed interface RelayFeedStatus {
     data object Idle : RelayFeedStatus
@@ -502,34 +504,6 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         isLiveContentHidden = { interfacePrefs.isLiveStreamsHidden() }
     )
 
-    // -- Global online count from nostrarchives live-metrics --
-    private val _globalOnlineCount = MutableStateFlow<Int?>(null)
-    val globalOnlineCount: StateFlow<Int?> = _globalOnlineCount
-    private var liveMetricsSocket: okhttp3.WebSocket? = null
-
-    init {
-        viewModelScope.launch(Dispatchers.IO) {
-            connectLiveMetrics()
-        }
-    }
-
-    private fun connectLiveMetrics() {
-        val client = HttpClientFactory.createRelayClient()
-        val req = okhttp3.Request.Builder()
-            .url("wss://api.nostrarchives.com/v1/ws/live-metrics")
-            .build()
-        liveMetricsSocket = client.newWebSocket(req, object : okhttp3.WebSocketListener() {
-            override fun onMessage(webSocket: okhttp3.WebSocket, text: String) {
-                try {
-                    val obj = kotlinx.serialization.json.Json.parseToJsonElement(text)
-                        as? kotlinx.serialization.json.JsonObject ?: return
-                    val online = obj["online"]?.jsonPrimitive?.intOrNull ?: return
-                    _globalOnlineCount.value = online
-                } catch (_: Exception) {}
-            }
-        })
-    }
-
     // -- Fresh feed (FeatureFlags.FRESH_FEED_ENABLED; build spec §1 "Fresh feed relay") --
     //
     // The controller is made the first time Fresh is shown, for the account
@@ -654,11 +628,8 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
     val relayFeedStatus: StateFlow<RelayFeedStatus> = feedSub.relayFeedStatus
     val loadingScreenComplete: StateFlow<Boolean> = feedSub.loadingScreenComplete
-    val trendingMetric: StateFlow<TrendingMetric> = feedSub.trendingMetric
+    val trendingSort: StateFlow<TrendingSort> = feedSub.trendingSort
     val trendingTimeframe: StateFlow<TrendingTimeframe> = feedSub.trendingTimeframe
-    val trendingMode: StateFlow<TrendingMode> = feedSub.trendingMode
-    val trendingUsers: StateFlow<List<cooking.zap.app.nostr.ProfileData>> = feedSub.trendingUsers
-    val trendingUsersLoading: StateFlow<Boolean> = feedSub.trendingUsersLoading
     val feedContentFilter: StateFlow<FeedContentFilter> = feedSub.feedContentFilter
     val selectedList: StateFlow<cooking.zap.app.nostr.FollowSet?> = listRepo.selectedList
     val zapInProgress: StateFlow<Set<String>> = socialActions.zapInProgress
@@ -838,9 +809,8 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         if (feedType.value == FeedType.FRESH) freshController.value?.loadMore() else feedSub.loadMore()
     }
     fun onVisibleRangeChanged(first: Int, last: Int) = feedSub.onViewportChanged(first, last)
-    fun setTrendingMetric(metric: TrendingMetric) = feedSub.setTrendingMetric(metric)
+    fun setTrendingSort(sort: TrendingSort) = feedSub.setTrendingSort(sort)
     fun setTrendingTimeframe(timeframe: TrendingTimeframe) = feedSub.setTrendingTimeframe(timeframe)
-    fun setTrendingMode(mode: TrendingMode) = feedSub.setTrendingMode(mode)
     fun setFeedContentFilter(filter: FeedContentFilter) = feedSub.setFeedContentFilter(filter)
     fun pauseEngagement() = feedSub.pauseEngagement()
     fun resumeEngagement() = feedSub.resumeEngagement()
@@ -1155,7 +1125,6 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         nwcRepo.disconnect()
         sparkRepo.disconnect()
         relayPool.disconnectAll()
-        liveMetricsSocket?.close(1000, null)
         notifRepo.shutdown()
     }
 }

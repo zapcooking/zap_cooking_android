@@ -291,6 +291,10 @@ class EventRouter(
                     }
                 }
             }
+        } else if (subscriptionId.startsWith("foryou-")) {
+            // FeedSubscriptionManager adds these to the feed itself. Caching one here first
+            // would mark it as seen, and the feed would then drop it.
+            return
         } else if (subscriptionId == "thread-root" || subscriptionId == "thread-replies" ||
                    subscriptionId.startsWith("thread-reactions")) {
             // ThreadViewModel handles these via its own RelayPool collector — skip entirely
@@ -583,10 +587,6 @@ class EventRouter(
                 subscriptionId == "feed-backfill"
             val isRelayFeedSub = subscriptionId == relayFeedSubId ||
                 subscriptionId == "relay-loadmore"
-            if (isRelayFeedSub && subscriptionId.startsWith("trending-users-")) {
-                // Kind 0 events collected directly by subscribeTrendingUsers() — skip feed routing
-                return
-            }
             if (isRelayFeedSub) {
                 if (getIsHashtagFeed()) {
                     // OnlyFood: skip cacheEvent() — it marks the global seenEventIds,

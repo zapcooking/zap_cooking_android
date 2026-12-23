@@ -13,6 +13,7 @@ import cooking.zap.app.nostr.ProfileData
 import cooking.zap.app.nostr.RecipeFormats
 import cooking.zap.app.nostr.RecipeParser
 import cooking.zap.app.relay.RelayConfig
+import cooking.zap.app.relay.PostRelays
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.KeyRepository
@@ -193,7 +194,7 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
 
         val relaysToQuery = when (_selectedRelayOption.value) {
             RelayOption.DEFAULT -> DEFAULT_SEARCH_RELAYS
-            RelayOption.ALL_RELAYS -> _searchRelays.value
+            RelayOption.ALL_RELAYS -> workingSearchRelays(_searchRelays.value)
             RelayOption.INDIVIDUAL -> listOfNotNull(_selectedRelayUrl.value)
         }
 
@@ -283,7 +284,7 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         val activeFilter = _filter.value
         val relaysToQuery = when (_selectedRelayOption.value) {
             RelayOption.DEFAULT -> DEFAULT_SEARCH_RELAYS
-            RelayOption.ALL_RELAYS -> _searchRelays.value
+            RelayOption.ALL_RELAYS -> workingSearchRelays(_searchRelays.value)
             RelayOption.INDIVIDUAL -> listOfNotNull(_selectedRelayUrl.value)
         }
 
@@ -536,14 +537,14 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
-        /** Legacy pin kept for the OnlyFood hashtag feed (matches web's
-         *  single-relay hashtag path); search no longer uses it. */
-        const val DEFAULT_SEARCH_RELAY = "wss://search.nostrarchives.com"
-
         /** The NIP-50 search-relay pair fanned for every full-text query —
          *  Brainstorm primary, nos.today behind it. See [BrainstormSearch]
          *  for the per-relay `observer:` token rules. */
         val DEFAULT_SEARCH_RELAYS: List<String> = BrainstormSearch.DEFAULT_RELAYS
+
+        /** The cook's own search relays without ones that closed, or ours when none is left. */
+        fun workingSearchRelays(saved: List<String>): List<String> =
+            saved.filterNot(PostRelays::isClosed).ifEmpty { if (saved.isEmpty()) saved else DEFAULT_SEARCH_RELAYS }
     }
 
     private fun closeSubscriptions(relayPool: RelayPool) {
