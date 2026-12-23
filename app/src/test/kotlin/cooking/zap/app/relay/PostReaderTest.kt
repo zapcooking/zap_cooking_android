@@ -198,11 +198,13 @@ class PostReaderTest {
     // ---- paging with saved posts on screen ------------------------------------
 
     /** Two relays, 100 posts a page: 25 an hour on the first, 8 on the second, as measured. Dates are seconds back. */
-    private inner class Tab(hours: Int = 200) {
-        val held = mapOf(
+    private inner class Tab(
+        hours: Int = 200,
+        val held: Map<String, List<Long>> = mapOf(
             "a" to (0 until hours * 25).map { now - it * 144L },
             "b" to (0 until hours * 8).map { now - it * 450L - 1 },
-        )
+        ),
+    ) {
         val down = mutableSetOf<String>()
         val shown = sortedSetOf<Long>()
         val pages = SavedPostPages()
@@ -234,6 +236,18 @@ class PostReaderTest {
         repeat(6) { tab.tapReachesDeeper() }
         // The deepest hours can still wait for the first relay, so look above where it stopped.
         assertEquals(emptyList<Long>(), tab.missing(from = now - 24 * 3600))
+    }
+
+    @Test fun `a tap reads on until something is added at the bottom`() {
+        // 250 posts within minutes on one relay, and none then on the other, which already
+        // reached 100 hours back: the next page has nothing below that.
+        val tab = Tab(held = mapOf(
+            "a" to (0 until 250).map { now - it } + (1..5000).map { now - 250 - it * 144L },
+            "b" to (1..300).map { now - it * 3600L },
+        ))
+        tab.openOrRefresh()
+        tab.tapReachesDeeper()
+        assertEquals(1 + 3, tab.asked)
     }
 
     @Test fun `with 24 or 48 hours of saved posts, the first tap continues below them`() {
