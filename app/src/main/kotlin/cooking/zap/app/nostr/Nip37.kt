@@ -11,6 +11,12 @@ import java.util.UUID
 
 object Nip37 {
     const val KIND_DRAFT = 31234
+
+    /**
+     * How many drafts to ask a relay for, as on the iPhone. Deleted ones count too: each leaves
+     * an empty copy, so with a low limit those push out older drafts that still exist.
+     */
+    const val DRAFTS_LIMIT = 200
     private val json = Json { ignoreUnknownKeys = true }
 
     data class Draft(
