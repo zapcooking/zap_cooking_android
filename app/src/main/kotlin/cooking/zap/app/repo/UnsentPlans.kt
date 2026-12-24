@@ -4,10 +4,16 @@ import cooking.zap.app.mealplan.Schema
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
 
 /** A save of a week that was signed and sent, and that no relay is known to have. */
 data class SentPlan(val version: ListVersion, val plan: Schema.MealPlan)
+
+/** A newer version of a week that the cook has to choose about. [deleted]: the week was deleted, and [plan] is empty. */
+data class AskedAbout(val version: ListVersion, val plan: Schema.MealPlan, val deleted: Boolean = false)
 
 /** One week with changes that no relay is known to have. */
 data class UnsentPlan(
@@ -24,6 +30,11 @@ data class UnsentPlan(
      * changed the same meal or note, so the cook has to choose.
      */
     val earlier: UnsentPlan? = null,
+    /**
+     * What the cook was choosing about. It may be gone from relays by the time they do: a save
+     * from here that no relay confirmed can still replace it there.
+     */
+    val askedAbout: AskedAbout? = null,
 )
 
 /**
@@ -47,10 +58,15 @@ data class UnsentPlans(val weeks: List<UnsentPlan> = emptyList(), val unchecked:
         val sent: List<StoredSent> = emptyList(),
         val unchecked: JsonObject? = null,
         val earlier: StoredWeek? = null,
+        // Read on its own, so that one that can't be read doesn't take the cook's changes with it.
+        val askedAbout: JsonElement? = null,
     )
 
     @Serializable
     private data class StoredSent(val at: Long, val versionId: String, val plan: JsonObject)
+
+    @Serializable
+    private data class StoredAsked(val at: Long, val versionId: String, val plan: JsonObject, val deleted: Boolean = false)
 
     fun encode(): String = json.encodeToString(
         Stored(weeks.map(::stored), unchecked),
@@ -64,6 +80,7 @@ data class UnsentPlans(val weeks: List<UnsentPlan> = emptyList(), val unchecked:
             w.sent.map { StoredSent(it.version.at, it.version.id, it.plan.json) },
             w.unchecked?.json,
             w.earlier?.let(::stored),
+            w.askedAbout?.let { json.encodeToJsonElement(StoredAsked(it.version.at, it.version.id, it.plan.json, it.deleted)) },
         )
 
         private fun plan(w: StoredWeek): UnsentPlan = UnsentPlan(
@@ -71,7 +88,18 @@ data class UnsentPlans(val weeks: List<UnsentPlan> = emptyList(), val unchecked:
             w.sent.map { SentPlan(ListVersion(it.at, it.versionId), Schema.MealPlan(it.plan)) },
             w.unchecked?.let(Schema::MealPlan),
             w.earlier?.let(::plan),
+            w.askedAbout?.let(::asked),
         )
+
+        /** Null when it can't be read. Then the changes are checked against relays again, as any others are. */
+        private fun asked(stored: JsonElement): AskedAbout? = try {
+            json.decodeFromJsonElement<StoredAsked>(stored)
+                .let { AskedAbout(ListVersion(it.at, it.versionId), Schema.MealPlan(it.plan), it.deleted) }
+                // Throws for one that isn't a plan.
+                .also { about -> about.plan.days.keys.forEach { about.plan.day(it) } }
+        } catch (e: IllegalArgumentException) {
+            null
+        }
 
         /** Throws when [text] can't be read. */
         fun decode(text: String): UnsentPlans =
