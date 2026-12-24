@@ -169,6 +169,22 @@ class OwnRecordReader(
         counted, also, paged = false, deletionsOf = addresses(kind, author, listOf(dTag)), waitForAllBut = skip,
     )
 
+    /**
+     * The newest version of a record there's only one of, such as a list everything else is
+     * lost from when it's replaced. Waits for every connected relay in [counted]: one of them
+     * may hold something newer.
+     */
+    suspend fun readNewest(
+        subIdPrefix: String,
+        author: String,
+        kind: Int,
+        counted: List<String>,
+        also: List<String> = emptyList(),
+    ): OwnRecords = read(
+        subIdPrefix, author, Filter(kinds = listOf(kind), authors = listOf(author), limit = 1),
+        counted, also, paged = false, waitForAllBut = emptySet(),
+    )
+
     /** The cook's deletions of these records, in [OwnRecords.deletedAt]. */
     suspend fun readDeletions(
         subIdPrefix: String,

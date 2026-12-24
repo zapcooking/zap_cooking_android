@@ -1075,6 +1075,7 @@ fun WispNavHost(
                     feedViewModel.clearSigner()
                     feedViewModel.resetForAccountSwitch()
                     walletViewModel.disconnectWallet()  // full clear — intentional logout
+                    removedPubkey?.let { feedViewModel.muteRepo.forget(it) }
                     val hasRemaining = authViewModel.logOut()
                     // Clear the compose "continue where you left off" cache so a logged-out account's
                     // draft can't resurrect on next login (it's pubkey-keyed and survives logout).
