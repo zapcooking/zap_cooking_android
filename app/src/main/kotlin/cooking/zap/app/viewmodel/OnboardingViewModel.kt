@@ -7,6 +7,7 @@ import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import cooking.zap.app.R
 import cooking.zap.app.media.uploadErrorText
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
@@ -23,11 +24,13 @@ import cooking.zap.app.relay.OnboardingPhase
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.relay.RelayProber
-import cooking.zap.app.nostr.Nip78
 import cooking.zap.app.repo.BlossomRepository
 import cooking.zap.app.repo.ContactRepository
 import cooking.zap.app.repo.ExtendedNetworkRepository
+import cooking.zap.app.repo.AccountOrigin
 import cooking.zap.app.repo.KeyRepository
+import cooking.zap.app.repo.NewAccount
+import cooking.zap.app.repo.NewAccountCheck
 import cooking.zap.app.repo.SparkRepository
 import cooking.zap.app.repo.WalletMode
 import cooking.zap.app.repo.WalletModeRepository
@@ -48,6 +51,17 @@ data class SuggestionSection(
     val profiles: List<ProfileData> = emptyList(),
     val isLoading: Boolean = true
 )
+
+/** What Continue on the profile step did. */
+enum class FinishedProfile {
+    PUBLISHED,
+
+    /** The account wasn't new, so nothing was published and nothing it has was changed. */
+    ALREADY_AN_ACCOUNT,
+
+    /** Nothing was finished. [OnboardingViewModel.error] says why. */
+    FAILED
+}
 
 enum class SectionType { ACTIVE_NOW, CREATORS }
 
@@ -183,6 +197,10 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** False when the active account isn't from the sign-up in progress: the profile step isn't for it. */
+    fun isForActiveAccount(): Boolean =
+        keyRepo.getPubkeyHex()?.let { keyRepo.accountOrigin(it) != AccountOrigin.NOT_FROM_SIGN_UP } ?: false
+
     fun startDiscovery(sparkRepo: SparkRepository? = null, walletModeRepo: WalletModeRepository? = null) {
         // Reset state from any previous onboarding run (ViewModel survives logout)
         suggestionsJob?.cancel()
@@ -264,15 +282,17 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Finish profile step: save relays, init relay pool, set up wallet, publish kind 0.
-     * Returns true if successful.
+     * Only for an account this phone just made: any other keeps what it has.
      */
     suspend fun finishProfile(
         relayPool: RelayPool,
         sparkRepo: SparkRepository? = null,
         walletModeRepo: WalletModeRepository? = null,
         signer: NostrSigner? = null
-    ): Boolean {
-        val s = signer ?: keyRepo.getKeypair()?.let { LocalSigner(it.privkey, it.pubkey) } ?: return false
+    ): FinishedProfile {
+        val s = signer ?: keyRepo.getKeypair()?.let { LocalSigner(it.privkey, it.pubkey) }
+            ?: return FinishedProfile.FAILED
+        val origin = keyRepo.accountOrigin(s.pubkeyHex)
         val discovered = _discoveredRelays.value ?: RelayConfig.DEFAULTS
         // Always include The Pantry (zap.cooking's members relay) in the new
         // account's NIP-65 list. Read+write so the user publishes to and reads
@@ -285,6 +305,16 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
 
         return try {
             _publishing.value = true
+            _error.value = null
+
+            val isNew = NewAccountCheck(relayPool)
+                .check(origin, s.pubkeyHex, savedRelays = keyRepo.getRelays().map { it.url })
+            if (isNew != NewAccount.YES) {
+                _publishing.value = false
+                if (isNew == NewAccount.NO) return FinishedProfile.ALREADY_AN_ACCOUNT
+                _error.value = getApplication<Application>().getString(R.string.planner_load_failed_body)
+                return FinishedProfile.FAILED
+            }
 
             // From here on the account exists outside this phone (a lightning address, a relay
             // list, a profile), so Back must no longer remove its key.
@@ -301,7 +331,12 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                         sparkRepo.isConnected.first { it }
                     }
                     if (connected != null) {
+                        // An address the wallet already has may be one the cook chose.
+                        val existing: Result<String?> = if (origin == AccountOrigin.MADE_JUST_NOW) Result.success(null)
+                        else sparkRepo.readLightningAddress()
+                        lightningAddress = existing.getOrNull()
                         for (attempt in 1..3) {
+                            if (existing.isFailure || lightningAddress != null) break
                             val username = generateUsername()
                             val available = sparkRepo.checkLightningAddressAvailable(username)
                                 .getOrNull() ?: false
@@ -351,35 +386,15 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
 
-            // NIP-78 relay backup is only useful for non-default wallets — the
-            // default wallet's mnemonic is derived from the nsec, and Breez
-            // remembers its lightning address registration server-side, so
-            // there's nothing extra to persist on relays.
-            val privkey = keyRepo.getKeypair()?.privkey
-            if (sparkRepo != null && privkey != null && !sparkRepo.isDefaultWallet(privkey)) {
-                val mnemonic = sparkRepo.getMnemonic()
-                if (mnemonic != null) {
-                    viewModelScope.launch {
-                        try {
-                            val backupEvent = Nip78.createBackupEvent(s, mnemonic)
-                            val backupMsg = ClientMessage.event(backupEvent)
-                            relayPool.sendToWriteRelays(backupMsg)
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Mnemonic backup failed: ${e.message}")
-                        }
-                    }
-                }
-            }
-
             _publishing.value = false
-            true
+            FinishedProfile.PUBLISHED
         } catch (e: CancellationException) {
             _publishing.value = false
             throw e
         } catch (e: Exception) {
             _error.value = "Failed: ${e.message}"
             _publishing.value = false
-            false
+            FinishedProfile.FAILED
         }
     }
 
