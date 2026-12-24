@@ -53,7 +53,8 @@ fun LoadingScreen(
     val feedType by viewModel.feedType.collectAsState()
     val freshState by viewModel.freshState.collectAsState()
     val relayFeedStatus by viewModel.relayFeedStatus.collectAsState()
-    val ownMessage = StartupFeed.hasOwnMessage(feedType, relayFeedStatus, freshState)
+    val initDone = initLoadingState == InitLoadingState.Done
+    val ownMessage = StartupFeed.hasOwnMessage(feedType, relayFeedStatus, freshState, initDone)
 
     var minTimeElapsed by remember { mutableStateOf(false) }
     var timedOut by remember { mutableStateOf(false) }
@@ -95,7 +96,7 @@ fun LoadingScreen(
         val next = StartupFeed.next(
             minTimeElapsed = minTimeElapsed,
             timedOut = timedOut,
-            initDone = initLoadingState == InitLoadingState.Done,
+            initDone = initDone,
             posts = feed.size,
             ownMessage = ownMessage,
         )

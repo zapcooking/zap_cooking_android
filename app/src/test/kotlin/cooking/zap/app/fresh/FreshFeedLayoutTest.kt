@@ -81,7 +81,7 @@ class FreshFeedLayoutTest {
         // StartupFeedTest checks the rules. This checks that the screen uses them.
         val loading = sequenceOf("src/main/kotlin/cooking/zap/app", "app/src/main/kotlin/cooking/zap/app")
             .map { java.io.File(it, "ui/screen/LoadingScreen.kt") }.first { it.isFile }.readText()
-        assertTrue(loading.contains("val ownMessage = StartupFeed.hasOwnMessage(feedType, relayFeedStatus, freshState)"))
+        assertTrue(loading.contains("val ownMessage = StartupFeed.hasOwnMessage(feedType, relayFeedStatus, freshState, initDone)"))
         assertTrue(loading.contains("ownMessage = ownMessage,"))
     }
 

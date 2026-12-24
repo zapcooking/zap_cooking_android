@@ -19,7 +19,7 @@ class StartupFeedTest {
     private fun next(type: FeedType, status: RelayFeedStatus, initDone: Boolean, fresh: FreshFeedState = FreshFeedState()) =
         StartupFeed.next(
             minTimeElapsed = true, timedOut = false, initDone = initDone, posts = 0,
-            ownMessage = StartupFeed.hasOwnMessage(type, status, fresh),
+            ownMessage = StartupFeed.hasOwnMessage(type, status, fresh, initDone),
         )
 
     @Test
@@ -44,11 +44,16 @@ class StartupFeedTest {
     }
 
     @Test
-    fun `Fresh goes by its own state, and live video has nothing to wait for`() {
+    fun `Fresh goes by its own state, and live video has no posts to wait for`() {
         assertEquals(Next.WAIT, next(FeedType.FRESH, RelayFeedStatus.NoEvents, initDone = true))
         val failed = FreshFeedState(loadFailed = true)
         assertEquals(Next.OPEN_AFTER_A_MOMENT, next(FeedType.FRESH, RelayFeedStatus.Idle, initDone = true, fresh = failed))
         assertEquals(Next.OPEN_AFTER_A_MOMENT, next(FeedType.LIVE_VIDEO, RelayFeedStatus.Idle, initDone = true))
+    }
+
+    @Test
+    fun `after a switch from live video, the new account's feed is picked first`() {
+        for (status in underWay + over) assertEquals("$status", Next.WAIT, next(FeedType.LIVE_VIDEO, status, initDone = false))
     }
 
     @Test
