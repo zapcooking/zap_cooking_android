@@ -29,6 +29,13 @@ class NewAccountCheck(
 ) {
     private val reader = OwnRecordReader(relayPool, timeouts)
 
+    init {
+        // The pool passes each event on once. Without this, an account that isn't new would open
+        // without the profile, relay list and follows read here, and its next follow would
+        // replace the whole follow list.
+        relayPool.registerDedupBypass(SUBSCRIPTION)
+    }
+
     /** @param savedRelays the account's relays on this phone, which may hold what others don't. */
     suspend fun check(origin: AccountOrigin, pubkey: String, savedRelays: List<String> = emptyList()): NewAccount =
         when (origin) {
@@ -41,7 +48,7 @@ class NewAccountCheck(
                 // Continue, perhaps with the connection back, so each one gets another try.
                 (counted + also).forEach(relayPool::clearCooldown)
                 val found = reader.read(
-                    "sign-up-check-", pubkey,
+                    SUBSCRIPTION, pubkey,
                     Filter(kinds = PUBLISHED_AT_SIGN_UP, authors = listOf(pubkey)),
                     counted = counted,
                     also = also,
@@ -55,6 +62,8 @@ class NewAccountCheck(
         }
 
     private companion object {
+        const val SUBSCRIPTION = "sign-up-check-"
+
         /** Profile, follows and relay list. */
         val PUBLISHED_AT_SIGN_UP = listOf(0, 3, 10002)
 

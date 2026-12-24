@@ -1,16 +1,23 @@
 package cooking.zap.app.repo
 
+import cooking.zap.app.nostr.ClientMessage
+import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.FakeRelays.Mode
 import cooking.zap.app.relay.OwnRecordReader
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.Timeout
+import java.util.concurrent.CopyOnWriteArraySet
 
 /** Sign-up's Continue publishes only on YES. Runs the real relay pool against relays in this test. */
 class NewAccountCheckTest {
@@ -100,6 +107,23 @@ class NewAccountCheckTest {
         )
         assertEquals(NewAccount.UNKNOWN, patient.check(AccountOrigin.MADE_EARLIER, me.pubkeyHex))
         assertEquals(NewAccount.YES, patient.check(AccountOrigin.MADE_EARLIER, me.pubkeyHex))
+    }
+
+    @Test fun `what the check read still loads when the account opens`() = runBlocking {
+        val kinds = listOf(0, 3, 10002)
+        kinds.forEach { has(it) }
+        val got = CopyOnWriteArraySet<Int>()
+        val opening = launch(Dispatchers.IO) {
+            relays.pool.relayEvents.collect { if (it.subscriptionId == "self-data") got += it.event.kind }
+        }
+        assertEquals(NewAccount.NO, earlier())
+        relays.pool.sendToRelayOrEphemeral(
+            "wss://nos.lol",
+            ClientMessage.req("self-data", Filter(kinds = kinds, authors = listOf(me.pubkeyHex))),
+        )
+        withTimeoutOrNull(3_000) { while (got.size < kinds.size) delay(20) }
+        opening.cancel()
+        assertEquals(kinds.toSet(), got.toSet())
     }
 
     @Test fun `two answers out of five aren't enough`() = runBlocking {
