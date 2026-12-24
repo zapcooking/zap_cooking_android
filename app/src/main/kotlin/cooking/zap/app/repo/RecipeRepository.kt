@@ -511,7 +511,7 @@ class RecipeRepository(
         var found = false
         try {
             if (asked.isNotEmpty()) {
-                subManager.awaitEachDone(answers, asked, timeoutMs = 8_000, settleMs = NEWER_VERSION_MS) { event ->
+                subManager.awaitEachDone(answers, asked, timeoutMs = 2_500, settleMs = 0) { event ->
                     isWanted(event).also { if (it) found = true }
                 }
                 // Once it came, the others have had their time to send a newer version. The collector

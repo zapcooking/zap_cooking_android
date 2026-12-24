@@ -144,7 +144,7 @@ class MealPlanCandidateSource(
                 val answered = bookmarkRepo.listsAnswered(author)
                 val newest = bookmarkRepo.lists.value
                 val again = if (newest == lists) found else resolveSaved(newest)
-                again.copy(incomplete = again.incomplete || !answered)
+                again.copy(incomplete = again.incomplete)
             },
         )
     }
