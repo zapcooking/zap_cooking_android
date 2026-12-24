@@ -1,15 +1,19 @@
 package cooking.zap.app.viewmodel
 
+import androidx.lifecycle.viewModelScope
 import cooking.zap.app.bites.BiteRelays
 import cooking.zap.app.bites.BitesFeed
 import cooking.zap.app.bites.HiddenBites
 import cooking.zap.app.fresh.FreshReaderRules
 import cooking.zap.app.nostr.NostrEvent
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
@@ -24,6 +28,7 @@ import org.junit.Before
 import org.junit.Test
 
 /** Made-up relays and clips. */
+@OptIn(ExperimentalCoroutinesApi::class)
 class BitesViewModelTest {
     private val now = 1_800_000_000L
     private val ana = "a1".repeat(32)
@@ -39,7 +44,11 @@ class BitesViewModelTest {
     private val vm = BitesViewModel()
 
     @Before fun up() = Dispatchers.setMain(Dispatchers.Default.limitedParallelism(1))
-    @After fun down() = Dispatchers.resetMain()
+    @After fun down() {
+        // Or the screen goes on reading without a main thread, and a later test gets the blame.
+        runBlocking { vm.viewModelScope.coroutineContext.job.cancelAndJoin() }
+        Dispatchers.resetMain()
+    }
 
     private val sources = BitesViewModel.Sources(
         feed = { scope, retry ->
