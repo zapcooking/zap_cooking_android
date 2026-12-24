@@ -30,6 +30,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.File
 
 /**
  * Issue #438: a link's own relay gets time to answer, and a link that was still loading when
@@ -46,7 +47,9 @@ class LinkRelayTest {
     private val files = HashMap<String, SharedPreferences>()
     private val app = object : Application() {
         override fun getSharedPreferences(name: String, mode: Int) = files.getOrPut(name) { FakeSharedPreferences() }
+        override fun getFilesDir(): File = dir
     }
+    private val dir: File = kotlin.io.path.createTempDirectory("link-relay").toFile()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val relays = FakeRelays()
     private val pool = relays.pool
@@ -72,6 +75,7 @@ class LinkRelayTest {
         vm.viewModelScope.cancel()
         scope.cancel()
         relays.close()
+        dir.deleteRecursively()
         Dispatchers.resetMain()
     }
 
