@@ -251,7 +251,7 @@ class PlanCombineTest {
             "2026-W29", plan(soup), plan(cod), ListVersion(5, "a"), emptyList(),
             askedAbout = AskedAbout(ListVersion(7, "c"), plan(pizza)),
         )
-        val deleted = asked.copy(weekId = "2026-W30", earlier = asked, askedAbout = AskedAbout(ListVersion(8, ""), plan(), deleted = true))
+        val deleted = asked.copy(weekId = "2026-W30", earlier = asked.copy(onlyAsks = true), askedAbout = AskedAbout(ListVersion(8, ""), plan(), deleted = true))
         val unsent = UnsentPlans(listOf(asked, deleted))
         assertEquals(unsent, UnsentPlans.decode(unsent.encode()))
     }

@@ -578,14 +578,12 @@ class PlannerViewModel : ViewModel() {
         // What the cook was choosing about when the app closed.
         val about = earlier.askedAbout?.let(::found)
         val stands = about != null && about.version != record.shown && stands(weekId, about, record.shown, earlier.sent)
-        // See [tookEarlier].
-        val onlyAsks = about != null && earlier.mine == earlier.base
-        if (onlyAsks && !stands) {
+        if (earlier.onlyAsks && !stands) {
             record.earlier = earlier.earlier
             remember()
             return addEarlier(weekId, record)
         }
-        if (about != null && onlyAsks) {
+        if (about != null && earlier.onlyAsks) {
             // Back to what the week was then, so that everything changed since is the cook's.
             record.edits++
             record.shown = earlier.version
@@ -635,8 +633,7 @@ class PlannerViewModel : ViewModel() {
      */
     private fun tookEarlier(record: WeekRecord) {
         val earlier = record.earlier ?: return
-        val base = earlier.base ?: Schema.createEmptyMealPlan(earlier.weekId)
-        record.earlier = if (earlier.askedAbout != null) earlier.copy(mine = base, base = base) else earlier.earlier
+        record.earlier = if (earlier.askedAbout != null) earlier.copy(onlyAsks = true) else earlier.earlier
         record.sent = (earlier.sent.filter { it.version.isNewerThan(record.shown) } + record.sent).takeLast(SENT_KEPT)
     }
 
@@ -710,6 +707,8 @@ class PlannerViewModel : ViewModel() {
             val record = records[weekId] ?: return
             val choice = record.choice ?: return
             record.refused = false
+            // The save checks relays.
+            record.recheck = false
             if (choice.aboutEarlier) tookEarlier(record)
             then(choice.newer, choice.both)
         }

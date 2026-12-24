@@ -35,6 +35,8 @@ data class UnsentPlan(
      * from here that no relay confirmed can still replace it there.
      */
     val askedAbout: AskedAbout? = null,
+    /** Only for [earlier]: [mine] is in the week already, and [askedAbout] is all that's left of it. */
+    val onlyAsks: Boolean = false,
 )
 
 /**
@@ -60,6 +62,7 @@ data class UnsentPlans(val weeks: List<UnsentPlan> = emptyList(), val unchecked:
         val earlier: StoredWeek? = null,
         // Read on its own, so that one that can't be read doesn't take the cook's changes with it.
         val askedAbout: JsonElement? = null,
+        val onlyAsks: Boolean = false,
     )
 
     @Serializable
@@ -81,6 +84,7 @@ data class UnsentPlans(val weeks: List<UnsentPlan> = emptyList(), val unchecked:
             w.unchecked?.json,
             w.earlier?.let(::stored),
             w.askedAbout?.let { json.encodeToJsonElement(StoredAsked(it.version.at, it.version.id, it.plan.json, it.deleted)) },
+            w.onlyAsks,
         )
 
         private fun plan(w: StoredWeek): UnsentPlan = UnsentPlan(
@@ -89,6 +93,7 @@ data class UnsentPlans(val weeks: List<UnsentPlan> = emptyList(), val unchecked:
             w.unchecked?.let(Schema::MealPlan),
             w.earlier?.let(::plan),
             w.askedAbout?.let(::asked),
+            w.onlyAsks,
         )
 
         /** Null when it can't be read. Then the changes are checked against relays again, as any others are. */
