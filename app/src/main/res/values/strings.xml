@@ -1600,7 +1600,7 @@
     <string name="report_try_again">Try again</string>
     <string name="report_done">Done</string>
     <string name="report_block_person">Block this person</string>
-    <string name="report_person_blocked">Blocked. You won\'t see their posts.</string>
+    <string name="report_person_blocked">Blocked. You won\'t see their posts. To undo this, go to Settings &gt; Safety &gt; Muted Users.</string>
     <string name="report_hidden_here">You reported this, so it\'s hidden on this phone.</string>
     <string name="title_remove_ban">Remove &amp; ban</string>
     <string name="msg_remove_ban_confirm">Remove and ban %s from this group? They won\'t be able to rejoin, even with an invite.</string>
