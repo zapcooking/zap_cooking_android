@@ -68,6 +68,7 @@ class RecipeCommentsViewModel : ViewModel() {
         mutes: MuteRepository,
         blockList: CommentBlockList,
         relays: () -> List<String>,
+        deletedByMe: (String) -> Boolean = { false },
         reader: PostReader = PostReader(pool),
     ) {
         if (::coordinate.isInitialized) return
@@ -89,7 +90,7 @@ class RecipeCommentsViewModel : ViewModel() {
                     blocked,
                     deleted = deleted.mapNotNullTo(HashSet()) { (by, id) -> id.takeIf { events[id]?.pubkey == by } },
                     hidden = {
-                        mutes.isBlocked(it.pubkey) || mutes.containsMutedWord(it.content) ||
+                        deletedByMe(it.id) || mutes.isBlocked(it.pubkey) || mutes.containsMutedWord(it.content) ||
                             eventRepo.isWotFiltered(it.pubkey, it.kind)
                     },
                 )

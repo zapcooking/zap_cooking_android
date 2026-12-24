@@ -134,4 +134,22 @@ class NoteReviewReplyPublisherTest {
             actual,
         )
     }
+
+    @Test
+    fun commentParent_getsACommentAndANoteDoesNot() {
+        val note = event(id = "aa".repeat(32), pubkey = "bb".repeat(32))
+        assertEquals(null, RelayNoteReviewReplyPublisher.commentTags(note, relayHint))
+        val address = listOf("A", "30023:${"cc".repeat(32)}:pasta", relayHint)
+        val comment = note.copy(kind = 1111, tags = listOf(address, listOf("K", "30023")))
+        assertEquals(
+            listOf(
+                address,
+                listOf("K", "30023"),
+                listOf("e", note.id, relayHint, note.pubkey),
+                listOf("k", "1111"),
+                listOf("p", note.pubkey, relayHint),
+            ),
+            RelayNoteReviewReplyPublisher.commentTags(comment, relayHint),
+        )
+    }
 }

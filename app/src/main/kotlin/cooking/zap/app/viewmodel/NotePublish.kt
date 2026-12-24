@@ -45,6 +45,9 @@ internal suspend fun sendSignedNote(
  * [sendSignedNote] for a recipe comment: it counts as sent, and shows under the recipe, only
  * once a relay says it took it. 0 means none did in time. Sending the same [event] again is
  * safe: a relay that already has it accepts it again.
+ *
+ * [forget] takes the comment back from relays that aren't connected, so one the cook was told
+ * wasn't sent doesn't go out later.
  */
 internal suspend fun sendRecipeComment(
     event: NostrEvent,
@@ -53,7 +56,8 @@ internal suspend fun sendRecipeComment(
     send: () -> Int,
     reconnect: suspend () -> Int,
     trackPublish: (eventId: String, sentCount: Int) -> Unit,
-    timeoutMs: Long = 15_000,
+    forget: () -> Unit,
+    timeoutMs: Long = RECIPE_COMMENT_TIMEOUT_MS,
 ): Int = coroutineScope {
     // Listening before it's sent, so a quick answer isn't missed.
     val accepted = async(start = CoroutineStart.UNDISPATCHED) {
@@ -63,14 +67,20 @@ internal suspend fun sendRecipeComment(
     if (sentCount == 0 && reconnect() > 0) sentCount = send()
     if (sentCount == 0) {
         accepted.cancel()
+        forget()
         return@coroutineScope 0
     }
     trackPublish(event.id, sentCount)
-    if (!accepted.await()) return@coroutineScope 0
+    if (!accepted.await()) {
+        forget()
+        return@coroutineScope 0
+    }
     eventRepo?.addEvent(event)
     eventRepo?.announcePublished(event)
     sentCount
 }
+
+internal const val RECIPE_COMMENT_TIMEOUT_MS = 15_000L
 
 /** A signed recipe comment no relay has taken yet, kept so that trying again can't post it twice. */
 internal class UnsentComment(val event: NostrEvent, tags: List<List<String>>) {

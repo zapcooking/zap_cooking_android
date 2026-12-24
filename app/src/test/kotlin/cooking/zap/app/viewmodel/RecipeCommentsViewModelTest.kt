@@ -44,6 +44,7 @@ class RecipeCommentsViewModelTest {
     })
     private val events = EventRepository()
     private var lists = BlockLists(emptyList(), emptyList())
+    private var deletedHere = emptySet<String>()
     private val vm = RecipeCommentsViewModel()
 
     @Before fun up() = Dispatchers.setMain(Dispatchers.Default)
@@ -68,7 +69,7 @@ class RecipeCommentsViewModelTest {
 
     private fun open() = vm.open(
         cook, "pasta", relays.pool, events, mutes,
-        CommentBlockList(FakeSharedPreferences(), { lists }), { hosts },
+        CommentBlockList(FakeSharedPreferences(), { lists }), { hosts }, { it in deletedHere },
         PostReader(relays.pool, connectMs = 2_000, timeoutMs = 3_000),
     )
 
@@ -141,5 +142,13 @@ class RecipeCommentsViewModelTest {
         events.announcePublished(first)
         events.announcePublished(first)
         assertEquals(listOf("first"), await { it.comments.isNotEmpty() }.texts())
+    }
+
+    @Test fun `a comment deleted on this phone stays gone when no relay has the request`() {
+        deletedHere = setOf(first.id)
+        relays.events += "*" to first
+        relays.events += "*" to reply
+        open()
+        assertEquals(listOf("reply"), await { it.status == Status.LOADED }.texts())
     }
 }

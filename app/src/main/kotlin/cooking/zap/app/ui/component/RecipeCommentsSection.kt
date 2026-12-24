@@ -71,6 +71,7 @@ fun rememberRecipeCommentsSection(
                     feedViewModel.relayPool.getWriteRelayUrls())
                     .map { it.trim().trimEnd('/') }.distinct()
             },
+            deletedByMe = feedViewModel.deletedEventsRepo::isDeletedByMe,
         )
     }
     val state by viewModel.state.collectAsState()

@@ -114,7 +114,8 @@ internal fun buildCommentTags(
 
 /**
  * Whether a comment with these [tags] ends up under a recipe. [find] looks up the event at an
- * address. A recipe that isn't on the phone doesn't count.
+ * address. Something that isn't on the phone counts as a recipe: that only means waiting for a
+ * relay to accept the comment, which is the same either way.
  */
 internal fun isUnderRecipe(
     replyTo: NostrEvent,
@@ -124,7 +125,7 @@ internal fun isUnderRecipe(
     if (!Nip22.isComment(replyTo)) return true
     val address = tags.firstOrNull { it[0] == "A" }?.get(1)?.split(":", limit = 3) ?: return false
     if (address.size != 3 || address[0] != RecipeParser.RECIPE_KIND.toString()) return false
-    return find(RecipeParser.RECIPE_KIND, address[1], address[2])?.let(RecipeParser::isRecipe) == true
+    return find(RecipeParser.RECIPE_KIND, address[1], address[2])?.let(RecipeParser::isRecipe) ?: true
 }
 
 /**
@@ -241,14 +242,16 @@ internal fun isPublishPending(
 
 /**
  * What [shouldSaveDraft] compares: the saved prose plus each attachment slot's URL and alt, in
- * order. Metadata (mime/dim/thumbhash) is left out — it's derived, and a late metadata fill isn't
+ * order, and whether the reply is private. Metadata (mime/dim/thumbhash) is left out — it's derived, and a late metadata fill isn't
  * an edit.
  */
 internal fun draftFingerprint(
     text: String,
-    media: List<cooking.zap.app.ui.component.ComposerMedia>
+    media: List<cooking.zap.app.ui.component.ComposerMedia>,
+    privateReply: Boolean = false,
 ): String = buildString {
     append(text)
+    if (privateReply) append("\u0000private")
     for (m in media) {
         append('\u0000').append(m.url).append('\u0001').append(m.alt.orEmpty())
     }
@@ -382,6 +385,11 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
 
     /** Outlives the composer, so opening the saved draft and trying again finds it too. */
     private var unsentComment: UnsentComment? = null
+
+    // Set only by tests.
+    internal var recipeComments = FeatureFlags.RECIPE_COMMENTS_ENABLED
+    internal var recipeCommentTimeoutMs = RECIPE_COMMENT_TIMEOUT_MS
+    internal var recipeCommentNotSent = { getApplication<Application>().getString(R.string.recipe_comment_not_sent) }
 
     fun consumeLastPublishedReplyId(): String? {
         val id = lastPublishedReplyId
@@ -956,6 +964,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         /** [composeSession] when deferred — identifies the editor the snapshot came from. */
         val session: Long,
         val outboxRouter: OutboxRouter? = null,
+        val privateReply: Boolean = false,
     )
 
     private var deferredDraftSave: DeferredDraftSave? = null
@@ -994,7 +1003,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             currentDraftId = draftId
             lastPersistedContent = d.fingerprint
         }
-        persistDraft(draftId, d.text, d.media, d.replyTo, d.quoteTo, d.signer, d.relayPool, d.outboxRouter)
+        persistDraft(draftId, d.text, d.media, d.replyTo, d.quoteTo, d.signer, d.relayPool, d.outboxRouter, d.privateReply)
     }
 
     private var restoredReplyRelayHint: String = ""
@@ -1590,7 +1599,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             if (inputs.privateReply) {
                 tags.addAll(Nip10.buildReplyTags(replyTo, hints.replyHint, hints.rootHint, hints.rootAuthor))
             } else {
-                val commentTags = buildCommentTags(replyTo, hints.replyHint, hints.rootHint)
+                val commentTags = buildCommentTags(replyTo, hints.replyHint, hints.rootHint, recipeComments)
                 if (commentTags != null) {
                     tags.addAll(commentTags)
                     replyingToComment = true
@@ -1789,8 +1798,12 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             mentionedPubkeys = mentionedPubkeys,
         )
 
-        // Hand off to PowManager for background mining if PoW enabled
-        if (inputs.powEnabled && powManager != null) {
+        val recipeComment = recipeComments && replyTo != null && eventKind == Nip22.KIND_COMMENT &&
+            isUnderRecipe(replyTo, tags) { kind, author, dTag -> eventRepo?.findAddressableEvent(kind, author, dTag) }
+
+        // Hand off to PowManager for background mining if PoW enabled. Not a recipe comment: the
+        // composer stays open until a relay has it, so it's mined here, below.
+        if (inputs.powEnabled && powManager != null && !recipeComment) {
             powManager.submitNote(
                 signer = signer,
                 content = finalContent,
@@ -1811,11 +1824,18 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             return -1
         }
 
-        val recipeComment = FeatureFlags.RECIPE_COMMENTS_ENABLED && replyTo != null &&
-            eventKind == Nip22.KIND_COMMENT &&
-            isUnderRecipe(replyTo, tags) { kind, author, dTag -> eventRepo?.findAddressableEvent(kind, author, dTag) }
-        val event = unsentComment?.takeIf { recipeComment && it.isSame(signer.pubkeyHex, finalContent, tags) }?.event
-            ?: signer.signEvent(kind = eventKind, content = finalContent, tags = tags)
+        val unsent = unsentComment?.takeIf { recipeComment && it.isSame(signer.pubkeyHex, finalContent, tags) }?.event
+        val event = when {
+            unsent != null -> unsent
+            recipeComment && inputs.powEnabled && powManager != null ->
+                powManager.signMined(signer, finalContent, tags, eventKind)
+            else -> signer.signEvent(kind = eventKind, content = finalContent, tags = tags)
+        }
+        if (event == null) {
+            // The cook stopped the mining. The text stays.
+            _publishing.value = false
+            return 0
+        }
         if (recipeComment) unsentComment = UnsentComment(event, tags)
         android.util.Log.d("GALLERY", "[ComposeVM] publishNote kind=$eventKind id=${event.id.take(12)} content='${finalContent.take(50)}' tags=${tags.size} galleryMode=${inputs.galleryMode} uploadedUrls=${inputs.uploadedUrls.size}")
         val msg = ClientMessage.event(event)
@@ -1834,6 +1854,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 send = send,
                 reconnect = { relayPool.ensureWriteRelaysConnected() },
                 trackPublish = relayPool::trackPublish,
+                forget = { relayPool.forget(msg) },
+                timeoutMs = recipeCommentTimeoutMs,
             )
         } else {
             sendSignedNote(
@@ -1845,9 +1867,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             )
         }
         if (sentCount == 0) {
-            _error.value = getApplication<Application>().getString(
-                if (recipeComment) R.string.recipe_comment_not_sent else R.string.error_no_relays_connected
-            )
+            _error.value = if (recipeComment) recipeCommentNotSent()
+                else getApplication<Application>().getString(R.string.error_no_relays_connected)
             _publishing.value = false
             return 0
         }
@@ -2113,6 +2134,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         _content.value = TextFieldValue(text, TextRange(text.length))
         savedStateHandle["draft_content"] = text
         applyRestoredMedia(media)
+        // A private reply must not come back as a public one.
+        applyScheduleOptions(scheduleOptions().withPrivateReply(Nip37.isPrivateReply(draft)))
         lastPersistedContent = currentDraftFingerprint()
     }
 
@@ -2163,7 +2186,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     /** The editor's current [draftFingerprint], computed exactly as [saveDraft] computes it. */
     private fun currentDraftFingerprint(): String {
         val (materialized, _) = materializeMentions(_content.value.text, _mentions.value)
-        return draftFingerprint(materialized.trim(), mediaSnapshot())
+        return draftFingerprint(materialized.trim(), mediaSnapshot(), _privateReply.value)
     }
 
     // Local deletion registry, so publishing a draft tombstones its coordinate on-device (parity
@@ -2366,14 +2389,15 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         // carry the note now that URLs no longer live in the text.
         if ((text.isBlank() && media.isEmpty()) || signer == null) return
         // Untouched since it was restored/saved — nothing to persist, and no "Draft saved".
-        val fingerprint = draftFingerprint(text, media)
+        val privateReply = replyTo != null && _privateReply.value
+        val fingerprint = draftFingerprint(text, media, privateReply)
         if (!shouldSaveDraft(fingerprint, currentDraftId, lastPersistedContent)) return
         // A publish of this content is pending (backed out during the undo countdown, or while
         // it's in flight): no cache write, no relay publish, no "Draft saved". Keep a snapshot in
         // case the publish doesn't happen — settleDeferredDraftSave persists it then.
         if (publishPending()) {
             deferredDraftSave = DeferredDraftSave(
-                relayPool, replyTo, quoteTo, signer, text, media, fingerprint, currentDraftId, composeSession, outboxRouter
+                relayPool, replyTo, quoteTo, signer, text, media, fingerprint, currentDraftId, composeSession, outboxRouter, privateReply
             )
             return
         }
@@ -2381,7 +2405,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         val draftId = reusableDraftId(currentDraftId, signer) ?: Nip37.newDraftId()
         currentDraftId = draftId
         lastPersistedContent = fingerprint
-        persistDraft(draftId, text, media, replyTo, quoteTo, signer, relayPool, outboxRouter)
+        persistDraft(draftId, text, media, replyTo, quoteTo, signer, relayPool, outboxRouter, privateReply)
     }
 
     /**
@@ -2404,6 +2428,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         signer: NostrSigner,
         relayPool: RelayPool,
         outboxRouter: OutboxRouter? = null,
+        privateReply: Boolean = false,
     ) {
         // The local last-draft cache backs top-level "continue where you left off". Only populate
         // it for top-level composers — reply/quote drafts carry context that restoreLatestDraft
@@ -2427,9 +2452,11 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                         replyHint = resolvedReplyHints.replyHint,
                         rootRelayHint = resolvedReplyHints.rootHint,
                         rootAuthorPubkey = resolvedReplyHints.rootAuthor,
+                        recipeComments = recipeComments,
                     )
                     innerKind = draftKind
                     innerTags.addAll(replyTags)
+                    if (privateReply) innerTags.add(listOf(Nip37.PRIVATE_REPLY_TAG, "1"))
                 }
                 // Every attachment as a private imeta record, in slot order —
                 // undescribed ones carry just url/m/dim/thumbhash (no `alt`

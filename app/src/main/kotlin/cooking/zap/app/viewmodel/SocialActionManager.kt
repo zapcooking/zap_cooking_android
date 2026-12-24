@@ -406,7 +406,7 @@ class SocialActionManager(
                 val tags = Nip09.buildDeletionTags(eventId, kind)
                 val deletionEvent = s.signEvent(kind = 5, content = "", tags = tags)
                 relayPool.sendToWriteRelays(ClientMessage.event(deletionEvent))
-                deletedEventsRepo.markDeleted(eventId)
+                deletedEventsRepo.markDeletedByMe(eventId)
                 eventRepo.removeEvent(eventId)
             } catch (_: Exception) {}
         }

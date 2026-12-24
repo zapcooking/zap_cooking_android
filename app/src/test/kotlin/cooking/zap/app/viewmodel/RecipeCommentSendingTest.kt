@@ -14,6 +14,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 /** What a reply to a recipe sends (#291). All events are made up. */
@@ -80,22 +81,24 @@ class RecipeCommentSendingTest {
         val tags = buildDraftReplyTags(parent, relay, recipeComments = true).second
         assertTrue(isUnderRecipe(parent, tags) { _, _, _ -> recipe })
         assertFalse(isUnderRecipe(parent, tags) { _, _, _ -> recipe(content = "Just an article about pasta.") })
-        assertFalse(isUnderRecipe(parent, tags) { _, _, _ -> null })
+        assertTrue("not on the phone", isUnderRecipe(parent, tags) { _, _, _ -> null })
     }
 
     @Test fun `a comment counts as sent only once a relay takes it`() = runTest(UnconfinedTestDispatcher()) {
         val repo = EventRepository()
         val results = MutableSharedFlow<PublishResult>(extraBufferCapacity = 8)
         val event = comment(recipe())
+        var taken = 0
 
-        val refused = sendRecipeComment(event, repo, results, { results.tryEmit(PublishResult(relay, event.id, false, "no")); 2 }, { 0 }, { _, _ -> })
+        val refused = sendRecipeComment(event, repo, results, { results.tryEmit(PublishResult(relay, event.id, false, "no")); 2 }, { 0 }, { _, _ -> }, { taken++ })
         assertEquals(0, refused)
-        assertEquals(0, sendRecipeComment(event, repo, results, { 0 }, { 0 }, { _, _ -> }))
+        assertEquals(0, sendRecipeComment(event, repo, results, { 0 }, { 0 }, { _, _ -> }, { taken++ }))
+        assertEquals("taken back each time", 2, taken)
         assertNull(repo.getEvent(event.id))
 
         // Answered while it's still being sent.
-        val taken = sendRecipeComment(event, repo, results, { results.tryEmit(PublishResult(relay, event.id, true, "")); 2 }, { 0 }, { _, _ -> })
-        assertEquals(2, taken)
+        val sent = sendRecipeComment(event, repo, results, { results.tryEmit(PublishResult(relay, event.id, true, "")); 2 }, { 0 }, { _, _ -> }, { fail("it was sent") })
+        assertEquals(2, sent)
         assertNotNull(repo.getEvent(event.id))
     }
 

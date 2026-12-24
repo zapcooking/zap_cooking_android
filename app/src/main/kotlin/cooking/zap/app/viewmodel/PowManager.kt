@@ -8,10 +8,14 @@ import cooking.zap.app.relay.OutboxRouter
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.PowPreferences
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -48,33 +52,10 @@ class PowManager(
         onPublished: (() -> Unit)? = null
     ) {
         miningJob?.cancel()
-        val difficulty = powPrefs.getNoteDifficulty()
-        val createdAt = System.currentTimeMillis() / 1000
 
         miningJob = scope.launch {
             try {
-                _status.value = PowStatus.Mining(kind, 0, difficulty)
-
-                val result = withContext(Dispatchers.Default) {
-                    Nip13.mine(
-                        pubkeyHex = signer.pubkeyHex,
-                        kind = kind,
-                        content = content,
-                        tags = tags,
-                        targetDifficulty = difficulty,
-                        createdAt = createdAt,
-                        onProgress = { attempts ->
-                            _status.value = PowStatus.Mining(kind, attempts, difficulty)
-                        }
-                    )
-                }
-
-                val event = signer.signEvent(
-                    kind = kind,
-                    content = content,
-                    tags = result.tags,
-                    createdAt = result.createdAt
-                )
+                val event = mineAndSign(signer, content, tags, kind)
 
                 val msg = ClientMessage.event(event)
                 val sentCount = sendSignedNote(
@@ -112,6 +93,48 @@ class PowManager(
                 _status.value = PowStatus.Idle
             }
         }
+    }
+
+    /**
+     * Mines and signs like [submitNote], and leaves the sending to the caller. Null when the
+     * cook stopped it ([cancel]).
+     */
+    suspend fun signMined(signer: NostrSigner, content: String, tags: List<List<String>>, kind: Int): NostrEvent? {
+        miningJob?.cancel()
+        val job = scope.async {
+            try {
+                mineAndSign(signer, content, tags, kind)
+            } finally {
+                _status.value = PowStatus.Idle
+            }
+        }
+        miningJob = job
+        return try {
+            job.await()
+        } catch (e: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            null
+        }
+    }
+
+    private suspend fun mineAndSign(signer: NostrSigner, content: String, tags: List<List<String>>, kind: Int): NostrEvent {
+        val difficulty = powPrefs.getNoteDifficulty()
+        val createdAt = System.currentTimeMillis() / 1000
+        _status.value = PowStatus.Mining(kind, 0, difficulty)
+        val result = withContext(Dispatchers.Default) {
+            Nip13.mine(
+                pubkeyHex = signer.pubkeyHex,
+                kind = kind,
+                content = content,
+                tags = tags,
+                targetDifficulty = difficulty,
+                createdAt = createdAt,
+                onProgress = { attempts ->
+                    _status.value = PowStatus.Mining(kind, attempts, difficulty)
+                }
+            )
+        }
+        return signer.signEvent(kind = kind, content = content, tags = result.tags, createdAt = result.createdAt)
     }
 
     fun cancel() {

@@ -11,6 +11,11 @@ import java.util.UUID
 
 object Nip37 {
     const val KIND_DRAFT = 31234
+
+    /** In a draft's encrypted part only: the reply was set to private. Never published. */
+    const val PRIVATE_REPLY_TAG = "private-reply"
+
+    fun isPrivateReply(draft: Draft): Boolean = draft.tags.any { it.firstOrNull() == PRIVATE_REPLY_TAG }
     private val json = Json { ignoreUnknownKeys = true }
 
     data class Draft(

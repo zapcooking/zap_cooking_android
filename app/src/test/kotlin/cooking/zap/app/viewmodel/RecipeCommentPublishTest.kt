@@ -1,0 +1,156 @@
+package cooking.zap.app.viewmodel
+
+import android.app.Application
+import android.content.SharedPreferences
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.viewModelScope
+import cooking.zap.app.nostr.Keys
+import cooking.zap.app.nostr.LocalSigner
+import cooking.zap.app.nostr.Nip13
+import cooking.zap.app.nostr.Nip22
+import cooking.zap.app.nostr.Nip37
+import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.relay.FakeRelays
+import cooking.zap.app.relay.RelayConfig
+import cooking.zap.app.repo.ContactRepository
+import cooking.zap.app.repo.EventRepository
+import cooking.zap.app.repo.MuteRepository
+import cooking.zap.app.repo.PowPreferences
+import cooking.zap.app.repo.ProfileRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+/** The reply screen's own sending code, with the switch on, against made-up relays. */
+@OptIn(ExperimentalCoroutinesApi::class)
+class RecipeCommentPublishTest {
+    private val cook = "c".repeat(64)
+    private val ann = Keys.generate()
+    private val signer = LocalSigner(ann.privkey, ann.pubkey)
+    private val recipe = NostrEvent.createUnsigned(
+        cook, 30023, "## Ingredients\n- pasta\n\n## Directions\n1. Boil.",
+        listOf(listOf("d", "pasta"), listOf("title", "Pasta"), listOf("t", "zapcooking")), 100,
+    ).withSignature("0".repeat(128))
+
+    private val files = HashMap<String, SharedPreferences>()
+    private val app = object : Application() {
+        override fun getSharedPreferences(name: String, mode: Int) = files.getOrPut(name) { FakeSharedPreferences() }
+    }
+    private val relays = FakeRelays()
+    private val events = EventRepository()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val powPrefs = PowPreferences(app).apply { setNoteDifficulty(8) }
+    private val router = relays.outboxRouter(cook)
+    private val pow = PowManager(powPrefs, relays.pool, router, events, scope)
+    private val screens = mutableListOf<ComposeViewModel>()
+
+    @Before fun up() = Dispatchers.setMain(Dispatchers.Default)
+
+    @After fun down() {
+        screens.forEach { it.viewModelScope.cancel() }
+        scope.cancel()
+        relays.close()
+        Dispatchers.resetMain()
+    }
+
+    private fun composer(text: String = "") = ComposeViewModel(app, SavedStateHandle(mapOf("draft_content" to text))).apply {
+        init(ProfileRepository(app), ContactRepository(app), relays.pool, events)
+        recipeComments = true
+        recipeCommentTimeoutMs = 1_500
+        recipeCommentNotSent = { "not sent" }
+        screens += this
+    }
+
+    private fun connect() {
+        relays.pool.updateRelays(listOf(RelayConfig("wss://nos.lol", read = true, write = true)))
+        runBlocking { withTimeout(20_000) { relays.pool.ensureWriteRelaysConnected(10_000) } }
+    }
+
+    private fun ComposeViewModel.send() = publish(
+        relays.pool, replyTo = recipe, outboxRouter = router, signer = signer, powManager = pow, powPrefs = powPrefs,
+    )
+
+    private fun ComposeViewModel.awaitError() = runBlocking { withTimeout(20_000) { error.first { it != null } } }
+    private fun ComposeViewModel.awaitSent() = runBlocking { withTimeout(20_000) { content.first { it.text.isEmpty() } } }
+    private fun sentIds() = relays.published.map { it.second }.filter { it.kind == Nip22.KIND_COMMENT }.map { it.id }.toSet()
+
+    private fun failThenRetry(powOn: Boolean): NostrEvent {
+        connect()
+        val vm = composer("nice")
+        vm.initPowState(powOn)
+        vm.send()
+        assertEquals("not sent", vm.awaitError())
+        assertEquals("nice", vm.content.value.text)
+        assertEquals(1, sentIds().size)
+        assertNull("not shown before a relay has it", events.getEvent(sentIds().single()))
+
+        relays.takes = { _, _ -> true }
+        vm.send()
+        vm.awaitSent()
+        assertEquals("the same comment again", 1, sentIds().size)
+        assertTrue("no ordinary note", relays.published.none { it.second.kind == 1 })
+        val sent = events.getEvent(sentIds().single())!!
+        assertTrue(sent.verifySignature())
+        return sent
+    }
+
+    @Test fun `with proof of work on, a failed comment keeps its text and is sent again as it was`() {
+        val sent = failThenRetry(powOn = true)
+        assertTrue(sent.tags.any { it[0] == "nonce" })
+        assertTrue(Nip13.countLeadingZeroBits(sent.id) >= 8)
+        assertEquals(PowStatus.Idle, pow.status.value)
+    }
+
+    @Test fun `with proof of work off, a failed comment keeps its text and is sent again as it was`() {
+        assertTrue(failThenRetry(powOn = false).tags.none { it[0] == "nonce" })
+    }
+
+    @Test fun `a comment that failed offline doesn't go out later by itself`() {
+        relays.all = FakeRelays.Mode.DOWN
+        relays.pool.updateRelays(listOf(RelayConfig("wss://nos.lol", read = true, write = true)))
+        val vm = composer("nice")
+        vm.initPowState(false)
+        vm.send()
+        assertEquals("not sent", vm.awaitError())
+        relays.all = FakeRelays.Mode.ANSWERS
+        assertTrue(runBlocking { relays.pool.ensureWriteRelaysConnected(10_000) } > 0)
+        runBlocking { delay(500) }
+        assertEquals(emptySet<String>(), sentIds())
+    }
+
+    @Test fun `a private reply saved as a draft opens as a private one`() {
+        connect()
+        fun saved(private: Boolean): Nip37.Draft {
+            relays.published.clear()
+            val vm = composer("just for you")
+            if (private) vm.togglePrivateReply()
+            vm.saveDraft(relays.pool, recipe, signer, outboxRouter = router)
+            return runBlocking {
+                withTimeout(20_000) { while (relays.published.isEmpty()) delay(50) }
+                val wrapper = relays.published.first().second
+                assertTrue("only the encrypted part says so", wrapper.tags.none { it[0] == Nip37.PRIVATE_REPLY_TAG })
+                Nip37.parseDraft(wrapper, signer.nip44Decrypt(wrapper.content, signer.pubkeyHex))!!
+            }
+        }
+        val vm = composer()
+        vm.loadDraft(saved(private = true))
+        assertTrue(vm.privateReply.value)
+        vm.loadDraft(saved(private = false))
+        assertFalse(vm.privateReply.value)
+    }
+}
