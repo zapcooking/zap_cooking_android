@@ -59,6 +59,7 @@ import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.FrontHand
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.SmartDisplay
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.Visibility
@@ -121,6 +122,8 @@ fun WispDrawerContent(
     onFeed: () -> Unit,
     onSearch: () -> Unit,
     onMemories: () -> Unit = {},
+    /** Null leaves the entry out. */
+    onBites: (() -> Unit)? = null,
     onMyKitchen: () -> Unit = {},
     onMessages: () -> Unit,
     onWallet: () -> Unit,
@@ -424,6 +427,15 @@ fun WispDrawerContent(
             onClick = onMemories,
             modifier = Modifier.height(48.dp).padding(horizontal = 12.dp)
         )
+        if (onBites != null) {
+            NavigationDrawerItem(
+                icon = { Icon(Icons.Outlined.SmartDisplay, contentDescription = null) },
+                label = { Text(stringResource(R.string.drawer_bites)) },
+                selected = false,
+                onClick = onBites,
+                modifier = Modifier.height(48.dp).padding(horizontal = 12.dp)
+            )
+        }
         // My Kitchen — the personal hub (Saved/Published/Grocery/Planner/Nourish)
         // inside the Recipes tab; this deep-links straight to it. Not sign-gated:
         // signed-out lands on the hub's sign-in prompt / teasers.

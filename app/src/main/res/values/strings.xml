@@ -16,6 +16,7 @@
     <string name="drawer_set_up_wallet">Set up wallet</string>
     <string name="drawer_feeds">Feeds</string>
     <string name="drawer_memories">Memories</string>
+    <string name="drawer_bites">Bites</string>
     <string name="drawer_my_kitchen">My Kitchen</string>
     <string name="drawer_recipes">Recipes</string>
     <string name="drawer_souschef">Sous Chef</string>
@@ -1963,4 +1964,22 @@
     <string name="inbox_problem_relay_failed">We couldn\'t check the new inbox, so nothing was changed. Try again in a few minutes. If your signer app asks you to log in, approve it.</string>
     <string name="inbox_problem_not_signed">Your new inbox setting wasn\'t approved, so nothing was changed. Try again and approve it.</string>
     <string name="inbox_problem_not_saved">We couldn\'t confirm that your new inbox setting was saved. Try again.</string>
+
+    <!-- Bites: short cooking clips -->
+    <string name="bites_view_recipe">View recipe</string>
+    <string name="bites_more_bites">More Bites</string>
+    <string name="bites_end">You\'ve seen all the Bites for now.</string>
+    <string name="bites_empty">No Bites yet.</string>
+    <string name="bites_load_failed">We couldn\'t load Bites. Check your connection and try again.</string>
+    <string name="bites_offline">You\'re offline. Bites will load when you\'re connected again.</string>
+    <string name="bites_try_again">Try again</string>
+    <string name="bites_more">more</string>
+    <string name="bites_less">less</string>
+    <string name="bites_menu">More options</string>
+    <string name="bites_sound_on">Turn sound on</string>
+    <string name="bites_sound_off">Turn sound off</string>
+    <string name="bites_play">Play</string>
+    <string name="bites_pause">Pause</string>
+    <!-- For screen readers, when a clip has no title. -->
+    <string name="bites_video_by">Video by %1$s</string>
 </resources>
