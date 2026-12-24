@@ -333,6 +333,9 @@ class PlannerRepository(
     suspend fun sign(signer: NostrSigner, plan: Schema.MealPlan): NostrEvent =
         signing.withLock { MealPlanEvents.createPlanEvent(signer, plan) }
 
+    /** The cook tapped Retry. */
+    fun connectNow() = relayPool.connectNow()
+
     fun signerFor(author: String): NostrSigner? = signerProvider()?.takeIf { it.pubkeyHex == author }
 
     /** Sends a signed week to the cook's relays, except pantry. True once one of them says it took it. */

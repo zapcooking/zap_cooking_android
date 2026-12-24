@@ -724,12 +724,16 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
      * (0 = nothing delivered, a visible failure for the caller to surface).
      * URLs are compared via [RelayConfig.normalizeForCompare] so a casing or
      * trailing-slash variant of an excluded relay can't slip through the filter.
+     *
+     * [connectedOnly] leaves out relays that aren't connected. Otherwise they get it
+     * whenever they connect again, however much later.
      */
-    fun sendToWriteRelaysExcluding(message: String, exclude: Set<String>): Int {
+    fun sendToWriteRelaysExcluding(message: String, exclude: Set<String>, connectedOnly: Boolean = false): Int {
         val excludeNormalized = exclude.mapTo(HashSet()) { RelayConfig.normalizeForCompare(it) }
         val isEvent = message.startsWith("[\"EVENT\"")
         var sentCount = 0
         for (relay in relays) {
+            if (connectedOnly && !relay.isConnected) continue
             if (relay.config.write && RelayConfig.normalizeForCompare(relay.config.url) !in excludeNormalized) {
                 if (relay.send(message)) sentCount++
                 if (isEvent && appIsActive) healthTracker?.onEventSent(relay.config.url, message.length)
@@ -778,6 +782,15 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
         val final = writeRelays.count { it.isConnected }
         Log.d("RLC", "[Pool] ensureWriteRelaysConnected — timed out, $final write relay(s) connected")
         return final
+    }
+
+    /** Someone tapped Try again: connect the saved relays that are down now, not after their wait. Doesn't wait for them. */
+    fun connectNow() {
+        for (relay in relays) {
+            if (relay.isConnected) continue
+            relay.resetBackoff()
+            relay.connect()
+        }
     }
 
     /** Ensure all persistent relays are connected, reconnecting any that are down. */

@@ -294,7 +294,10 @@ class PlannerViewModel : ViewModel() {
     fun refresh() = refresh(retriedWeek = null)
 
     /** The cook tapped Retry on a week that didn't load: also asks their signer again for it if they declined. */
-    fun retry() = refresh(retriedWeek = _currentWeekId.value)
+    fun retry() {
+        repo?.connectNow()
+        refresh(retriedWeek = _currentWeekId.value)
+    }
 
     private fun refresh(retriedWeek: String?) {
         synchronized(lock) { records.values.forEach { it.refused = false } }
@@ -945,6 +948,7 @@ class PlannerViewModel : ViewModel() {
             record.refused = false
             saveJobs.remove(weekId)?.cancel()
         }
+        repo?.connectNow()
         viewModelScope.launch(Dispatchers.Default) { performSave(weekId) }
     }
 
