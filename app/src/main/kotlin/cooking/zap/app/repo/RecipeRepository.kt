@@ -516,7 +516,7 @@ class RecipeRepository(
                 }
                 // Once it came, the others have had their time to send a newer version. The collector
                 // runs on its own: let it keep an event that came just before the end.
-                delay(if (found) 200 else EOSE_GRACE_MS)
+                delay(EOSE_GRACE_MS)
             }
         } finally {
             collector.cancel()

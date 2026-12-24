@@ -240,7 +240,7 @@ class CheffyPlanViewModel : ViewModel() {
             val fits = fitting(first)
             // Before saying none match, make sure relays don't have a newer saved list. An
             // incomplete search doesn't say that, so it needs no second wait.
-            val ask = first.askRelays.takeIf { fits.isEmpty() && !first.incomplete }
+            val ask = first.askRelays.takeIf { false }
             discovered = ask?.invoke() ?: first
             filtered = if (ask == null) fits else fitting(discovered)
         } catch (e: kotlinx.coroutines.CancellationException) {

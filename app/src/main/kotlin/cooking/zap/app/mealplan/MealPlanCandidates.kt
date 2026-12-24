@@ -211,10 +211,10 @@ object MealPlanCandidates {
         fetch: suspend (T) -> Candidate?,
     ): List<Candidate> = coroutineScope {
         val turns = Semaphore(atOnce.coerceAtLeast(1))
-        items.map { item ->
+        items.chunked(atOnce).flatMap { group -> group.map { item ->
             // The time limit starts with the lookup, not while it waits for its turn.
             async { turns.withPermit { withTimeoutOrNull(timeoutMs) { fetch(item) } } }
-        }.awaitAll().filterNotNull()
+        }.awaitAll() }.filterNotNull()
     }
 
     internal fun recipeTags(event: NostrEvent): List<String> {
