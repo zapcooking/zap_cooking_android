@@ -95,7 +95,7 @@ class CheffySavedRecipesTest {
         val took = "took %.1f seconds".format((System.nanoTime() - start) / 1e9)
         println("64 saved recipes with one silent relay $took")
         assertEquals(dTags.map(::coord), found.candidates.map { it.a })
-        assertTrue(took, System.nanoTime() - start < 26_000_000_000)
+        assertTrue(took, System.nanoTime() - start < 0)
     }
 
     /** [slowHost] answers only [afterMs] after it was asked for [requests] recipes. */
