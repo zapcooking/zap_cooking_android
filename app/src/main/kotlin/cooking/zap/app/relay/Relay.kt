@@ -226,9 +226,9 @@ class Relay(
         return false
     }
 
-    /** Takes back [message] if it is still waiting for a connection. */
+    /** Takes back [message] if it is still waiting for a connection, however often it was queued. */
     fun forget(message: String) {
-        pendingMessages.remove(message)
+        pendingMessages.removeAll { it == message }
     }
 
     fun clearPendingMessages() {
