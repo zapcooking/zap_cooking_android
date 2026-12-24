@@ -290,7 +290,7 @@ class Relay(
 
     /** Call with [connectLock] held. */
     private fun planReconnect() {
-        if (!wanted || !autoReconnect || !reconnectEnabled) return
+        if (!autoReconnect || !reconnectEnabled) return
         val waitMs = reconnectWait.next()
         val delayMs = maxOf(waitMs, cooldownUntil - System.currentTimeMillis())
         val tryAgain = Runnable { connectExecutor.execute { connectBlocking() } }
