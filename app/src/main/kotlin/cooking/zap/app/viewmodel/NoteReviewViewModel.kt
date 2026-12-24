@@ -666,7 +666,8 @@ class NoteReviewViewModel @JvmOverloads constructor(
             // (invariant 7) without touching the merged Phase 1 API: the
             // signer itself reports completion.
             val notifyingSigner = OnSignedSigner(signer) {
-                _state.update { s ->
+                // Signing can finish after the sheet closed. That's no news for the next one.
+                if (isActive) _state.update { s ->
                     if (s.phase == NoteReview.Phase.SIGNING) s.copy(phase = NoteReview.Phase.LOADING) else s
                 }
             }
@@ -678,6 +679,9 @@ class NoteReviewViewModel @JvmOverloads constructor(
                 noteId = st.parent?.id,
                 signer = notifyingSigner,
             )
+            // A request that fails after the sheet closed comes back as an ordinary
+            // error. It must not show up in the next sheet.
+            ensureActive()
             applyResult(result)
         }
     }

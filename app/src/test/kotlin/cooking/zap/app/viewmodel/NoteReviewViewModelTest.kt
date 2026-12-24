@@ -39,6 +39,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * [NoteReviewViewModel] phase machine (CHEFFY_NOTE_REVIEW_PLAN.md,
@@ -1167,6 +1170,90 @@ class NoteReviewViewModelTest {
         val s = vm.state.value
         assertFalse("a cancelled session must not flip to fallback", s.inAppPayFailed)
         assertEquals(NoteReview.Phase.PAYING, s.phase) // frozen, awaiting the next open()
+    }
+
+    // --- A closed sheet's request leaves the next sheet alone ---
+
+    @Test
+    fun aRequestThatFailsAfterTheClose_leavesTheNextSheetAlone() = withAMainThreadOfItsOwn {
+        val asked = CountDownLatch(1)
+        val fails = CountDownLatch(1)
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                asked.countDown()
+                fails.await(20, TimeUnit.SECONDS)
+                return MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST)
+            }
+        }
+        vm = NoteReviewViewModel()
+        vm.open(parent = parentEvent, imageUrls = listOf(imageUrl))
+        vm.choose(NoteReviewMode.COMMENT, api, signer)
+        val closedRequest = requestJob()
+        assertTrue(asked.await(10, TimeUnit.SECONDS))
+
+        vm.onSheetClosed()
+        vm.open(parent = parentEvent.copy(id = "ef".repeat(32)), imageUrls = listOf(imageUrl))
+        val nextSheet = vm.state.value
+        fails.countDown()
+        await(closedRequest)
+
+        assertEquals(nextSheet, vm.state.value)
+    }
+
+    @Test
+    fun aSignatureThatArrivesAfterTheClose_leavesTheNextSheetAlone() = withAMainThreadOfItsOwn {
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest) =
+                jsonResponse(500, """{"ok":false,"error":"no"}""")
+        }
+        val first = SlowSigner(signer)
+        val next = SlowSigner(FakeNip98Signer(pubkeyHex = accountA))
+        vm = NoteReviewViewModel()
+        vm.open(parent = parentEvent, imageUrls = listOf(imageUrl))
+        vm.choose(NoteReviewMode.COMMENT, api, first)
+        val closedRequest = requestJob()
+        assertTrue(first.asked.await(10, TimeUnit.SECONDS))
+
+        vm.onSheetClosed()
+        vm.open(parent = parentEvent, imageUrls = listOf(imageUrl))
+        vm.choose(NoteReviewMode.COMMENT, api, next)
+        first.signs.countDown()
+        await(closedRequest)
+
+        assertEquals("still waiting for its own signature", NoteReview.Phase.SIGNING, vm.state.value.phase)
+        next.signs.countDown()
+        awaitPhase(NoteReview.Phase.ERROR)
+    }
+
+    /**
+     * A main thread of its own, as in the app. The usual test dispatcher turns a request
+     * that fails after the close into a cancellation, which hides the problem.
+     */
+    private fun withAMainThreadOfItsOwn(test: () -> Unit) {
+        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { main ->
+            Dispatchers.setMain(main)
+            test()
+        }
+    }
+
+    private fun requestJob() =
+        NoteReviewViewModel::class.java.getDeclaredField("requestJob").apply { isAccessible = true }.get(vm) as Job
+
+    /** Signs once [signs] opens, even if the request was cancelled meanwhile. */
+    private class SlowSigner(private val signer: NostrSigner) : NostrSigner by signer {
+        val asked = CountDownLatch(1)
+        val signs = CountDownLatch(1)
+
+        override suspend fun signEvent(
+            kind: Int,
+            content: String,
+            tags: List<List<String>>,
+            createdAt: Long,
+        ): NostrEvent {
+            asked.countDown()
+            signs.await(20, TimeUnit.SECONDS)
+            return signer.signEvent(kind, content, tags, createdAt)
+        }
     }
 
     // --- Closing the sheet, or Back, stops the payment ---
