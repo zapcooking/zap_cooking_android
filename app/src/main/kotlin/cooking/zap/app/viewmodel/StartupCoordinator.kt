@@ -28,6 +28,7 @@ import cooking.zap.app.repo.ExtendedNetworkRepository
 import cooking.zap.app.repo.KeyRepository
 import cooking.zap.app.repo.ListRepository
 import cooking.zap.app.repo.MetadataFetcher
+import cooking.zap.app.repo.MuteListPublisher
 import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.Nip05Repository
 import cooking.zap.app.repo.NotificationRepository
@@ -108,6 +109,7 @@ class StartupCoordinator(
     private val fetchEmojiSets: () -> Unit,
     private val getSigner: () -> NostrSigner?,
     private val inboxMover: InboxMover,
+    private val mutePublisher: MuteListPublisher,
     private val migrateRecipeBookmarks: () -> Unit = {},
     private val isLiveContentHidden: () -> Boolean = { false }
 ) {
@@ -140,6 +142,7 @@ class StartupCoordinator(
         notifSeedJob?.cancel()
         inboxJob?.cancel()
         inboxMover.reset()
+        mutePublisher.reset()
         feedSub.reset()
 
         // Stop lifecycle manager and disconnect relays
@@ -664,6 +667,9 @@ class StartupCoordinator(
         // Give the cook a private message inbox if they have none, or move it off the one
         // that shut down. In the background: it asks several relays, and may try again later.
         if (inboxJob?.isActive != true) inboxJob = scope.launch { inboxMover.check(getSigner()) }
+
+        // Blocks and mutes that couldn't be published before.
+        mutePublisher.start(muteRepo, getSigner())
 
         // A14 PR 2: one-shot background migration of legacy recipe bookmarks into
         // the canonical kind-30001 list. Self-guarded by a persisted flag, so it's

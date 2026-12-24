@@ -16,18 +16,14 @@ import cooking.zap.app.relay.OwnRecordReader
 import cooking.zap.app.relay.OwnRecordRelays
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
+import cooking.zap.app.relay.sendAndConfirm
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Keeps the signed-in cook's private message inbox (kind 10050) on a relay that exists.
@@ -254,26 +250,11 @@ class InboxMover(
         val public = (read.relays + RelayConfig.DEFAULTS.map { it.url } + LOOKUP_RELAYS)
             .filterNot { isClosing(it) || isOurs(it) }
             .distinctBy(RelayConfig::normalizeForCompare)
-        if (!publish(event, public)) return Problem.NOT_SAVED
+        if (!relayPool.sendAndConfirm(event, public, confirmMs)) return Problem.NOT_SAVED
         if (!isCurrent(event.pubkey)) return Problem.NOT_SAVED
         onSaved(event)
         relayPool.sendToRelayOrEphemeral(RelayConfig.INBOX_RELAY, ClientMessage.event(event), skipBadCheck = true, write = true)
         return null
-    }
-
-    /** True once one of [urls] says it took [event]. */
-    private suspend fun publish(event: NostrEvent, urls: List<String>): Boolean = coroutineScope {
-        val names = urls.mapTo(HashSet(), RelayConfig::normalizeForCompare)
-        // Listening before it's sent, or a quick answer is missed.
-        val taken = async(start = CoroutineStart.UNDISPATCHED) {
-            withTimeoutOrNull(confirmMs) {
-                relayPool.publishResults.first {
-                    it.eventId == event.id && it.accepted && RelayConfig.normalizeForCompare(it.relayUrl) in names
-                }
-            } != null
-        }
-        for (url in urls) relayPool.sendToRelayOrEphemeral(url, ClientMessage.event(event), skipBadCheck = true, write = true)
-        taken.await()
     }
 
     /** Send the cook a message through [url], and read it back logged in as them. */
@@ -292,7 +273,7 @@ class InboxMover(
         sender.wipe()
         // One failed connection would otherwise rule the relay out for 10 minutes, and "Try again" with it.
         relayPool.clearCooldown(url)
-        if (!publish(test, listOf(url))) return false
+        if (!relayPool.sendAndConfirm(test, listOf(url), confirmMs)) return false
         val filter = Filter(ids = listOf(test.id), kinds = listOf(GIFT_WRAP), pTags = listOf(author))
         return inboxReader.read(url, filter).any { it.id == test.id && it.sig == test.sig }
     }

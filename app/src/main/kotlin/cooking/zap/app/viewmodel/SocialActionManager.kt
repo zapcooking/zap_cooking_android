@@ -20,6 +20,7 @@ import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.ContactRepository
 import cooking.zap.app.repo.DmRepository
 import cooking.zap.app.repo.EventRepository
+import cooking.zap.app.repo.MuteListPublisher
 import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.NotificationRepository
 import cooking.zap.app.repo.PrivateReactionPublisher
@@ -67,7 +68,8 @@ class SocialActionManager(
     private val relayListRepo: RelayListRepository,
     private val scope: CoroutineScope,
     private val getSigner: () -> NostrSigner?,
-    private val getUserPubkey: () -> String?
+    private val getUserPubkey: () -> String?,
+    private val mutePublisher: MuteListPublisher,
 ) {
     private val _zapInProgress = MutableStateFlow<Set<String>>(emptySet())
     val zapInProgress: StateFlow<Set<String>> = _zapInProgress
@@ -211,28 +213,16 @@ class SocialActionManager(
         muteRepo.muteThread(rootEventId)
         notifRepo.purgeThread(rootEventId)
         eventRepo.purgeThread(rootEventId)
+        publishMuteList()
     }
 
+    /** The Safety screen has changed [muteRepo] itself. */
     fun updateMutedWords() {
         publishMuteList()
     }
 
     private fun publishMuteList() {
-        val s = getSigner() ?: return
-        scope.launch {
-            // Threads and hashtags ride along: a list restored from relay
-            // history may hold mutes this app can't create, and dropping them
-            // on rebuild would undo the restore on the next edit.
-            val privateJson = Nip51.buildMuteListContent(
-                muteRepo.getBlockedPubkeys(),
-                muteRepo.getMutedWords(),
-                muteRepo.getMutedThreads(),
-                muteRepo.getMutedHashtags()
-            )
-            val encrypted = s.nip44Encrypt(privateJson, s.pubkeyHex)
-            val event = s.signEvent(kind = Nip51.KIND_MUTE_LIST, content = encrypted, tags = emptyList())
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
-        }
+        mutePublisher.start(muteRepo, getSigner())
     }
 
     fun sendRepost(event: NostrEvent) {

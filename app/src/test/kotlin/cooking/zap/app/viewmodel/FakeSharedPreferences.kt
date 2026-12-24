@@ -7,6 +7,9 @@ internal class FakeSharedPreferences : SharedPreferences {
     val values = HashMap<String, Any?>()
     var edits = 0
 
+    /** What's saved, as after a restart: the app gets another object then. */
+    fun copy() = FakeSharedPreferences().also { it.values += values }
+
     override fun getAll(): MutableMap<String, *> = HashMap(values)
     override fun getString(key: String, defValue: String?): String? = values[key] as String? ?: defValue
     @Suppress("UNCHECKED_CAST")

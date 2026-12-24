@@ -25,6 +25,7 @@ import cooking.zap.app.repo.DmRepository
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.LiveStreamRepository
 import cooking.zap.app.repo.MetadataFetcher
+import cooking.zap.app.repo.MuteListPublisher
 import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.OnlyFoodFilter
 import cooking.zap.app.repo.ProfileRepository
@@ -509,6 +510,7 @@ class AppBlockedAccountsTest {
     @Test fun `the member's published list and Safety screen never hold them`() = runBlocking {
         val keys = Keys.generate()
         val me = LocalSigner(keys.privkey, keys.pubkey)
+        val mutes = MuteRepository(app, me.pubkeyHex)
         assertTrue(mutes.isBlocked(spam))
         assertEquals(emptySet<String>(), mutes.blockedPubkeys.value)
 
@@ -524,6 +526,8 @@ class AppBlockedAccountsTest {
         set("relayPool", pool)
         set("scope", scope)
         set("getSigner", { me })
+        relays.takes = { _, _ -> true }
+        set("mutePublisher", MuteListPublisher(pool, relays.outboxRouter(me.pubkeyHex), { emptyList() }, scope))
 
         mutes.blockUser(cook)
         actions.updateMutedWords() // publishes the whole list
@@ -533,12 +537,13 @@ class AppBlockedAccountsTest {
         }
         assertEquals(Nip51.KIND_MUTE_LIST, sent.kind)
         assertEquals(emptyList<List<String>>(), sent.tags)
-        assertEquals(setOf(cook), Nip51.parsePrivateTags(me.nip44Decrypt(sent.content, me.pubkeyHex)).pubkeys)
+        assertEquals(setOf(cook), Nip51.parsePrivateTagsGeneric(me.nip44Decrypt(sent.content, me.pubkeyHex)).map { it[1] }.toSet())
 
         // Reading a list back, and a restart, don't add them either.
         mutes.loadFromEvent(sent.copy(created_at = now + 9_999), me)
         assertEquals(setOf(cook), mutes.blockedPubkeys.value)
-        val restarted = MuteRepository(app)
+        files.replaceAll { _, file -> (file as FakeSharedPreferences).copy() }
+        val restarted = MuteRepository(app, me.pubkeyHex)
         assertEquals(setOf(cook), restarted.getBlockedPubkeys())
         assertEquals(setOf(cook), restarted.blockedPubkeys.value)
         assertTrue(restarted.isBlocked(spam))

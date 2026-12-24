@@ -416,6 +416,13 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         onDeclined = { eventRouter.useInboxes(it) },
     )
 
+    /** Publishes blocks and mutes without losing the rest of the cook's list (kind 10000). */
+    private val mutePublisher = cooking.zap.app.repo.MuteListPublisher(
+        relayPool, outboxRouter,
+        userReadRelaysProvider = { getUserPubkey()?.let { relayListRepo.getReadRelays(it) } ?: emptyList() },
+        scope = viewModelScope,
+    )
+
     fun moveInbox() {
         viewModelScope.launch { inboxMover.moveNow(signer) }
     }
@@ -478,7 +485,8 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         pinRepo, deletedEventsRepo, { activeWalletProvider }, customEmojiRepo, zapSender, powPrefs, interfacePrefs,
         relayListRepo, viewModelScope,
         getSigner = { signer },
-        getUserPubkey = { getUserPubkey() }
+        getUserPubkey = { getUserPubkey() },
+        mutePublisher = mutePublisher,
     )
 
     val listCrud: ListCrudManager = ListCrudManager(
@@ -500,6 +508,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         fetchEmojiSets = { listCrud.fetchEmojiSets() },
         getSigner = { signer },
         inboxMover = inboxMover,
+        mutePublisher = mutePublisher,
         migrateRecipeBookmarks = { migrateRecipeBookmarksIfNeeded() },
         isLiveContentHidden = { interfacePrefs.isLiveStreamsHidden() }
     )
