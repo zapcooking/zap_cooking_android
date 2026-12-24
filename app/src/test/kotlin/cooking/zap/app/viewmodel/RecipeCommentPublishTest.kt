@@ -36,6 +36,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.File
 
 /** The reply screen's own sending code, with the switch on, against made-up relays. */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -52,7 +53,9 @@ class RecipeCommentPublishTest {
     private val app = object : Application() {
         override fun getSharedPreferences(name: String, mode: Int) = files.getOrPut(name) { FakeSharedPreferences() }
         override fun getApplicationContext(): Context = this
+        override fun getFilesDir(): File = dir
     }
+    private val dir: File = kotlin.io.path.createTempDirectory("recipe-comment").toFile()
     private val relays = FakeRelays()
     private val events = EventRepository()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -67,6 +70,7 @@ class RecipeCommentPublishTest {
         screens.forEach { it.viewModelScope.cancel() }
         scope.cancel()
         relays.close()
+        dir.deleteRecursively()
         Dispatchers.resetMain()
     }
 
