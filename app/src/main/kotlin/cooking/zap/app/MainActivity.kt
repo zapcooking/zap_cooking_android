@@ -53,7 +53,11 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         NsecPasteGuard.setActivity(this)
         enableEdgeToEdge()
-        deepLinkUri.value = intent?.data?.toString()
+        deepLinkUri.value = linkToOpen(
+            rebuilt = savedInstanceState != null,
+            stillWaiting = savedInstanceState?.getString(WAITING_LINK_KEY),
+            startedWith = intent?.data?.toString()
+        )
         setContent {
             val prefs = remember { getSharedPreferences("wisp_settings", Context.MODE_PRIVATE) }
             val interfacePrefs = remember { InterfacePreferences(this@MainActivity) }
@@ -139,4 +143,23 @@ class MainActivity : FragmentActivity() {
         super.onNewIntent(intent)
         deepLinkUri.value = intent.data?.toString()
     }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(WAITING_LINK_KEY, deepLinkUri.value)
+    }
 }
+
+private const val WAITING_LINK_KEY = "waiting_link"
+
+/**
+ * The link to open when the screen is created, or null.
+ *
+ * Android hands over the intent the app was started with again every time it
+ * rebuilds the screen: after a change of dark mode, text size or navigation
+ * style, or after it closed the app in the background. By then that link has
+ * usually been opened, so a rebuilt screen opens only a link that was
+ * [stillWaiting] when the old one was saved.
+ */
+internal fun linkToOpen(rebuilt: Boolean, stillWaiting: String?, startedWith: String?): String? =
+    if (rebuilt) stillWaiting else startedWith
