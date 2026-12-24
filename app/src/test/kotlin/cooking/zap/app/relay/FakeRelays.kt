@@ -26,7 +26,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  * Relays are named by host, such as `pantry.zap.cooking`.
  */
 internal class FakeRelays : AutoCloseable {
-    enum class Mode { ANSWERS, SILENT, REFUSES, DOWN }
+    enum class Mode { ANSWERS, IGNORES_UNTIL, SILENT, REFUSES, DOWN }
 
     /** What every relay does, unless [modes] says otherwise for that host. */
     @Volatile var all = Mode.ANSWERS
@@ -42,7 +42,7 @@ internal class FakeRelays : AutoCloseable {
     /** Whether a host takes an event. Taken ones are kept in [events]. Null, the default, is no answer. */
     @Volatile var takes: (String, NostrEvent) -> Boolean? = { _, _ -> null }
 
-    /** Answer like a real relay: newest first, and no more than a request's `since`, `until` and `limit` allow. */
+    /** Honor a request's `since` too, and always send newest first. `until` and `limit` count either way. */
     @Volatile var pages = false
 
     /** Host to subscription, for every request that arrived. */
@@ -61,7 +61,8 @@ internal class FakeRelays : AutoCloseable {
     val wantsLogin = CopyOnWriteArrayList<String>()
 
     private val server = MockWebServer()
-    val pool: RelayPool
+    var pool: RelayPool
+        private set
 
     init {
         server.dispatcher = object : Dispatcher() {
@@ -96,19 +97,10 @@ internal class FakeRelays : AutoCloseable {
                         }
                         if (m.drop(2).any { f -> f.jsonObject["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == silentKind } == true }) return
                         when (mode(host)) {
-                            Mode.ANSWERS -> {
+                            Mode.ANSWERS, Mode.IGNORES_UNTIL -> {
                                 sendsFirst(m[1].jsonPrimitive.content).forEach { webSocket.send(it) }
-                                val filters = m.drop(2).map { it.jsonObject }
-                                var held = events.filter { (on, event) ->
-                                    (on == "*" || on == host) && filters.any { matches(event, it) }
-                                }.map { it.second }
-                                if (pages) {
-                                    val since = filters[0]["since"]?.jsonPrimitive?.long ?: 0
-                                    val until = filters[0]["until"]?.jsonPrimitive?.long ?: Long.MAX_VALUE
-                                    val limit = filters[0]["limit"]?.jsonPrimitive?.int ?: Int.MAX_VALUE
-                                    held = held.filter { it.created_at in since..until }.sortedByDescending { it.created_at }.take(limit)
-                                }
-                                for (event in held) {
+                                val held = events.filter { (on, _) -> on == "*" || on == host }.map { it.second }
+                                for (event in m.drop(2).flatMap { newest(held, asRead(host, it.jsonObject)) }.distinct()) {
                                     val json = Json.parseToJsonElement(ClientMessage.event(event)).jsonArray[1]
                                     webSocket.send("""["EVENT",${m[1]},$json]""")
                                 }
@@ -122,7 +114,17 @@ internal class FakeRelays : AutoCloseable {
             }
         }
         server.start()
-        pool = RelayPool(null)
+        pool = connectedPool()
+    }
+
+    /** The app was closed and opened again: its old connections, and late answers on them, are gone. */
+    fun appRestarted() {
+        pool.updateRelays(emptyList())
+        pool = connectedPool()
+    }
+
+    private fun connectedPool(): RelayPool {
+        val pool = RelayPool(null)
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             chain.proceed(
                 chain.request().newBuilder().url(server.url("/" + chain.request().url.host))
@@ -130,14 +132,27 @@ internal class FakeRelays : AutoCloseable {
             )
         }.build()
         RelayPool::class.java.getDeclaredField("client").apply { isAccessible = true }.set(pool, client)
+        return pool
     }
 
     private fun mode(host: String) = modes[host] ?: all
+
+    private fun asRead(host: String, filter: JsonObject) =
+        if (mode(host) == Mode.IGNORES_UNTIL) JsonObject(filter - "until") else filter
+
+    /** A filter with a limit gets the newest ones that match. */
+    private fun newest(held: List<NostrEvent>, filter: JsonObject): List<NostrEvent> {
+        val since = filter["since"]?.jsonPrimitive?.long?.takeIf { pages } ?: 0
+        val matching = held.filter { it.created_at >= since && matches(it, filter) }
+        val limit = filter["limit"]?.jsonPrimitive?.int ?: if (pages) Int.MAX_VALUE else return matching
+        return matching.sortedByDescending { it.created_at }.take(limit)
+    }
 
     private fun matches(event: NostrEvent, filter: JsonObject): Boolean {
         fun list(name: String) = filter[name]?.jsonArray?.map { it.jsonPrimitive.content }
         fun tag(name: String) = event.tags.filter { it[0] == name }.map { it[1] }
         return (filter["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == event.kind } ?: true) &&
+            (filter["until"]?.jsonPrimitive?.long?.let { event.created_at <= it } ?: true) &&
             (list("authors")?.contains(event.pubkey) ?: true) &&
             (list("ids")?.contains(event.id) ?: true) &&
             (list("#p")?.any { it in tag("p") } ?: true) &&

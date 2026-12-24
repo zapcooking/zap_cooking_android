@@ -77,6 +77,15 @@ internal class RecipeFeedOrder<T>(
     fun arrangeFromTop(ranked: List<T>) = set(RecipeFeedSpread.arrange(ranked, author = author))
 
     /**
+     * A fill finished while someone was reading further down. Cards up to [last]
+     * stay where they are, and everything else is arranged again below them.
+     */
+    fun arrangeBelow(last: Int, ranked: List<T>) {
+        cards = cards.take(last + 1)
+        keepShown(ranked)
+    }
+
+    /**
      * Anything else: cards already shown keep their order, and only what is new
      * is arranged, after them. A card whose recipe changed is updated in place.
      *

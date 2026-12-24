@@ -41,6 +41,7 @@ import cooking.zap.app.repo.DeletedEventsRepository
 import cooking.zap.app.repo.LiveStreamRepository
 import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.NotificationRepository
+import cooking.zap.app.repo.PhoneRecipeFeedStore
 import cooking.zap.app.repo.PinRepository
 import cooking.zap.app.repo.ProfileRepository
 import cooking.zap.app.repo.NwcRepository
@@ -218,8 +219,14 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     val nip05Repo = Nip05Repository()
     val relayHintStore = RelayHintStore(app)
     val deletedEventsRepo = DeletedEventsRepository(app, pubkeyHex)
+    private val recipeFeedPrefs =
+        app.getSharedPreferences(PhoneRecipeFeedStore.PREFS_NAME, android.content.Context.MODE_PRIVATE)
+
     val eventPersistence: EventPersistence? = if (WispObjectBox.isInitialized) {
-        EventPersistence(pubkeyHex)
+        EventPersistence(pubkeyHex, onPrune = { cutoff ->
+            // Recipes go too, so the Recipes feed has to fetch the older ones again.
+            recipeFeedPrefs.edit().putLong(PhoneRecipeFeedStore.PRUNED_BEFORE, cutoff).commit()
+        })
     } else null
     val dmPersistence: cooking.zap.app.db.DmPersistence? = if (WispObjectBox.isInitialized) {
         cooking.zap.app.db.DmPersistence()
@@ -322,6 +329,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         // Widen the recipe read union with the signed-in user's own kind-10002
         // READ relays (coverage), de-duped inside the repo.
         userReadRelaysProvider = { pubkeyHex?.let { relayListRepo.getReadRelays(it) } ?: emptyList() },
+        store = PhoneRecipeFeedStore(eventRepo, recipeFeedPrefs),
     )
 
     /** Read-only Recipe Packs listing repository (PR A). */
