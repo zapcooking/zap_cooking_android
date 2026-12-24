@@ -54,6 +54,8 @@ class BitesFeed(
     sources: List<Source> = SOURCES,
     private val now: () -> Long = { System.currentTimeMillis() / 1000 },
     private val graceMs: Long = 1_500,
+    /** Deletions sent from this phone. A relay can go on serving the clip. */
+    private val deleted: StateFlow<List<NostrEvent>> = MutableStateFlow(emptyList()),
 ) {
     data class Source(val url: String, val tags: List<String>)
 
@@ -87,16 +89,21 @@ class BitesFeed(
 
     init {
         // The list can arrive after the clips, or change while they're showing.
+        scope.launch { hidden.collect { refresh() } }
         scope.launch {
-            hidden.collect {
-                if (relays.any { r -> r.answered }) {
-                    // What was hidden goes at once; what it uncovers is checked first.
-                    emit()
-                    check()
-                    emit()
-                }
+            deleted.collect { requests ->
+                for (request in requests) deletions.getOrPut(request.pubkey) { HashMap() }[request.id] = request
+                refresh()
             }
         }
+    }
+
+    private suspend fun refresh() {
+        if (relays.none { it.answered }) return
+        // What was taken away goes at once; what it uncovers is checked first.
+        emit()
+        check()
+        emit()
     }
 
     fun stop() = scope.cancel()
@@ -161,7 +168,7 @@ class BitesFeed(
 
     private suspend fun read(relay: Relay) {
         val filter = Filter(kinds = CLIP_KINDS, tTags = relay.tags, until = relay.until, limit = PAGE_SIZE)
-        val page = askSafely(relay.url, listOf(filter), PAGE_TIMEOUT_MS)
+        val page = ask.askSafely(relay.url, listOf(filter), PAGE_TIMEOUT_MS)
         add(relay.url, page.events)
         if (!page.finished) {
             if (++relay.failures >= MAX_FAILURES) relay.finished = true
@@ -177,14 +184,6 @@ class BitesFeed(
         }
         relay.oldest = minOf(relay.oldest, oldest)
         relay.until = if (oldest < relay.until) oldest else relay.until - 1
-    }
-
-    private suspend fun askSafely(url: String, filters: List<Filter>, timeoutMs: Long): BiteRelays.Answer = try {
-        ask.ask(url, filters, timeoutMs)
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Exception) {
-        BiteRelays.Answer(emptyList(), finished = false)
     }
 
     private fun add(url: String, events: List<NostrEvent>) {
@@ -269,7 +268,7 @@ class BitesFeed(
         val answer = CompletableDeferred<Unit>()
         val asks = relays.map { relay ->
             scope.launch {
-                val answered = askSafely(relay.url, filters, CHECK_TIMEOUT_MS)
+                val answered = ask.askSafely(relay.url, filters, CHECK_TIMEOUT_MS)
                 add(relay.url, answered.events)
                 if (answered.finished) answer.complete(Unit)
                 if (late) {
@@ -315,6 +314,15 @@ fun interface BiteRelays {
         val count: Int = events.size,
         val oldest: Long? = events.minOfOrNull { it.created_at },
     )
+}
+
+/** Like [BiteRelays.ask], but a failure is an unfinished answer. */
+internal suspend fun BiteRelays.askSafely(url: String, filters: List<Filter>, timeoutMs: Long): BiteRelays.Answer = try {
+    ask(url, filters, timeoutMs)
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    BiteRelays.Answer(emptyList(), finished = false)
 }
 
 /**

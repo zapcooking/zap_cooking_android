@@ -871,7 +871,13 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleReaction(event: NostrEvent, emoji: String) = socialActions.toggleReaction(event, emoji)
     fun sendZap(event: NostrEvent, amountMsats: Long, message: String = "", isAnonymous: Boolean = false, isPrivate: Boolean = false, extraRelayHints: List<String> = emptyList(), recipientOverride: String? = null, eventATag: String? = null) = socialActions.sendZap(event, amountMsats, message, isAnonymous, isPrivate, extraRelayHints, recipientOverride, eventATag)
     fun togglePin(eventId: String) = socialActions.togglePin(eventId)
-    fun deleteEvent(eventId: String, kind: Int) = socialActions.deleteEvent(eventId, kind)
+    /** Set while Bites is on. Deleting a clip takes more than an ordinary post: see BiteDeletion. */
+    var onDeleteBite: ((NostrEvent) -> Unit)? = null
+    fun deleteEvent(eventId: String, kind: Int) {
+        val bite = if (cooking.zap.app.bites.BiteRules.isClipKind(kind)) eventRepo.getEvent(eventId) else null
+        val ask = onDeleteBite
+        if (bite != null && ask != null) ask(bite) else socialActions.deleteEvent(eventId, kind)
+    }
     fun followAll(pubkeys: Set<String>) = socialActions.followAll(pubkeys)
     fun muteThread(rootEventId: String) = socialActions.muteThread(rootEventId)
     fun publishPollVote(pollEventId: String, optionIds: List<String>) = socialActions.publishPollVote(pollEventId, optionIds)

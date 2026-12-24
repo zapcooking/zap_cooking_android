@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -91,6 +92,8 @@ fun VideoScreen(
     /** For a Bite: its recipe, once found, and the feed it belongs to. */
     onViewRecipe: (() -> Unit)? = null,
     onMoreBites: (() -> Unit)? = null,
+    /** For the cook's own Bite. */
+    onDelete: (() -> Unit)? = null,
 ) {
     val video by viewModel.video.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
@@ -124,6 +127,13 @@ fun VideoScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    if (onDelete != null) {
+                        IconButton(onClick = onDelete) {
+                            Icon(Icons.Outlined.Delete, contentDescription = stringResource(R.string.btn_delete))
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(

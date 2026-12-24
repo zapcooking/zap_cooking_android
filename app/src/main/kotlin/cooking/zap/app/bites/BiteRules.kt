@@ -36,9 +36,11 @@ object BiteRules {
 
     enum class LeftOut { KIND, NO_VIDEO, NO_COOKING_TAG, OFF_TOPIC, ADULT, TOO_MANY_TAGS, TOO_LONG, FUTURE, HIDDEN }
 
+    fun isClipKind(kind: Int?): Boolean = kind == Nip71.KIND_VIDEO_VERTICAL || kind == Nip71.KIND_ADDRESSABLE_SHORT_VIDEO
+
     /** Why a clip is left out of Bites, or null if it belongs. Doesn't check the signature. */
     fun whyNot(event: NostrEvent, now: Long, hidden: HiddenBites): LeftOut? {
-        if (event.kind != Nip71.KIND_VIDEO_VERTICAL && event.kind != Nip71.KIND_ADDRESSABLE_SHORT_VIDEO) return LeftOut.KIND
+        if (!isClipKind(event.kind)) return LeftOut.KIND
         val video = BiteVideo.of(event) ?: return LeftOut.NO_VIDEO
 
         val tags = event.tags.filter { it.firstOrNull() == "t" && !it.getOrNull(1).isNullOrEmpty() }
@@ -120,6 +122,15 @@ object BiteRules {
                 else -> false
             }
         }
+    }
+
+    /**
+     * Whether this request, one of the cook's own, names what a link points at: a clip's address
+     * or its id. For when the clip itself can't be found any more.
+     */
+    fun names(deletion: NostrEvent, link: String): Boolean = deletion.kind == 5 && deletion.tags.any {
+        it.getOrNull(1) == link &&
+            (it[0] == "e" || (it[0] == "a" && link.split(":", limit = 3).getOrNull(1) == deletion.pubkey))
     }
 
     /**

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.outlined.Block
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.IosShare
 import androidx.compose.material.icons.outlined.Restaurant
 import androidx.compose.material3.Button
@@ -100,6 +101,8 @@ fun BitesScreen(
     onProfileClick: (String) -> Unit,
     onRecipeClick: (Nip71.Coordinate) -> Unit,
     onBlock: (String) -> Unit,
+    /** Null for an account that can only read. */
+    onDelete: ((Bite) -> Unit)?,
 ) {
     val context = LocalContext.current
     val ui by viewModel.ui.collectAsState()
@@ -172,6 +175,7 @@ fun BitesScreen(
                     onProfile = { onProfileClick(bite.event.pubkey) },
                     onRecipe = recipe?.let { { onRecipeClick(it) } },
                     onBlock = { onBlock(bite.event.pubkey) }.takeIf { bite.event.pubkey != userPubkey },
+                    onDelete = onDelete?.takeIf { bite.event.pubkey == userPubkey }?.let { { it(bite) } },
                 )
             }
         }
@@ -211,6 +215,7 @@ private fun BiteCard(
     onProfile: () -> Unit,
     onRecipe: (() -> Unit)?,
     onBlock: (() -> Unit)?,
+    onDelete: (() -> Unit)?,
 ) {
     val event = bite.event
     val video = remember(event.id) { BiteVideo.of(event) } ?: return
@@ -270,7 +275,7 @@ private fun BiteCard(
                 }
             }
             Spacer(Modifier.width(12.dp))
-            val buttons: @Composable () -> Unit = { BiteButtons(bite, title, muted, onSound, onBlock) }
+            val buttons: @Composable () -> Unit = { BiteButtons(bite, title, muted, onSound, onBlock, onDelete) }
             if (low) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) { buttons() }
             else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) { buttons() }
         }
@@ -298,7 +303,14 @@ private fun Caption(text: String, active: Boolean, lines: Int, openHeight: Dp) {
 }
 
 @Composable
-private fun BiteButtons(bite: Bite, title: String, muted: Boolean, onSound: () -> Unit, onBlock: (() -> Unit)?) {
+private fun BiteButtons(
+    bite: Bite,
+    title: String,
+    muted: Boolean,
+    onSound: () -> Unit,
+    onBlock: (() -> Unit)?,
+    onDelete: (() -> Unit)?,
+) {
     val context = LocalContext.current
     RoundButton(
         if (muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
@@ -312,20 +324,32 @@ private fun BiteButtons(bite: Bite, title: String, muted: Boolean, onSound: () -
         }
         context.startActivity(Intent.createChooser(intent, null))
     }
-    // Report and Delete join this menu before Bites is switched on.
-    if (onBlock != null) {
+    // Report joins this menu before Bites is switched on.
+    if (onBlock != null || onDelete != null) {
         var open by remember { mutableStateOf(false) }
         Box {
             RoundButton(Icons.Filled.MoreVert, stringResource(R.string.bites_menu)) { open = true }
             DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.btn_block)) },
-                    trailingIcon = { Icon(Icons.Outlined.Block, contentDescription = null) },
-                    onClick = {
-                        open = false
-                        onBlock()
-                    },
-                )
+                if (onBlock != null) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.btn_block)) },
+                        trailingIcon = { Icon(Icons.Outlined.Block, contentDescription = null) },
+                        onClick = {
+                            open = false
+                            onBlock()
+                        },
+                    )
+                }
+                if (onDelete != null) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.btn_delete)) },
+                        trailingIcon = { Icon(Icons.Outlined.Delete, contentDescription = null) },
+                        onClick = {
+                            open = false
+                            onDelete()
+                        },
+                    )
+                }
             }
         }
     }

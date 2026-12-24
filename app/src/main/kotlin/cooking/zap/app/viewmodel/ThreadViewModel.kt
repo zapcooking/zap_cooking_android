@@ -28,6 +28,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -153,7 +154,9 @@ class ThreadViewModel : ViewModel() {
         spamClassifier: NSpamClassifier? = null,
         spamAuthorCache: SpamAuthorCache? = null,
         safetyPrefs: SafetyPreferences? = null,
-        contactRepo: ContactRepository? = null
+        contactRepo: ContactRepository? = null,
+        /** Looks for a Bite with this id, which the thread's own request leaves out. */
+        findClip: (suspend (String) -> NostrEvent?)? = null,
     ) {
         seedEventId = eventId
         this.muteRepo = muteRepo
@@ -310,8 +313,20 @@ class ThreadViewModel : ViewModel() {
             // Phase 1: Fetch root if not cached
             val needsFetchRoot = _rootEvent.value == null || _rootEvent.value?.id != rootId
             if (needsFetchRoot) {
+                // Only for the post that was opened: its page is what checks for a deletion.
+                val clipSearch = findClip?.takeIf { rootId == seedEventId }?.let { find ->
+                    launch { find(rootId)?.let { showClip(it, eventRepo, metadataFetcher) } }
+                }
+                val found = clipSearch?.let { search ->
+                    launch {
+                        _rootEvent.first { it != null }
+                        search.cancel()
+                    }
+                }
                 relayPool.sendToAll(ClientMessage.req("thread-root", Filter(ids = listOf(rootId))))
                 subManager.awaitEoseWithTimeout("thread-root", 5_000)
+                clipSearch?.join()
+                found?.cancel()
                 // The root can be unreachable — old notes get pruned from every
                 // relay. Degrade: keep the seed as the screen root and keep
                 // streaming — a truncated-but-correct branch beats an empty
@@ -384,6 +399,15 @@ class ThreadViewModel : ViewModel() {
             // Start incremental metadata batching for late arrivals
             startMetadataBatching(relayPool)
         }
+    }
+
+    private fun showClip(clip: NostrEvent, eventRepo: EventRepository, metadataFetcher: MetadataFetcher) {
+        if (clip.id != rootId || _rootEvent.value != null) return
+        eventRepo.cacheEvent(clip)
+        threadEvents[clip.id] = clip
+        _rootEvent.value = clip
+        if (eventRepo.getProfileData(clip.pubkey) == null) metadataFetcher.addToPendingProfiles(clip.pubkey)
+        rebuildTree()
     }
 
     /**
