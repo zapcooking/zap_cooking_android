@@ -201,6 +201,29 @@ class DraftDeletionTest {
         assertEquals("", vm.content.value.text)
     }
 
+    /** A live draft "a", and [deleted] newer drafts that were deleted. Relays answer newest first, up to the limit. */
+    private fun holdOldDraftUnder(deleted: Int) {
+        relays.pages = true
+        relays.events += "nos.lol" to wrapper("a", "soup tonight", 100)
+        repeat(deleted) { relays.events += "nos.lol" to wrapper("gone$it", "", 200L + it, raw = "") }
+    }
+
+    @Test fun `deleted drafts don't push an older one out of the list`() {
+        holdOldDraftUnder(60)
+        val vm = list()
+        vm.loadDrafts(relays.pool, signer)
+        val drafts = runBlocking { withTimeout(20_000) { vm.drafts.first { it.isNotEmpty() } } }
+        assertEquals(listOf("a"), drafts.map { it.dTag })
+    }
+
+    @Test fun `deleted drafts don't keep the composer from bringing back an older one`() {
+        holdOldDraftUnder(30)
+        val vm = composer()
+        vm.restoreLatestDraft(relays.pool, signer)
+        runBlocking { withTimeout(20_000) { vm.content.first { it.text == "soup tonight" } } }
+        assertEquals("a", vm.currentDraftId)
+    }
+
     @Test fun `the composer still brings back a live draft`() {
         relays.events += "nos.lol" to wrapper("a", "soup tonight", 100)
         val vm = composer()

@@ -69,7 +69,7 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
         val filter = Filter(
             kinds = listOf(Nip37.KIND_DRAFT),
             authors = listOf(signer.pubkeyHex),
-            limit = 50
+            limit = Nip37.DRAFTS_LIMIT
         )
         viewModelScope.launch(Dispatchers.Default) {
             // Ensure write relays are connected before querying — they may be idle right after launch,
