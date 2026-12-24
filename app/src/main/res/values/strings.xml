@@ -1581,18 +1581,27 @@
     <string name="title_report">Report</string>
     <string name="msg_report_pick_category">Why are you reporting this?</string>
     <string name="label_report_reason">Add details (optional)</string>
-    <string name="report_cat_child_safety">Child Safety / CSAM</string>
-    <string name="report_cat_spam">Spam</string>
-    <string name="report_cat_harassment">Harassment</string>
+    <string name="report_cat_child_safety">Child safety</string>
     <string name="report_cat_illegal">Illegal content</string>
-    <string name="report_cat_other">Other</string>
-    <!-- Publicity notice + result. The notice renders above the reason field, never in a
-         confirmation: "anything you write below" is only true from there, and someone who learns
-         their report is public after pressing Report cannot unsend it. -->
-    <string name="msg_report_public_notice">Reports are public. Yours is signed by your account and names the person you\'re reporting, along with anything you write below.</string>
-    <string name="msg_report_sent">Report sent.</string>
-    <string name="msg_report_failed">Couldn\'t send that report. You can try again.</string>
-    <string name="msg_report_needs_key">Reporting is signed with your key. Sign in with a key to report this.</string>
+    <string name="report_cat_nudity">Nudity or sexual content</string>
+    <string name="report_cat_harassment">Harassment or hate</string>
+    <string name="report_cat_spam">Spam or scam</string>
+    <string name="report_cat_other">Something else</string>
+    <!-- Who will read the report. Shown above the note, for the reason that's chosen. -->
+    <string name="msg_report_private_notice">This report is private. It goes only to Zap Cooking.</string>
+    <string name="msg_report_public_notice">This report goes to Zap Cooking, and it\'s also public. Anyone can see that you reported this, and what you chose and wrote here.</string>
+    <string name="msg_report_group_notice">This report goes to Zap Cooking and to this group\'s admins, and it\'s also public. Anyone can see that you reported this, and what you chose and wrote here.</string>
+    <string name="msg_report_child_safety_first">We look at these first. Please don\'t share or save it.</string>
+    <string name="msg_report_child_safety_danger">If a child is in danger now, contact your local emergency services.</string>
+    <string name="msg_report_sent">Report sent. Thank you.</string>
+    <string name="msg_report_failed">Couldn\'t send your report. Please try again.</string>
+    <string name="msg_report_too_many">Your report wasn\'t sent: too many reports came from your connection. Please try again later.</string>
+    <string name="report_sending">Sending…</string>
+    <string name="report_try_again">Try again</string>
+    <string name="report_done">Done</string>
+    <string name="report_block_person">Block this person</string>
+    <string name="report_person_blocked">Blocked. You won\'t see their posts. To undo this, go to Settings &gt; Safety &gt; Muted Users.</string>
+    <string name="report_hidden_here">You reported this, so it\'s hidden on this phone.</string>
     <string name="title_remove_ban">Remove &amp; ban</string>
     <string name="msg_remove_ban_confirm">Remove and ban %s from this group? They won\'t be able to rejoin, even with an invite.</string>
 

@@ -43,6 +43,11 @@ import cooking.zap.app.ui.component.CollapsedRepliesRow
 import cooking.zap.app.ui.component.FullScreenVideoState
 import cooking.zap.app.ui.component.NoteActions
 import cooking.zap.app.ui.component.PostCard
+import cooking.zap.app.ui.component.LocalReporter
+import cooking.zap.app.ui.component.ReportOverflowMenu
+import cooking.zap.app.ui.component.ReportedNotice
+import cooking.zap.app.report.ReportTarget
+import cooking.zap.app.report.isIn
 import cooking.zap.app.ui.component.InlineVideoPlayerWithFullscreen
 import cooking.zap.app.ui.component.MediaMeta
 import cooking.zap.app.ui.component.ProfilePicture
@@ -99,6 +104,8 @@ fun VideoScreen(
     val zapVersion by eventRepo.zapVersion.collectAsState()
     val repostVersion by eventRepo.repostVersion.collectAsState()
     val profileVersion by eventRepo.profileVersion.collectAsState()
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    val isReported = video?.isIn(hiddenHere) == true
 
     val authorPubkey = video?.pubkey
     val profile = remember(authorPubkey, profileVersion) { authorPubkey?.let { eventRepo.getProfileData(it) } }
@@ -109,7 +116,7 @@ fun VideoScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = title ?: "Video",
+                        text = title?.takeUnless { isReported } ?: "Video",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -119,6 +126,9 @@ fun VideoScreen(
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
+                actions = {
+                    video?.let { ReportOverflowMenu(ReportTarget.of(it)) }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background
                 )
@@ -126,6 +136,7 @@ fun VideoScreen(
         }
     ) { padding ->
         when {
+            isReported -> ReportedNotice(Modifier.padding(padding))
             isLoading -> {
                 Box(
                     modifier = Modifier.fillMaxSize().padding(padding),

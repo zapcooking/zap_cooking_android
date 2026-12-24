@@ -63,6 +63,10 @@ import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.ui.component.ActionBar
 import cooking.zap.app.ui.component.NoteActions
 import cooking.zap.app.ui.component.PostCard
+import cooking.zap.app.ui.component.LocalReporter
+import cooking.zap.app.ui.component.ReportOverflowMenu
+import cooking.zap.app.ui.component.ReportedNotice
+import cooking.zap.app.report.ReportTarget
 import cooking.zap.app.ui.component.RichContent
 import cooking.zap.app.ui.component.CollapsedRepliesRow
 import cooking.zap.app.ui.component.threadConnector
@@ -75,6 +79,8 @@ import cooking.zap.app.viewmodel.thread.ThreadItem
 @Composable
 fun ArticleScreen(
     viewModel: ArticleViewModel,
+    /** "kind:author:name". Known before the article loads, and when it's hidden and never does. */
+    address: String,
     eventRepo: EventRepository,
     onBack: () -> Unit,
     onProfileClick: (String) -> Unit = {},
@@ -110,6 +116,8 @@ fun ArticleScreen(
     val zapVersion by eventRepo.zapVersion.collectAsState()
     val repostVersion by eventRepo.repostVersion.collectAsState()
     val profileVersion by eventRepo.profileVersion.collectAsState()
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    val isReported = address in hiddenHere
 
     val authorPubkey = article?.pubkey
     val profile = remember(authorPubkey, profileVersion) { authorPubkey?.let { eventRepo.getProfileData(it) } }
@@ -131,7 +139,7 @@ fun ArticleScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = title ?: "Article",
+                        text = title?.takeUnless { isReported } ?: "Article",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -141,6 +149,9 @@ fun ArticleScreen(
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
+                actions = {
+                    article?.let { ReportOverflowMenu(ReportTarget.of(it)) }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background
                 )
@@ -148,6 +159,7 @@ fun ArticleScreen(
         }
     ) { padding ->
         when {
+            isReported -> ReportedNotice(Modifier.padding(padding))
             isLoading -> {
                 Box(
                     modifier = Modifier.fillMaxSize().padding(padding),

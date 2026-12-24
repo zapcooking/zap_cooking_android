@@ -217,7 +217,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     val muteRepo = MuteRepository(app, pubkeyHex)
     val nip05Repo = Nip05Repository()
     val relayHintStore = RelayHintStore(app)
-    val deletedEventsRepo = DeletedEventsRepository(app, pubkeyHex)
+    val deletedEventsRepo = DeletedEventsRepository(app, pubkeyHex, cooking.zap.app.report.ReportedPosts.of(app))
     val eventPersistence: EventPersistence? = if (WispObjectBox.isInitialized) {
         EventPersistence(pubkeyHex)
     } else null
@@ -400,6 +400,26 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
 
     /** zap.cooking backend client (membership today; Phase 2 AI endpoints). */
     val zapCookingApi = cooking.zap.app.api.ZapCookingApi()
+
+    /** Reporting posts and people, from any screen (see [cooking.zap.app.ui.component.LocalReporter]). */
+    val reporter = cooking.zap.app.report.ReportController(
+        scope = viewModelScope,
+        reported = checkNotNull(deletedEventsRepo.reported),
+        account = { getUserPubkey() },
+        signer = { signer },
+        save = { zapCookingApi.sendReport(it) },
+        publish = { event, group ->
+            val message = cooking.zap.app.nostr.ClientMessage.event(event)
+            if (group == null) relayPool.sendToWriteRelays(message)
+            else relayPool.sendToRelayOrEphemeral(group.relayUrl, message, skipBadCheck = true)
+        },
+        removeFromScreens = { target ->
+            target.eventId?.let { eventRepo.removeEvent(it) }
+            target.address?.let { recipeRepo.removeRecipe(it) }
+        },
+        isBlocked = { muteRepo.isBlocked(it) },
+        block = { blockUser(it) },
+    )
 
     /** Keeps the cook's private message inbox (kind 10050) on a relay that exists. */
     val inboxMover: cooking.zap.app.repo.InboxMover = cooking.zap.app.repo.InboxMover(

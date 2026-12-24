@@ -53,6 +53,10 @@ import cooking.zap.app.nostr.toNpub
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.viewmodel.RecipeDetailViewModel
 import cooking.zap.app.ui.component.ActionBar
+import cooking.zap.app.ui.component.LocalReporter
+import cooking.zap.app.ui.component.ReportMenuItem
+import cooking.zap.app.ui.component.ReportedNotice
+import cooking.zap.app.report.ReportTarget
 import cooking.zap.app.ui.component.NourishCard
 import cooking.zap.app.ui.component.NourishComputePanel
 import cooking.zap.app.ui.component.NourishMessagePanel
@@ -75,6 +79,8 @@ import cooking.zap.app.ui.util.noteZapOfferable
 @Composable
 fun RecipeDetailScreen(
     viewModel: cooking.zap.app.viewmodel.RecipeDetailViewModel,
+    /** "kind:author:name". Known before the recipe loads, and when it's hidden and never does. */
+    address: String,
     eventRepo: EventRepository,
     onBack: () -> Unit,
     onShare: (() -> Unit)? = null,
@@ -130,6 +136,9 @@ fun RecipeDetailScreen(
     val zapVersion by eventRepo.zapVersion.collectAsState()
     val repostVersion by eventRepo.repostVersion.collectAsState()
     val profileVersion by eventRepo.profileVersion.collectAsState()
+    val reporter = LocalReporter.current
+    val hiddenHere by reporter.reported.hidden.collectAsState()
+    val isReported = address in hiddenHere
 
     val authorPubkey = recipe?.author
     val profile = remember(authorPubkey, profileVersion) { authorPubkey?.let { eventRepo.getProfileData(it) } }
@@ -142,7 +151,7 @@ fun RecipeDetailScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = recipe?.title ?: "Recipe",
+                        text = recipe?.title?.takeUnless { isReported } ?: "Recipe",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -173,13 +182,12 @@ fun RecipeDetailScreen(
                         }
                     }
                     // Overflow menu. Rendered only when it would hold something:
-                    // Edit or Delete today (author + signing key). Report
-                    // (§4.7 UGC) is the other item this menu exists for — it
-                    // drops in here as a sibling DropdownMenuItem, and its own
-                    // gate goes in the condition below. Each item's gate is
-                    // OR-ed here, never AND-ed: a state where one is available
-                    // and the other isn't must still open the menu.
-                    if (onDelete != null || onEdit != null) {
+                    // Edit or Delete (author + signing key), or Report (anyone
+                    // else's recipe). Each item's gate is OR-ed here, never
+                    // AND-ed: a state where one is available and the other
+                    // isn't must still open the menu.
+                    val reportable = event?.takeIf { reporter.canReport(it.pubkey) }
+                    if (onDelete != null || onEdit != null || reportable != null) {
                         Box {
                             IconButton(onClick = { menuExpanded = true }) {
                                 Icon(
@@ -191,6 +199,9 @@ fun RecipeDetailScreen(
                                 expanded = menuExpanded,
                                 onDismissRequest = { menuExpanded = false },
                             ) {
+                                reportable?.let {
+                                    ReportMenuItem(ReportTarget.of(it), closeMenu = { menuExpanded = false })
+                                }
                                 // Edit before Delete: the reversible action goes
                                 // above the one with no undo.
                                 onEdit?.let { edit ->
@@ -229,6 +240,7 @@ fun RecipeDetailScreen(
     ) { padding ->
         val current = recipe
         when {
+            isReported -> ReportedNotice(Modifier.padding(padding))
             isLoading && current == null -> {
                 Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)

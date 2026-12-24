@@ -91,7 +91,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -147,6 +146,7 @@ import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.hexToByteArray
 import cooking.zap.app.nostr.ProfileData
 import cooking.zap.app.relay.RelayPool
+import cooking.zap.app.report.ReportTarget
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.GroupMessage
 import cooking.zap.app.repo.GroupPreview
@@ -159,9 +159,7 @@ import cooking.zap.app.ui.component.NoteActions
 import cooking.zap.app.ui.component.ProfilePicture
 import cooking.zap.app.ui.component.RichContent
 import cooking.zap.app.ui.theme.WispThemeColors
-import cooking.zap.app.ui.util.LocalCanSign
 import cooking.zap.app.viewmodel.GroupRoomViewModel
-import cooking.zap.app.viewmodel.ReportOutcome
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -210,8 +208,11 @@ fun GroupRoomScreen(
     val textFieldFocus = remember { FocusRequester() }
 
     val messages by viewModel.messages.collectAsState()
-    // visibleMessages = messages minus locally muted authors / hidden messages (room-scoped).
-    val visibleMessages by viewModel.visibleMessages.collectAsState()
+    val reporter = cooking.zap.app.ui.component.LocalReporter.current
+    val hiddenHere by reporter.reported.hidden.collectAsState()
+    // visibleMessages = messages minus the ones reported on this phone. Muted authors stay, as a
+    // "tap to unmute" row.
+    val visibleMessages = remember(messages, hiddenHere) { messages.filter { it.id !in hiddenHere } }
     val mutedPubkeys by viewModel.mutedPubkeys.collectAsState()
     val room by viewModel.room.collectAsState()
     // Use initialRoom as a fallback on the first frame before the ViewModel's LaunchedEffect
@@ -225,6 +226,9 @@ fun GroupRoomScreen(
     val sendError by viewModel.sendError.collectAsState()
     val relayError by viewModel.relayError.collectAsState()
     val replyTarget by viewModel.replyTarget.collectAsState()
+    LaunchedEffect(hiddenHere, replyTarget) {
+        if (replyTarget?.id in hiddenHere) viewModel.clearReplyTarget()
+    }
 
     // An admin removed/banned me while I had the room open (fresh 39002 no longer lists me):
     // tell me clearly and eject back to the room list so I can't keep composing in a room I left.
@@ -239,26 +243,6 @@ fun GroupRoomScreen(
             ).show()
             onBack()
         }
-    }
-
-    // Tell the reporter what happened to their report. The category dialog is already dismissed by
-    // the time the relay answers, so the result lands here rather than in the dialog. Clearing it
-    // after showing is what makes two identical outcomes in a row two distinct toasts.
-    val reportOutcome by viewModel.reportOutcome.collectAsState()
-    LaunchedEffect(reportOutcome) {
-        val outcome = reportOutcome ?: return@LaunchedEffect
-        android.widget.Toast.makeText(
-            toastContext,
-            toastContext.getString(
-                when (outcome) {
-                    ReportOutcome.SENT -> R.string.msg_report_sent
-                    ReportOutcome.FAILED -> R.string.msg_report_failed
-                    ReportOutcome.NEEDS_KEY -> R.string.msg_report_needs_key
-                }
-            ),
-            android.widget.Toast.LENGTH_LONG
-        ).show()
-        viewModel.clearReportOutcome()
     }
 
     // In-chat search state
@@ -676,13 +660,23 @@ fun GroupRoomScreen(
                             GroupMessageBubble(
                                 message = message,
                                 isSearchHighlighted = message.id == highlightedMessageId,
-                                allMessages = messages,
+                                allMessages = visibleMessages,
                                 eventRepo = eventRepo,
                                 myPubkey = myPubkey,
                                 isMuted = message.senderPubkey in mutedPubkeys,
                                 canModerate = isRoomAdmin,
-                                onReport = { category, reason ->
-                                    viewModel.report(signer, message.senderPubkey, category, message.id, reason)
+                                onReport = {
+                                    reporter.open(
+                                        ReportTarget(
+                                            pubkey = message.senderPubkey,
+                                            eventId = message.id,
+                                            group = ReportTarget.Group(
+                                                id = viewModel.groupId,
+                                                relayUrl = viewModel.relayUrl,
+                                                admins = effectiveRoom?.admins ?: emptyList(),
+                                            ),
+                                        )
+                                    )
                                 },
                                 onMuteToggle = { viewModel.toggleMute(message.senderPubkey) },
                                 onRemoveUser = if (isRoomAdmin) onRemoveUser else null,
@@ -1294,7 +1288,7 @@ private fun GroupMessageBubble(
     // Moderation: report (everyone) → mute (everyone) → remove & ban (admins only).
     isMuted: Boolean = false,
     canModerate: Boolean = false,
-    onReport: ((category: cooking.zap.app.nostr.Nip56.ReportCategory, reason: String) -> Unit)? = null,
+    onReport: (() -> Unit)? = null,
     onMuteToggle: (() -> Unit)? = null,
     onRemoveUser: ((pubkey: String) -> Unit)? = null
 ) {
@@ -1306,7 +1300,6 @@ private fun GroupMessageBubble(
 
     var showEmojiPicker by remember(message.id) { mutableStateOf(false) }
     var showActionsSheet by remember(message.id) { mutableStateOf(false) }
-    var showReportDialog by remember(message.id) { mutableStateOf(false) }
     var showRemoveConfirm by remember(message.id) { mutableStateOf(false) }
     val actionsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -1804,25 +1797,15 @@ private fun GroupMessageBubble(
                         )
                     }
                     // Moderation, in order: Report (everyone) → Mute (everyone) → Remove & ban (admin).
-                    // Deliberately NOT gated on LocalCanSign: a reader who can see the message must
-                    // be able to reach Report (Play §4.7), so a non-signing account gets the item and
-                    // an explanation on tap rather than a dialog it can't submit.
+                    // Deliberately NOT gated on LocalCanSign: a watch-only account's report goes to
+                    // Zap Cooking alone, and needs no signature.
                     if (onReport != null && !isOwnMessage) {
-                        val canReport = LocalCanSign.current
                         GroupChatCamPanelButton(
                             modifier = Modifier.width(82.dp),
                             enabled = true,
                             onClick = {
                                 showActionsSheet = false
-                                if (canReport) {
-                                    showReportDialog = true
-                                } else {
-                                    android.widget.Toast.makeText(
-                                        context,
-                                        context.getString(R.string.msg_report_needs_key),
-                                        android.widget.Toast.LENGTH_LONG
-                                    ).show()
-                                }
+                                onReport()
                             },
                             icon = {
                                 Icon(Icons.Outlined.Flag, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(22.dp))
@@ -1935,16 +1918,6 @@ private fun GroupMessageBubble(
         }
     }
 
-    if (showReportDialog) {
-        ReportCategoryDialog(
-            onDismiss = { showReportDialog = false },
-            onConfirm = { category, reason ->
-                showReportDialog = false
-                onReport?.invoke(category, reason)
-            }
-        )
-    }
-
     if (showRemoveConfirm) {
         val displayName = profile?.displayString ?: message.senderPubkey.take(12)
         AlertDialog(
@@ -1965,90 +1938,6 @@ private fun GroupMessageBubble(
         )
     }
 }
-
-/**
- * Category picker for a NIP-56 report. Child Safety is listed first and explicit.
- *
- * There is no default category. The category is the entire claim a report makes — everything else
- * on this dialog is optional — so a pre-selected one sends a signed, public assertion the reporter
- * never made, and they can't unsend it. Absence of an answer reads correctly against the question
- * above the list; a wrong answer does not. Report stays disabled until they choose.
- */
-@Composable
-private fun ReportCategoryDialog(
-    onDismiss: () -> Unit,
-    onConfirm: (category: cooking.zap.app.nostr.Nip56.ReportCategory, reason: String) -> Unit
-) {
-    var category by remember { mutableStateOf<cooking.zap.app.nostr.Nip56.ReportCategory?>(null) }
-    var reason by remember { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.title_report)) },
-        text = {
-            Column {
-                Text(
-                    stringResource(R.string.msg_report_pick_category),
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Spacer(Modifier.height(8.dp))
-                cooking.zap.app.nostr.Nip56.ReportCategory.entries.forEach { c ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { category = c }
-                            .padding(vertical = 6.dp)
-                    ) {
-                        RadioButton(selected = category == c, onClick = { category = c })
-                        Spacer(Modifier.width(4.dp))
-                        Text(reportCategoryLabel(c), style = MaterialTheme.typography.bodyMedium)
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
-                // Above the reason field, not in a confirmation: the string says "anything you write
-                // below", which is only true from here, and a disclosure that arrives after the input
-                // it governs has not disclosed anything.
-                Text(
-                    stringResource(R.string.msg_report_public_notice),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = reason,
-                    onValueChange = { reason = it },
-                    label = { Text(stringResource(R.string.label_report_reason)) },
-                    minLines = 2,
-                    maxLines = 4,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        },
-        confirmButton = {
-            val chosen = category
-            TextButton(
-                enabled = chosen != null,
-                onClick = { if (chosen != null) onConfirm(chosen, reason.trim()) }
-            ) {
-                Text(stringResource(R.string.action_report))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.btn_cancel)) }
-        }
-    )
-}
-
-@Composable
-private fun reportCategoryLabel(c: cooking.zap.app.nostr.Nip56.ReportCategory): String = stringResource(
-    when (c) {
-        cooking.zap.app.nostr.Nip56.ReportCategory.CHILD_SAFETY -> R.string.report_cat_child_safety
-        cooking.zap.app.nostr.Nip56.ReportCategory.SPAM -> R.string.report_cat_spam
-        cooking.zap.app.nostr.Nip56.ReportCategory.HARASSMENT -> R.string.report_cat_harassment
-        cooking.zap.app.nostr.Nip56.ReportCategory.ILLEGAL -> R.string.report_cat_illegal
-        cooking.zap.app.nostr.Nip56.ReportCategory.OTHER -> R.string.report_cat_other
-    }
-)
 
 @Composable
 private fun GroupChatCamPanelButton(

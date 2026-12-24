@@ -131,10 +131,15 @@ fun LiveStreamScreen(
     zapInProgressIds: Set<String> = emptySet()
 ) {
     val activity by viewModel.activity.collectAsState()
-    val messages by viewModel.messages.collectAsState()
+    val allMessages by viewModel.messages.collectAsState()
+    val hiddenHere by cooking.zap.app.ui.component.LocalReporter.current.reported.hidden.collectAsState()
+    val messages = remember(allMessages, hiddenHere) { allMessages.filter { it.id !in hiddenHere } }
     val messageText by viewModel.messageText.collectAsState()
     val sending by viewModel.sending.collectAsState()
     val replyTarget by viewModel.replyTarget.collectAsState()
+    LaunchedEffect(hiddenHere, replyTarget) {
+        if (replyTarget?.id in hiddenHere) viewModel.clearReplyTarget()
+    }
     val mentionCandidates by viewModel.mentionCandidates.collectAsState()
     val isLoadingOlder by viewModel.isLoadingOlder.collectAsState()
     val hasMoreHistory by viewModel.hasMoreChatHistory.collectAsState()
@@ -1136,6 +1141,10 @@ private fun LiveChatBubble(
                             }
                         )
                     }
+                    cooking.zap.app.ui.component.ReportMenuItem(
+                        cooking.zap.app.report.ReportTarget(message.senderPubkey, eventId = message.id),
+                        closeMenu = { menuExpanded = false }
+                    )
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.btn_share)) },
                         onClick = {

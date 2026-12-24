@@ -411,7 +411,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
             val threadRoot = Nip22.rootEventId(event) ?: Nip10.getRootId(event) ?: Nip10.getReplyTarget(event) ?: event.id
             if (muteRepo?.isThreadMuted(threadRoot) == true) return
         }
-        if (deletedEventsRepo?.isDeleted(event.id) == true) return
+        if (deletedEventsRepo?.isDeletedOrReported(event) == true) return
         if (isWotFiltered(event.pubkey, event.kind)) return
         // Track liveness: only count followed authors with recent active-content kinds,
         // so historical fetches, profile metadata, and strangers don't inflate the online count.
@@ -928,6 +928,8 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
      */
     fun findAddressableEvent(kind: Int, author: String, dTag: String): NostrEvent? {
         if (muteRepo?.isBlocked(author) == true) return null
+        val reported = deletedEventsRepo?.reported
+        if (reported?.isHidden(DeletedEventsRepository.addressCoord(kind, author, dTag)) == true) return null
         return newestAddressable(eventCache.values, kind, author, dTag)
     }
 
@@ -1446,7 +1448,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
             if (event.created_at < sinceTimestamp) continue
             if (event.created_at > System.currentTimeMillis() / 1000 + 30) continue  // skip future-dated (scheduled) notes
             if (muteRepo?.isBlocked(event.pubkey) == true) continue
-            if (deletedEventsRepo?.isDeleted(event.id) == true) continue
+            if (deletedEventsRepo?.isDeletedOrReported(event) == true) continue
             if (isWotFiltered(event.pubkey, event.kind)) continue
             val threadRoot = Nip10.getRootId(event) ?: Nip10.getReplyTarget(event) ?: event.id
             if (muteRepo?.isThreadMuted(threadRoot) == true) continue
@@ -1483,7 +1485,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     fun addRelayFeedEvent(event: NostrEvent) {
         if (event.created_at > System.currentTimeMillis() / 1000 + 30) return
         if (muteRepo?.isBlocked(event.pubkey) == true) return
-        if (deletedEventsRepo?.isDeleted(event.id) == true) return
+        if (deletedEventsRepo?.isDeletedOrReported(event) == true) return
 
         // NIP-22 comments (kind 1111) are deliberately NOT admitted to feed
         // surfaces here: a comment on a blog post is conversation about that
@@ -1547,7 +1549,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         if (event.created_at > System.currentTimeMillis() / 1000 + 30) return
         if (muteRepo?.isBlocked(event.pubkey) == true) return
         if (muteRepo?.containsMutedWord(event.content) == true) return
-        if (deletedEventsRepo?.isDeleted(event.id) == true) return
+        if (deletedEventsRepo?.isDeletedOrReported(event) == true) return
 
         when (event.kind) {
             1 -> {
@@ -1629,7 +1631,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         if (event.created_at > System.currentTimeMillis() / 1000 + 30) return
         if (event.pubkey.lowercase() in ONLY_FOOD_BLOCKED_PUBKEYS) return  // app-level OnlyFood curation
         if (muteRepo?.isBlocked(event.pubkey) == true) return
-        if (deletedEventsRepo?.isDeleted(event.id) == true) return
+        if (deletedEventsRepo?.isDeletedOrReported(event) == true) return
 
         when (event.kind) {
             1 -> {

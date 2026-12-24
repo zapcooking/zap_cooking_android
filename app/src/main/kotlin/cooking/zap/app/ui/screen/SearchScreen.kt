@@ -70,6 +70,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import cooking.zap.app.ui.component.LocalReporter
+import cooking.zap.app.report.withoutReported
 import cooking.zap.app.nostr.Nip02
 import cooking.zap.app.nostr.Nip05
 import cooking.zap.app.nostr.Nip69
@@ -139,7 +141,9 @@ fun SearchScreen(
     val filter by viewModel.filter.collectAsState()
     val users by viewModel.users.collectAsState()
     val notes by viewModel.notes.collectAsState()
-    val recipeResults by viewModel.recipeResults.collectAsState()
+    val allRecipeResults by viewModel.recipeResults.collectAsState()
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    val recipeResults = remember(allRecipeResults, hiddenHere) { allRecipeResults.withoutReported(hiddenHere) }
     val tagResults by viewModel.tagResults.collectAsState()
     val isSearching by viewModel.isSearching.collectAsState()
     val selectedRelayOption by viewModel.selectedRelayOption.collectAsState()

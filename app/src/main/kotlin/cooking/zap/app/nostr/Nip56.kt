@@ -5,27 +5,32 @@ package cooking.zap.app.nostr
  *
  * A report carries the reported pubkey as a `p` tag (with the report-type in the 3rd position) and,
  * for a specific message, the reported event as an `e` tag (also typed). The human-facing category
- * (e.g. Child Safety / CSAM) is mapped onto the closest NIP-56 standard type for interoperability,
- * while the precise category label is preserved in the event content so moderators can distinguish,
- * for example, CSAM from generic "illegal".
+ * is mapped onto the closest NIP-56 standard type for interoperability, while the precise category
+ * label is preserved in the event content. Child safety and illegal content are never published.
  */
 object Nip56 {
     const val KIND_REPORT = 1984
 
     /**
-     * User-facing report categories. [nip56Type] is the standard NIP-56 report-type emitted on the
-     * p/e tags; [label] is the precise category recorded in the report content.
+     * The reasons a cook can choose, in the order they're shown. [nip56Type] is the standard
+     * NIP-56 type on the p/e tags, and [label] is the exact reason, kept in the content because
+     * harassment has no type of its own. [siteReason] is its name on our server
+     * (`READS_REPORT_REASONS` in the website's `lib/reads/reportReason.ts`).
      *
-     * NIP-56 standard types are: nudity, malware, profanity, illegal, spam, impersonation, other.
-     * "Child Safety / CSAM" and "Harassment" have no dedicated NIP-56 type, so they map to the
-     * closest bucket (illegal / other) and stay explicit via the label in content.
+     * [isPrivate] reasons go only to Zap Cooking. [buildReportTags] refuses them.
      */
-    enum class ReportCategory(val nip56Type: String, val label: String) {
-        CHILD_SAFETY("illegal", "Child Safety / CSAM"),
-        SPAM("spam", "Spam"),
-        HARASSMENT("other", "Harassment"),
-        ILLEGAL("illegal", "Illegal content"),
-        OTHER("other", "Other"),
+    enum class ReportCategory(
+        val nip56Type: String,
+        val label: String,
+        val siteReason: String,
+        val isPrivate: Boolean = false,
+    ) {
+        CHILD_SAFETY("illegal", "Child Safety / CSAM", "child_safety", isPrivate = true),
+        ILLEGAL("illegal", "Illegal content", "illegal", isPrivate = true),
+        NUDITY("nudity", "Nudity or sexual content", "nsfw"),
+        HARASSMENT("other", "Harassment", "harassment"),
+        SPAM("spam", "Spam", "spam"),
+        OTHER("other", "Other", "other"),
     }
 
     /**
@@ -56,6 +61,7 @@ object Nip56 {
         groupId: String? = null,
         recipients: List<String> = emptyList(),
     ): List<List<String>> {
+        require(!category.isPrivate) { "This report is never public" }
         val tags = mutableListOf<List<String>>()
         tags.add(listOf("p", reportedPubkey, category.nip56Type))
         eventId?.takeIf { it.isNotEmpty() }?.let { tags.add(listOf("e", it, category.nip56Type)) }

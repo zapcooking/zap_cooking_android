@@ -397,6 +397,7 @@ class RecipeRepository(
      */
     suspend fun requestRecipe(author: String, dTag: String): RecipeParser.Recipe? {
         if (HiddenRecipes.isHidden(30023, author, dTag)) return null
+        if (RecipeFormats.active.any { isReported(it.kind, author, dTag) }) return null
         findRecipeEvent(author, dTag)?.let { cached ->
             return RecipeFormats.forEvent(cached)?.parse(cached)
         }
@@ -473,6 +474,7 @@ class RecipeRepository(
         if (normalizedAuthor.isBlank() || normalizedDTag.isBlank()) return null
         if (RecipeFormats.active.none { it.kind == kind }) return null
         if (HiddenRecipes.isHidden(kind, normalizedAuthor, normalizedDTag)) return null
+        if (isReported(kind, normalizedAuthor, normalizedDTag)) return null
 
         val cached = findRecipeEventByCoordinate(kind, normalizedAuthor, normalizedDTag)
         if (cached != null) return cached
@@ -758,6 +760,7 @@ class RecipeRepository(
         private fun accept(author: String, event: NostrEvent): Boolean {
             if (event.pubkey != author) return false
             val key = recipeCoordinate(event)
+            if (isReported(key)) return false
             val current = byCoordinate[key]
             val winner = if (current == null) event else preferNewer(current, event)
             if (winner === current) return false
@@ -1069,8 +1072,20 @@ class RecipeRepository(
         return hashtags.any { it != root && it != slugTag && it == expected }
     }
 
+    /** Ids and addresses of what was reported on this phone. It only ever grows. */
+    val reportedHere: StateFlow<Set<String>>
+        get() = eventRepo.deletedEventsRepo?.reported?.hidden ?: MutableStateFlow(emptySet())
+
+    /** Reported on this phone, so a relay's copy doesn't bring it back. */
+    private fun isReported(coordinate: String): Boolean =
+        eventRepo.deletedEventsRepo?.reported?.isHidden(coordinate) == true
+
+    private fun isReported(kind: Int, author: String, dTag: String): Boolean =
+        isReported(DeletedEventsRepository.addressCoord(kind, author, dTag))
+
     private fun acceptTagEvent(event: NostrEvent): Boolean {
         val key = recipeCoordinate(event)
+        if (isReported(key)) return false
         val current = tagByCoordinate[key]
         val winner = if (current == null) event else preferNewer(current, event)
         if (winner === current) return false
@@ -1167,7 +1182,7 @@ class RecipeRepository(
     /** Merge [event] into [byCoordinate]; return true iff it became the winner. */
     private fun acceptEvent(event: NostrEvent): Boolean {
         val key = recipeCoordinate(event)
-        if (HiddenRecipes.isHidden(key)) {
+        if (HiddenRecipes.isHidden(key) || isReported(key)) {
             // Drop permanently hidden coords (and any prior winner) so a
             // replaceable revision can't reappear after a hide-list update.
             return byCoordinate.remove(key) != null

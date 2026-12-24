@@ -12,6 +12,7 @@ import cooking.zap.app.repo.RecipeRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -87,6 +88,13 @@ class CookbookViewModel : ViewModel() {
             }
         }
         viewModelScope.launch {
+            // A cover can be the photo of a recipe that was just reported.
+            recipeRepo.reportedHere.drop(1).collect {
+                _covers.value = emptyMap()
+                _lists.value.forEach { list -> resolveCover(list, recipeRepo) }
+            }
+        }
+        viewModelScope.launch {
             recipeRepo.authoredRecipes.collect { _authoredRecipes.value = it }
         }
         viewModelScope.launch {
@@ -120,7 +128,12 @@ class CookbookViewModel : ViewModel() {
         if (!resolvingCovers.add(dTag)) return
         viewModelScope.launch {
             try {
-                val url = CookbookCovers.resolve(list, recipeRepo)
+                var reported: Set<String>
+                var url: String?
+                do {
+                    reported = recipeRepo.reportedHere.value
+                    url = CookbookCovers.resolve(list, recipeRepo)
+                } while (reported != recipeRepo.reportedHere.value)
                 _covers.value = _covers.value + (dTag to url)
             } finally {
                 resolvingCovers.remove(dTag)

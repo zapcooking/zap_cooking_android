@@ -44,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import cooking.zap.app.ui.component.LocalReporter
 import cooking.zap.app.R
 import cooking.zap.app.nostr.Nip29
 import cooking.zap.app.nostr.NostrSigner
@@ -339,7 +340,8 @@ private fun GroupRoomRow(
     onToggleNotify: (Boolean) -> Unit = {},
     onClick: () -> Unit
 ) {
-    val lastMsg = room.messages.lastOrNull()
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    val lastMsg = room.messages.lastOrNull { it.id !in hiddenHere }
     val displayName = room.metadata?.name ?: room.groupId.ifEmpty { room.relayUrl }
 
     Row(

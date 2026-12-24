@@ -50,6 +50,10 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Close
+import cooking.zap.app.report.withoutReported
+import cooking.zap.app.ui.component.ReportedNotice
+import cooking.zap.app.ui.component.LocalReporter
+import cooking.zap.app.report.isIn
 import cooking.zap.app.nostr.Nip30
 import cooking.zap.app.nostr.toNpub
 import cooking.zap.app.ui.component.Nip05Badge
@@ -548,6 +552,10 @@ fun UserProfileScreen(
                                     }
                                 )
                             }
+                            cooking.zap.app.ui.component.ReportMenuItem(
+                                cooking.zap.app.report.ReportTarget(pubkey = profilePubkey),
+                                closeMenu = { menuExpanded = false }
+                            )
                         }
                     }
                 },
@@ -559,23 +567,11 @@ fun UserProfileScreen(
             )
         }
     ) { padding ->
-        val galleryPosts by viewModel.galleryPosts.collectAsState()
-        val mediaItems = remember(rootNotes.size, replies.size, selectedTabId) {
-            if (selectedTabId != 3) emptyList()
-            else (rootNotes + replies)
-                .sortedByDescending { it.created_at }
-                .flatMap { event ->
-                    val imeta = parseImetaTags(event.tags)
-                    parseContent(event.content, imetaMap = imeta).mapNotNull { segment ->
-                        when (segment) {
-                            is ContentSegment.ImageSegment -> MediaItem(segment.meta.url, MediaType.IMAGE, segment.meta.alt)
-                            is ContentSegment.VideoSegment -> MediaItem(segment.meta.url, MediaType.VIDEO, segment.meta.alt)
-                            is ContentSegment.UnknownMediaSegment -> MediaItem(segment.meta.url, MediaType.IMAGE, segment.meta.alt)
-                            else -> null
-                        }
-                    }
-                }
-                .distinctBy { it.url }
+        val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+        val allGalleryPosts by viewModel.galleryPosts.collectAsState()
+        val galleryPosts = remember(allGalleryPosts, hiddenHere) { allGalleryPosts.withoutReported(hiddenHere) }
+        val mediaItems = remember(rootNotes.size, replies.size, selectedTabId, hiddenHere) {
+            if (selectedTabId != 3) emptyList() else profileMedia(rootNotes + replies, hiddenHere)
         }
 
         val listState = rememberLazyListState()
@@ -2072,9 +2068,26 @@ internal fun profileGalleryTile(event: NostrEvent): ProfileGalleryTile {
     return ProfileGalleryTile(Nip68.parseImetaEntries(event).firstOrNull()?.url, isVideo = false)
 }
 
-private enum class MediaType { IMAGE, VIDEO }
+internal enum class MediaType { IMAGE, VIDEO }
 
-private data class MediaItem(val url: String, val type: MediaType, val alt: String? = null)
+internal data class MediaItem(val url: String, val type: MediaType, val alt: String? = null)
+
+/** The Media tab: every picture and video in [posts], newest first, but none from a reported post. */
+internal fun profileMedia(posts: List<NostrEvent>, hidden: Set<String>): List<MediaItem> =
+    posts.withoutReported(hidden)
+        .sortedByDescending { it.created_at }
+        .flatMap { event ->
+            val imeta = parseImetaTags(event.tags)
+            parseContent(event.content, imetaMap = imeta).mapNotNull { segment ->
+                when (segment) {
+                    is ContentSegment.ImageSegment -> MediaItem(segment.meta.url, MediaType.IMAGE, segment.meta.alt)
+                    is ContentSegment.VideoSegment -> MediaItem(segment.meta.url, MediaType.VIDEO, segment.meta.alt)
+                    is ContentSegment.UnknownMediaSegment -> MediaItem(segment.meta.url, MediaType.IMAGE, segment.meta.alt)
+                    else -> null
+                }
+            }
+        }
+        .distinctBy { it.url }
 
 @Composable
 private fun MediaGridRow(
@@ -2175,6 +2188,12 @@ private fun ProfileArticleCard(
     onArticleClick: ((Int, String, String) -> Unit)?,
     onProfileClick: ((String) -> Unit)?
 ) {
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    if (event.isIn(hiddenHere)) {
+        ReportedNotice()
+        return
+    }
+
     val title = remember(event) { event.tags.firstOrNull { it.size >= 2 && it[0] == "title" }?.get(1) }
     val summary = remember(event) { event.tags.firstOrNull { it.size >= 2 && it[0] == "summary" }?.get(1) }
     val image = remember(event) { event.tags.firstOrNull { it.size >= 2 && it[0] == "image" }?.get(1) }
