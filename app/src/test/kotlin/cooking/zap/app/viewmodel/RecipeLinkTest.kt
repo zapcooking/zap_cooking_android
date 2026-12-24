@@ -54,7 +54,7 @@ class RecipeLinkTest {
 
     private fun recipe(dTag: String = "pasta") = event("## Ingredients\n- pasta\n\n## Directions\n1. Boil.", dTag)
 
-    private fun open(dTag: String = "pasta") = vm.loadArticle(30023, cook, dTag, events, recipes)
+    private fun open(dTag: String = "pasta") = vm.loadArticle(30023, cook, dTag, events, recipes, relays.pool)
 
     private fun awaitRecipe() = runBlocking { withTimeout(20_000) { vm.isRecipe.first { it } } }
 

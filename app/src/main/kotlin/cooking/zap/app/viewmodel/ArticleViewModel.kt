@@ -19,10 +19,15 @@ import cooking.zap.app.repo.MetadataFetcher
 import cooking.zap.app.repo.RecipeRepository
 import cooking.zap.app.repo.RelayHintStore
 import cooking.zap.app.repo.RelayListRepository
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.launch
 
 class ArticleViewModel : ViewModel() {
@@ -63,6 +68,7 @@ class ArticleViewModel : ViewModel() {
     private var engagementCollectorJob: Job? = null
     private var rebuildJob: Job? = null
     private var loadJob: Job? = null
+    private var articleJob: Job? = null
     private var metadataBatchJob: Job? = null
     private var relayPoolRef: RelayPool? = null
     private var topRelayUrls: List<String> = emptyList()
@@ -75,39 +81,53 @@ class ArticleViewModel : ViewModel() {
     private val pendingMetadataIds = mutableSetOf<String>()
     private var metadataBatchIndex = 0
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun loadArticle(
         kind: Int,
         author: String,
         dTag: String,
         eventRepo: EventRepository,
         recipeRepo: RecipeRepository,
+        relayPool: RelayPool,
         relayHints: List<String> = emptyList(),
     ) {
-        viewModelScope.launch {
-            val cached = eventRepo.findAddressableEvent(kind, author, dTag)
-            if (cached != null) {
-                parseAndEmit(cached)
-                return@launch
-            }
-
-            eventRepo.requestAddressableEvent(kind, author, dTag, relayHints)
-            // Recipes may only be on the recipe relays. What it finds lands in the same cache.
-            val recipeRequest = launch { recipeRepo.requestRecipe(author, dTag) }
-
-            // Poll for arrival with timeout
-            var elapsed = 0L
-            while (elapsed < 8000) {
-                delay(200)
-                elapsed += 200
-                val event = eventRepo.findAddressableEvent(kind, author, dTag)
-                if (event != null) {
-                    recipeRequest.cancel()
-                    parseAndEmit(event)
-                    return@launch
-                }
-            }
-            _isLoading.value = false
+        articleJob?.cancel()
+        articleJob = viewModelScope.launch {
+            val event = eventRepo.findAddressableEvent(kind, author, dTag)
+                // Coming back to the app drops every request, so ask again after each reconnect
+                // until it's found, also when an earlier try already gave up.
+                ?: relayPool.reconnects.mapLatest {
+                    _isLoading.value = _article.value == null
+                    requestArticle(kind, author, dTag, eventRepo, recipeRepo, relayHints)
+                        .also { if (it == null) _isLoading.value = false }
+                }.filterNotNull().first()
+            parseAndEmit(event)
         }
+    }
+
+    /** Asks the relays, and waits up to 8 seconds for the event. */
+    private suspend fun requestArticle(
+        kind: Int,
+        author: String,
+        dTag: String,
+        eventRepo: EventRepository,
+        recipeRepo: RecipeRepository,
+        relayHints: List<String>,
+    ): NostrEvent? = coroutineScope {
+        eventRepo.requestAddressableEvent(kind, author, dTag, relayHints)
+        // Recipes may only be on the recipe relays. What it finds lands in the same cache.
+        val recipeRequest = launch { recipeRepo.requestRecipe(author, dTag) }
+
+        // Poll for arrival with timeout
+        var event: NostrEvent? = null
+        var elapsed = 0L
+        while (event == null && elapsed < 8000) {
+            delay(200)
+            elapsed += 200
+            event = eventRepo.findAddressableEvent(kind, author, dTag)
+        }
+        recipeRequest.cancel()
+        event
     }
 
     fun loadComments(
