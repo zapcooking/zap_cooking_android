@@ -53,6 +53,7 @@ import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.InterfacePreferences
 import cooking.zap.app.repo.ProfileRepository
 import cooking.zap.app.repo.RelayListRepository
+import cooking.zap.app.repo.WaitingDrafts
 import cooking.zap.app.R
 import cooking.zap.app.ui.util.GifToMp4Converter
 import cooking.zap.app.ui.util.MediaCompressor
@@ -327,6 +328,9 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     // relay round-trip (which is too slow/racy right after saving). Survives clear() and cold
     // starts; keyed by author pubkey so accounts don't cross-restore each other's drafts.
     private val lastDraftCache = cooking.zap.app.repo.LastDraftCache(app)
+
+    /** Every draft, encrypted, until a relay has it. */
+    private val waitingDrafts = WaitingDrafts(app)
 
     // Emits when a draft is saved so the UI can drop an orange "Draft saved" pill (iOS parity).
     private val _draftSaved = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
@@ -2342,8 +2346,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         deletedEventsRepo?.deletionTimeForAddress(Nip37.KIND_DRAFT, signer.pubkeyHex, it) == null
     }
 
-    /** Writes a draft: the local last-draft cache (top-level only), "Draft saved", and the
-     *  encrypted NIP-37 event to relays (best-effort, in the background). */
+    /** Writes a draft: the local last-draft cache (top-level only) and the encrypted NIP-37
+     *  event, which waits on the phone until a relay has it. "Draft saved" once either is kept. */
     private fun persistDraft(
         draftId: String,
         text: String,
@@ -2360,8 +2364,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         val isTopLevel = replyTo == null && quoteTo == null
         if (isTopLevel) {
             lastDraftCache.save(signer.pubkeyHex, text, draftId, cooking.zap.app.ui.component.encodeMediaForCache(media))
+            _draftSaved.tryEmit(Unit)
         }
-        _draftSaved.tryEmit(Unit)
 
         // Snapshot restored/outbox reply hints synchronously before leaving the screen may call clear().
         val resolvedReplyHints = replyTo?.let { resolveReplyHints(it, outboxRouter) }
@@ -2407,15 +2411,10 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                     content = encrypted,
                     tags = wrapperTags
                 )
-                val msg = ClientMessage.event(event)
-                // Write relays may not be connected yet (e.g. right after launch); reconnect and retry.
-                var sent = relayPool.sendToWriteRelays(msg)
-                if (sent == 0 && relayPool.ensureWriteRelaysConnected(2_000) > 0) {
-                    sent = relayPool.sendToWriteRelays(msg)
-                }
-                // Some accounts have no reachable write relays; the draft is private (encrypted to
-                // self), so fall back to every connected relay to guarantee it persists somewhere.
-                if (sent == 0) relayPool.sendToAllRelays(msg)
+                val kept = waitingDrafts.keep(event) { reusableDraftId(draftId, signer) == null }
+                if (kept == WaitingDrafts.Kept.DELETED) return@launch
+                if (kept == WaitingDrafts.Kept.YES && !isTopLevel) _draftSaved.tryEmit(Unit)
+                waitingDrafts.send(relayPool, event, kept == WaitingDrafts.Kept.YES)
             } catch (_: Exception) {
                 // Best effort
             }
@@ -2554,6 +2553,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
 
     private fun blankDraftOnRelays(dTag: String, relayPool: RelayPool, signer: NostrSigner) {
         val app = getApplication<Application>()
+        // Here and not in [forgetDraftLocally]: until the post is out, this may be the only copy.
+        waitingDrafts.remove(signer.pubkeyHex, dTag)
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
             // Surface signer failures instead of swallowing them: a rejection retries once via the
             // silent path, a user-dismissed cancel gives up, and either way a final failure toasts
@@ -2564,15 +2565,9 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 DraftDeleteSigning.toastFailed(app)
                 return@launch
             }
-            // Mirror saveDraft's relay fallback: the draft may have been persisted via
-            // sendToAllRelays (no reachable write relays), so the empty replacement must be
-            // able to reach those same relays or the deleted draft can reappear.
-            val msg = ClientMessage.event(event)
-            var sent = relayPool.sendToWriteRelays(msg)
-            if (sent == 0 && relayPool.ensureWriteRelaysConnected(2_000) > 0) {
-                sent = relayPool.sendToWriteRelays(msg)
-            }
-            if (sent == 0) relayPool.sendToAllRelays(msg)
+            // It waits like a draft does: a relay may have the text already.
+            val kept = waitingDrafts.keep(event)
+            waitingDrafts.send(relayPool, event, kept == WaitingDrafts.Kept.YES)
         }
     }
 

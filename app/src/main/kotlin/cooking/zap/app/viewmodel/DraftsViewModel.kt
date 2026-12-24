@@ -10,10 +10,13 @@ import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Nip09
 import cooking.zap.app.nostr.Nip37
+import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.DeletedEventsRepository
 import cooking.zap.app.repo.LastDraftCache
+import cooking.zap.app.repo.WaitingDrafts
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -21,12 +24,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class DraftsViewModel(app: Application) : AndroidViewModel(app) {
 
     // Shared with ComposeViewModel's "continue where you left off" fast path: deleting a draft
     // here must also drop the local cache, or the composer silently restores the deleted text.
     private val lastDraftCache = LastDraftCache(app)
+    private val waitingDrafts = WaitingDrafts(app)
 
     private val _drafts = MutableStateFlow<List<Nip37.Draft>>(emptyList())
     val drafts: StateFlow<List<Nip37.Draft>> = _drafts
@@ -58,20 +64,38 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
     private var scheduledLists = ScheduledLists()
     private var scheduledLoadGeneration = 0
 
-    private var draftsLoaded = false
+    /** The account in [drafts], or null before the first load. */
+    @Volatile private var loadedFor: String? = null
+    private var draftsJob: Job? = null
+    private val showing = Mutex()
+    /** Newest version seen of each draft, so an older copy from a slow relay can't bring back one
+     *  that was replaced or deleted. Use with [showing] held. */
+    private val latestCreatedAt = HashMap<String, Long>()
     private val draftsSubId = "drafts_${System.currentTimeMillis()}"
     private var scheduledJob: Job? = null
 
     fun loadDrafts(relayPool: RelayPool, signer: NostrSigner?, deletedEventsRepo: DeletedEventsRepository? = null) {
-        if (draftsLoaded || signer == null) return
-        draftsLoaded = true
+        val author = signer?.pubkeyHex
+        val loaded = author != null && author == loadedFor
+        if (!loaded) {
+            // The list belongs to one account.
+            draftsJob?.cancel()
+            loadedFor = author
+            _drafts.value = emptyList()
+        }
+        if (signer == null) return
 
         val filter = Filter(
             kinds = listOf(Nip37.KIND_DRAFT),
             authors = listOf(signer.pubkeyHex),
             limit = 50
         )
-        viewModelScope.launch(Dispatchers.Default) {
+        val job = viewModelScope.launch(Dispatchers.Default) {
+            if (!loaded) showing.withLock { latestCreatedAt.clear() }
+            // Every time the screen opens: without a connection, the relays can't add these.
+            for (event in waitingDrafts.of(signer.pubkeyHex)) show(event, signer)
+            if (loaded) return@launch
+
             // Ensure write relays are connected before querying — they may be idle right after launch,
             // in which case a bare REQ reaches 0 relays and the drafts list comes back empty.
             val req = ClientMessage.req(draftsSubId, filter)
@@ -83,45 +107,47 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
             // reachable write relays, so query every connected relay when write relays yield none.
             if (reqSent == 0) relayPool.sendToAllRelays(req)
 
-            // Track the newest version seen per draft coordinate so an older copy arriving from
-            // a lagging relay can't resurrect a draft that was superseded or emptied (deleted).
-            val latestCreatedAt = HashMap<String, Long>()
-
             relayPool.events.collect { event ->
                 if (event.kind != Nip37.KIND_DRAFT) return@collect
                 if (event.pubkey != signer.pubkeyHex) return@collect
-                val dTag = event.tags.firstOrNull { it.size >= 2 && it[0] == "d" }?.get(1) ?: return@collect
-
-                val prev = latestCreatedAt[dTag]
-                if (prev != null && event.created_at < prev) return@collect
-
-                try {
-                    // NIP-37 deletes a draft by publishing a replacement with empty content. Our
-                    // iPhone app sends an encrypted note with no text or tags instead. Match iOS
-                    // Wisp: show every non-empty draft and do not cross-reference the kind-5
-                    // deletion registry, which hid drafts iOS still shows.
-                    val decrypted = if (event.content.isBlank()) "" else signer.nip44Decrypt(event.content, signer.pubkeyHex)
-                    val draft = if (decrypted.isBlank()) null else Nip37.parseDraft(event, decrypted) ?: return@collect
-                    if (draft == null || (draft.content.isBlank() && draft.tags.isEmpty())) {
-                        // Empty replacement = deletion; a valid outcome, so advance the marker.
-                        latestCreatedAt[dTag] = event.created_at
-                        _drafts.value = _drafts.value.filter { it.dTag != dTag }
-                        return@collect
-                    }
-                    // Only advance the newest-seen marker once the event decrypts and parses
-                    // cleanly, so a malformed/undecryptable newest copy can't poison the
-                    // coordinate and permanently suppress older valid copies from other relays.
-                    latestCreatedAt[dTag] = event.created_at
-                    val current = _drafts.value.toMutableList()
-                    val idx = current.indexOfFirst { it.dTag == draft.dTag }
-                    if (idx >= 0) current[idx] = draft else current.add(draft)
-                    _drafts.value = current.sortedByDescending { it.createdAt }
-                } catch (_: Exception) {
-                    // Decryption/parse failed — skip without advancing latestCreatedAt so a
-                    // valid older copy from another relay can still win.
-                }
+                // Signature checked: a forged copy must not throw out what waits here.
+                if (show(event, signer) && event.verifySignature()) waitingDrafts.relayHas(event)
             }
         }
+        if (!loaded) draftsJob = job
+    }
+
+    /** Puts [event] in the list, or takes its draft out if it's a delete. False if it can't be read. */
+    private suspend fun show(event: NostrEvent, signer: NostrSigner): Boolean = showing.withLock {
+        val dTag = event.tags.firstOrNull { it.size >= 2 && it[0] == "d" }?.get(1) ?: return false
+        if (loadedFor != signer.pubkeyHex) return false
+
+        val prev = latestCreatedAt[dTag]
+        if (prev != null && event.created_at < prev) return true
+
+        // NIP-37 deletes a draft by publishing a replacement with empty content. Our
+        // iPhone app sends an encrypted note with no text or tags instead. Match iOS
+        // Wisp: show every non-empty draft and do not cross-reference the kind-5
+        // deletion registry, which hid drafts iOS still shows.
+        val decrypted = try {
+            if (event.content.isBlank()) "" else signer.nip44Decrypt(event.content, signer.pubkeyHex)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Skipped without advancing latestCreatedAt, so a valid older copy from another
+            // relay can still win.
+            return false
+        }
+        val draft = if (decrypted.isBlank()) null else Nip37.parseDraft(event, decrypted) ?: return false
+        // Another account may have been opened while the signer was asked.
+        if (loadedFor != signer.pubkeyHex) return false
+        latestCreatedAt[dTag] = event.created_at
+        if (draft == null || (draft.content.isBlank() && draft.tags.isEmpty())) {
+            removeDraftLocally(dTag)
+        } else {
+            addDraftLocally(draft)
+        }
+        true
     }
 
     private fun publishScheduled(lists: ScheduledLists) {
@@ -203,6 +229,7 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
     ) {
         if (signer == null) return
         removeDraftLocally(dTag)
+        waitingDrafts.remove(signer.pubkeyHex, dTag)
         // Drop the local compose fast-path cache when it points at this draft — otherwise the
         // composer resurrects the deleted text on next open regardless of relay propagation.
         lastDraftCache.clearIfId(signer.pubkeyHex, dTag)
@@ -226,7 +253,10 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
             // the kind-5 sign already failed terminally, so we don't re-launch the signer UI a
             // second time for the same user action.
             val replacement = if (deleteEvent == null) null else DraftDeleteSigning.blankOrNull(signer, dTag)
-            if (replacement != null) sendWithFallback(relayPool, ClientMessage.event(replacement))
+            if (replacement != null) {
+                val kept = waitingDrafts.keep(replacement)
+                waitingDrafts.send(relayPool, replacement, kept == WaitingDrafts.Kept.YES)
+            }
 
             // One toast per delete action if either deletion event ultimately failed to sign.
             if (deleteEvent == null || replacement == null) DraftDeleteSigning.toastFailed(app)
@@ -262,7 +292,8 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun resetLoadState() {
-        draftsLoaded = false
+        draftsJob?.cancel()
+        loadedFor = null
         scheduledJob?.cancel()
         scheduledJob = null
         scheduledLoadGeneration++

@@ -368,6 +368,15 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         unsentStore = cooking.zap.app.repo.EncryptedUnsentGroceryStore(app),
     ).also { it.start() }
 
+    /** Drafts kept on the phone, sent again when a relay connects. */
+    private val draftSender = cooking.zap.app.repo.WaitingDraftSender(
+        waiting = cooking.zap.app.repo.WaitingDrafts(app),
+        relayPool = relayPool,
+        scope = viewModelScope,
+        context = processingDispatcher,
+        author = { getUserPubkey() },
+    ).also { it.start() }
+
     /**
      * Meal planner (arc PR 7) — kind 30078 `mealplan-{week}` events. Pantry
      * excluded on write (see [cooking.zap.app.repo.PlannerRepository.WRITE_EXCLUDE]).
@@ -699,6 +708,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         groupRepo.reload(getUserPubkey())
         recipeBookmarkRepo.load(getUserPubkey())
         groceryRepo.resume()
+        draftSender.resume()
     }
 
     /** Cache-first paint + relay refresh of the canonical recipe-bookmark list. */
