@@ -122,4 +122,19 @@ class ReportedStaysHiddenTest {
         assertTrue(RecipeParser.parse(editedSoup).isIn(reported.hidden.value))
         assertFalse(RecipeParser.parse(bread).isIn(reported.hidden.value))
     }
+
+    @Test
+    fun `a search relay that sends it again, or its edit, adds nothing to the results`() {
+        val results = listOf(soup, editedSoup, bread).map { RecipeParser.parse(it) }
+        assertEquals(3, results.withoutReported(reported.hidden.value).size)
+        report(soup)
+        assertEquals(listOf("bread"), results.withoutReported(reported.hidden.value).map { it.dTag })
+    }
+
+    @Test
+    fun `whoever watches the reports hears of a new one`() {
+        val before = recipes.reportedHere.value
+        report(soup)
+        assertEquals(setOf(soup.id, "30023:$author:soup"), recipes.reportedHere.value - before)
+    }
 }

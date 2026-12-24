@@ -1072,6 +1072,10 @@ class RecipeRepository(
         return hashtags.any { it != root && it != slugTag && it == expected }
     }
 
+    /** Ids and addresses of what was reported on this phone. It only ever grows. */
+    val reportedHere: StateFlow<Set<String>>
+        get() = eventRepo.deletedEventsRepo?.reported?.hidden ?: MutableStateFlow(emptySet())
+
     /** Reported on this phone, so a relay's copy doesn't bring it back. */
     private fun isReported(coordinate: String): Boolean =
         eventRepo.deletedEventsRepo?.reported?.isHidden(coordinate) == true

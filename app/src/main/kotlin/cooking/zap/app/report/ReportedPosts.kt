@@ -50,3 +50,10 @@ fun NostrEvent.isIn(hidden: Set<String>): Boolean =
 
 fun RecipeParser.Recipe.isIn(hidden: Set<String>): Boolean =
     hidden.isNotEmpty() && (id in hidden || RecipeFormats.active.any { "${it.kind}:$author:$dTag" in hidden })
+
+/** For grids and lists that draw posts themselves instead of with a card that checks. */
+fun List<NostrEvent>.withoutReported(hidden: Set<String>): List<NostrEvent> = filterNot { it.isIn(hidden) }
+
+@JvmName("recipesWithoutReported")
+fun List<RecipeParser.Recipe>.withoutReported(hidden: Set<String>): List<RecipeParser.Recipe> =
+    filterNot { it.isIn(hidden) }

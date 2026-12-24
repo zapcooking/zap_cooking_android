@@ -52,6 +52,8 @@ import androidx.compose.material.icons.outlined.UnfoldLess
 import androidx.compose.material.icons.outlined.UnfoldMore
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import cooking.zap.app.ui.component.LocalReporter
+import cooking.zap.app.report.isIn
 import cooking.zap.app.ui.component.EmojiReactionPopup
 import cooking.zap.app.ui.component.EmojiShortcodePopup
 import cooking.zap.app.ui.component.detectEmojiAutocomplete
@@ -719,6 +721,7 @@ private fun ZenNotificationRow(
     onGroupNotificationClick: ((groupChatId: String, messageId: String) -> Unit)? = null,
     resolveGroupMessage: ((groupChatId: String, messageId: String) -> Triple<String?, String?, Map<String, String>>)? = null
 ) {
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
     val profile = remember(profileVersion, item.actorPubkey) { resolveProfile(item.actorPubkey) }
     val displayName = profile?.displayString
         ?: item.actorPubkey.toNpub().let { "${it.take(12)}...${it.takeLast(4)}" }
@@ -772,8 +775,8 @@ private fun ZenNotificationRow(
                 }
                 // Show voted option labels for NIP-88 polls
                 if (item.type == NotificationType.VOTE && item.voteOptionIds.isNotEmpty()) {
-                    val optionLabels = remember(item.referencedEventId, item.voteOptionIds) {
-                        val pollEvent = eventRepo?.getEvent(item.referencedEventId)
+                    val optionLabels = remember(item.referencedEventId, item.voteOptionIds, hiddenHere) {
+                        val pollEvent = eventRepo?.getEvent(item.referencedEventId)?.takeUnless { it.isIn(hiddenHere) }
                         if (pollEvent != null) {
                             val options = Nip88.parsePollOptions(pollEvent)
                             item.voteOptionIds.mapNotNull { id -> options.firstOrNull { it.id == id }?.label }
@@ -792,8 +795,8 @@ private fun ZenNotificationRow(
                 }
                 // Show voted option label for zap poll votes (kind 6969)
                 if (item.type == NotificationType.ZAP && item.zapPollOptionIndex != null) {
-                    val optionLabel = remember(item.referencedEventId, item.zapPollOptionIndex) {
-                        val pollEvent = eventRepo?.getEvent(item.referencedEventId)
+                    val optionLabel = remember(item.referencedEventId, item.zapPollOptionIndex, hiddenHere) {
+                        val pollEvent = eventRepo?.getEvent(item.referencedEventId)?.takeUnless { it.isIn(hiddenHere) }
                         if (pollEvent != null) {
                             Nip69.parseZapPollOptions(pollEvent)
                                 .firstOrNull { it.index == item.zapPollOptionIndex }?.label
@@ -873,8 +876,8 @@ private fun ZenNotificationRow(
                     item = item,
                     eventRepo = eventRepo,
                     groupName = grpName,
-                    messageContent = msgContent,
-                    quotedContent = quotedContent,
+                    messageContent = msgContent?.takeUnless { resolveId in hiddenHere },
+                    quotedContent = quotedContent?.takeUnless { item.referencedEventId in hiddenHere },
                     quotedAuthorName = quotedAuthorName,
                     emojiMap = resolvedEmojis + emojiTags,
                     onProfileClick = onProfileClick,

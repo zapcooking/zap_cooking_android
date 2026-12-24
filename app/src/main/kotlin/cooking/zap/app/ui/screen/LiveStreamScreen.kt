@@ -137,6 +137,9 @@ fun LiveStreamScreen(
     val messageText by viewModel.messageText.collectAsState()
     val sending by viewModel.sending.collectAsState()
     val replyTarget by viewModel.replyTarget.collectAsState()
+    LaunchedEffect(hiddenHere, replyTarget) {
+        if (replyTarget?.id in hiddenHere) viewModel.clearReplyTarget()
+    }
     val mentionCandidates by viewModel.mentionCandidates.collectAsState()
     val isLoadingOlder by viewModel.isLoadingOlder.collectAsState()
     val hasMoreHistory by viewModel.hasMoreChatHistory.collectAsState()

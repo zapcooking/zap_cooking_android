@@ -226,6 +226,9 @@ fun GroupRoomScreen(
     val sendError by viewModel.sendError.collectAsState()
     val relayError by viewModel.relayError.collectAsState()
     val replyTarget by viewModel.replyTarget.collectAsState()
+    LaunchedEffect(hiddenHere, replyTarget) {
+        if (replyTarget?.id in hiddenHere) viewModel.clearReplyTarget()
+    }
 
     // An admin removed/banned me while I had the room open (fresh 39002 no longer lists me):
     // tell me clearly and eject back to the room list so I can't keep composing in a room I left.
@@ -657,7 +660,7 @@ fun GroupRoomScreen(
                             GroupMessageBubble(
                                 message = message,
                                 isSearchHighlighted = message.id == highlightedMessageId,
-                                allMessages = messages,
+                                allMessages = visibleMessages,
                                 eventRepo = eventRepo,
                                 myPubkey = myPubkey,
                                 isMuted = message.senderPubkey in mutedPubkeys,
