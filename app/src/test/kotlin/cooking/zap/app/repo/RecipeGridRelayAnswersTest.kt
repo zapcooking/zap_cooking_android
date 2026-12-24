@@ -72,7 +72,7 @@ class RecipeGridRelayAnswersTest {
         delay(2_000)
         relays.events += slowHost to older
         relays.modes[slowHost] = FakeRelays.Mode.ANSWERS
-        relays.answerOpen(slowHost)
+        relays.answerOpen(slowHost, name)
         withTimeoutOrNull(3_000) { while (!hasOlder()) delay(20) }
         assertTrue("the slow relay's recipe is missing", hasOlder())
     }
@@ -117,15 +117,22 @@ class RecipeGridRelayAnswersTest {
 
     /** "Try later" isn't "no more recipes". */
     @Test
-    fun refusal_isntTheEnd() = runBlocking {
+    fun grid_refusal_isntTheEnd() = runBlocking {
         openGrid()
-        openTag()
         relays.endsTwice = true
         relays.modes[slowHost] = FakeRelays.Mode.REFUSES
         recipes.loadMore()
-        recipes.loadMoreTagFeed()
-        until("pages ended") { !recipes.isLoadingMore.value && !recipes.isTagLoadingMore.value }
+        until("page ended") { !recipes.isLoadingMore.value }
         assertFalse(recipes.exhausted.value)
+    }
+
+    @Test
+    fun tag_refusal_isntTheEnd() = runBlocking {
+        openTag()
+        relays.endsTwice = true
+        relays.modes[slowHost] = FakeRelays.Mode.REFUSES
+        recipes.loadMoreTagFeed()
+        until("page ended") { !recipes.isTagLoadingMore.value }
         assertFalse(recipes.tagExhausted.value)
     }
 
