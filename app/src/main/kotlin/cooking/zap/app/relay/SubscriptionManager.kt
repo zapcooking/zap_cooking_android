@@ -1,9 +1,11 @@
 package cooking.zap.app.relay
 
+import cooking.zap.app.nostr.NostrEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
@@ -67,6 +69,42 @@ class SubscriptionManager(private val relayPool: RelayPool) {
                 .collect { eoseCount++ }
         }
         return eoseCount
+    }
+
+    /**
+     * Wait until each relay in [relays] is done or has refused, until [settleMs] after the first
+     * event that [wanted] accepts, or until [timeoutMs] elapses, whichever comes first.
+     *
+     * [awaitEoseCount] can't tell relays apart, and a relay that was still connecting can get a
+     * request twice and end it twice. Get [answers] from [RelayPool.watchSubscription] before
+     * sending the request, and end it with [RelayPool.unwatchSubscription].
+     */
+    suspend fun awaitEachDone(
+        answers: ReceiveChannel<RelayPool.RelayAnswer>,
+        relays: Set<String>,
+        timeoutMs: Long,
+        settleMs: Long,
+        wanted: (NostrEvent) -> Boolean,
+    ) {
+        val waiting = relays.toMutableSet()
+        var foundAt: Long? = null
+        withTimeoutOrNull(timeoutMs) {
+            while (waiting.isNotEmpty()) {
+                val since = foundAt
+                val answer = if (since == null) {
+                    answers.receive()
+                } else {
+                    val left = settleMs - (System.nanoTime() - since) / 1_000_000
+                    withTimeoutOrNull(left) { answers.receive() } ?: break
+                }
+                val event = answer.event
+                if (event == null) {
+                    waiting -= answer.relayUrl
+                } else if (foundAt == null && wanted(event)) {
+                    foundAt = System.nanoTime()
+                }
+            }
+        }
     }
 
     /**
