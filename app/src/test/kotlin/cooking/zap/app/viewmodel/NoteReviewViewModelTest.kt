@@ -6,6 +6,7 @@ import cooking.zap.app.api.ZapCookingApi
 import cooking.zap.app.cheffy.Cheffy
 import cooking.zap.app.cheffy.NoteReview
 import cooking.zap.app.nostr.FakeNip98Signer
+import cooking.zap.app.nostr.MadeUpInvoice
 import cooking.zap.app.nostr.Nip98HeaderCache
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
@@ -26,6 +27,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
@@ -39,6 +41,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * [NoteReviewViewModel] phase machine (CHEFFY_NOTE_REVIEW_PLAN.md,
@@ -56,6 +61,12 @@ class NoteReviewViewModelTest {
     private lateinit var vm: NoteReviewViewModel
 
     private val imageUrl = "https://image.nostr.build/dish.jpg"
+
+    private val invoices = mutableMapOf<String, String>()
+
+    /** An invoice for the price of one draft: always the same one for a [name]. */
+    private fun invoice(name: String): String =
+        invoices.getOrPut(name) { MadeUpInvoice.make("210n", hash = "qpzry9x8"[invoices.size]) }
 
     /** The kind-1 note being reviewed — the Phase 3 reply's parent. */
     private val parentEvent = NostrEvent(
@@ -612,8 +623,8 @@ class NoteReviewViewModelTest {
     // --- Phase 5a: credit invoice + status poll ---
 
     private val farFutureMs = 4_102_444_800_000L // 2100 — never expires in a test
-    private fun invoiceResponse(bolt11: String = "lnbc210n1cheffy", expiresAt: Long = farFutureMs) =
-        jsonResponse(200, """{"ok":true,"invoiceId":"rr-1","bolt11":"$bolt11","expiresAt":$expiresAt}""")
+    private fun invoiceResponse(bolt11: String = invoice("cheffy"), expiresAt: Long = farFutureMs) =
+        jsonResponse(200, """{"ok":true,"invoiceId":"rr-1","bolt11":${JsonPrimitive(bolt11)},"expiresAt":$expiresAt}""")
 
     private fun statusResponse(status: String, balance: Int = 0) =
         jsonResponse(200, """{"ok":true,"status":"$status","balance":$balance}""")
@@ -673,13 +684,13 @@ class NoteReviewViewModelTest {
         val paths = drainRequestPaths()
         assertTrue(paths[1].startsWith("/api/zappy/note-review/credit-invoice"))
         assertTrue(paths[2].startsWith("/api/zappy/note-review/credit-status"))
-        assertEquals("lnbc210n1cheffy", vm.state.value.invoice?.bolt11)
+        assertEquals(invoice("cheffy"), vm.state.value.invoice?.bolt11)
     }
 
     @Test
     fun buyWhileALiveInvoiceExists_rePresentsIt_neverMintsASecond() {
         landUpsell(pollIntervalMs = 60_000)
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-first"))
+        server.enqueue(invoiceResponse(bolt11 = invoice("first")))
         server.enqueue(statusResponse("pending"))
 
         vm.startPayment(api, signer)
@@ -688,7 +699,7 @@ class NoteReviewViewModelTest {
 
         vm.backFromPaying() // poll stops, invoice stays live
         assertEquals(NoteReview.Phase.UPSELL, vm.state.value.phase)
-        assertEquals("lnbc-first", vm.state.value.invoice?.bolt11)
+        assertEquals(invoice("first"), vm.state.value.invoice?.bolt11)
 
         // Buy again: NO invoice response is queued — only a status
         // response. A second mint would hang; the reuse path polls the
@@ -698,7 +709,7 @@ class NoteReviewViewModelTest {
         awaitPhase(NoteReview.Phase.PAYING)
         awaitRequests(4)
 
-        assertEquals("lnbc-first", vm.state.value.invoice?.bolt11)
+        assertEquals(invoice("first"), vm.state.value.invoice?.bolt11)
         val paths = drainRequestPaths()
         assertEquals(1, paths.count { it.startsWith("/api/zappy/note-review/credit-invoice") })
         assertTrue(paths.last().startsWith("/api/zappy/note-review/credit-status"))
@@ -707,7 +718,7 @@ class NoteReviewViewModelTest {
     @Test
     fun expiredObservation_returnsToUpsell_andTheNextBuyMintsFresh() {
         landUpsell(pollIntervalMs = 60_000)
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-old"))
+        server.enqueue(invoiceResponse(bolt11 = invoice("old")))
         server.enqueue(statusResponse("expired"))
 
         vm.startPayment(api, signer)
@@ -716,12 +727,12 @@ class NoteReviewViewModelTest {
         assertEquals(NoteReview.INVOICE_EXPIRED_LINE, s.payError)
         assertNull(s.invoice) // dead invoice cleared — fresh mint is legal
 
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-new"))
+        server.enqueue(invoiceResponse(bolt11 = invoice("new")))
         server.enqueue(statusResponse("pending"))
         vm.startPayment(api, signer)
         awaitPhase(NoteReview.Phase.PAYING)
         awaitRequests(5)
-        assertEquals("lnbc-new", vm.state.value.invoice?.bolt11)
+        assertEquals(invoice("new"), vm.state.value.invoice?.bolt11)
         assertEquals(2, drainRequestPaths().count { it.startsWith("/api/zappy/note-review/credit-invoice") })
     }
 
@@ -818,7 +829,7 @@ class NoteReviewViewModelTest {
     fun inAppSuccess_showsWalletWaiting_andThePollStillDoesTheCrediting() {
         landUpsell(pollIntervalMs = 50, inAppPayTimeoutMs = 5_000)
         val wallet = FakeWalletProvider { Result.success("preimage") }
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-wallet"))
+        server.enqueue(invoiceResponse(bolt11 = invoice("wallet")))
         server.enqueue(statusResponse("pending"))
         server.enqueue(statusResponse("paid", balance = 1))
         server.enqueue(jsonResponse(200, """{"ok":true,"output":"Paid draft","mode":"comment"}"""))
@@ -832,7 +843,7 @@ class NoteReviewViewModelTest {
         // Advisory success — the credit still arrives via the poll.
         val s = awaitPhase(NoteReview.Phase.DRAFT)
         assertEquals(1, s.creditsRemaining)
-        assertEquals(listOf("lnbc-wallet"), wallet.paidInvoices)
+        assertEquals(listOf(invoice("wallet")), wallet.paidInvoices)
     }
 
     @Test
@@ -842,14 +853,14 @@ class NoteReviewViewModelTest {
             kotlinx.coroutines.delay(5_000) // never answers inside the window
             Result.success("late")
         }
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-slow"))
+        server.enqueue(invoiceResponse(bolt11 = invoice("slow")))
         server.enqueue(statusResponse("pending"))
 
         vm.startPayment(api, signer, prefs = null, wallet = wallet)
         val s = awaitState { it.inAppPayFailed }
 
         assertEquals(NoteReview.Phase.PAYING, s.phase)
-        assertEquals("lnbc-slow", s.invoice?.bolt11) // SAME invoice for the QR fallback
+        assertEquals(invoice("slow"), s.invoice?.bolt11) // SAME invoice for the QR fallback
         awaitCondition { server.requestCount >= 3 }
         assertEquals(1, drainRequestPaths().count { it.startsWith("/api/zappy/note-review/credit-invoice") })
     }
@@ -858,12 +869,12 @@ class NoteReviewViewModelTest {
     fun inAppThrow_revealsTheFallback() {
         landUpsell(pollIntervalMs = 60_000, inAppPayTimeoutMs = 5_000)
         val wallet = FakeWalletProvider { throw IllegalStateException("wallet exploded") }
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-boom"))
+        server.enqueue(invoiceResponse(bolt11 = invoice("boom")))
         server.enqueue(statusResponse("pending"))
 
         vm.startPayment(api, signer, prefs = null, wallet = wallet)
         val s = awaitState { it.inAppPayFailed }
-        assertEquals("lnbc-boom", s.invoice?.bolt11)
+        assertEquals(invoice("boom"), s.invoice?.bolt11)
     }
 
     @Test
@@ -919,7 +930,7 @@ class NoteReviewViewModelTest {
 
     private val storedInvoice = cooking.zap.app.repo.StoredInvoice(
         invoiceId = "rr-stored",
-        bolt11 = "lnbc-stored",
+        bolt11 = invoice("stored"),
         expiresAtMillis = farFutureMs,
         ownerPubkey = "ab".repeat(32), // the default FakeNip98Signer identity
     )
@@ -984,7 +995,7 @@ class NoteReviewViewModelTest {
         vm.startPayment(api, signer, prefs = store, wallet = null)
         val s = awaitState { it.phase == NoteReview.Phase.PAYING && it.invoice != null }
 
-        assertEquals("lnbc-stored", s.invoice?.bolt11)
+        assertEquals(invoice("stored"), s.invoice?.bolt11)
         assertEquals(storedInvoice, store.stored) // still persisted, not overwritten
         assertEquals(0, drainRequestPaths().count { it.startsWith("/api/zappy/note-review/credit-invoice") })
     }
@@ -993,13 +1004,13 @@ class NoteReviewViewModelTest {
     fun mintPersistsTheInvoice_andThePollClearsItOnPaid() {
         landUpsell(pollIntervalMs = 50)
         val store = FakeInvoiceStore()
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-mint"))
+        server.enqueue(invoiceResponse(bolt11 = invoice("mint")))
         server.enqueue(statusResponse("pending"))
         server.enqueue(statusResponse("paid", balance = 1))
         server.enqueue(jsonResponse(200, """{"ok":true,"output":"Paid draft","mode":"comment"}"""))
 
         vm.startPayment(api, signer, prefs = store, wallet = null)
-        awaitCondition { store.stored?.bolt11 == "lnbc-mint" } // persisted on mint
+        awaitCondition { store.stored?.bolt11 == invoice("mint") } // persisted on mint
 
         awaitPhase(NoteReview.Phase.DRAFT)
         assertNull(store.stored) // cleared the moment the poll observed paid
@@ -1066,20 +1077,20 @@ class NoteReviewViewModelTest {
         // buy-time status check is even issued for the foreign invoice.
         val store = FakeInvoiceStore(stored = storedInvoice.copy(ownerPubkey = accountA))
         landUpsell(pollIntervalMs = 60_000)
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-fresh-for-b"))
+        server.enqueue(invoiceResponse(bolt11 = invoice("fresh-for-b")))
         server.enqueue(statusResponse("pending"))
 
         vm.startPayment(api, signer, prefs = store, wallet = null)
         val s = awaitState { it.phase == NoteReview.Phase.PAYING && it.invoice != null }
 
-        assertEquals("lnbc-fresh-for-b", s.invoice?.bolt11)
+        assertEquals(invoice("fresh-for-b"), s.invoice?.bolt11)
         val paths = drainRequestPaths()
         // choose → mint → poll: the request AFTER choose is the mint, not
         // a status check on A's invoice.
         assertTrue(paths[1].startsWith("/api/zappy/note-review/credit-invoice"))
         // B's mint is recorded under B's identity.
         assertEquals(signer.pubkeyHex, store.stored?.ownerPubkey)
-        assertEquals("lnbc-fresh-for-b", store.stored?.bolt11)
+        assertEquals(invoice("fresh-for-b"), store.stored?.bolt11)
     }
 
     @Test
@@ -1093,12 +1104,12 @@ class NoteReviewViewModelTest {
 
         // Session as B.
         landUpsell(pollIntervalMs = 60_000)
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-b"))
+        server.enqueue(invoiceResponse(bolt11 = invoice("b")))
         server.enqueue(statusResponse("pending"))
         vm.startPayment(api, signer, prefs = storeB, wallet = null)
         awaitState { it.phase == NoteReview.Phase.PAYING && it.invoice != null }
         awaitRequests(3) // B's poll consumed its pending tick — now parked
-        assertEquals("lnbc-b", storeB.stored?.bolt11)
+        assertEquals(invoice("b"), storeB.stored?.bolt11)
         assertEquals(aRecord, storeA.stored) // A untouched
 
         // Switch back to A: fresh session, A's signer, A's store.
@@ -1119,7 +1130,7 @@ class NoteReviewViewModelTest {
         landUpsell(pollIntervalMs = 60_000)
         val store = FakeInvoiceStore()
         server.enqueue(
-            invoiceResponse(bolt11 = "lnbc-slow-mint")
+            invoiceResponse(bolt11 = invoice("slow-mint"))
                 .setBodyDelay(300, java.util.concurrent.TimeUnit.MILLISECONDS),
         )
 
@@ -1127,7 +1138,7 @@ class NoteReviewViewModelTest {
         vm.backFromPaying() // cancels payJob while the response is on the wire
         assertEquals(NoteReview.Phase.UPSELL, vm.state.value.phase)
 
-        awaitCondition { store.stored?.bolt11 == "lnbc-slow-mint" } // persisted anyway
+        awaitCondition { store.stored?.bolt11 == invoice("slow-mint") } // persisted anyway
         Thread.sleep(150)
         assertEquals(2, server.requestCount) // choose + mint — no poll for a left screen
 
@@ -1136,7 +1147,7 @@ class NoteReviewViewModelTest {
         server.enqueue(statusResponse("pending")) // poll's immediate check
         vm.startPayment(api, signer, prefs = store, wallet = null)
         val s = awaitState { it.phase == NoteReview.Phase.PAYING && it.invoice != null }
-        assertEquals("lnbc-slow-mint", s.invoice?.bolt11)
+        assertEquals(invoice("slow-mint"), s.invoice?.bolt11)
         assertEquals(1, drainRequestPaths().count { it.startsWith("/api/zappy/note-review/credit-invoice") })
     }
 
@@ -1169,13 +1180,145 @@ class NoteReviewViewModelTest {
         assertEquals(NoteReview.Phase.PAYING, s.phase) // frozen, awaiting the next open()
     }
 
+    // --- Only an invoice for the price of one draft is used ---
+
+    @Test
+    fun anInvoiceForAnotherAmount_isNeverShownSavedOrPaid() {
+        for ((name, bolt11) in MadeUpInvoice.refused) {
+            landUpsell(pollIntervalMs = 60_000)
+            val wallet = FakeWalletProvider { Result.success("paid") }
+            val store = FakeInvoiceStore()
+            val requestsBefore = server.requestCount
+            server.enqueue(invoiceResponse(bolt11 = bolt11))
+
+            vm.startPayment(api, signer, prefs = store, wallet = wallet)
+            awaitPayJob()
+
+            val s = vm.state.value
+            assertEquals(name, NoteReview.Phase.UPSELL, s.phase)
+            if (bolt11.isNotEmpty()) assertEquals(name, NoteReview.INVOICE_SETUP_FAILED_LINE, s.payError)
+            assertNull(name, s.invoice)
+            assertNull(name, store.stored)
+            assertFalse(name, s.inAppPayAttempted)
+            Thread.sleep(50)
+            assertEquals(name, emptyList<String>(), wallet.paidInvoices)
+            assertEquals("$name: only the invoice was asked for", requestsBefore + 1, server.requestCount)
+        }
+    }
+
+    @Test
+    fun anEarlierInvoiceForAnotherAmount_isReplaced_andNeverPaid() {
+        for ((name, bolt11) in MadeUpInvoice.otherAmounts) {
+            landUpsell(pollIntervalMs = 60_000)
+            val wallet = FakeWalletProvider { Result.success("paid") }
+            val store = FakeInvoiceStore(stored = storedInvoice.copy(bolt11 = bolt11))
+            val requestsBefore = server.requestCount
+            server.enqueue(statusResponse("pending")) // the earlier one
+            server.enqueue(invoiceResponse(bolt11 = invoice("right")))
+            server.enqueue(statusResponse("pending"))
+
+            vm.startPayment(api, signer, prefs = store, wallet = wallet)
+            awaitPayJob()
+            awaitCondition { wallet.paidInvoices.isNotEmpty() }
+            awaitRequests(requestsBefore + 3)
+
+            assertEquals(name, invoice("right"), vm.state.value.invoice?.bolt11)
+            assertEquals(name, invoice("right"), store.stored?.bolt11)
+            assertEquals(name, listOf(invoice("right")), wallet.paidInvoices)
+        }
+    }
+
+    // --- A closed sheet's request leaves the next sheet alone ---
+
+    @Test
+    fun aRequestThatFailsAfterTheClose_leavesTheNextSheetAlone() = withAMainThreadOfItsOwn {
+        val asked = CountDownLatch(1)
+        val fails = CountDownLatch(1)
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                asked.countDown()
+                fails.await(20, TimeUnit.SECONDS)
+                return MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST)
+            }
+        }
+        vm = NoteReviewViewModel()
+        vm.open(parent = parentEvent, imageUrls = listOf(imageUrl))
+        vm.choose(NoteReviewMode.COMMENT, api, signer)
+        val closedRequest = requestJob()
+        assertTrue(asked.await(10, TimeUnit.SECONDS))
+
+        vm.onSheetClosed()
+        vm.open(parent = parentEvent.copy(id = "ef".repeat(32)), imageUrls = listOf(imageUrl))
+        val nextSheet = vm.state.value
+        fails.countDown()
+        await(closedRequest)
+
+        assertEquals(nextSheet, vm.state.value)
+    }
+
+    @Test
+    fun aSignatureThatArrivesAfterTheClose_leavesTheNextSheetAlone() = withAMainThreadOfItsOwn {
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest) =
+                jsonResponse(500, """{"ok":false,"error":"no"}""")
+        }
+        val first = SlowSigner(signer)
+        val next = SlowSigner(FakeNip98Signer(pubkeyHex = accountA))
+        vm = NoteReviewViewModel()
+        vm.open(parent = parentEvent, imageUrls = listOf(imageUrl))
+        vm.choose(NoteReviewMode.COMMENT, api, first)
+        val closedRequest = requestJob()
+        assertTrue(first.asked.await(10, TimeUnit.SECONDS))
+
+        vm.onSheetClosed()
+        vm.open(parent = parentEvent, imageUrls = listOf(imageUrl))
+        vm.choose(NoteReviewMode.COMMENT, api, next)
+        first.signs.countDown()
+        await(closedRequest)
+
+        assertEquals("still waiting for its own signature", NoteReview.Phase.SIGNING, vm.state.value.phase)
+        next.signs.countDown()
+        awaitPhase(NoteReview.Phase.ERROR)
+    }
+
+    /**
+     * A main thread of its own, as in the app. The usual test dispatcher turns a request
+     * that fails after the close into a cancellation, which hides the problem.
+     */
+    private fun withAMainThreadOfItsOwn(test: () -> Unit) {
+        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { main ->
+            Dispatchers.setMain(main)
+            test()
+        }
+    }
+
+    private fun requestJob() =
+        NoteReviewViewModel::class.java.getDeclaredField("requestJob").apply { isAccessible = true }.get(vm) as Job
+
+    /** Signs once [signs] opens, even if the request was cancelled meanwhile. */
+    private class SlowSigner(private val signer: NostrSigner) : NostrSigner by signer {
+        val asked = CountDownLatch(1)
+        val signs = CountDownLatch(1)
+
+        override suspend fun signEvent(
+            kind: Int,
+            content: String,
+            tags: List<List<String>>,
+            createdAt: Long,
+        ): NostrEvent {
+            asked.countDown()
+            signs.await(20, TimeUnit.SECONDS)
+            return signer.signEvent(kind, content, tags, createdAt)
+        }
+    }
+
     // --- Closing the sheet, or Back, stops the payment ---
 
     @Test
     fun aNormalPurchase_asksTheWalletOnce() {
         landUpsell(pollIntervalMs = 60_000)
         val wallet = FakeWalletProvider { Result.success("paid") }
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-once"))
+        server.enqueue(invoiceResponse(bolt11 = invoice("once")))
         server.enqueue(statusResponse("pending"))
 
         vm.startPayment(api, signer, prefs = FakeInvoiceStore(), wallet = wallet)
@@ -1183,7 +1326,7 @@ class NoteReviewViewModelTest {
         awaitCondition { wallet.paidInvoices.isNotEmpty() }
         Thread.sleep(150)
 
-        assertEquals(listOf("lnbc-once"), wallet.paidInvoices)
+        assertEquals(listOf(invoice("once")), wallet.paidInvoices)
     }
 
     @Test
@@ -1191,7 +1334,7 @@ class NoteReviewViewModelTest {
         landUpsell(pollIntervalMs = 60_000)
         val wallet = FakeWalletProvider { Result.success("paid") }
         val store = FakeInvoiceStore()
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-closed"))
+        server.enqueue(invoiceResponse(bolt11 = invoice("closed")))
         server.enqueue(statusResponse("pending"))
         val arrives = java.util.concurrent.CountDownLatch(1)
 
@@ -1201,7 +1344,7 @@ class NoteReviewViewModelTest {
         arrives.countDown()
 
         assertStoppedWithoutPaying(wallet, requests = 2)
-        assertEquals("lnbc-closed", store.stored?.bolt11)
+        assertEquals(invoice("closed"), store.stored?.bolt11)
     }
 
     @Test
@@ -1242,8 +1385,8 @@ class NoteReviewViewModelTest {
         val wallet = FakeWalletProvider { Result.success("paid") }
         val store = FakeInvoiceStore()
         val arrives = java.util.concurrent.CountDownLatch(1)
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-first"))
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-second"))
+        server.enqueue(invoiceResponse(bolt11 = invoice("first")))
+        server.enqueue(invoiceResponse(bolt11 = invoice("second")))
         server.enqueue(statusResponse("pending"))
         server.enqueue(statusResponse("pending"))
 
@@ -1253,15 +1396,15 @@ class NoteReviewViewModelTest {
         vm.backFromPaying()
         vm.startPayment(api, signer, prefs = store, wallet = wallet)
         awaitPayJob()
-        assertEquals("lnbc-second", store.stored?.bolt11)
+        assertEquals(invoice("second"), store.stored?.bolt11)
         arrives.countDown() // the first invoice lands after the second
         await(firstPurchase)
         awaitCondition { wallet.paidInvoices.isNotEmpty() }
         Thread.sleep(300)
 
-        assertEquals("on screen", "lnbc-second", vm.state.value.invoice?.bolt11)
-        assertEquals("saved", "lnbc-second", store.stored?.bolt11)
-        assertEquals(listOf("lnbc-second"), wallet.paidInvoices)
+        assertEquals("on screen", invoice("second"), vm.state.value.invoice?.bolt11)
+        assertEquals("saved", invoice("second"), store.stored?.bolt11)
+        assertEquals(listOf(invoice("second")), wallet.paidInvoices)
     }
 
     @Test
@@ -1270,8 +1413,8 @@ class NoteReviewViewModelTest {
         val store = FakeInvoiceStore()
         val firstArrives = java.util.concurrent.CountDownLatch(1)
         val secondArrives = java.util.concurrent.CountDownLatch(1)
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-first"))
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-second"))
+        server.enqueue(invoiceResponse(bolt11 = invoice("first")))
+        server.enqueue(invoiceResponse(bolt11 = invoice("second")))
         server.enqueue(statusResponse("pending"))
 
         vm.startPayment(apiHoldingTheFirstInvoice(firstArrives), signer, prefs = store, wallet = null)
@@ -1282,13 +1425,13 @@ class NoteReviewViewModelTest {
         awaitRequests(3)
         firstArrives.countDown()
         await(firstPurchase)
-        assertEquals("lnbc-first", store.stored?.bolt11)
+        assertEquals(invoice("first"), store.stored?.bolt11)
         assertNull("the first invoice isn't shown in the second purchase", vm.state.value.invoice)
         secondArrives.countDown()
         awaitPayJob()
 
-        assertEquals("on screen", "lnbc-second", vm.state.value.invoice?.bolt11)
-        assertEquals("saved", "lnbc-second", store.stored?.bolt11)
+        assertEquals("on screen", invoice("second"), vm.state.value.invoice?.bolt11)
+        assertEquals("saved", invoice("second"), store.stored?.bolt11)
     }
 
     @Test
@@ -1297,7 +1440,7 @@ class NoteReviewViewModelTest {
         val wallet = FakeWalletProvider { Result.success("paid") }
         val store = FakeInvoiceStore()
         val arrives = java.util.concurrent.CountDownLatch(1)
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-late"))
+        server.enqueue(invoiceResponse(bolt11 = invoice("late")))
         vm.startPayment(apiHoldingTheFirstInvoice(arrives), signer, prefs = store, wallet = wallet)
         val latePurchase = payJob()
         awaitRequests(2)
@@ -1314,15 +1457,15 @@ class NoteReviewViewModelTest {
         await(latePurchase)
         assertNull("shown in another sheet", vm.state.value.invoice)
 
-        server.enqueue(invoiceResponse(bolt11 = "lnbc-own"))
+        server.enqueue(invoiceResponse(bolt11 = invoice("own")))
         server.enqueue(statusResponse("pending"))
         vm.startPayment(api, nextSigner, prefs = nextStore, wallet = nextWallet)
         awaitPayJob()
         awaitCondition { nextWallet.paidInvoices.isNotEmpty() }
 
-        assertEquals(listOf("lnbc-own"), nextWallet.paidInvoices)
-        assertEquals("lnbc-own", nextStore.stored?.bolt11)
-        assertEquals("lnbc-late", store.stored?.bolt11)
+        assertEquals(listOf(invoice("own")), nextWallet.paidInvoices)
+        assertEquals(invoice("own"), nextStore.stored?.bolt11)
+        assertEquals(invoice("late"), store.stored?.bolt11)
         assertEquals(emptyList<String>(), wallet.paidInvoices)
     }
 
