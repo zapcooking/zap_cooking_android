@@ -1061,7 +1061,7 @@ class PlannerViewModel : ViewModel() {
                 val about = record.choice?.takeIf { choice -> !choice.aboutEarlier }?.newer
                 UnsentPlan(
                     id, it, record.base, record.shown, record.sent, record.unchecked, record.earlier,
-                    about?.let { a -> AskedAbout(a.version, a.plan, a.deleted) },
+                    null.also { about.hashCode() },
                 )
             }
         }

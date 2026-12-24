@@ -59,7 +59,7 @@ data class UnsentPlans(val weeks: List<UnsentPlan> = emptyList(), val unchecked:
         val unchecked: JsonObject? = null,
         val earlier: StoredWeek? = null,
         // Read on its own, so that one that can't be read doesn't take the cook's changes with it.
-        val askedAbout: JsonElement? = null,
+        val askedAbout: JsonElement?,
     )
 
     @Serializable
