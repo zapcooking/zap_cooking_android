@@ -181,6 +181,7 @@ class PlannerViewModel : ViewModel() {
         var earlier: UnsentPlan? = null
         /** What the cook has to choose about. */
         var choice: Choice? = null
+        var asked: Found.Newer? = null
         /** The last save signed. Sent again as it is while the week stays the same, so the signer isn't asked again. */
         var signed: Signed? = null
         /** The next of [resendMs]. */
@@ -560,6 +561,7 @@ class PlannerViewModel : ViewModel() {
     /** Call with [lock] held. */
     private fun ask(weekId: String, record: WeekRecord, found: Found.Newer, combined: PlanCombine.Combined) {
         record.choice = Choice(found, combined)
+        record.asked = found
         hold(weekId, NewerVersion(combined.mine, combined.newer, combined.conflicts))
     }
 
@@ -1058,7 +1060,7 @@ class PlannerViewModel : ViewModel() {
         if (!restored) return
         val weeks = records.filterValues { it.dirty }.mapNotNull { (id, record) ->
             PlannerLogic.planOf(_weeks.value[id])?.let {
-                val about = record.choice?.takeIf { choice -> !choice.aboutEarlier }?.newer
+                val about = record.asked
                 UnsentPlan(
                     id, it, record.base, record.shown, record.sent, record.unchecked, record.earlier,
                     about?.let { a -> AskedAbout(a.version, a.plan, a.deleted) },

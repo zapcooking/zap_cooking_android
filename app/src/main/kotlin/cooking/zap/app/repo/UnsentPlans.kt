@@ -98,7 +98,7 @@ data class UnsentPlans(val weeks: List<UnsentPlan> = emptyList(), val unchecked:
                 // Throws for one that isn't a plan.
                 .also { about -> about.plan.days.keys.forEach { about.plan.day(it) } }
         } catch (e: IllegalArgumentException) {
-            null
+            throw e
         }
 
         /** Throws when [text] can't be read. */
