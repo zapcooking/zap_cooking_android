@@ -76,11 +76,30 @@ class RecipeRelayAnswersTest {
         assertNotNull(found(first) { recipes.requestRecipe(cook, "pasta") })
     }
 
+    private fun lookUpInTime(): Any? {
+        val start = System.nanoTime()
+        val result = runBlocking { recipes.requestRecipe(cook, "pasta") }
+        assertTrue("waited for its time limit", (System.nanoTime() - start) / 1_000_000 < 6_000)
+        return result
+    }
+
     @Test
     fun everyRelayDone_endsTheLookup() {
         relays.endsTwice = true
-        val start = System.nanoTime()
-        assertNull(runBlocking { recipes.requestRecipe(cook, "pasta") })
-        assertTrue("waited for its time limit", (System.nanoTime() - start) / 1_000_000 < 6_000)
+        assertNull(lookUpInTime())
+    }
+
+    @Test
+    fun relayThatRefuses_isntWaitedFor() {
+        relays.modes[slowHost] = FakeRelays.Mode.REFUSES
+        assertNull(lookUpInTime())
+    }
+
+    /** One relay that never answers must not hold up a recipe that another one sent. */
+    @Test
+    fun recipeThatCame_isntHeldUpByASilentRelay() {
+        relays.events += "nos.lol" to recipe
+        relays.modes[slowHost] = FakeRelays.Mode.SILENT
+        assertNotNull(lookUpInTime())
     }
 }
