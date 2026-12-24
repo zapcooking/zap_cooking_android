@@ -119,7 +119,7 @@ class BitesViewModelTest {
         relay = holds(clips)
         onMain { vm.open(sources) }
         val key = until { it.bites.size == 2 }.bites[0].key
-        onMain { vm.dropUnplayable(key) }
+        onMain { vm.skip(key) }
         assertEquals(listOf(clips[1].id), until { it.bites.size == 1 }.ids)
         onMain { vm.load() }
         until { it.bites.size == 2 }

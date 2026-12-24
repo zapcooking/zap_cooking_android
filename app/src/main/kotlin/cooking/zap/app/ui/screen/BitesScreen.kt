@@ -167,7 +167,7 @@ fun BitesScreen(
                     active = active,
                     muted = muted,
                     online = online,
-                    onUnplayable = { viewModel.dropUnplayable(bite.key) },
+                    onSkip = { viewModel.skip(bite.key) },
                     onSound = { PipController.globalMuted.value = !muted },
                     onProfile = { onProfileClick(bite.event.pubkey) },
                     onRecipe = recipe?.let { { onRecipeClick(it) } },
@@ -206,7 +206,7 @@ private fun BiteCard(
     active: Boolean,
     muted: Boolean,
     online: Boolean,
-    onUnplayable: () -> Unit,
+    onSkip: () -> Unit,
     onSound: () -> Unit,
     onProfile: () -> Unit,
     onRecipe: (() -> Unit)?,
@@ -223,7 +223,7 @@ private fun BiteCard(
         // A phone on its side has little height left for words.
         val low = maxHeight < 480.dp
         if (load) {
-            BitePlayer(video, active, muted, online, onUnplayable, Modifier.fillMaxSize())
+            BitePlayer(video, active, muted, online, onSkip, Modifier.fillMaxSize())
         }
         Row(
             verticalAlignment = Alignment.Bottom,

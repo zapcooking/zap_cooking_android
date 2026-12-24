@@ -44,7 +44,7 @@ class BitesViewModel : ViewModel() {
     private var sources: Sources? = null
     private var feed: BitesFeed? = null
     private var reading: Job? = null
-    private val unplayable = MutableStateFlow<Set<String>>(emptySet())
+    private val skipped = MutableStateFlow<Set<String>>(emptySet())
     private val page = MutableStateFlow(0)
     private val recipes = HashMap<String, Nip71.Coordinate>()
 
@@ -64,12 +64,12 @@ class BitesViewModel : ViewModel() {
         val from = sources ?: return
         feed?.stop()
         reading?.cancel()
-        unplayable.value = emptySet()
+        skipped.value = emptySet()
         _ui.value = BitesUi()
         val feed = from.feed(viewModelScope, retry).also { feed = it }
         reading = viewModelScope.launch {
             launch {
-                combine(feed.state, unplayable, from.rulesChanged.onStart { emit(Unit) }) { state, gone, _ ->
+                combine(feed.state, skipped, from.rulesChanged.onStart { emit(Unit) }) { state, gone, _ ->
                     val rules = from.rules()
                     BitesUi(
                         bites = state.bites.filter { it.key !in gone && !BitesList.isMuted(it.event, rules) },
@@ -91,8 +91,8 @@ class BitesViewModel : ViewModel() {
         page.value = index
     }
 
-    /** No address of this clip plays. It stays out until Bites is opened again. */
-    fun dropUnplayable(key: String) = unplayable.update { it + key }
+    /** This clip doesn't play here, or is too long. It stays out until Bites starts over. */
+    fun skip(key: String) = skipped.update { it + key }
 
     /**
      * The recipe a clip links, once it has been found and is one we show. Null says nothing:

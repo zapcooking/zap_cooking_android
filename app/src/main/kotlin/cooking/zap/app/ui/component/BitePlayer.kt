@@ -20,6 +20,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -55,6 +56,9 @@ private const val LOAD_TIMEOUT_MS = 10_000L
 /** The phone says it's offline a moment after a video fails for that reason. */
 private const val OFFLINE_NOTICE_MS = 1_000L
 
+/** Between tries, when a clip that was playing lost its connection. */
+private const val RETRY_MS = 3_000L
+
 /**
  * One Bites clip, looping. Plays only while [active]; a tap pauses it. Compose it for the clip
  * on screen and the one after, since each holds a player.
@@ -62,7 +66,9 @@ private const val OFFLINE_NOTICE_MS = 1_000L
  * With autoplay off, or animations off on the phone, it waits for a tap. With media loading
  * off, nothing is downloaded before that tap either.
  *
- * @param onUnplayable every address failed, or nothing loaded in time, while online.
+ * @param onSkip the clip on screen can't be a Bite here: every address failed or nothing
+ *   loaded in time while online, or it turned out too long. A clip that has played stays, and
+ *   is tried again.
  */
 @OptIn(UnstableApi::class)
 @Composable
@@ -71,7 +77,7 @@ fun BitePlayer(
     active: Boolean,
     muted: Boolean,
     online: Boolean,
-    onUnplayable: () -> Unit,
+    onSkip: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -82,7 +88,8 @@ fun BitePlayer(
     val autoplay = settings.autoLoadMedia && settings.videoAutoPlay && !stillPhone
     /** What the cook last tapped, until the clip leaves the screen. */
     var tapped by remember(active) { mutableStateOf<Boolean?>(null) }
-    val play = active && (tapped ?: autoplay)
+    var tooLong by remember(video) { mutableStateOf(false) }
+    val play = active && !tooLong && (tapped ?: autoplay)
     val load = autoplay || tapped != null
 
     var player by remember { mutableStateOf<ExoPlayer?>(null) }
@@ -92,19 +99,24 @@ fun BitePlayer(
     var isPlaying by remember { mutableStateOf(false) }
     var failed by remember(video) { mutableStateOf(false) }
     var attempt by remember(video) { mutableIntStateOf(0) }
-    val giveUp by rememberUpdatedState(onUnplayable)
+    var played by remember(video) { mutableStateOf(false) }
+    /** Where the connection was lost. */
+    var resumeAt by remember(video) { mutableLongStateOf(0L) }
+    val skip by rememberUpdatedState(onSkip)
 
     DisposableEffect(video, load, attempt) {
         if (!load) return@DisposableEffect onDispose {}
+        failed = false
         val addresses = video.variants.iterator()
         val created = HttpClientFactory.createExoPlayer(context)
-        fun next(): Boolean {
+        fun next(from: Long): Boolean {
             if (!addresses.hasNext()) return false
             val variant = addresses.next()
             created.setMediaItem(
                 MediaItem.Builder().setUri(variant.url)
                     .apply { if (variant.isHls) setMimeType(MimeTypes.APPLICATION_M3U8) }
-                    .build()
+                    .build(),
+                from,
             )
             created.prepare()
             return true
@@ -117,7 +129,10 @@ fun BitePlayer(
             }
 
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_READY) loaded = true
+                if (state != Player.STATE_READY) return
+                loaded = true
+                // Many events don't say how long the video is.
+                if (BiteRules.tooLongMs(created.duration)) tooLong = true
             }
 
             override fun onRenderedFirstFrame() {
@@ -126,15 +141,20 @@ fun BitePlayer(
 
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+                if (playing) played = true
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                if (!next()) failed = true
+                val from = created.currentPosition
+                if (next(from)) return
+                resumeAt = from
+                failed = true
             }
         }
         created.repeatMode = Player.REPEAT_MODE_ONE
         created.addListener(listener)
-        next()
+        next(resumeAt)
+        resumeAt = 0L
         player = created
         onDispose {
             created.removeListener(listener)
@@ -164,18 +184,24 @@ fun BitePlayer(
         failed = true
     }
     var failedOffline by remember(video) { mutableStateOf(false) }
-    LaunchedEffect(failed, online) {
+    LaunchedEffect(tooLong) { if (tooLong) skip() }
+    LaunchedEffect(failed, online, active) {
         when {
             !failed -> Unit
             !online -> failedOffline = true
             failedOffline -> {
                 failedOffline = false
-                failed = false
+                attempt++
+            }
+            // The next clip waits its turn: a lost connection mustn't empty the list unseen.
+            !active -> Unit
+            played -> {
+                delay(RETRY_MS)
                 attempt++
             }
             else -> {
                 delay(OFFLINE_NOTICE_MS)
-                giveUp()
+                skip()
             }
         }
     }
