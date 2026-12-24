@@ -81,8 +81,10 @@ class RelayReconnectTest {
 
         relay.connect()
 
-        assertTrue("asked ${asked.size} times", waitUntil { asked.size == 2 && relay.isConnected })
-        assertTrue("$states", waitUntil { states.toList() == listOf(true, false, true) })
+        val cameBack = waitUntil { asked.size == 2 && relay.isConnected }
+        assertTrue("asked ${asked.size} times", cameBack)
+        waitUntil { states.size >= 3 }
+        assertEquals(listOf(true, false, true), states.toList())
     }
 
     @Test
@@ -92,7 +94,8 @@ class RelayReconnectTest {
 
         relay.connect()
 
-        assertTrue("asked ${asked.size} times", waitUntil(20_000) { asked.size >= 7 })
+        val askedOften = waitUntil(20_000) { asked.size >= 7 }
+        assertTrue("asked ${asked.size} times", askedOften)
         val gaps = asked.zipWithNext { a, b -> b - a }
         for ((gap, least) in gaps.zip(listOf(100L, 200, 400, 800, 800, 800))) {
             assertTrue("waits were $gaps", gap >= least - 5)
@@ -101,14 +104,22 @@ class RelayReconnectTest {
 
     @Test
     fun aDroppedConnection_isTriedAgainAfterThreeSeconds() {
-        onOpened = { number, socket -> if (number == 0) socket.cancel() }
-        val relay = relayOnServer()
-
+        val client = FakeSocketClient()
+        val relay = fakeRelay(client, ReconnectWait())
         relay.connect()
+        assertTrue(waitUntil { client.sockets.size == 1 })
+        val socket = client.sockets[0]
+        socket.open()
 
-        assertTrue(waitUntil(20_000) { asked.size == 2 && relay.isConnected })
-        val waited = asked[1] - asked[0]
+        val dropped = System.nanoTime()
+        socket.listener.onFailure(socket, IOException("dropped"), null)
+
+        assertFalse(relay.isConnected)
+        assertTrue(waitUntil(20_000) { client.sockets.size == 2 })
+        val waited = (System.nanoTime() - dropped) / 1_000_000
         assertTrue("waited $waited ms", waited in 2_990..9_000)
+        client.sockets[1].open()
+        assertTrue(relay.isConnected)
     }
 
     @Test
