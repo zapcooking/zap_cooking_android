@@ -181,6 +181,8 @@ class PlannerViewModel : ViewModel() {
         var earlier: UnsentPlan? = null
         /** What the cook has to choose about. */
         var choice: Choice? = null
+        /** [choice] is from before the app closed, and hasn't been compared with relays since. */
+        var recheck = false
         /** The last save signed. Sent again as it is while the week stays the same, so the signer isn't asked again. */
         var signed: Signed? = null
         /** The next of [resendMs]. */
@@ -337,7 +339,9 @@ class PlannerViewModel : ViewModel() {
                 val loaded = _weeks.value
                     .filterValues { it !is PlannerWeekState.Loading && it !is PlannerWeekState.LoadFailed }.keys
                 val unsaved = if (force) emptySet() else weekIds.filterTo(HashSet(), ::hasUnsavedEdit)
-                PlannerLogic.fetchTargets(weekIds, loaded, unsaved, force)
+                // Unsaved weeks are checked when they're saved, but not while the cook has to choose.
+                val recheck = weekIds.filter { records[it]?.recheck == true }
+                (PlannerLogic.fetchTargets(weekIds, loaded, unsaved, force) + recheck).distinct()
                     .onEach { id -> if (id !in loaded) putWeek(id, PlannerWeekState.Loading) }
                     .also { ids ->
                         refreshing = ids.filterTo(HashSet()) { it in loaded }
@@ -399,6 +403,7 @@ class PlannerViewModel : ViewModel() {
                 return
             }
             _staleWeeks.value -= weekId
+            record.recheck = false
             if (record.saving) return
             if (isStillAsked(weekId, record, version)) return
             // Only the phone has this one, and it's a save no relay confirmed. That doesn't make it saved.
@@ -1109,6 +1114,7 @@ class PlannerViewModel : ViewModel() {
                     } else {
                         addEarlier(week.weekId, record)
                     }
+                    record.recheck = record.choice != null
                 }
                 // Only now, or a part of them could replace all of them on the phone.
                 restored = true
