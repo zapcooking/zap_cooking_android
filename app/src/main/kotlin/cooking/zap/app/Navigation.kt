@@ -52,6 +52,9 @@ import cooking.zap.app.nostr.Nip71
 import cooking.zap.app.nostr.NostrUriData
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.ProfileData
+import cooking.zap.app.bites.BitePage
+import cooking.zap.app.bites.BiteRules
+import cooking.zap.app.bites.BitesWiring
 import android.app.Activity
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.RemoteSigner
@@ -867,6 +870,23 @@ fun WispNavHost(
     }
 
     // Add Note to List dialog — shared across all screens
+    // Deleting a Bite: one dialog for every place that offers it.
+    val biteDeletion = remember(feedViewModel) { if (FeatureFlags.BITES_ENABLED) BitesWiring.deletion(feedViewModel) else null }
+    val deleteBite: ((NostrEvent, List<String>) -> Unit)? = if (FeatureFlags.BITES_ENABLED) {
+        val biteDeleteViewModel: cooking.zap.app.viewmodel.BiteDeleteViewModel = viewModel()
+        val sources = remember(feedViewModel) { BitesWiring.deleteSources(feedViewModel) }
+        cooking.zap.app.ui.component.BiteDeleteDialog(biteDeleteViewModel, activeSigner?.pubkeyHex)
+        remember(biteDeleteViewModel, sources) {
+            { clip: NostrEvent, seenOn: List<String> -> biteDeleteViewModel.open(clip, seenOn, sources) }
+        }
+    } else null
+    LaunchedEffect(deleteBite) {
+        feedViewModel.onDeleteBite = deleteBite?.let { delete ->
+            { clip: NostrEvent -> delete(clip, BitesWiring.seenOn(feedViewModel, clip)) }
+        }
+    }
+    val canDeleteBites = signingMode != SigningMode.READ_ONLY
+
     if (addToListEventId != null) {
         val ownSets by feedViewModel.bookmarkSetRepo.ownSets.collectAsState()
         val bookmarkedIds by feedViewModel.bookmarkRepo.bookmarkedIds.collectAsState()
@@ -2763,6 +2783,24 @@ fun WispNavHost(
             val threadPinnedIds by feedViewModel.pinRepo.pinnedIds.collectAsState()
             val threadResolvedEmojis by feedViewModel.customEmojiRepo.resolvedEmojis.collectAsState()
             val threadUnicodeEmojis by feedViewModel.customEmojiRepo.sortedUnicodeEmojis.collectAsState()
+            // A kind 22 Bite has no page of its own, so its link opens here. It's kept once found,
+            // because deleting it takes it out of the thread.
+            if (biteDeletion != null) {
+                val threadRoot by threadViewModel.rootEvent.collectAsState()
+                val clip = remember(eventId) { arrayOfNulls<NostrEvent>(1) }
+                threadRoot?.takeIf { it.id == eventId && BiteRules.isClipKind(it.kind) }?.let { clip[0] = it }
+                val bitePage = cooking.zap.app.ui.screen.rememberBitePage(
+                    clip[0], { BitesWiring.seenOn(feedViewModel, it) }, biteDeletion, BitesWiring.deleted,
+                )
+                if (bitePage.page != BitePage.SHOWN) {
+                    cooking.zap.app.ui.screen.BitePageScreen(
+                        bitePage,
+                        onBack = { navController.popBackStack() },
+                        onMoreBites = { navController.navigate(Routes.BITES) { launchSingleTop = true } },
+                    )
+                    return@composable
+                }
+            }
             ThreadScreen(
                 viewModel = threadViewModel,
                 eventRepo = feedViewModel.eventRepo,
@@ -3585,7 +3623,20 @@ fun WispNavHost(
             }
 
             val linkedBite by videoViewModel.video.collectAsState()
-            val isBite = FeatureFlags.BITES_ENABLED && linkedBite?.kind in setOf(Nip71.KIND_VIDEO_VERTICAL, Nip71.KIND_ADDRESSABLE_SHORT_VIDEO)
+            val isBite = FeatureFlags.BITES_ENABLED && BiteRules.isClipKind(linkedBite?.kind)
+            if (biteDeletion != null) {
+                val bitePage = cooking.zap.app.ui.screen.rememberBitePage(
+                    linkedBite?.takeIf { isBite }, { BitesWiring.seenOn(feedViewModel, it, relayHint) }, biteDeletion, BitesWiring.deleted,
+                )
+                if (bitePage.page != BitePage.SHOWN) {
+                    cooking.zap.app.ui.screen.BitePageScreen(
+                        bitePage,
+                        onBack = { navController.popBackStack() },
+                        onMoreBites = { navController.navigate(Routes.BITES) { launchSingleTop = true } },
+                    )
+                    return@composable
+                }
+            }
             val biteRecipe by produceState<Nip71.Coordinate?>(null, linkedBite?.id) {
                 value = if (isBite) linkedBite?.let(cooking.zap.app.bites.BiteRules::linkedRecipe)
                     ?.takeIf { cooking.zap.app.bites.BitesWiring.hasRecipe(feedViewModel.recipeRepo, it) } else null
@@ -3594,6 +3645,10 @@ fun WispNavHost(
                 viewModel = videoViewModel,
                 onViewRecipe = biteRecipe?.let { { navController.navigate(Routes.recipe(it.pubkey, it.dTag)) } },
                 onMoreBites = if (isBite) ({ navController.navigate(Routes.BITES) { launchSingleTop = true } }) else null,
+                onDelete = deleteBite?.let { delete ->
+                    linkedBite?.takeIf { isBite && canDeleteBites && it.pubkey == feedViewModel.getUserPubkey() }
+                        ?.let { clip -> { delete(clip, BitesWiring.seenOn(feedViewModel, clip, relayHint)) } }
+                },
                 eventRepo = feedViewModel.eventRepo,
                 onBack = { navController.popBackStack() },
                 onProfileClick = { pubkey -> navController.navigate("profile/$pubkey") },
@@ -4465,6 +4520,9 @@ fun WispNavHost(
                 onProfileClick = { pubkey -> navController.navigate("profile/$pubkey") },
                 onRecipeClick = { navController.navigate(Routes.recipe(it.pubkey, it.dTag)) },
                 onBlock = { pubkey -> feedViewModel.blockUser(pubkey) },
+                onDelete = deleteBite?.takeIf { canDeleteBites }?.let { delete ->
+                    { bite: cooking.zap.app.bites.Bite -> delete(bite.event, bite.relays) }
+                },
             )
         }
 

@@ -75,6 +75,7 @@ class BitesFeedTest {
     }
 
     private inner class Feed(relays: Map<String, BiteRelays>, val hidden: MutableStateFlow<HiddenBites> = MutableStateFlow(HiddenBites.NONE)) {
+        val deleted = MutableStateFlow<List<NostrEvent>>(emptyList())
         val feed = BitesFeed(
             scope,
             { url, filters, timeoutMs -> relays.getValue(url).ask(url, filters, timeoutMs) },
@@ -82,6 +83,7 @@ class BitesFeedTest {
             relays.keys.map { BitesFeed.Source(it, listOf("foodstr", "cooking")) },
             now = { now },
             graceMs = 50,
+            deleted = deleted,
         )
         val state get() = feed.state.value
         val ids get() = state.ids
@@ -115,6 +117,17 @@ class BitesFeedTest {
         assertEquals(setOf(a, b, c), f.state.bites[0].relays.toSet())
         assertTrue(f.state.done && f.state.answered)
         assertFalse(f.state.loading)
+    }
+
+    @Test fun `a clip deleted on this phone goes at once, while a relay still serves it and its copy`() = runBlocking {
+        val clip = clip("x", url = same)
+        val copy = clip(kind = 22, url = same)
+        val other = clip()
+        val f = feed(a to relay(clip, copy, other))
+        f.more(5)
+        assertEquals(listOf(clip.id, other.id), f.ids)
+        f.deleted.value = listOf(deletion(address("x")))
+        assertEquals(listOf(other.id), f.until { it.bites.size == 1 }.ids)
     }
 
     @Test fun `the newest version shows, whichever relay has it`() = runBlocking {

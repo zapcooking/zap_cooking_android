@@ -36,9 +36,11 @@ object BiteRules {
 
     enum class LeftOut { KIND, NO_VIDEO, NO_COOKING_TAG, OFF_TOPIC, ADULT, TOO_MANY_TAGS, TOO_LONG, FUTURE, HIDDEN }
 
+    fun isClipKind(kind: Int?): Boolean = kind == Nip71.KIND_VIDEO_VERTICAL || kind == Nip71.KIND_ADDRESSABLE_SHORT_VIDEO
+
     /** Why a clip is left out of Bites, or null if it belongs. Doesn't check the signature. */
     fun whyNot(event: NostrEvent, now: Long, hidden: HiddenBites): LeftOut? {
-        if (event.kind != Nip71.KIND_VIDEO_VERTICAL && event.kind != Nip71.KIND_ADDRESSABLE_SHORT_VIDEO) return LeftOut.KIND
+        if (!isClipKind(event.kind)) return LeftOut.KIND
         val video = BiteVideo.of(event) ?: return LeftOut.NO_VIDEO
 
         val tags = event.tags.filter { it.firstOrNull() == "t" && !it.getOrNull(1).isNullOrEmpty() }

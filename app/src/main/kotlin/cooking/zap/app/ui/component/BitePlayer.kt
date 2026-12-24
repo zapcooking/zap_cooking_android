@@ -100,7 +100,7 @@ fun BitePlayer(
     var failed by remember(video) { mutableStateOf(false) }
     var attempt by remember(video) { mutableIntStateOf(0) }
     var played by remember(video) { mutableStateOf(false) }
-    /** Where the connection was lost. */
+    /** Where the connection was lost, until it plays again. */
     var resumeAt by remember(video) { mutableLongStateOf(0L) }
     val skip by rememberUpdatedState(onSkip)
 
@@ -131,6 +131,8 @@ fun BitePlayer(
             override fun onPlaybackStateChanged(state: Int) {
                 if (state != Player.STATE_READY) return
                 loaded = true
+                // It can still load just after it was given up on.
+                failed = false
                 // Many events don't say how long the video is.
                 if (BiteRules.tooLongMs(created.duration)) tooLong = true
             }
@@ -141,7 +143,10 @@ fun BitePlayer(
 
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
-                if (playing) played = true
+                if (playing) {
+                    played = true
+                    resumeAt = 0L
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -154,7 +159,6 @@ fun BitePlayer(
         created.repeatMode = Player.REPEAT_MODE_ONE
         created.addListener(listener)
         next(resumeAt)
-        resumeAt = 0L
         player = created
         onDispose {
             created.removeListener(listener)
