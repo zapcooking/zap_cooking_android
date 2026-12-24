@@ -137,7 +137,9 @@
     <string name="btn_next">下一步</string>
     <string name="btn_logout">退出</string>
     <!-- Log-out dialog warnings -->
+    <string name="logout_backup_key">退出前请备份您的私钥。没有私钥，您的 Nostr 账户将无法恢复。</string>
     <string name="logout_watch_only">您可以随时使用 npub 重新登录。</string>
+    <string name="logout_backup_wallet">请备份您的钱包恢复短语。没有恢复短语，您的资金将无法恢复。</string>
     <string name="btn_use_as_feed">用作动态</string>
     <string name="btn_follow_all_members">关注所有成员</string>
     <string name="btn_copy_list_json">复制列表 JSON</string>

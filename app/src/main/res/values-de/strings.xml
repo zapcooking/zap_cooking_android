@@ -137,7 +137,9 @@
     <string name="btn_next">Weiter</string>
     <string name="btn_logout">Abmelden</string>
     <!-- Log-out dialog warnings -->
+    <string name="logout_backup_key">Sichere deinen privaten Schlüssel, bevor du dich abmeldest. Ohne ihn kann dein Nostr-Konto nicht wiederhergestellt werden.</string>
     <string name="logout_watch_only">Du kannst dich jederzeit wieder mit deinem npub anmelden.</string>
+    <string name="logout_backup_wallet">Sichere die Wiederherstellungsphrase deiner Wallet. Ohne sie kann dein Guthaben nicht wiederhergestellt werden.</string>
     <string name="btn_use_as_feed">Als Feed verwenden</string>
     <string name="btn_follow_all_members">Alle Mitglieder folgen</string>
     <string name="btn_copy_list_json">Listen-JSON kopieren</string>

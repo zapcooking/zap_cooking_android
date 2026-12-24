@@ -137,7 +137,9 @@
     <string name="btn_next">Avanti</string>
     <string name="btn_logout">Disconnetti</string>
     <!-- Log-out dialog warnings -->
+    <string name="logout_backup_key">Fai un backup della tua chiave privata prima di disconnetterti. Senza, il tuo account Nostr non può essere recuperato.</string>
     <string name="logout_watch_only">Puoi accedere di nuovo con il tuo npub in qualsiasi momento.</string>
+    <string name="logout_backup_wallet">Fai un backup della frase di recupero del tuo portafoglio. Senza, i tuoi fondi non possono essere recuperati.</string>
     <string name="btn_use_as_feed">Usa come Feed</string>
     <string name="btn_follow_all_members">Segui Tutti i Membri</string>
     <string name="btn_copy_list_json">Copia JSON Lista</string>

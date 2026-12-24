@@ -128,7 +128,9 @@
     <string name="btn_next">Далее</string>
     <string name="btn_logout">Выйти</string>
     <!-- Log-out dialog warnings -->
+    <string name="logout_backup_key">Сохраните резервную копию приватного ключа перед выходом. Без него восстановить ваш аккаунт Nostr невозможно.</string>
     <string name="logout_watch_only">Вы можете снова войти с помощью npub в любое время.</string>
+    <string name="logout_backup_wallet">Сохраните резервную копию фразы восстановления кошелька. Без неё восстановить ваши средства невозможно.</string>
     <string name="btn_use_as_feed">Использовать как ленту</string>
     <string name="btn_follow_all_members">Подписаться на всех</string>
     <string name="btn_copy_list_json">Копировать JSON списка</string>

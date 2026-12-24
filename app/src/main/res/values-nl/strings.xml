@@ -137,7 +137,9 @@
     <string name="btn_next">Volgende</string>
     <string name="btn_logout">Uitloggen</string>
     <!-- Log-out dialog warnings -->
+    <string name="logout_backup_key">Maak een back-up van je privésleutel voordat je uitlogt. Zonder die sleutel kan je Nostr-account niet worden hersteld.</string>
     <string name="logout_watch_only">Je kunt altijd weer inloggen met je npub.</string>
+    <string name="logout_backup_wallet">Maak een back-up van de herstelzin van je portemonnee. Zonder die zin kan je geld niet worden hersteld.</string>
     <string name="btn_use_as_feed">Als Feed Gebruiken</string>
     <string name="btn_follow_all_members">Allen Volgen</string>
     <string name="btn_copy_list_json">Lijst-JSON Kopiëren</string>
