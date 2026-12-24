@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import breez_sdk_spark.Bolt11InvoiceDescription
 import breez_sdk_spark.CheckLightningAddressRequest
 import breez_sdk_spark.ClaimDepositRequest
 import breez_sdk_spark.ConnectRequest
@@ -762,7 +763,7 @@ class SparkRepository(
 
                 val amountSats = (amountMsats / 1000).toULong()
                 val method = ReceivePaymentMethod.Bolt11Invoice(
-                    description = description.ifEmpty { "Zap Cooking wallet" },
+                    description = Bolt11InvoiceDescription.Memo(description.ifEmpty { "Zap Cooking wallet" }),
                     amountSats = amountSats,
                     expirySecs = expirySecs.toUInt(),
                     paymentHash = null,
