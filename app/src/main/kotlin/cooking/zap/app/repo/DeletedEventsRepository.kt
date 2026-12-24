@@ -3,8 +3,14 @@ package cooking.zap.app.repo
 import android.content.Context
 import android.content.SharedPreferences
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.report.ReportedPosts
 
-class DeletedEventsRepository(private val context: Context, pubkeyHex: String? = null) {
+class DeletedEventsRepository(
+    private val context: Context,
+    pubkeyHex: String? = null,
+    /** Reported on this phone. Answered here too, so what skips deleted posts skips these. */
+    val reported: ReportedPosts? = null,
+) {
     private var prefs: SharedPreferences =
         context.getSharedPreferences(prefsName(pubkeyHex), Context.MODE_PRIVATE)
 
@@ -24,7 +30,8 @@ class DeletedEventsRepository(private val context: Context, pubkeyHex: String? =
         if (deletedIds.add(eventId)) saveIdsToPrefs()
     }
 
-    fun isDeleted(eventId: String): Boolean = deletedIds.contains(eventId)
+    fun isDeleted(eventId: String): Boolean =
+        deletedIds.contains(eventId) || reported?.isHidden(eventId) == true
 
     /**
      * Mark an addressable event coordinate as deleted as of [deletedAt] (the
@@ -69,7 +76,7 @@ class DeletedEventsRepository(private val context: Context, pubkeyHex: String? =
     /** Check whether an event should be treated as deleted. For addressable events (30000-39999),
      *  derive the coord from the event's own d-tag and honor the deletion timestamp. */
     fun isEventDeleted(event: NostrEvent): Boolean {
-        if (deletedIds.contains(event.id)) return true
+        if (deletedIds.contains(event.id) || reported?.isHidden(event) == true) return true
         if (event.kind in 30000..39999) {
             val dTag = event.tags.firstOrNull { it.size >= 2 && it[0] == "d" }?.get(1) ?: ""
             val deletionTime = deletedAddresses[addressCoord(event.kind, event.pubkey, dTag)]

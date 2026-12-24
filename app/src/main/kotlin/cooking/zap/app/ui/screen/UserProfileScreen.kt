@@ -548,6 +548,10 @@ fun UserProfileScreen(
                                     }
                                 )
                             }
+                            cooking.zap.app.ui.component.ReportMenuItem(
+                                cooking.zap.app.report.ReportTarget(pubkey = profilePubkey),
+                                closeMenu = { menuExpanded = false }
+                            )
                         }
                     }
                 },

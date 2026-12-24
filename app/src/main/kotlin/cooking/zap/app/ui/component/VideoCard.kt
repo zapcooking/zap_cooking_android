@@ -42,6 +42,7 @@ import cooking.zap.app.nostr.Nip71
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.ProfileData
 import cooking.zap.app.nostr.toNpub
+import cooking.zap.app.report.isIn
 import cooking.zap.app.repo.EventRepository
 import kotlinx.coroutines.delay
 
@@ -63,6 +64,12 @@ fun VideoCardContent(
     onVideoClick: ((Int, String, String) -> Unit)? = null,
     onProfileClick: ((String) -> Unit)? = null
 ) {
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    if (event.isIn(hiddenHere)) {
+        ReportedNotice()
+        return
+    }
+
     val meta = remember(event.id) { Nip71.metadataOf(event) }
     val route = remember(event.id) { Nip71.coordinateOf(event) }
 

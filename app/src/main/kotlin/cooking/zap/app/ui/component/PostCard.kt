@@ -103,6 +103,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.material3.CircularProgressIndicator
 import cooking.zap.app.nostr.Nip69
 import cooking.zap.app.nostr.Nip88
+import cooking.zap.app.report.ReportTarget
+import cooking.zap.app.report.isIn
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.Nip05Repository
 import cooking.zap.app.repo.ZapDetail
@@ -189,6 +191,12 @@ fun PostCard(
     modifier: Modifier = Modifier,
     showDivider: Boolean = true
 ) {
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    if (event.isIn(hiddenHere)) {
+        ReportedNotice(modifier)
+        return
+    }
+
     val displayName = remember(event.pubkey, profile?.displayString) {
         profile?.displayString
             ?: event.pubkey.toNpub().let { "${it.take(12)}...${it.takeLast(4)}" }
@@ -544,6 +552,10 @@ fun PostCard(
                             }
                         )
                     }
+                    ReportMenuItem(
+                        ReportTarget.of(event, isPrivate || eventRepo?.isPrivate(event.id) == true),
+                        closeMenu = { menuExpanded = false }
+                    )
                     if (onMuteThread != null) {
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.btn_mute_thread)) },

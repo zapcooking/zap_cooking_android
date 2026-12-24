@@ -1069,8 +1069,13 @@ class RecipeRepository(
         return hashtags.any { it != root && it != slugTag && it == expected }
     }
 
+    /** Reported on this phone, so a relay's copy doesn't bring it back. */
+    private fun isReported(coordinate: String): Boolean =
+        eventRepo.deletedEventsRepo?.reported?.isHidden(coordinate) == true
+
     private fun acceptTagEvent(event: NostrEvent): Boolean {
         val key = recipeCoordinate(event)
+        if (isReported(key)) return false
         val current = tagByCoordinate[key]
         val winner = if (current == null) event else preferNewer(current, event)
         if (winner === current) return false
@@ -1167,7 +1172,7 @@ class RecipeRepository(
     /** Merge [event] into [byCoordinate]; return true iff it became the winner. */
     private fun acceptEvent(event: NostrEvent): Boolean {
         val key = recipeCoordinate(event)
-        if (HiddenRecipes.isHidden(key)) {
+        if (HiddenRecipes.isHidden(key) || isReported(key)) {
             // Drop permanently hidden coords (and any prior winner) so a
             // replaceable revision can't reappear after a hide-list update.
             return byCoordinate.remove(key) != null

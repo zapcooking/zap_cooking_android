@@ -928,6 +928,8 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
      */
     fun findAddressableEvent(kind: Int, author: String, dTag: String): NostrEvent? {
         if (muteRepo?.isBlocked(author) == true) return null
+        val reported = deletedEventsRepo?.reported
+        if (reported?.isHidden(DeletedEventsRepository.addressCoord(kind, author, dTag)) == true) return null
         return newestAddressable(eventCache.values, kind, author, dTag)
     }
 

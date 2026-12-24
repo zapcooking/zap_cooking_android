@@ -91,6 +91,8 @@ import cooking.zap.app.nostr.Nip71
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.ProfileData
 import cooking.zap.app.nostr.hexToByteArray
+import cooking.zap.app.report.ReportTarget
+import cooking.zap.app.report.isIn
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.Nip05Repository
 import cooking.zap.app.repo.Nip05Status
@@ -158,6 +160,12 @@ fun GalleryCard(
     modifier: Modifier = Modifier,
     showDivider: Boolean = true
 ) {
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    if (event.isIn(hiddenHere)) {
+        ReportedNotice(modifier)
+        return
+    }
+
     val title = remember(event.id) {
         Nip68.getTitle(event) ?: Nip71.getTitle(event)
     }
@@ -405,6 +413,10 @@ fun GalleryCard(
                             }
                         )
                     }
+                    ReportMenuItem(
+                        ReportTarget.of(event, eventRepo?.isPrivate(event.id) == true),
+                        closeMenu = { menuExpanded = false }
+                    )
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.btn_add_to_list)) },
                         onClick = {

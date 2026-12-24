@@ -975,7 +975,10 @@ fun WispNavHost(
             // true — so a watch-only account would see the signing UI (the
             // mini-wallet included). Scope the same provider over the
             // drawer's content explicitly.
-            CompositionLocalProvider(LocalCanSign provides (signingMode != SigningMode.READ_ONLY)) {
+            CompositionLocalProvider(
+                LocalCanSign provides (signingMode != SigningMode.READ_ONLY),
+                cooking.zap.app.ui.component.LocalReporter provides feedViewModel.reporter,
+            ) {
             WispDrawerContent(
                 profile = drawerProfile,
                 pubkey = drawerPubkey,
@@ -1292,7 +1295,10 @@ fun WispNavHost(
     DraftSavedPill(trigger = composeViewModel.draftSaved)
     // Set by the backup PIN help, read by the splash screen: open its key and signer choices.
     val signInChoicesRequested = remember { booleanArrayOf(false) }
-    CompositionLocalProvider(LocalCanSign provides (signingMode != SigningMode.READ_ONLY)) {
+    CompositionLocalProvider(
+        LocalCanSign provides (signingMode != SigningMode.READ_ONLY),
+        cooking.zap.app.ui.component.LocalReporter provides feedViewModel.reporter,
+    ) {
     NavHost(
         navController = navController,
         startDestination = startDestination
@@ -5690,6 +5696,7 @@ fun WispNavHost(
             } else null,
         )
     }
+    cooking.zap.app.ui.component.ReportDialogHost()
     } // CompositionLocalProvider
     } // Box
 

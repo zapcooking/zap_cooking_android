@@ -9,6 +9,8 @@ import cooking.zap.app.nostr.SignerCancelledException
 import cooking.zap.app.nostr.SignerRejectedException
 import cooking.zap.app.nostr.NourishParser
 import cooking.zap.app.nostr.NourishScore
+import cooking.zap.app.report.ReportSaved
+import cooking.zap.app.report.SiteReport
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import cooking.zap.app.relay.HttpClientFactory
@@ -128,6 +130,29 @@ class ZapCookingApi(
             CheckStatusRequest(pubkey = signer.pubkeyHex)
         )
         return authedPost("/api/membership/check-status", bodyString, signer, MembershipStatus.serializer())
+    }
+
+    /**
+     * `POST /api/reads/moderation/report`: a report for our own review page. Deliberately without
+     * a signature or an account. Only a 200 that says `ok: true` means it was stored. The app's
+     * name goes along for the review page; the server ignores fields it doesn't know.
+     */
+    suspend fun sendReport(report: SiteReport): ReportSaved = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(
+            ReportRequest.serializer(),
+            ReportRequest(report.pubkey, report.eventId, report.reason, report.note, app = "android"),
+        )
+        val request = Request.Builder()
+            .url("$baseUrl/api/reads/moderation/report")
+            .post(body.toRequestBody(jsonMediaType))
+            .build()
+        try {
+            client.newCall(request).execute().use { resp ->
+                mapReportResponse(resp.code, resp.body?.string().orEmpty())
+            }
+        } catch (_: java.io.IOException) {
+            ReportSaved.NOT_STORED
+        }
     }
 
     // --- Request spine (shared by membership today + the AI endpoints in Phase 2) ---
@@ -867,6 +892,12 @@ class ZapCookingApi(
         /** Companion-scope decoder for the pure response-mapping helpers below. */
         private val lenientJson = Json { ignoreUnknownKeys = true }
 
+        internal fun mapReportResponse(code: Int, body: String): ReportSaved = when {
+            code == 429 -> ReportSaved.TOO_MANY
+            code == 200 && decodeOrNull(ReportResponse.serializer(), body)?.ok == true -> ReportSaved.STORED
+            else -> ReportSaved.NOT_STORED
+        }
+
         private fun <T> decodeOrNull(deserializer: DeserializationStrategy<T>, body: String): T? =
             try {
                 lenientJson.decodeFromString(deserializer, body)
@@ -1096,6 +1127,18 @@ internal data class PublicMembershipEntry(
     val tier: String? = null,
     val expiresAt: String? = null,
 )
+
+@Serializable
+private data class ReportRequest(
+    val pubkey: String,
+    val eventId: String? = null,
+    val reason: String,
+    val details: String? = null,
+    val app: String,
+)
+
+@Serializable
+private data class ReportResponse(val ok: Boolean = false)
 
 @Serializable
 private data class CheckStatusRequest(val pubkey: String)

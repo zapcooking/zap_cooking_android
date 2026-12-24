@@ -63,6 +63,11 @@ import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.ui.component.ActionBar
 import cooking.zap.app.ui.component.NoteActions
 import cooking.zap.app.ui.component.PostCard
+import cooking.zap.app.ui.component.LocalReporter
+import cooking.zap.app.ui.component.ReportOverflowMenu
+import cooking.zap.app.ui.component.ReportedNotice
+import cooking.zap.app.report.ReportTarget
+import cooking.zap.app.report.isIn
 import cooking.zap.app.ui.component.RichContent
 import cooking.zap.app.ui.component.CollapsedRepliesRow
 import cooking.zap.app.ui.component.threadConnector
@@ -110,6 +115,7 @@ fun ArticleScreen(
     val zapVersion by eventRepo.zapVersion.collectAsState()
     val repostVersion by eventRepo.repostVersion.collectAsState()
     val profileVersion by eventRepo.profileVersion.collectAsState()
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
 
     val authorPubkey = article?.pubkey
     val profile = remember(authorPubkey, profileVersion) { authorPubkey?.let { eventRepo.getProfileData(it) } }
@@ -141,6 +147,9 @@ fun ArticleScreen(
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
+                actions = {
+                    article?.let { ReportOverflowMenu(ReportTarget.of(it)) }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background
                 )
@@ -148,6 +157,7 @@ fun ArticleScreen(
         }
     ) { padding ->
         when {
+            article?.isIn(hiddenHere) == true -> ReportedNotice(Modifier.padding(padding))
             isLoading -> {
                 Box(
                     modifier = Modifier.fillMaxSize().padding(padding),
