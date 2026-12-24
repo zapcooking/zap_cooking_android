@@ -238,6 +238,10 @@ class PlannerRepository(
 
     fun isDeleted(event: NostrEvent): Boolean = eventRepo.deletedEventsRepo?.isEventDeleted(event) == true
 
+    /** Whether the cook has deleted this week since [version] was saved. */
+    fun isDeleted(author: String, weekId: String, version: ListVersion): Boolean =
+        version.at > 0 && deletedAt(author, weekId) >= version.at
+
     /** Saved copies, and ones from this session that may not be stored yet. */
     private fun onThisPhone(author: String): List<NostrEvent> =
         (savedOnPhone(author) + newestSeen.values.filter { it.pubkey == author }).filter(::isWanted)

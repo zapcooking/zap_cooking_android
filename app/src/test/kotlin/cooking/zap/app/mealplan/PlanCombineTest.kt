@@ -1,6 +1,7 @@
 package cooking.zap.app.mealplan
 
 import cooking.zap.app.mealplan.PlanCombine.Spot
+import cooking.zap.app.repo.AskedAbout
 import cooking.zap.app.repo.ListVersion
 import cooking.zap.app.repo.SentPlan
 import cooking.zap.app.repo.UnsentPlan
@@ -242,5 +243,41 @@ class PlanCombineTest {
             setOf("x"),
         )
         assertEquals(unsent, UnsentPlans.decode(unsent.encode()))
+    }
+
+    @Test
+    fun whatTheCookWasAskedAbout_comesBackFromThePhoneAsItWas() {
+        val asked = UnsentPlan(
+            "2026-W29", plan(soup), plan(cod), ListVersion(5, "a"), emptyList(),
+            askedAbout = AskedAbout(ListVersion(7, "c"), plan(pizza)),
+        )
+        val deleted = asked.copy(weekId = "2026-W30", earlier = asked.copy(onlyAsks = true), askedAbout = AskedAbout(ListVersion(8, ""), plan(), deleted = true))
+        val unsent = UnsentPlans(listOf(asked, deleted))
+        assertEquals(unsent, UnsentPlans.decode(unsent.encode()))
+    }
+
+    /** As the app wrote them before it kept what the cook was asked about. */
+    @Test
+    fun unsentChangesFromAnOlderApp_stillLoad() {
+        val old = """{"weeks":[{"id":"2026-W29","mine":${plan("$cod,$soup").json},"base":${plan(cod).json},"at":5,"versionId":"a",""" +
+            """"sent":[{"at":6,"versionId":"b","plan":${plan(soup).json}}],"unchecked":${plan(pizza).json},""" +
+            """"earlier":{"id":"2026-W29","mine":${plan(soup).json}}}],"unchecked":["x"]}"""
+        val week = UnsentPlan(
+            "2026-W29", plan("$cod,$soup"), plan(cod), ListVersion(5, "a"),
+            listOf(SentPlan(ListVersion(6, "b"), plan(soup))), plan(pizza),
+            earlier = UnsentPlan("2026-W29", plan(soup), null, ListVersion.NONE, emptyList()),
+        )
+        assertEquals(UnsentPlans(listOf(week), setOf("x")), UnsentPlans.decode(old))
+    }
+
+    @Test
+    fun whatTheCookWasAskedAbout_unreadable_leavesTheirChanges() {
+        val week = UnsentPlan("2026-W29", plan(soup), plan(cod), ListVersion(5, "a"), emptyList())
+        val text = UnsentPlans(listOf(week)).encode()
+        for (damaged in listOf("5", "{}", "[]", """{"at":7,"versionId":"c","plan":{"days":5}}""")) {
+            val stored = text.replaceFirst("{\"id\":", "{\"askedAbout\":$damaged,\"id\":")
+            assertTrue(damaged in stored)
+            assertEquals(listOf(week), UnsentPlans.decode(stored).weeks)
+        }
     }
 }
