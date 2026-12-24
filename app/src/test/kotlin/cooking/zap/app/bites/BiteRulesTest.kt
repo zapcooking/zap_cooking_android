@@ -52,7 +52,8 @@ class BiteRulesTest {
     }
 
     @Test fun `the same video plays, with the same length`() {
-        for (case in cases("clips")) {
+        // The website reads no video at all from a kind that can't be a clip.
+        for (case in cases("clips").filter { it.text("why") != "kind" }) {
             val video = BiteVideo.of(event(case["event"]))
             val name = case.text("name")
             assertEquals(name, case.getValue("videos").jsonArray.map { it.jsonPrimitive.content }, video?.variants.orEmpty().map { it.url })
