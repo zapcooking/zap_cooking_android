@@ -11,6 +11,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -18,7 +20,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  *
  * Port of frontend `src/lib/services/recipeDiscoveryService.ts` (commit 8caef33)
  * for the **pure** half: event → candidate, tag/ingredient shaping, first-seen
- * merge, and the saved-coordinate fill (cache then chunked network). Relay I/O
+ * merge, and the saved-coordinate fill (cache, then the network). Relay I/O
  * lives in `repo/MealPlanCandidateSource` so this module stays unit-testable
  * and [mealplan] does not grow a second recipe feed.
  *
@@ -32,7 +34,7 @@ object MealPlanCandidates {
     const val EXPLORE_LIMIT = 150
     const val MY_RECIPES_LIMIT = 200
     const val SAVED_NETWORK_CAP = 64
-    const val SAVED_CHUNK_SIZE = 8
+    const val SAVED_AT_ONCE = 8
     const val FETCH_TIMEOUT_MS = 8_000L
 
     private val META_TAGS = setOf("zapcooking", "nostrcooking")
@@ -124,7 +126,7 @@ object MealPlanCandidates {
         }
 
     /**
-     * Cache-first saved resolution with a **capped, chunked** network fill.
+     * Cache-first saved resolution with a **capped** network fill, [atOnce] lookups at a time.
      *
      * [cacheLookup] / [networkFetch] are injected so tests can assert call
      * counts without relays. Unresolved coordinates are dropped (no d-tag
@@ -138,7 +140,7 @@ object MealPlanCandidates {
         networkFetch: suspend (kind: Int, author: String, dTag: String, noAnswer: () -> Unit) -> NostrEvent?,
         isUsable: (NostrEvent) -> Boolean = { true },
         networkCap: Int = SAVED_NETWORK_CAP,
-        chunkSize: Int = SAVED_CHUNK_SIZE,
+        atOnce: Int = SAVED_AT_ONCE,
         timeoutMs: Long = FETCH_TIMEOUT_MS,
         onDrop: (String) -> Unit = {},
     ): Discovery {
@@ -162,8 +164,8 @@ object MealPlanCandidates {
         val toFetch = missing.take(networkCap)
         val answered = ConcurrentHashMap.newKeySet<String>()
         if (toFetch.isNotEmpty()) {
-            val fetched = fetchChunked(toFetch, chunkSize, timeoutMs) { a ->
-                val parsed = CookbookCovers.parseCoordinate(a) ?: return@fetchChunked null
+            val fetched = fetchLimited(toFetch, atOnce, timeoutMs) { a ->
+                val parsed = CookbookCovers.parseCoordinate(a) ?: return@fetchLimited null
                 var noAnswer = false
                 val event = networkFetch(parsed.kind, parsed.author, parsed.dTag) { noAnswer = true }
                 if (!noAnswer) answered.add(a)
@@ -178,27 +180,21 @@ object MealPlanCandidates {
     }
 
     /**
-     * At most [chunkSize] in-flight [fetch] calls. Results that come back
-     * null are omitted (the caller logs the drop).
+     * At most [atOnce] in-flight [fetch] calls. The next one starts as soon as one ends, so a
+     * slow one holds up only itself. Results that come back null are omitted (the caller logs
+     * the drop).
      */
-    suspend fun <T> fetchChunked(
+    suspend fun <T> fetchLimited(
         items: List<T>,
-        chunkSize: Int = SAVED_CHUNK_SIZE,
+        atOnce: Int = SAVED_AT_ONCE,
         timeoutMs: Long = FETCH_TIMEOUT_MS,
         fetch: suspend (T) -> Candidate?,
-    ): List<Candidate> {
-        if (items.isEmpty()) return emptyList()
-        val cap = chunkSize.coerceAtLeast(1)
-        val out = mutableListOf<Candidate>()
-        for (chunk in items.chunked(cap)) {
-            val batch = coroutineScope {
-                chunk.map { item ->
-                    async { withTimeoutOrNull(timeoutMs) { fetch(item) } }
-                }.awaitAll()
-            }
-            for (candidate in batch) if (candidate != null) out.add(candidate)
-        }
-        return out
+    ): List<Candidate> = coroutineScope {
+        val turns = Semaphore(atOnce.coerceAtLeast(1))
+        items.map { item ->
+            // The time limit starts with the lookup, not while it waits for its turn.
+            async { turns.withPermit { withTimeoutOrNull(timeoutMs) { fetch(item) } } }
+        }.awaitAll().filterNotNull()
     }
 
     internal fun recipeTags(event: NostrEvent): List<String> {
