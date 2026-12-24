@@ -738,9 +738,13 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
         return sentCount
     }
 
-    /** Takes back [message] from every relay that hasn't connected to get it yet. */
+    /**
+     * Takes back [message] from every relay that hasn't connected to get it yet. Not by
+     * [relayIndex]: a relay used for posts and as an inbox has two connections, and the index
+     * holds one of them.
+     */
     fun forget(message: String) {
-        for (relay in relayIndex.values + ephemeralRelays.values) relay.forget(message)
+        for (relay in relays + dmRelays + groupRelays.values + ephemeralRelays.values) relay.forget(message)
     }
 
     /** Send an EVENT message to all relays (read + write) so every relay gets it. */

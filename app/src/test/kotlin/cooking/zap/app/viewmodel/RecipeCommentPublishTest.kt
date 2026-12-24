@@ -127,9 +127,15 @@ class RecipeCommentPublishTest {
         assertTrue(failThenRetry(powOn = false).tags.none { it[0] == "nonce" })
     }
 
-    @Test fun `a comment that failed offline doesn't go out later by itself`() {
+    @Test fun `a comment that failed offline doesn't go out later by itself`() = failOffline(inbox = false)
+
+    /** Such a relay has two connections, one for posts and one for messages. */
+    @Test fun `nor from a relay that is also the cook's inbox`() = failOffline(inbox = true)
+
+    private fun failOffline(inbox: Boolean) {
         relays.all = FakeRelays.Mode.DOWN
         relays.pool.updateRelays(listOf(RelayConfig("wss://nos.lol", read = true, write = true)))
+        if (inbox) relays.pool.updateDmRelays(listOf("wss://nos.lol"))
         val vm = composer("nice")
         vm.initPowState(false)
         vm.send()
