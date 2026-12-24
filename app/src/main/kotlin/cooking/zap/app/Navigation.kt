@@ -3261,7 +3261,8 @@ fun WispNavHost(
             }
             LaunchedEffect(kind, author, dTag) {
                 articleViewModel.loadArticle(
-                    kind, author, dTag, feedViewModel.eventRepo, feedViewModel.recipeRepo, listOfNotNull(relayHint)
+                    kind, author, dTag, feedViewModel.eventRepo, feedViewModel.recipeRepo, feedViewModel.relayPool,
+                    listOfNotNull(relayHint)
                 )
                 val articleEvent = feedViewModel.eventRepo.findAddressableEvent(kind, author, dTag)
                 articleViewModel.loadComments(

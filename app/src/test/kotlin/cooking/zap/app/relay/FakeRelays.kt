@@ -5,6 +5,7 @@ import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.repo.RelayListRepository
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
@@ -48,6 +49,15 @@ internal class FakeRelays : AutoCloseable {
     /** Host to subscription, for every request that arrived. */
     val requests = CopyOnWriteArrayList<Pair<String, String>>()
 
+    /** Host to subscription, for every request the app closed. */
+    val closed = CopyOnWriteArrayList<Pair<String, String>>()
+
+    /** What answers a request again, for each one that arrived. */
+    private val again = CopyOnWriteArrayList<Pair<String, () -> Unit>>()
+
+    /** Answers every request [host] has had, as it would now. For one that was left waiting. */
+    fun answerOpen(host: String) = again.filter { it.first == host }.forEach { it.second() }
+
     /** End every request twice, as when the pool asks twice while a relay connects. */
     @Volatile var endsTwice = false
 
@@ -87,14 +97,20 @@ internal class FakeRelays : AutoCloseable {
                             val login = NostrEvent.fromJson(m[1].toString())
                             if (listOf("challenge", challenge) in login.tags) loggedIn = true
                         }
+                        if (m[0].jsonPrimitive.content == "CLOSE") closed += host to m[1].jsonPrimitive.content
                         if (m[0].jsonPrimitive.content != "REQ") return
                         requests += host to m[1].jsonPrimitive.content
+                        again += host to { answer(webSocket, m) }
                         if (host in wantsLogin && !loggedIn) {
                             webSocket.send("[\"AUTH\",\"$challenge\"]")
                             webSocket.send("[\"CLOSED\",${m[1]},\"auth-required: log in first\"]")
                             return
                         }
                         if (m.drop(2).any { f -> f.jsonObject["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == silentKind } == true }) return
+                        answer(webSocket, m)
+                    }
+
+                    private fun answer(webSocket: WebSocket, m: JsonArray) {
                         when (mode(host)) {
                             Mode.ANSWERS -> {
                                 sendsFirst(m[1].jsonPrimitive.content).forEach { webSocket.send(it) }

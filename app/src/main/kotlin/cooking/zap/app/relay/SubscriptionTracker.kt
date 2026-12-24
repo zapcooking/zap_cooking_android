@@ -27,6 +27,10 @@ class SubscriptionTracker {
         }
     }
 
+    fun untrack(relayUrl: String, subId: String) {
+        relaySubs[relayUrl]?.remove(subId)
+    }
+
     fun untrackRelay(relayUrl: String) {
         relaySubs.remove(relayUrl)
     }
