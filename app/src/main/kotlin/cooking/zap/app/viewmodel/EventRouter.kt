@@ -586,7 +586,7 @@ class EventRouter(
                 subscriptionId == "loadmore" ||
                 subscriptionId == "feed-backfill"
             val isRelayFeedSub = subscriptionId == relayFeedSubId ||
-                subscriptionId == "relay-loadmore"
+                FeedSubscriptionManager.isRelayLoadMore(subscriptionId)
             if (isRelayFeedSub) {
                 if (getIsHashtagFeed()) {
                     // OnlyFood: skip cacheEvent() — it marks the global seenEventIds,

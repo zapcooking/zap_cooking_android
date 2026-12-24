@@ -76,8 +76,13 @@ class FreshFeedSwitchTest {
         val router = File(mainDir, "viewmodel/EventRouter.kt").readText()
         val isFeedSub = router.substring(router.indexOf("val isFeedSub ="), router.indexOf("if (isRelayFeedSub) {"))
         val fixed = Regex("""subscriptionId == "([^"]+)"""").findAll(isFeedSub).map { it.groupValues[1] }.toList()
-        assertEquals(listOf("loadmore", "feed-backfill", "relay-loadmore"), fixed)
+        assertEquals(listOf("loadmore", "feed-backfill"), fixed)
         assertTrue(FreshFeedSwitch.FIXED_FEED_SUB_IDS.containsAll(fixed))
+        // An older page of a relay-backed feed is stopped before anything else is closed.
+        assertTrue(isFeedSub.contains("FeedSubscriptionManager.isRelayLoadMore(subscriptionId)"))
+        val suspend = body("private fun suspendPoolFeedsForFresh()")
+        assertTrue(suspend.indexOf("stopRelayLoadMore()") in 0 until suspend.indexOf("relayPool.closeOnAllRelays"))
+        assertTrue(body("private fun stopRelayLoadMore()").contains("relayPool.closeOnAllRelays(relayLoadMoreSubId)"))
         // The other two are the current feed ids, which the switch moves on.
         assertEquals(1, Regex("""subscriptionId == feedSubId""").findAll(isFeedSub).count())
         assertEquals(1, Regex("""subscriptionId == relayFeedSubId""").findAll(isFeedSub).count())
