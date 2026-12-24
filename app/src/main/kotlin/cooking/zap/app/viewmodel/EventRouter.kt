@@ -1,6 +1,7 @@
 package cooking.zap.app.viewmodel
 
 import android.util.Log
+import cooking.zap.app.bites.PoolBiteRelays
 import cooking.zap.app.nostr.Blossom
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.DmMessage
@@ -156,6 +157,8 @@ class EventRouter(
             Nip22.isStrayKind1OnComment(event) { id -> eventRepo.getEvent(id)?.kind }
 
     suspend fun processRelayEvent(event: NostrEvent, relayUrl: String, subscriptionId: String) {
+        // Bites keeps its own clips. Here they would count as already shown in the other feeds.
+        if (subscriptionId.startsWith(PoolBiteRelays.SUB_PREFIX)) return
         if (event.kind == Nip88.KIND_POLL_RESPONSE) {
             Log.d("POLL", "[EventRouter] received kind 1018 id=${event.id.take(12)} sub=$subscriptionId relay=$relayUrl")
         }

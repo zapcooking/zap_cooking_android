@@ -1,5 +1,6 @@
 package cooking.zap.app.api
 
+import cooking.zap.app.bites.HiddenBites
 import cooking.zap.app.mealplan.MealPlanGeneration
 import cooking.zap.app.nostr.Nip98
 import cooking.zap.app.nostr.Nip98HeaderCache
@@ -113,6 +114,10 @@ class ZapCookingApi(
             .build()
         return getJson(url, RecipesByWeekResponse.serializer()).weeks
     }
+
+    /** `GET /api/bites/hidden`: clips taken out of Bites, public and the same for everyone. */
+    suspend fun getHiddenBites(): HiddenBites =
+        getJson(baseUrl.toHttpUrl().newBuilder().addPathSegments("api/bites/hidden").build(), HiddenBites.serializer())
 
     /**
      * `POST /api/membership/check-status` — NIP-98 verified owner lookup.
