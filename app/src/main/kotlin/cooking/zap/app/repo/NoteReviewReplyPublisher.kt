@@ -1,7 +1,9 @@
 package cooking.zap.app.repo
 
+import cooking.zap.app.FeatureFlags
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Nip10
+import cooking.zap.app.nostr.Nip22
 import cooking.zap.app.nostr.Nip89
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
@@ -92,7 +94,9 @@ class RelayNoteReviewReplyPublisher(
         } else {
             ""
         }
-        val tags = buildReplyTags(
+        // To a comment or a recipe, a comment too, or it wouldn't show there (#291).
+        val commentTags = if (FeatureFlags.RECIPE_COMMENTS_ENABLED) commentTags(parent, replyHint) else null
+        val tags = commentTags?.let { if (clientTagEnabled) it + listOf(Nip89.clientTag()) else it } ?: buildReplyTags(
             parent = parent,
             relayHint = replyHint,
             clientTagEnabled = clientTagEnabled,
@@ -100,7 +104,7 @@ class RelayNoteReviewReplyPublisher(
             rootAuthorPubkey = rootAuthor,
         )
         val event = try {
-            signer.signEvent(kind = 1, content = content, tags = tags)
+            signer.signEvent(kind = if (commentTags != null) Nip22.KIND_COMMENT else 1, content = content, tags = tags)
         } catch (e: CancellationException) {
             throw e
         } catch (e: SignerRejectedException) {
@@ -165,6 +169,10 @@ class RelayNoteReviewReplyPublisher(
     companion object {
         /** Web `RETRY_PUBLISH_TIMEOUT_MS` — 15s of waiting on a relay OK. */
         const val OK_TIMEOUT_MS = 15_000L
+
+        /** Null when a reply to [parent] is an ordinary note. */
+        internal fun commentTags(parent: NostrEvent, relayHint: String): List<List<String>>? =
+            Nip22.buildReplyTags(parent, relayHint) ?: Nip22.buildRecipeCommentTags(parent, relayHint)
 
         /**
          * The exact tag set `ComposeViewModel.publishNote` emits for a

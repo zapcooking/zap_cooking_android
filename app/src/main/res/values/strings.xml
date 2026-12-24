@@ -1272,6 +1272,8 @@
     <string name="recipe_comments_none_read_only">No comments yet.</string>
     <string name="recipe_comments_not_loaded">Couldn\'t load comments.</string>
     <string name="recipe_comments_try_again">Try again</string>
+    <string name="recipe_comments_write">Write a comment…</string>
+    <string name="recipe_comment_not_sent">Your comment wasn\'t sent. Your text is still here.</string>
     <string name="scheduled_kind_comment">Comment</string>
     <string name="scheduled_kind_picture">Picture</string>
     <string name="scheduled_kind_video">Video</string>

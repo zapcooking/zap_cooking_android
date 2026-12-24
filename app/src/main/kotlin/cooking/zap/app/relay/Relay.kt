@@ -226,6 +226,11 @@ class Relay(
         return false
     }
 
+    /** Takes back [message] if it is still waiting for a connection. */
+    fun forget(message: String) {
+        pendingMessages.remove(message)
+    }
+
     fun clearPendingMessages() {
         pendingMessages.clear()
     }

@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -70,6 +71,7 @@ fun rememberRecipeCommentsSection(
                     feedViewModel.relayPool.getWriteRelayUrls())
                     .map { it.trim().trimEnd('/') }.distinct()
             },
+            deletedByMe = feedViewModel.deletedEventsRepo::isDeletedByMe,
         )
     }
     val state by viewModel.state.collectAsState()
@@ -112,8 +114,8 @@ fun rememberRecipeCommentsSection(
     }
 }
 
-/** The "Comments" heading, then the comments, or why there are none. */
-fun LazyListScope.recipeComments(section: RecipeCommentsSection, canWrite: Boolean) {
+/** The "Comments" heading, then the comments, or why there are none. [onWrite] is null for someone who can't sign. */
+fun LazyListScope.recipeComments(section: RecipeCommentsSection, onWrite: (() -> Unit)?) {
     val comments = section.state.comments
     item(key = "comments-header") {
         Column(Modifier.fillMaxWidth()) {
@@ -125,6 +127,21 @@ fun LazyListScope.recipeComments(section: RecipeCommentsSection, canWrite: Boole
                 color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).semantics { heading() },
             )
+            if (onWrite != null) {
+                Surface(
+                    onClick = onWrite,
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.recipe_comments_write),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                }
+            }
             // Comments already showing say enough, also when a refresh failed.
             if (comments.isEmpty()) when (section.state.status) {
                 Status.LOADING -> Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
@@ -132,7 +149,7 @@ fun LazyListScope.recipeComments(section: RecipeCommentsSection, canWrite: Boole
                 }
                 Status.LOADED -> CommentsMessage(
                     stringResource(
-                        if (canWrite) R.string.recipe_comments_none else R.string.recipe_comments_none_read_only
+                        if (onWrite != null) R.string.recipe_comments_none else R.string.recipe_comments_none_read_only
                     )
                 )
                 Status.FAILED -> {

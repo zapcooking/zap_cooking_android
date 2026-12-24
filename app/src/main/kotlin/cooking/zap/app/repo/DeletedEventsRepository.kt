@@ -27,6 +27,18 @@ class DeletedEventsRepository(private val context: Context, pubkeyHex: String? =
     fun isDeleted(eventId: String): Boolean = deletedIds.contains(eventId)
 
     /**
+     * Also remembers that this account asked for it. [isDeleted] can't tell: for an event the
+     * app hasn't seen, it takes anyone's word.
+     */
+    fun markDeletedByMe(eventId: String) {
+        markDeleted(eventId)
+        val mine = prefs.getStringSet(BY_ME, null).orEmpty()
+        if (eventId !in mine) prefs.edit().putStringSet(BY_ME, mine + eventId).apply()
+    }
+
+    fun isDeletedByMe(eventId: String): Boolean = eventId in prefs.getStringSet(BY_ME, null).orEmpty()
+
+    /**
      * Mark an addressable event coordinate as deleted as of [deletedAt] (the
      * deletion event's created_at). Keeps the newest deletion time seen. Coord
      * format: "kind:pubkey:dTag". Omit [deletedAt] to tombstone permanently.
@@ -115,6 +127,8 @@ class DeletedEventsRepository(private val context: Context, pubkeyHex: String? =
     }
 
     companion object {
+        private const val BY_ME = "deleted_by_me_event_ids"
+
         fun addressCoord(kind: Int, pubkey: String, dTag: String): String = "$kind:$pubkey:$dTag"
 
         /**

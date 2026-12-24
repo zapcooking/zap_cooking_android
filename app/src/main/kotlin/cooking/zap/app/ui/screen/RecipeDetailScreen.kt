@@ -355,7 +355,7 @@ fun RecipeDetailScreen(
                         }
                     }
 
-                    comments?.let { recipeComments(it, canWrite = canSign) }
+                    comments?.let { recipeComments(it, onWrite = if (canSign && recipeEvent != null) ({ onReply(recipeEvent) }) else null) }
 
                     item(key = "footer") { Spacer(Modifier.height(32.dp)) }
                 }

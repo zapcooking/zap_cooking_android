@@ -312,6 +312,29 @@ object Nip22 {
     }
 
     /**
+     * Tags for a comment on [recipe] itself, as the website writes them: the recipe's address
+     * is both root and parent. Null when [recipe] isn't one, so replies to other posts and
+     * articles don't change.
+     *
+     * An unsigned kind 30023 is a recipe too: it stands in for the recipe when a saved comment
+     * is opened again (see [Nip37.extractReplyTargetContext]).
+     */
+    fun buildRecipeCommentTags(recipe: NostrEvent, relayHint: String = ""): List<List<String>>? {
+        val standIn = recipe.kind == RecipeParser.RECIPE_KIND && recipe.sig.isEmpty()
+        if (!standIn && !RecipeParser.isRecipe(recipe)) return null
+        val dTag = tagValue(recipe, "d") ?: return null
+        val relay = RelayHints.sanitize(tagValue(recipe, "relay")).ifEmpty { RelayHints.sanitize(relayHint) }
+        fun tag(vararg parts: String) = if (relay.isEmpty()) parts.toList() else parts.toList() + relay
+        val address = "${recipe.kind}:${recipe.pubkey}:$dTag"
+        val kind = recipe.kind.toString()
+        return listOf(
+            tag("A", address), listOf("K", kind), tag("P", recipe.pubkey),
+            tag("a", address), listOf("k", kind), tag("p", recipe.pubkey),
+            listOf("e", recipe.id, relay, recipe.pubkey),
+        )
+    }
+
+    /**
      * True if [event] is a kind 1 note replying to a kind 1111 comment. Comment
      * threads are a 1111-only namespace: a stray kind 1 there belongs to the main
      * feed, not the comment subtree, so thread views ignore it. Detected via the

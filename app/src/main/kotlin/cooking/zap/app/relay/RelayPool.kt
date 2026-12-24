@@ -738,6 +738,11 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
         return sentCount
     }
 
+    /** Takes back [message] from every relay that hasn't connected to get it yet. */
+    fun forget(message: String) {
+        for (relay in relayIndex.values + ephemeralRelays.values) relay.forget(message)
+    }
+
     /** Send an EVENT message to all relays (read + write) so every relay gets it. */
     fun sendToAllRelays(message: String): Int {
         var sentCount = 0
