@@ -431,6 +431,8 @@ class RecipeRepository(
             relayPool.unwatchSubscription(subId)
             subManager.closeSubscription(subId)
         }
+        // A slow relay may still answer now, so the collector must have stopped before this reads.
+        collector.join()
         // Canonical-pick across formats (and across relay duplicates within one).
         val winner = dedupeAcrossFormats(matches) { RecipeFormats.rankOf(it) }.firstOrNull()
         return winner?.let { RecipeFormats.forEvent(it)?.parse(it) }
