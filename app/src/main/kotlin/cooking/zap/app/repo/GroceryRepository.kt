@@ -936,7 +936,7 @@ class GroceryRepository(
                     if (startedIn == generation) {
                         show()
                         // Never after the signer said no, and not while the cook has to choose.
-                        val unconfirmed = _status.value.notices[id]?.why == NotSaved.UNCONFIRMED
+                        val unconfirmed = _status.value.notices[id]?.why.let { it == NotSaved.UNCONFIRMED || it == NotSaved.REFUSED }
                         if (states[id] === state && state.dirty && !state.deleting && unconfirmed && resend < resendMs.size) {
                             state.resend = scope.launch(processingContext) {
                                 delay(resendMs[resend])
@@ -981,7 +981,7 @@ class GroceryRepository(
                 }
                 edit = state.edits
                 signed = state.signed?.takeIf {
-                    it.edit == edit && it.event.version().isNewerThan(state.shown) && it.event.created_at > state.keptAfter &&
+                    it.edit < 0 && it.event.version().isNewerThan(state.shown) && it.event.created_at > state.keptAfter &&
                         !(again && it.event.created_at < nowSeconds() - SIGNED_KEPT_SECONDS)
                 }
                 list = signed?.list ?: stamped(state, currentById(id) ?: return null)
@@ -1022,7 +1022,7 @@ class GroceryRepository(
                 continue
             }
             // The first try left it with the relays that aren't connected. Doing that again would hurry them each time.
-            val accepted = publishAndConfirm(event, connectedOnly = signed != null)
+            val accepted = publishAndConfirm(event, connectedOnly = false)
             synchronized(stateLock) {
                 // Sent for an account that has signed out since: the phone still holds it as unsent, and will find it.
                 if (startedIn != generation || states[id] !== state) return null
