@@ -39,4 +39,11 @@ class ReconnectWaitTest {
         wait.reset()
         assertEquals(3_000L, wait.next())
     }
+
+    @Test
+    fun aQueuedEvent_keepsTheWaitAtThirtySecondsOrLess() {
+        assertEquals(listOf(3L, 6, 12, 24, 30, 30), List(6) { wait.next(eventQueued = true) / 1000 })
+        // The wait behind it still grew, for when nothing is queued.
+        assertEquals(192L, wait.next() / 1000)
+    }
 }

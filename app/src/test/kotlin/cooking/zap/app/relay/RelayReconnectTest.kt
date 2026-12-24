@@ -23,6 +23,7 @@ import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 /** How a [Relay] notices that its connection ended, and when it tries again. Nothing here goes online. */
 class RelayReconnectTest {
@@ -186,5 +187,92 @@ class RelayReconnectTest {
 
         Thread.sleep(300)
         assertEquals(0, client.sockets.size)
+    }
+
+    @Test
+    fun askingAgainWhileASocketIsMade_doesNotHoldUpTheCaller() {
+        val goOn = CountDownLatch(1)
+        val client = FakeSocketClient { goOn.await(10, TimeUnit.SECONDS) }
+        val relay = fakeRelay(client)
+        relay.connect()
+        assertTrue(waitUntil { client.sockets.size == 1 })
+
+        val caller = thread { relay.connect() }
+
+        caller.join(3_000)
+        val returned = !caller.isAlive
+        goOn.countDown()
+        assertTrue(returned)
+    }
+
+    /** A relay that just dropped, and would wait ten minutes before it tries again. */
+    private fun droppedRelay(client: FakeSocketClient, maxWithEventMs: Long = 600_000): Relay {
+        val relay = fakeRelay(client, ReconnectWait(firstMs = 600_000, maxMs = 600_000, maxWithEventMs = maxWithEventMs))
+        relay.connect()
+        assertTrue(waitUntil { client.sockets.size == 1 })
+        client.sockets[0].open()
+        drop(client.sockets[0])
+        return relay
+    }
+
+    private fun drop(socket: FakeSocket) = socket.listener.onFailure(socket, IOException("dropped"), null)
+
+    private val event = """["EVENT",{"id":"made up"}]"""
+
+    @Test
+    fun anEventSentDuringTheWait_connectsAtOnce_andLeaves() {
+        val client = FakeSocketClient()
+        val relay = droppedRelay(client)
+
+        relay.send(event)
+
+        assertTrue(waitUntil { client.sockets.size == 2 })
+        client.sockets[1].open()
+        assertEquals(listOf(event), client.sockets[1].sent.toList())
+    }
+
+    @Test
+    fun anEventStillQueuedAfterAFailedTry_isNotLeftForLong() {
+        val client = FakeSocketClient()
+        val relay = droppedRelay(client, maxWithEventMs = 100)
+        relay.send(event)
+        assertTrue(waitUntil { client.sockets.size == 2 })
+
+        drop(client.sockets[1])
+
+        assertTrue(waitUntil { client.sockets.size == 3 })
+        client.sockets[2].open()
+        assertEquals(listOf(event), client.sockets[2].sent.toList())
+    }
+
+    @Test
+    fun aRequestSentDuringTheWait_doesNotEndIt() {
+        val client = FakeSocketClient()
+        val relay = droppedRelay(client, maxWithEventMs = 100)
+
+        relay.send("""["REQ","feed",{"kinds":[1]}]""")
+
+        Thread.sleep(400)
+        assertEquals(1, client.sockets.size)
+    }
+
+    @Test
+    fun anEventForARelayThatShouldStayAway_doesNotConnectIt() {
+        val stops = listOf<(Relay) -> Unit>(
+            { it.disconnect() },
+            { it.reconnectEnabled = false },
+            { it.autoReconnect = false },
+            { it.cooldownUntil = System.currentTimeMillis() + 600_000 },
+        )
+        val clients = stops.map { stop ->
+            FakeSocketClient().also { client ->
+                val relay = droppedRelay(client)
+                stop(relay)
+                relay.send(event)
+            }
+        }
+
+        Thread.sleep(400)
+        assertEquals(listOf(1, 1, 1, 1), clients.map { it.sockets.size })
     }
 }

@@ -30,8 +30,8 @@ class Relay(
 ) {
     @Volatile private var webSocket: WebSocket? = null
     private val connectLock = Any()
-    /** Whether [connect] was the last thing asked for, and not [disconnect]. Guarded by [connectLock]. */
-    private var wanted = false
+    /** Whether [connect] was the last thing asked for, and not [disconnect]. */
+    @Volatile private var wanted = false
     @Volatile var isConnected = false
         private set
     var autoReconnect = true
@@ -87,7 +87,8 @@ class Relay(
     var onBytesSent: ((url: String, size: Int) -> Unit)? = null
 
     fun connect() {
-        synchronized(connectLock) { wanted = true }
+        // No lock here: connectLock is held while a socket is made, and callers can be on the main thread.
+        wanted = true
         connectExecutor.execute { connectBlocking() }
     }
 
@@ -181,7 +182,10 @@ class Relay(
         reconnect()
     }
 
-    /** Sends [message] now, or queues it for when this relay connects and returns false. */
+    /**
+     * Sends [message] now, or queues it for when this relay connects and returns false.
+     * A queued event also ends the wait before the next try: someone may have just posted it.
+     */
     fun send(message: String): Boolean {
         // All writes go through one lock: OkHttp's WebSocket writer is not thread-safe, and
         // cancel() must not run in the middle of one.
@@ -189,12 +193,26 @@ class Relay(
             val ws = webSocket
             if (ws == null || !isConnected) {
                 if (pendingMessages.size < maxPendingMessages) pendingMessages.add(message)
-                return false
+                null
+            } else {
+                ws.send(message)
             }
-            ws.send(message)
+        }
+        if (sent == null) {
+            if (isEvent(message)) connectSooner()
+            return false
         }
         onBytesSent?.invoke(config.url, message.length)
         return sent
+    }
+
+    private fun isEvent(message: String) = message.startsWith("[\"EVENT\"")
+
+    /** Try now instead of after the wait. Leaves a relay alone that was let go or is cooling down. */
+    private fun connectSooner() {
+        if (!wanted || !autoReconnect || !reconnectEnabled) return
+        reconnectWait.reset()
+        connectExecutor.execute { connectBlocking() }
     }
 
     fun clearPendingMessages() {
@@ -291,7 +309,7 @@ class Relay(
     /** Call with [connectLock] held. */
     private fun planReconnect() {
         if (!autoReconnect || !reconnectEnabled) return
-        val waitMs = reconnectWait.next()
+        val waitMs = reconnectWait.next(eventQueued = pendingMessages.any(::isEvent))
         val delayMs = maxOf(waitMs, cooldownUntil - System.currentTimeMillis())
         val tryAgain = Runnable { connectExecutor.execute { connectBlocking() } }
         if (scope != null) {
@@ -312,12 +330,14 @@ class Relay(
 
 /**
  * How long a relay waits before it connects again: [firstMs], then twice as long each time, up
- * to [maxMs]. Back to [firstMs] once a connection has stayed open for [steadyMs].
+ * to [maxMs]. Back to [firstMs] once a connection has stayed open for [steadyMs]. Never more
+ * than [maxWithEventMs] while an event is queued, so it doesn't sit long once the relay is back.
  */
 class ReconnectWait(
     private val firstMs: Long = 3_000L,
     private val maxMs: Long = 5 * 60_000L,
     private val steadyMs: Long = 60_000L,
+    private val maxWithEventMs: Long = 30_000L,
     private val now: () -> Long = { System.nanoTime() / 1_000_000 },
 ) {
     private var tries = 0
@@ -335,11 +355,11 @@ class ReconnectWait(
 
     /** The wait after a failed attempt or a lost connection. */
     @Synchronized
-    fun next(): Long {
+    fun next(eventQueued: Boolean = false): Long {
         if (openedAt?.let { now() - it >= steadyMs } == true) tries = 0
         openedAt = null
         val wait = (firstMs shl tries.coerceAtMost(20)).coerceAtMost(maxMs)
         tries++
-        return wait
+        return if (eventQueued) wait.coerceAtMost(maxWithEventMs) else wait
     }
 }
