@@ -1,6 +1,7 @@
 package cooking.zap.app.viewmodel
 
 import android.app.Application
+import android.content.Context
 import android.content.SharedPreferences
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
@@ -50,6 +51,7 @@ class RecipeCommentPublishTest {
     private val files = HashMap<String, SharedPreferences>()
     private val app = object : Application() {
         override fun getSharedPreferences(name: String, mode: Int) = files.getOrPut(name) { FakeSharedPreferences() }
+        override fun getApplicationContext(): Context = this
     }
     private val relays = FakeRelays()
     private val events = EventRepository()

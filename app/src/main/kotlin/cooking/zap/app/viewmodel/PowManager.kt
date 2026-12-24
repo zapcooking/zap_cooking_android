@@ -42,6 +42,26 @@ class PowManager(
 
     val isBusy: Boolean get() = _status.value is PowStatus.Mining
 
+    private suspend fun mineAndSign(signer: NostrSigner, content: String, tags: List<List<String>>, kind: Int): NostrEvent {
+        val difficulty = powPrefs.getNoteDifficulty()
+        val createdAt = System.currentTimeMillis() / 1000
+        _status.value = PowStatus.Mining(kind, 0, difficulty)
+        val result = withContext(Dispatchers.Default) {
+            Nip13.mine(
+                pubkeyHex = signer.pubkeyHex,
+                kind = kind,
+                content = content,
+                tags = tags,
+                targetDifficulty = difficulty,
+                createdAt = createdAt,
+                onProgress = { attempts ->
+                    _status.value = PowStatus.Mining(kind, attempts, difficulty)
+                }
+            )
+        }
+        return signer.signEvent(kind = kind, content = content, tags = result.tags, createdAt = result.createdAt)
+    }
+
     fun submitNote(
         signer: NostrSigner,
         content: String,
@@ -115,26 +135,6 @@ class PowManager(
             currentCoroutineContext().ensureActive()
             null
         }
-    }
-
-    private suspend fun mineAndSign(signer: NostrSigner, content: String, tags: List<List<String>>, kind: Int): NostrEvent {
-        val difficulty = powPrefs.getNoteDifficulty()
-        val createdAt = System.currentTimeMillis() / 1000
-        _status.value = PowStatus.Mining(kind, 0, difficulty)
-        val result = withContext(Dispatchers.Default) {
-            Nip13.mine(
-                pubkeyHex = signer.pubkeyHex,
-                kind = kind,
-                content = content,
-                tags = tags,
-                targetDifficulty = difficulty,
-                createdAt = createdAt,
-                onProgress = { attempts ->
-                    _status.value = PowStatus.Mining(kind, attempts, difficulty)
-                }
-            )
-        }
-        return signer.signEvent(kind = kind, content = content, tags = result.tags, createdAt = result.createdAt)
     }
 
     fun cancel() {
