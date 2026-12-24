@@ -27,7 +27,7 @@ interface NostrSigner {
         throw UnsupportedOperationException("nip04Decrypt not supported by this signer")
 
     /**
-     * Silent-only variants that NEVER launch an approval UI: they return null instead of falling
+     * Silent-only variant that NEVER launches an approval UI: it returns null instead of falling
      * back to the intent path. Used to retry a background delete-sign once after a rejection
      * without popping the signer app in the user's face. The default delegates to the normal
      * method — correct for [LocalSigner], which signs locally and never prompts; [RemoteSigner]
@@ -35,8 +35,6 @@ interface NostrSigner {
      */
     suspend fun signEventSilently(kind: Int, content: String, tags: List<List<String>> = emptyList(), createdAt: Long = System.currentTimeMillis() / 1000): NostrEvent? =
         signEvent(kind, content, tags, createdAt)
-    suspend fun nip44EncryptSilently(plaintext: String, peerPubkeyHex: String): String? =
-        nip44Encrypt(plaintext, peerPubkeyHex)
 }
 
 /** Post-failure policy for a background delete-sign. See [signerDeleteFailureAction]. */
@@ -138,14 +136,6 @@ class RemoteSigner(
         val unsigned = NostrEvent.createUnsigned(pubkeyHex, kind, content, tags, createdAt)
         return try {
             tryContentResolverSign(unsigned.toJson(), unsigned)
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    override suspend fun nip44EncryptSilently(plaintext: String, peerPubkeyHex: String): String? {
-        return try {
-            tryContentResolver("NIP44_ENCRYPT", plaintext, peerPubkeyHex)
         } catch (_: Exception) {
             null
         }

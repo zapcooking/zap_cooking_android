@@ -1763,6 +1763,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 kind = eventKind,
                 inboxPubkeys = inboxPubkeys,
                 onPublished = {
+                    owner.draftId?.let { blankDraftOnRelays(it, relayPool, signer) }
                     if (replyTo != null) {
                         eventRepo?.addReplyCount(replyTo.id, "pow-pending")
                         val rootId = Nip10.getRootId(replyTo)
@@ -1772,7 +1773,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                     }
                 }
             )
-            completePublish(owner, relayPool, signer)
+            // Mining can still fail or be cancelled, so until the post is out the relays keep the draft.
+            completePublish(owner, relayPool, signer, blankDraft = false)
             return -1
         }
 
@@ -2237,8 +2239,9 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                             return@collect
                         }
 
+                        // A deleted draft is an empty string, with nothing to decrypt.
                         val decrypted = try {
-                            signer.nip44Decrypt(event.content, signer.pubkeyHex)
+                            if (event.content.isBlank()) "" else signer.nip44Decrypt(event.content, signer.pubkeyHex)
                         } catch (_: Exception) {
                             // Decrypt failed — skip WITHOUT advancing the marker so a valid older
                             // copy from another relay can still win (parity with loadDrafts).
@@ -2474,15 +2477,19 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
      * A publish succeeded. The published draft (the [owner]'s id, captured at queue time) is
      * always tombstoned — it must die even if the user has moved on. The editor is reset only if
      * it's still the session that queued the post; see [publishCompletionAction].
+     * [blankDraft] false keeps the relays' copy, for a post that isn't out yet.
      * [resetSessionExtras] clears path-specific editor state (schedule, private reply) on reset.
      */
     private fun completePublish(
         owner: PublishOwner,
         relayPool: RelayPool,
         signer: NostrSigner,
+        blankDraft: Boolean = true,
         resetSessionExtras: () -> Unit = {}
     ) {
-        owner.draftId?.let { deleteDraftById(it, relayPool, signer) }
+        owner.draftId?.let {
+            if (blankDraft) deleteDraftById(it, relayPool, signer) else forgetDraftLocally(it, signer)
+        }
         when (publishCompletionAction(owner.session == composeSession, owner.draftId, currentDraftId)) {
             PublishCompletion.RESET_EDITOR -> {
                 currentDraftId = null
@@ -2527,7 +2534,11 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
      * editor.
      */
     private fun deleteDraftById(dTag: String, relayPool: RelayPool, signer: NostrSigner) {
+        forgetDraftLocally(dTag, signer)
+        blankDraftOnRelays(dTag, relayPool, signer)
+    }
 
+    private fun forgetDraftLocally(dTag: String, signer: NostrSigner) {
         // Drop the local last-draft cache only when it points at the draft we're deleting — an
         // unrelated top-level draft cached under this account must survive publishing from a
         // reply/quote (or already-cleared) composer.
@@ -2539,26 +2550,16 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         // any relay copy. Permanent (Long.MAX_VALUE), same as DraftsViewModel.deleteDraft;
         // saveDraft mints a fresh id rather than reuse a tombstoned one.
         deletedEventsRepo?.markDeletedAddress(Nip37.KIND_DRAFT, signer.pubkeyHex, dTag)
+    }
 
+    private fun blankDraftOnRelays(dTag: String, relayPool: RelayPool, signer: NostrSigner) {
         val app = getApplication<Application>()
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
-            val tags = Nip37.buildDraftTags(dTag, 1)
             // Surface signer failures instead of swallowing them: a rejection retries once via the
             // silent path, a user-dismissed cancel gives up, and either way a final failure toasts
             // (the relay draft would otherwise survive silently). The cache clear above already
             // happened, so a failure here never blocks the required local discard.
-            val event = DraftDeleteSigning.signOrNull(
-                label = "draft delete (empty replacement)",
-                normal = {
-                    val encrypted = signer.nip44Encrypt("", signer.pubkeyHex)
-                    signer.signEvent(kind = Nip37.KIND_DRAFT, content = encrypted, tags = tags)
-                },
-                silent = {
-                    val encrypted = signer.nip44EncryptSilently("", signer.pubkeyHex)
-                    if (encrypted == null) null
-                    else signer.signEventSilently(kind = Nip37.KIND_DRAFT, content = encrypted, tags = tags)
-                }
-            )
+            val event = DraftDeleteSigning.blankOrNull(signer, dTag)
             if (event == null) {
                 DraftDeleteSigning.toastFailed(app)
                 return@launch
