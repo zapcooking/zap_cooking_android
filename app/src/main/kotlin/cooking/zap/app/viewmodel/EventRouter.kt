@@ -299,6 +299,10 @@ class EventRouter(
                    subscriptionId.startsWith("thread-reactions")) {
             // ThreadViewModel handles these via its own RelayPool collector — skip entirely
             return
+        } else if (subscriptionId.startsWith(RecipeCommentsViewModel.SUB_PREFIX)) {
+            // RecipeCommentsViewModel reads these itself. Cached here first, a like, repost or
+            // zap would count as seen already and never be added up.
+            return
         } else if (subscriptionId.startsWith("engage") || subscriptionId.startsWith("user-engage")) {
             when (event.kind) {
                 5 -> eventRepo.addEvent(event)

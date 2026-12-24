@@ -119,7 +119,7 @@ class RecipeCommentsViewModel : ViewModel() {
         status.value = Status.LOADING
         viewModelScope.launch { blockList.refresh() }
         loadJob = viewModelScope.launch(Dispatchers.Default) {
-            val sub = "recipe-comments-${nextSub.getAndIncrement()}"
+            val sub = "$SUB_PREFIX${nextSub.getAndIncrement()}"
             openSubs += sub
             val filter = Filter(kinds = listOf(Nip22.KIND_COMMENT), capitalATags = listOf(coordinate), limit = 500)
 
@@ -171,7 +171,7 @@ class RecipeCommentsViewModel : ViewModel() {
             asked += fresh.map { it.id }
             for (batch in fresh.chunked(100)) {
                 val ids = batch.map { it.id }
-                val sub = "recipe-comments-about-${nextSub.getAndIncrement()}"
+                val sub = "${SUB_PREFIX}about-${nextSub.getAndIncrement()}"
                 val filters = listOf(
                     Filter(kinds = listOf(5), authors = batch.map { it.pubkey }.distinct(), eTags = ids),
                     Filter(kinds = listOf(6, 7, 9735), eTags = ids),
@@ -201,9 +201,11 @@ class RecipeCommentsViewModel : ViewModel() {
         openSubs.toList().forEach(::close)
     }
 
-    private companion object {
-        val nextSub = AtomicInteger(0)
-        const val OTHERS_MS = 1_500L
-        const val BATCH_MS = 300L
+    companion object {
+        /** Every request made here starts with this. */
+        internal const val SUB_PREFIX = "recipe-comments-"
+        private val nextSub = AtomicInteger(0)
+        private const val OTHERS_MS = 1_500L
+        private const val BATCH_MS = 300L
     }
 }
