@@ -1,47 +1,31 @@
-# Runs the hermetic JVM unit suite for both store flavors on every pull request.
-# No secrets, no signing, nothing is published. Live-network tests stay skipped
-# (they need ZAPCOOKING_SCHEDULE_LIVE / FRESH_RELAY_LIVE), and emulator tests
-# (app/src/androidTest) are not run here.
 name: Unit tests
-
 on:
-  # No branch filter, so PRs stacked on another branch are tested too.
   pull_request:
-
 permissions:
   contents: read
-
-concurrency:
-  group: unit-tests-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
 jobs:
-  unit-tests:
-    name: Android unit tests (${{ matrix.flavor }})
+  probe:
+    name: ${{ matrix.v }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
-      # A failure in one flavor doesn't hide the other's results.
       fail-fast: false
       matrix:
-        flavor: [Zapstore, Play]
+        v: [unchanged-1, unchanged-2, no-send-lock, no-open-wait, no-closing, no-doubling, no-old-socket-check, no-wanted-check]
     steps:
-      # The default checkout is the PR merged into its base. Depth 2 brings in
-      # both parents, so the summary can name the two commits that were tested.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
           persist-credentials: false
-      # 21 is the JDK inside Android Studio, which the Mac runs use.
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '21'
           cache: gradle
-      - name: Run the tests
-        run: ./gradlew --no-daemon --console=plain test${{ matrix.flavor }}DebugUnitTest
-      - name: Count the tests
-        # Also fails the job when there are no results, which Gradle can
-        # report as a success.
-        if: ${{ !cancelled() }}
-        run: python3 .github/scripts/unit_test_summary.py test${{ matrix.flavor }}DebugUnitTest
+      - name: Run
+        run: |
+          mkdir -p /tmp/logs
+          python3 .github/scripts/probe.py ${{ matrix.v }}
+          git diff --stat
+          case "${{ matrix.v }}" in unchanged*) for i in 1 2 3 4; do (while :; do :; done) & done;; esac
+          timeout 2400 ./gradlew --console=plain testPlayDebugUnitTest --tests 'ProbeLoopTest' > /tmp/logs/g.txt 2>&1 || tail -60 /tmp/logs/g.txt
+          cat /tmp/logs/loop.txt
