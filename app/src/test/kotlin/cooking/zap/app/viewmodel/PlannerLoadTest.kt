@@ -7,6 +7,7 @@ import cooking.zap.app.mealplan.PlannerLogic
 import cooking.zap.app.mealplan.PlannerMutations
 import cooking.zap.app.mealplan.PlannerWeekState
 import cooking.zap.app.mealplan.Schema
+import cooking.zap.app.mealplan.Week
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.LocalSigner
@@ -1690,6 +1691,62 @@ class PlannerLoadTest {
             awaitClean(again)
             again.clear()
         }
+    }
+
+    /** Then the cook's version is what they started from, so it looks as if they had changed nothing. */
+    @Test
+    fun appClosedDuringAChoice_afterChangingAMealBack_andThePhoneCouldNotBeRead_stillAsks() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val old = planner()
+        open(old)
+        old.resendMs = emptyList()
+        afterTheFirstResend()
+        refuseEvents += urls
+        assertTrue(add(old, "mon", "Soup"))
+        saveNow(old)
+        awaitWhy(old, NotSaved.UNCONFIRMED)
+        assertTrue(add(old, "mon", "Cod"))
+        refuseEvents.clear()
+        save(plan(later(), me, "mon" to "Soup"))
+        saveNow(old)
+        assertEquals(mondayDinner, awaitNewer(old).conflicts)
+        delay(300) // it has reached the phone
+        phoneUnreadable = true
+        val vm = reopen(old)
+        open(vm)
+        assertEquals(listOf("Soup"), shown(vm))
+        assertTrue(add(vm, "wed", "Tacos"))
+        phoneUnreadable = false
+        refresh(vm)
+        val found = awaitNewer(vm)
+        assertEquals(mondayDinner, found.conflicts)
+        assertEquals(setOf(listOf("Soup", "Tacos"), listOf("Cod", "Tacos")), setOf(dinners(found.mine), dinners(found.other)))
+        if (dinners(found.mine).first() == "Cod") vm.keepMine(week) else vm.useOther(week)
+        awaitSaved("Cod", "Tacos")
+        awaitClean(vm)
+    }
+
+    @Test
+    fun choiceMadeOfflineAfterARestart_isSavedOnline_andTheWeekIsntLoadedAgainAfterThat() = runBlocking {
+        val (old, _) = askedWithASaveOnItsWay()
+        goOffline()
+        val vm = reopen(old)
+        open(vm)
+        assertAsksSoupOrPizza(awaitNewer(vm))
+        vm.keepMine(week)
+        assertEquals(listOf("Pizza", "Ramen"), saved())
+        goOnline()
+        awaitSaved("Soup", "Ramen")
+        awaitClean(vm)
+        assertTrue(vm.newerVersions.value.isEmpty())
+        // Moving to the week after this one loads only what isn't loaded yet.
+        val late = java.util.concurrent.ConcurrentLinkedQueue<() -> Unit>()
+        lateAnswers = late
+        vm.goToWeek(Week.nextWeekId(week))
+        withTimeout(5_000) { while (late.isEmpty()) delay(20) }
+        assertFalse("can't be changed", week in vm.refreshingWeeks.value)
+        lateAnswers = null
+        late.forEach { it() }
     }
 
     @Test
