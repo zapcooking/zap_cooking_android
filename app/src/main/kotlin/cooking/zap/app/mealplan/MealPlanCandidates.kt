@@ -139,9 +139,7 @@ object MealPlanCandidates {
             Discovery(
                 candidates = mergeFirstSeen(results.map { it.candidates }),
                 incomplete = results.any { it.incomplete },
-                askRelays = if (results.all { it.askRelays == null }) null else suspend {
-                    mergeLoaders(results.map { found -> found.askRelays ?: suspend { found } })
-                },
+                askRelays = null,
             )
         }
 
