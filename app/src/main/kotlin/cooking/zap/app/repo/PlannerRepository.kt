@@ -355,7 +355,8 @@ class PlannerRepository(
                 relayPool.publishResults.first { it.eventId == event.id && (it.accepted || ++refusals >= waitingFor) }.accepted
             } ?: false
         }
-        waitingFor = relayPool.sendToWriteRelaysExcluding(ClientMessage.event(event), WRITE_EXCLUDE)
+        // Never left waiting for a relay to connect: by then somebody may have saved a newer version there.
+        waitingFor = relayPool.sendToWriteRelaysExcluding(ClientMessage.event(event), WRITE_EXCLUDE, connectedOnly = true)
         if (waitingFor == 0) {
             taken.cancel()
             false
