@@ -12,6 +12,7 @@ import cooking.zap.app.nostr.NourishScore
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import cooking.zap.app.relay.HttpClientFactory
+import cooking.zap.app.repo.MemberBadgeAnswer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.DeserializationStrategy
@@ -87,6 +88,20 @@ class ZapCookingApi(
             .build()
         val byPubkey = getJson(url, BATCH_MEMBERSHIP_SERIALIZER)
         return mapBatchMembership(byPubkey, lookupKey)
+    }
+
+    /**
+     * The same public read, for the member badge: null when the server left
+     * [pubkeyHex] out of its answer, which it does when it couldn't find out.
+     * [getPublicMembership] reports that as inactive.
+     */
+    suspend fun getMemberBadgeAnswer(pubkeyHex: String): MemberBadgeAnswer? {
+        val lookupKey = pubkeyHex.lowercase()
+        val url = baseUrl.toHttpUrl().newBuilder()
+            .addPathSegments("api/membership")
+            .addQueryParameter("pubkeys", lookupKey)
+            .build()
+        return getJson(url, MapSerializer(String.serializer(), MemberBadgeAnswer.serializer()))[lookupKey]
     }
 
     /**
