@@ -59,6 +59,9 @@ object BiteRules {
     /** Also for a clip whose length is only known once it loads. */
     fun tooLong(seconds: Double): Boolean = floor(seconds + 0.5) > MAX_SECONDS
 
+    /** The same limit for the length a player reports. Zero or less: it doesn't know. */
+    fun tooLongMs(durationMs: Long): Boolean = durationMs > 0 && tooLong(durationMs / 1000.0)
+
     fun hasWarning(event: NostrEvent): Boolean = event.tags.any { it.firstOrNull() == "content-warning" }
 
     /** What identifies a clip across versions: its address, or its id for kind 22. */

@@ -26,6 +26,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -265,6 +266,7 @@ object Routes {
     const val NOURISH = "nourish"
     const val ONLY_FOOD = "onlyfood"
     const val MEMORIES = "memories"
+    const val BITES = "bites"
     const val SOUS_CHEF = "souschef"
     const val RECIPE_COMPOSE = "recipe_compose"
 
@@ -1035,6 +1037,7 @@ fun WispNavHost(
                 onCheffy = { closeDrawerAndNavigate(Routes.CHEFFY) },
                 onOnlyFood = { closeDrawerAndNavigate(Routes.ONLY_FOOD) },
                 onMemories = { closeDrawerAndNavigate(Routes.MEMORIES) },
+                onBites = if (FeatureFlags.BITES_ENABLED) ({ closeDrawerAndNavigate(Routes.BITES) }) else null,
                 onLists = { closeDrawerAndNavigate(Routes.LISTS_HUB) },
                 onDrafts = { closeDrawerAndNavigate(Routes.DRAFTS) },
                 onGadgets = {
@@ -3581,8 +3584,16 @@ fun WispNavHost(
                 )
             }
 
+            val linkedBite by videoViewModel.video.collectAsState()
+            val isBite = FeatureFlags.BITES_ENABLED && linkedBite?.kind in setOf(Nip71.KIND_VIDEO_VERTICAL, Nip71.KIND_ADDRESSABLE_SHORT_VIDEO)
+            val biteRecipe by produceState<Nip71.Coordinate?>(null, linkedBite?.id) {
+                value = if (isBite) linkedBite?.let(cooking.zap.app.bites.BiteRules::linkedRecipe)
+                    ?.takeIf { cooking.zap.app.bites.BitesWiring.hasRecipe(feedViewModel.recipeRepo, it) } else null
+            }
             VideoScreen(
                 viewModel = videoViewModel,
+                onViewRecipe = biteRecipe?.let { { navController.navigate(Routes.recipe(it.pubkey, it.dTag)) } },
+                onMoreBites = if (isBite) ({ navController.navigate(Routes.BITES) { launchSingleTop = true } }) else null,
                 eventRepo = feedViewModel.eventRepo,
                 onBack = { navController.popBackStack() },
                 onProfileClick = { pubkey -> navController.navigate("profile/$pubkey") },
@@ -4438,6 +4449,22 @@ fun WispNavHost(
                 onBack = { navController.popBackStack() },
                 zapAnimatingIds = onlyFoodZapAnimatingIds,
                 zapInProgressIds = onlyFoodZapInProgress
+            )
+        }
+
+        if (FeatureFlags.BITES_ENABLED) composable(Routes.BITES) {
+            val bitesViewModel: cooking.zap.app.viewmodel.BitesViewModel = viewModel()
+            LaunchedEffect(Unit) {
+                bitesViewModel.open(cooking.zap.app.bites.BitesWiring.sources(context, feedViewModel))
+            }
+            cooking.zap.app.ui.screen.BitesScreen(
+                viewModel = bitesViewModel,
+                eventRepo = feedViewModel.eventRepo,
+                userPubkey = feedViewModel.getUserPubkey(),
+                onBack = { navController.popBackStack() },
+                onProfileClick = { pubkey -> navController.navigate("profile/$pubkey") },
+                onRecipeClick = { navController.navigate(Routes.recipe(it.pubkey, it.dTag)) },
+                onBlock = { pubkey -> feedViewModel.blockUser(pubkey) },
             )
         }
 

@@ -103,6 +103,14 @@ class BiteRulesTest {
         assertFalse("frame not known", BiteRules.fillsFrame(1080, 1920, 0, 0))
     }
 
+    @Test fun `a length found only on loading is held to the same limit`() {
+        assertTrue(BiteRules.tooLongMs(10 * 60_000))
+        assertTrue(BiteRules.tooLongMs(60_500))
+        assertFalse(BiteRules.tooLongMs(60_499))
+        assertFalse("nothing loaded", BiteRules.tooLongMs(0))
+        assertFalse("the player doesn't know", BiteRules.tooLongMs(androidx.media3.common.C.TIME_UNSET))
+    }
+
     @Test fun `a clip names one recipe, and other links are left alone`() {
         val author = "a1".repeat(32)
         fun linked(vararg addresses: String) =

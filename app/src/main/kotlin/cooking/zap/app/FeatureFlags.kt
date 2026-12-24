@@ -51,4 +51,11 @@ object FeatureFlags {
      * feed land on OnlyFood, and no socket to the feed relay is ever opened.
      */
     const val FRESH_FEED_ENABLED = true
+
+    /**
+     * Bites, short cooking clips: the side menu entry, the screen, and "View recipe" and
+     * "More Bites" on a clip's own page. Off until Report, Delete, the camera and posting
+     * are in (PLANS: Bites in the iPhone and Android apps).
+     */
+    const val BITES_ENABLED = false
 }
