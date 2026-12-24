@@ -27,6 +27,7 @@ class Relay(
     private val client: OkHttpClient,
     private val scope: CoroutineScope? = null,
     private val reconnectWait: ReconnectWait = ReconnectWait(),
+    private val openWithinMs: Long = OPEN_WITHIN_MS,
 ) {
     @Volatile private var webSocket: WebSocket? = null
     private val connectLock = Any()
@@ -40,6 +41,9 @@ class Relay(
     @Volatile var cooldownUntil: Long = 0L
 
     companion object {
+        /** How long a connection gets to open. The client itself never stops waiting for a relay's first answer. */
+        private const val OPEN_WITHIN_MS = 15_000L
+
         /** Shared scheduler for non-blocking reconnect delays (avoids blocking OkHttp dispatcher threads). */
         private val reconnectScheduler = Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "relay-reconnect").apply { isDaemon = true }
@@ -114,7 +118,7 @@ class Relay(
             }
             val socketId = System.nanoTime()
             Log.d("RLC", "[Relay] connect() creating ws#$socketId for ${config.url}")
-            webSocket = client.newWebSocket(request, object : WebSocketListener() {
+            val ws = client.newWebSocket(request, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     // This can run before newWebSocket() has returned. The lock waits for that.
                     val isCurrent = synchronized(connectLock) {
@@ -161,6 +165,21 @@ class Relay(
                     synchronized(sendLock) { webSocket.close(1000, null) }
                 }
             })
+            webSocket = ws
+            // Not on the scheduler's own thread: this can wait for a lock, and every relay shares that thread.
+            reconnectScheduler.schedule(
+                { connectExecutor.execute { giveUpUnlessOpen(ws) } }, openWithinMs, TimeUnit.MILLISECONDS,
+            )
+        }
+    }
+
+    /** Without this, a relay that takes the connection and then says nothing is never tried again. */
+    private fun giveUpUnlessOpen(ws: WebSocket) {
+        synchronized(connectLock) {
+            if (webSocket !== ws || isConnected) return
+            Log.d("RLC", "[Relay] ${config.url} didn't open within ${openWithinMs}ms")
+            connectionLost(ws, ConsoleLogType.CONN_FAILURE, "No answer after ${openWithinMs / 1000}s")
+            synchronized(sendLock) { ws.cancel() }
         }
     }
 
