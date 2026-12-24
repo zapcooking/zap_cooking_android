@@ -40,11 +40,10 @@ class HiddenBitesList(
     private val fetch: suspend () -> HiddenBites,
     private val nowMs: () -> Long = System::currentTimeMillis,
 ) {
-    private val _hidden = MutableStateFlow(
-        prefs.getString(LIST, null)
-            ?.let { runCatching { json.decodeFromString(HiddenBites.serializer(), it) }.getOrNull() }
-            ?: HiddenBites.NONE
-    )
+    private val saved = prefs.getString(LIST, null)
+        ?.let { runCatching { json.decodeFromString(HiddenBites.serializer(), it) }.getOrNull() }
+    private var hasCopy = saved != null
+    private val _hidden = MutableStateFlow(saved ?: HiddenBites.NONE)
     val hidden: StateFlow<HiddenBites> = _hidden
 
     private val mutex = Mutex()
@@ -53,7 +52,7 @@ class HiddenBitesList(
     suspend fun refresh() = mutex.withLock {
         // Below zero when the phone's clock was set back.
         val age = nowMs() - prefs.getLong(FETCHED_AT, Long.MIN_VALUE / 2)
-        if (prefs.contains(LIST) && age in 0 until FRESH_MS) return@withLock
+        if (hasCopy && age in 0 until FRESH_MS) return@withLock
         val fresh = try {
             fetch()
         } catch (e: CancellationException) {
@@ -66,6 +65,7 @@ class HiddenBitesList(
             .putString(LIST, json.encodeToString(HiddenBites.serializer(), fresh))
             .putLong(FETCHED_AT, nowMs())
             .apply()
+        hasCopy = true
         _hidden.value = fresh
     }
 
