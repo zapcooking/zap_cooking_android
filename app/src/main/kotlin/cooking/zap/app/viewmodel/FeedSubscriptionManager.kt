@@ -89,13 +89,18 @@ class FeedSubscriptionManager(
         private const val HASHTAG_BATCH_SIZE = 10
         /** Longer than [EventRepository] takes to put posts it was given on screen. */
         private const val RELAY_FEED_SETTLE_MS = 300L
+
+        private const val RELAY_LOAD_MORE = "relay-loadmore"
+
+        /** Whether [subId] asks for an older page of OnlyFood, a relay or a relay set. */
+        fun isRelayLoadMore(subId: String): Boolean = subId.startsWith("$RELAY_LOAD_MORE-")
     }
 
     init {
         // Relay feed subs bypass RelayPool's seen-event dedup so events already
         // received by the main feed subscription can still appear in relay feeds.
         relayPool.registerDedupBypass("relay-feed-")
-        relayPool.registerDedupBypass("relay-loadmore")
+        relayPool.registerDedupBypass("$RELAY_LOAD_MORE-")
         relayPool.registerDedupBypass("trending-feed-")
     }
 
@@ -158,6 +163,9 @@ class FeedSubscriptionManager(
     /** How far back OnlyFood has been read. Cleared together with the posts on screen. */
     private val onlyFoodPages = SavedPostPages()
     private var loadMoreJob: Job? = null
+    private var relayPage = 0
+    /** The older page being read now. */
+    private var relayLoadMoreSubId = RELAY_LOAD_MORE
 
     // Batched engagement state (Steps 2-4)
     private var engagementGeneration = 0
@@ -756,9 +764,10 @@ class FeedSubscriptionManager(
             FeedType.RELAY -> {
                 val oldest = eventRepo.getOldestRelayFeedTimestamp() ?: run { isLoadingMore = false; return }
                 val relaySet = _selectedRelaySet.value
+                val subId = nextRelayLoadMoreSubId()
                 if (relaySet != null) {
                     val filter = Filter(kinds = FEED_KINDS, until = oldest - 1, limit = 50)
-                    val msg = ClientMessage.req("relay-loadmore", filter)
+                    val msg = ClientMessage.req(subId, filter)
                     for (setUrl in relaySet.relays) {
                         relayPool.sendToRelayOrEphemeral(setUrl, msg, skipBadCheck = true)
                     }
@@ -766,7 +775,7 @@ class FeedSubscriptionManager(
                     val url = _selectedRelay.value
                     if (url != null) {
                         val filter = Filter(kinds = FEED_KINDS, until = oldest - 1, limit = 50)
-                        relayPool.sendToRelayOrEphemeral(url, ClientMessage.req("relay-loadmore", filter), skipBadCheck = true)
+                        relayPool.sendToRelayOrEphemeral(url, ClientMessage.req(subId, filter), skipBadCheck = true)
                     } else { isLoadingMore = false; return }
                 }
             }
@@ -818,8 +827,9 @@ class FeedSubscriptionManager(
             FeedType.LIVE_VIDEO -> return  // paged by live discovery, not notes
         }
 
-        // RELAY pages the isolated relay feed via "relay-loadmore", as ONLY_FOOD does in loadMoreOnlyFood.
-        val loadMoreSubId = if (_feedType.value == FeedType.RELAY) "relay-loadmore" else "loadmore"
+        // RELAY pages the isolated relay feed, as ONLY_FOOD does in loadMoreOnlyFood.
+        val pagesRelay = _feedType.value == FeedType.RELAY
+        val loadMoreSubId = if (pagesRelay) relayLoadMoreSubId else "loadmore"
         val job = scope.launch {
             val feedBefore = if (isRelayBackedFeed()) {
                 eventRepo.relayFeed.value.toList()
@@ -846,7 +856,7 @@ class FeedSubscriptionManager(
 
             isLoadingMore = false
         }
-        if (loadMoreSubId == "relay-loadmore") loadMoreJob = job
+        if (pagesRelay) loadMoreJob = job
     }
 
     private fun loadMoreOnlyFood() {
@@ -856,10 +866,12 @@ class FeedSubscriptionManager(
             val before = eventRepo.relayFeed.value.map { it.id }.toSet()
             val answered = onlyFoodPages.loadOlder(eventRepo::getOldestRelayFeedTimestamp) { until, since ->
                 val filter = Filter(kinds = ONLY_FOOD_KINDS, tTags = FoodHashtags.ALL, since = since, until = until, limit = 100)
-                postReader.read("relay-loadmore", ONLY_FOOD_RELAYS, listOf(filter))
-                    .also { delay(RELAY_FEED_SETTLE_MS) }
+                val subId = nextRelayLoadMoreSubId()
+                postReader.read(subId, ONLY_FOOD_RELAYS, listOf(filter)).also {
+                    delay(RELAY_FEED_SETTLE_MS)
+                    subManager.closeSubscription(subId)
+                }
             }
-            subManager.closeSubscription("relay-loadmore")
             val new = eventRepo.relayFeed.value.filter { it.id !in before }
             if (new.isNotEmpty()) subscribeEngagementForEvents(new)
             if (!answered) delay(3_000) // don't hammer relays that are down
@@ -867,13 +879,20 @@ class FeedSubscriptionManager(
         }
     }
 
+    /**
+     * Every page gets its own name. A relay can answer a page twice, and with one name for all
+     * of them a late second answer would end the next page early.
+     */
+    private fun nextRelayLoadMoreSubId(): String =
+        "$RELAY_LOAD_MORE-${++relayPage}".also { relayLoadMoreSubId = it }
+
     /** The feed on screen changes: an older page still on its way must not land in the next one. */
     private fun stopRelayLoadMore() {
         val job = loadMoreJob ?: return
         loadMoreJob = null
         if (!job.isActive) return
         job.cancel()
-        relayPool.closeOnAllRelays("relay-loadmore")
+        relayPool.closeOnAllRelays(relayLoadMoreSubId)
         isLoadingMore = false
     }
 
