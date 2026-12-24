@@ -327,6 +327,7 @@ class MetadataFetcher(
         }
 
         scope.launch(processingContext) {
+            hinted.clear()
             try {
                 awaitAddressable(answers, hinted, asked, onDone = { relayPool.closeExceptOn(subId, hinted) }) {
                     it.kind in kinds && it.pubkey == author &&

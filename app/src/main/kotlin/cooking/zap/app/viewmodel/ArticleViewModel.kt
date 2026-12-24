@@ -96,7 +96,7 @@ class ArticleViewModel : ViewModel() {
             val event = eventRepo.findAddressableEvent(kind, author, dTag)
                 // Coming back to the app drops every request, so ask again after each reconnect
                 // until it's found, also when an earlier try already gave up.
-                ?: relayPool.reconnects.mapLatest {
+                ?: kotlinx.coroutines.flow.flow { emit(0L); kotlinx.coroutines.awaitCancellation() }.mapLatest {
                     _isLoading.value = _article.value == null
                     requestArticle(kind, author, dTag, eventRepo, recipeRepo, relayHints)
                         .also { if (it == null) _isLoading.value = false }
