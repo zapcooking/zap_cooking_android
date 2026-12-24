@@ -52,6 +52,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Close
 import cooking.zap.app.nostr.Nip30
 import cooking.zap.app.nostr.toNpub
+import cooking.zap.app.ui.component.MemberBadgeIcon
 import cooking.zap.app.ui.component.Nip05Badge
 import cooking.zap.app.ui.component.RichContent
 import cooking.zap.app.ui.component.parseImetaTags
@@ -111,6 +112,8 @@ import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.ContactRepository
 import cooking.zap.app.repo.EventRepository
+import cooking.zap.app.repo.MemberBadge
+import cooking.zap.app.repo.MemberBadgeRepository
 import cooking.zap.app.repo.Nip05Repository
 import cooking.zap.app.repo.Nip05Status
 import cooking.zap.app.repo.RelayInfoRepository
@@ -186,6 +189,7 @@ fun UserProfileScreen(
     profilePubkey: String = "",
     relayInfoRepo: RelayInfoRepository? = null,
     nip05Repo: Nip05Repository? = null,
+    memberBadgeRepo: MemberBadgeRepository? = null,
     listedIds: Set<String> = emptySet(),
     pinnedIds: Set<String> = emptySet(),
     onTogglePin: (String) -> Unit = {},
@@ -263,6 +267,9 @@ fun UserProfileScreen(
     val translationVersion by translationRepo?.version?.collectAsState() ?: remember { mutableIntStateOf(0) }
     val relaySourceVersion by eventRepo?.relaySourceVersion?.collectAsState() ?: remember { mutableIntStateOf(0) }
     val pollVoteVersion by eventRepo?.pollVoteVersion?.collectAsState() ?: remember { mutableIntStateOf(0) }
+
+    val memberBadges by memberBadgeRepo?.badges?.collectAsState() ?: remember { mutableStateOf(emptyMap<String, MemberBadge>()) }
+    LaunchedEffect(profilePubkey) { memberBadgeRepo?.look(profilePubkey) }
 
     var zapTargetEvent by remember { mutableStateOf<NostrEvent?>(null) }
     var zapAnimatingIds by remember { mutableStateOf(emptySet<String>()) }
@@ -639,6 +646,7 @@ fun UserProfileScreen(
                     onEditProfile = onEditProfile,
                     onToggleFollow = { viewModel.toggleFollow(contactRepo, relayPool, signer) },
                     nip05Repo = nip05Repo,
+                    memberBadge = memberBadges[profilePubkey.lowercase()],
                     pubkey = profilePubkey,
                     eventRepo = eventRepo,
                     onNavigateToProfile = onNavigateToProfile,
@@ -1412,6 +1420,7 @@ private fun ProfileHeader(
     onEditProfile: () -> Unit,
     onToggleFollow: () -> Unit,
     nip05Repo: Nip05Repository? = null,
+    memberBadge: MemberBadge? = null,
     pubkey: String = "",
     eventRepo: EventRepository? = null,
     onNavigateToProfile: ((String) -> Unit)? = null,
@@ -1563,8 +1572,11 @@ private fun ProfileHeader(
             Text(
                 text = profile?.displayString ?: "",
                 style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurface,
+                // A long name wraps instead of pushing what follows off the screen.
+                modifier = Modifier.weight(1f, fill = false)
             )
+            memberBadge?.let { MemberBadgeIcon(it) }
             if (followsYou) {
                 Text(
                     text = stringResource(R.string.profile_follows_you),

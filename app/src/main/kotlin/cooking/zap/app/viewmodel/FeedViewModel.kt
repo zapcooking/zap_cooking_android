@@ -400,6 +400,9 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
 
     /** zap.cooking backend client (membership today; Phase 2 AI endpoints). */
     val zapCookingApi = cooking.zap.app.api.ZapCookingApi()
+    val memberBadgeRepo = cooking.zap.app.repo.MemberBadgeRepository(viewModelScope) {
+        zapCookingApi.getMemberBadgeAnswer(it)
+    }
 
     /** Keeps the cook's private message inbox (kind 10050) on a relay that exists. */
     val inboxMover: cooking.zap.app.repo.InboxMover = cooking.zap.app.repo.InboxMover(

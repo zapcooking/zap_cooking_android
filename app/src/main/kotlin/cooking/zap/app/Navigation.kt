@@ -1872,6 +1872,7 @@ fun WispNavHost(
                 profilePubkey = pubkey,
                 relayInfoRepo = feedViewModel.relayInfoRepo,
                 nip05Repo = feedViewModel.nip05Repo,
+                memberBadgeRepo = feedViewModel.memberBadgeRepo,
                 listedIds = profileListedIds,
                 pinnedIds = profilePinnedIds,
                 onTogglePin = { eventId -> feedViewModel.togglePin(eventId) },
