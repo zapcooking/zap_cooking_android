@@ -1,122 +1,224 @@
 package cooking.zap.app.repo
 
 import android.content.Context
+import android.content.SharedPreferences
 import cooking.zap.app.nostr.MuteList
 import cooking.zap.app.nostr.Nip51
 import cooking.zap.app.nostr.Nip53
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.map
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonPrimitive
 
-/**
- * The signed-in member's mutes, as one open copy of the app uses them. Every copy with the
- * same account shares its [AccountMutes], so a block in one counts in all of them.
- *
- * A change here shows and is saved at once. [MuteListPublisher] publishes it.
- */
 class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
-    private val accounts = MutableStateFlow(AccountMutes.of(context, pubkeyHex))
-    internal val account: AccountMutes get() = accounts.value
+    private var prefs: SharedPreferences =
+        context.getSharedPreferences(prefsName(pubkeyHex), Context.MODE_PRIVATE)
 
-    // Read off the main thread too. Each is a set that never changes, so a reader always
-    // sees a whole one.
-    val blockedPubkeys: StateFlow<Set<String>> = Shown(accounts) { it.pubkeys }
-    val mutedWords: StateFlow<Set<String>> = Shown(accounts) { it.words }
-    val mutedThreads: StateFlow<Set<String>> = Shown(accounts) { it.threads }
-    val mutedHashtags: StateFlow<Set<String>> = Shown(accounts) { it.hashtags }
+    private val _blockedPubkeys = MutableStateFlow<Set<String>>(emptySet())
+    val blockedPubkeys: StateFlow<Set<String>> = _blockedPubkeys
 
-    /** For when nobody can decrypt it, as on a watch-only account. Its public entries count. */
+    private val _mutedWords = MutableStateFlow<Set<String>>(emptySet())
+    val mutedWords: StateFlow<Set<String>> = _mutedWords
+
+    private val _mutedThreads = MutableStateFlow<Set<String>>(emptySet())
+    val mutedThreads: StateFlow<Set<String>> = _mutedThreads
+
+    private val _mutedHashtags = MutableStateFlow<Set<String>>(emptySet())
+    val mutedHashtags: StateFlow<Set<String>> = _mutedHashtags
+
+    // Copy-on-write + @Volatile. These are read OFF the main thread — OnlyFood's
+    // confined collector calls isBlocked()/containsMutedWord(), and the main feed's
+    // background processing calls isThreadMuted(). Every mutation assigns a FRESH
+    // set instead of mutating in place, so a reader always iterates an immutable
+    // snapshot: no torn reads, no ConcurrentModificationException. @Volatile
+    // publishes the new reference to those reader threads.
+    @Volatile
+    private var blockedSet: Set<String> = emptySet()
+    @Volatile
+    private var wordSet: Set<String> = emptySet()
+    @Volatile
+    private var threadSet: Set<String> = emptySet()
+    @Volatile
+    private var hashtagSet: Set<String> = emptySet()
+    private var lastUpdated: Long = 0
+
+    init {
+        loadFromPrefs()
+    }
+
     fun loadFromEvent(event: NostrEvent) {
-        if (event.kind != Nip51.KIND_MUTE_LIST || !account.isNew(event)) return
-        if (event.content.isBlank()) account.accept(event, MuteListContents(event.tags, emptyList()))
-        else account.keepUnread(event)
+        if (event.kind != Nip51.KIND_MUTE_LIST) return
+        if (event.created_at <= lastUpdated) return
+        applyMutes(event.created_at, Nip51.parseMuteList(event), MuteList())
     }
 
     suspend fun loadFromEvent(event: NostrEvent, signer: NostrSigner) {
-        val account = account
-        if (event.kind != Nip51.KIND_MUTE_LIST || !account.isNew(event)) return
-        val contents = try {
-            MuteListContents.read(event, signer)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
-        }
-        if (contents != null) account.accept(event, contents) else account.keepUnread(event)
+        if (event.kind != Nip51.KIND_MUTE_LIST) return
+        if (event.created_at <= lastUpdated) return
+        val publicMutes = Nip51.parseMuteList(event)
+        val privateMutes = if (event.content.isNotBlank()) {
+            try {
+                val decrypted = signer.nip44Decrypt(event.content, signer.pubkeyHex)
+                Nip51.parsePrivateTags(decrypted)
+            } catch (_: Exception) {
+                MuteList()
+            }
+        } else MuteList()
+        applyMutes(event.created_at, publicMutes, privateMutes)
     }
 
     /**
      * Apply a mute list whose private items the caller already decrypted (a
      * Lazarus restore decrypts them for its review), so this copy covers
-     * them without asking the signer again.
+     * them without asking the signer again — the next mute edit rebuilds the
+     * whole list from it. Threads and hashtags count too: dropping them here
+     * would silently remove them on the next publish.
      */
     fun loadFromEvent(event: NostrEvent, privateTags: List<List<String>>) {
-        if (event.kind != Nip51.KIND_MUTE_LIST || !account.isNew(event)) return
-        account.accept(event, MuteListContents(event.tags, privateTags.map { tag -> JsonArray(tag.map { JsonPrimitive(it) }) }))
+        if (event.kind != Nip51.KIND_MUTE_LIST) return
+        if (event.created_at <= lastUpdated) return
+        applyMutes(event.created_at, Nip51.parseMuteList(event), privateTags.toMuteList())
     }
 
+    private fun applyMutes(createdAt: Long, publicMutes: MuteList, privateMutes: MuteList) {
+        blockedSet = (publicMutes.pubkeys + privateMutes.pubkeys).toSet()
+        wordSet = (publicMutes.words + privateMutes.words).toSet()
+        threadSet = (publicMutes.threads + privateMutes.threads).toSet()
+        hashtagSet = (publicMutes.hashtags + privateMutes.hashtags).toSet()
+        _blockedPubkeys.value = blockedSet
+        _mutedWords.value = wordSet
+        _mutedThreads.value = threadSet
+        _mutedHashtags.value = hashtagSet
+        lastUpdated = createdAt
+        saveToPrefs()
+    }
+
+    /**
+     * Apply a mute list whose private items the caller already decrypted (a
+     * Lazarus restore decrypts them for its review), so this copy covers
+     * them without asking the signer again — the next mute edit rebuilds the
+     * whole list from it.
+     */
     /** created_at of the mute list this copy was built from; 0 when none. */
-    fun lastUpdatedAt(): Long = account.date
+    fun lastUpdatedAt(): Long = lastUpdated
 
-    fun blockUser(pubkey: String) = account.change(MuteItem.of(MuteItem.ACCOUNT, pubkey), add = true)
+    fun blockUser(pubkey: String) {
+        blockedSet = blockedSet + pubkey
+        _blockedPubkeys.value = blockedSet
+        saveToPrefs()
+    }
 
-    fun unblockUser(pubkey: String) = account.change(MuteItem.of(MuteItem.ACCOUNT, pubkey), add = false)
+    fun unblockUser(pubkey: String) {
+        blockedSet = blockedSet - pubkey
+        _blockedPubkeys.value = blockedSet
+        saveToPrefs()
+    }
 
     /** Blocked by the member, or for everyone by the app ([APP_BLOCKED_PUBKEYS]). */
-    fun isBlocked(pubkey: String): Boolean = pubkey in blockedPubkeys.value || isAppBlocked(pubkey)
+    fun isBlocked(pubkey: String): Boolean = blockedSet.contains(pubkey) || isAppBlocked(pubkey)
 
-    fun addMutedWord(word: String) = account.change(MuteItem.of(MuteItem.WORD, word), add = true)
+    fun addMutedWord(word: String) {
+        wordSet = wordSet + word.lowercase()
+        _mutedWords.value = wordSet
+        saveToPrefs()
+    }
 
-    fun removeMutedWord(word: String) = account.change(MuteItem.of(MuteItem.WORD, word), add = false)
+    fun removeMutedWord(word: String) {
+        wordSet = wordSet - word.lowercase()
+        _mutedWords.value = wordSet
+        saveToPrefs()
+    }
 
     fun containsMutedWord(content: String): Boolean {
-        val words = mutedWords.value
+        // Snapshot the volatile reference once: the set is never mutated in place,
+        // so iterating this local can't observe a concurrent write.
+        val words = wordSet
         if (words.isEmpty()) return false
         val lower = content.lowercase()
         return words.any { lower.contains(it) }
     }
 
-    fun muteThread(rootEventId: String) = account.change(MuteItem.of(MuteItem.THREAD, rootEventId), add = true)
+    fun muteThread(rootEventId: String) {
+        threadSet = threadSet + rootEventId
+        _mutedThreads.value = threadSet
+        saveToPrefs()
+    }
 
-    fun unmuteThread(rootEventId: String) = account.change(MuteItem.of(MuteItem.THREAD, rootEventId), add = false)
+    fun unmuteThread(rootEventId: String) {
+        threadSet = threadSet - rootEventId
+        _mutedThreads.value = threadSet
+        saveToPrefs()
+    }
 
-    fun isThreadMuted(rootEventId: String): Boolean = rootEventId in mutedThreads.value
+    fun isThreadMuted(rootEventId: String): Boolean = threadSet.contains(rootEventId)
 
-    fun getBlockedPubkeys(): Set<String> = blockedPubkeys.value
+    fun getBlockedPubkeys(): Set<String> = blockedSet.toSet()
 
-    fun getMutedWords(): Set<String> = mutedWords.value
+    fun getMutedWords(): Set<String> = wordSet.toSet()
 
-    fun getMutedThreads(): Set<String> = mutedThreads.value
+    fun getMutedThreads(): Set<String> = threadSet.toSet()
 
-    fun getMutedHashtags(): Set<String> = mutedHashtags.value
+    fun getMutedHashtags(): Set<String> = hashtagSet.toSet()
 
-    /** Nobody is signed in here. The account's own mutes stay saved, for when it's back. */
+    fun forget(pubkeyHex: String) {}
+
     fun clear() {
-        accounts.value = AccountMutes(pubkey = null, prefs = null)
+        _blockedPubkeys.value = emptySet()
+        _mutedWords.value = emptySet()
+        _mutedThreads.value = emptySet()
+        _mutedHashtags.value = emptySet()
+        blockedSet = emptySet()
+        wordSet = emptySet()
+        threadSet = emptySet()
+        hashtagSet = emptySet()
+        lastUpdated = 0
+        prefs.edit().clear().apply()
     }
 
     fun reload(pubkeyHex: String?) {
-        accounts.value = AccountMutes.of(context, pubkeyHex)
+        clear()
+        prefs = context.getSharedPreferences(prefsName(pubkeyHex), Context.MODE_PRIVATE)
+        loadFromPrefs()
     }
 
-    /** [pubkeyHex] was removed from this phone, so its mutes go too. */
-    fun forget(pubkeyHex: String) = AccountMutes.of(context, pubkeyHex).forget()
+    private fun saveToPrefs() {
+        prefs.edit()
+            .putStringSet("blocked_pubkeys", blockedSet.toSet())
+            .putStringSet("muted_words", wordSet.toSet())
+            .putStringSet("muted_threads", threadSet.toSet())
+            .putStringSet("muted_hashtags", hashtagSet.toSet())
+            .putLong("mute_updated", lastUpdated)
+            .apply()
+    }
+
+    private fun loadFromPrefs() {
+        lastUpdated = prefs.getLong("mute_updated", 0)
+        val pubkeys = prefs.getStringSet("blocked_pubkeys", null)
+        if (pubkeys != null) {
+            blockedSet = pubkeys.toSet()
+            _blockedPubkeys.value = blockedSet
+        }
+        val words = prefs.getStringSet("muted_words", null)
+        if (words != null) {
+            wordSet = words.toSet()
+            _mutedWords.value = wordSet
+        }
+        val threads = prefs.getStringSet("muted_threads", null)
+        if (threads != null) {
+            threadSet = threads.toSet()
+            _mutedThreads.value = threadSet
+        }
+        val hashtags = prefs.getStringSet("muted_hashtags", null)
+        if (hashtags != null) {
+            hashtagSet = hashtags.toSet()
+            _mutedHashtags.value = hashtagSet
+        }
+    }
 
     companion object {
         /**
          * Accounts blocked everywhere in the app, for every member. Kept apart from the
-         * member's own [blockedPubkeys]: that one is saved, published as their mute list and
+         * member's own [blockedSet]: that one is saved, published as their mute list and
          * shown on the Safety screen, and these must never be.
          */
         internal val APP_BLOCKED_PUBKEYS: Set<String> = setOf(
@@ -137,20 +239,26 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
             (event.kind == Nip53.KIND_LIVE_ACTIVITY && event.tags.any {
                 it.size >= 4 && it[0] == "p" && it[3].equals("Host", ignoreCase = true) && isAppBlocked(it[1])
             })
+
+        private fun prefsName(pubkeyHex: String?): String =
+            if (pubkeyHex != null) "wisp_mutes_$pubkeyHex" else "wisp_mutes"
     }
 }
 
-/** One part of what the account in use has muted. Follows it when the account changes. */
-@OptIn(ExperimentalCoroutinesApi::class, ExperimentalForInheritanceCoroutinesApi::class)
-private class Shown(
-    private val accounts: StateFlow<AccountMutes>,
-    private val part: (MuteList) -> Set<String>,
-) : StateFlow<Set<String>> {
-    override val value: Set<String> get() = part(accounts.value.shown.value)
-    override val replayCache: List<Set<String>> get() = listOf(value)
-
-    override suspend fun collect(collector: FlowCollector<Set<String>>): Nothing {
-        accounts.flatMapLatest { it.shown }.map { part(it) }.distinctUntilChanged().collect(collector)
-        awaitCancellation()
+/** Decrypted mute items a caller already holds (a Lazarus restore), as a [MuteList]. */
+private fun List<List<String>>.toMuteList(): MuteList {
+    val pubkeys = mutableSetOf<String>()
+    val words = mutableSetOf<String>()
+    val threads = mutableSetOf<String>()
+    val hashtags = mutableSetOf<String>()
+    for (tag in this) {
+        if (tag.size < 2) continue
+        when (tag[0]) {
+            "p" -> pubkeys.add(tag[1])
+            "word" -> words.add(tag[1])
+            "e" -> threads.add(tag[1])
+            "t" -> hashtags.add(tag[1])
+        }
     }
+    return MuteList(pubkeys, words, threads, hashtags)
 }

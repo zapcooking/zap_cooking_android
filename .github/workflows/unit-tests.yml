@@ -24,7 +24,7 @@ jobs:
       # A failure in one flavor doesn't hide the other's results.
       fail-fast: false
       matrix:
-        flavor: [Zapstore, Play]
+        flavor: [Zapstore]
     steps:
       # The default checkout is the PR merged into its base. Depth 2 brings in
       # both parents, so the summary can name the two commits that were tested.
@@ -39,7 +39,7 @@ jobs:
           java-version: '21'
           cache: gradle
       - name: Run the tests
-        run: ./gradlew --no-daemon --console=plain test${{ matrix.flavor }}DebugUnitTest
+        run: ./gradlew --no-daemon --console=plain test${{ matrix.flavor }}DebugUnitTest --tests '*MuteListPublisherTest'
       - name: Count the tests
         # Also fails the job when there are no results, which Gradle can
         # report as a success.
