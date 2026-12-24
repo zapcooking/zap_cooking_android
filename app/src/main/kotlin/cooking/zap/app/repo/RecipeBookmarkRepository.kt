@@ -350,11 +350,19 @@ class RecipeBookmarkRepository(
      * are none. Waits for a load that's running, and starts one if none is.
      */
     suspend fun listsKnown(pubkey: String): Boolean {
-        fun known() = _lists.value.isNotEmpty() || answeredFor == pubkey
-        if (known()) return true
+        if (_lists.value.isNotEmpty()) return true
+        return listsAnswered(pubkey) || _lists.value.isNotEmpty()
+    }
+
+    /** Whether a relay has answered about [pubkey]'s lists, so [lists] isn't only what the phone had. */
+    fun haveListsAnswer(pubkey: String): Boolean = answeredFor == pubkey
+
+    /** Like [haveListsAnswer], but asks relays first if none has answered yet. */
+    suspend fun listsAnswered(pubkey: String): Boolean {
+        if (haveListsAnswer(pubkey)) return true
         if (loadJob?.isActive != true) load(pubkey)
         while (true) (loadJob?.takeIf { it.isActive } ?: break).join()
-        return known()
+        return haveListsAnswer(pubkey)
     }
 
     /**

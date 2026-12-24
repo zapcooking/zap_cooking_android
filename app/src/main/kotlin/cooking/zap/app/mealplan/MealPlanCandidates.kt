@@ -59,8 +59,21 @@ object MealPlanCandidates {
         val a: String get() = recipe.a
     }
 
-    /** What a search found. [incomplete] means some recipes couldn't be loaded, so none isn't an answer. */
-    data class Discovery(val candidates: List<Candidate>, val incomplete: Boolean = false)
+    /**
+     * What a search found. [incomplete] means some recipes couldn't be loaded, so none isn't an answer.
+     *
+     * [askRelays] is set when a saved list came only from the phone. It searches again after asking
+     * relays for the list, for when nothing here fits: a relay may have a newer one.
+     */
+    data class Discovery(
+        val candidates: List<Candidate>,
+        val incomplete: Boolean = false,
+        val askRelays: (suspend () -> Discovery)? = null,
+    ) {
+        /** At most [limit] candidates, also after [askRelays]. */
+        fun take(limit: Int): Discovery =
+            copy(candidates = candidates.take(limit), askRelays = askRelays?.let { ask -> suspend { ask().take(limit) } })
+    }
 
     /**
      * Build a candidate from the RAW EVENT. Returns null when the coordinate
@@ -108,6 +121,7 @@ object MealPlanCandidates {
     /**
      * Run [loaders] concurrently. A thrown loader degrades to empty and
      * incomplete rather than failing the whole run (web `discoverRecipesForPlanning` `all`).
+     * [Discovery.askRelays] of the result runs only those loaders again that have one.
      */
     suspend fun mergeLoaders(loaders: List<suspend () -> Discovery>): Discovery =
         coroutineScope {
@@ -122,7 +136,13 @@ object MealPlanCandidates {
                     }
                 }
             }.awaitAll()
-            Discovery(mergeFirstSeen(results.map { it.candidates }), results.any { it.incomplete })
+            Discovery(
+                candidates = mergeFirstSeen(results.map { it.candidates }),
+                incomplete = results.any { it.incomplete },
+                askRelays = if (results.all { it.askRelays == null }) null else suspend {
+                    mergeLoaders(results.map { found -> found.askRelays ?: suspend { found } })
+                },
+            )
         }
 
     /**

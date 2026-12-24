@@ -285,6 +285,27 @@ class MealPlanCandidatesTest {
         assertTrue("the one that failed isn't an empty one", merged.incomplete)
     }
 
+    /** With every source: the saved list is asked for again, the rest is kept, and the limit still holds. */
+    @Test
+    fun mergeLoaders_askingRelays_repeatsOnlyTheSavedPart() = runBlocking {
+        val old = candidate("pasta", "Old")
+        val new = candidate("soup", "New")
+        val explore = candidate("salad", "Explore")
+        var exploreRuns = 0
+        val first = MealPlanCandidates.mergeLoaders(
+            listOf(
+                { MealPlanCandidates.Discovery(listOf(old), askRelays = { MealPlanCandidates.Discovery(listOf(new, old)) }) },
+                { exploreRuns++; MealPlanCandidates.Discovery(listOf(explore)) },
+            ),
+        )
+        assertEquals(listOf(old, explore), first.candidates)
+        val again = first.askRelays!!()
+        assertEquals(listOf(new, old, explore), again.candidates)
+        assertEquals(1, exploreRuns)
+        assertNull("only once", again.askRelays)
+        assertEquals(listOf(new, old), first.take(2).askRelays!!().candidates)
+    }
+
     // --- saved fill ---
 
     @Test
