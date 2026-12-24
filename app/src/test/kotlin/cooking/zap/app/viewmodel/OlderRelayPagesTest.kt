@@ -6,6 +6,7 @@ import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.PostRead
+import cooking.zap.app.relay.PostReader
 import cooking.zap.app.relay.PostRelays
 import cooking.zap.app.relay.RelayHealthTracker
 import cooking.zap.app.relay.RelayPool
@@ -20,6 +21,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -81,9 +83,17 @@ class OlderRelayPagesTest {
         assertEquals(posts.take(101), repo.relayFeed.value)
 
         val firstPage = pageRequests().first()
-        relays.sendsFirst = { listOf("""["EOSE","$firstPage"]""") }
-        repeat(3) { loadOlderPage() }
+        // The relays are slow with the second page, and meanwhile end the first one again.
+        relays.all = FakeRelays.Mode.SILENT
+        val before = pageRequests().size
+        val page = startOlderPage()
+        until("both relays are asked") { pageRequests().size >= before + 2 }
+        endedAgain(firstPage)
+        until("the page ends") { !page.isActive }
 
+        // That page brought nothing, but it isn't the end: scrolling again finds the rest.
+        relays.all = FakeRelays.Mode.ANSWERS
+        repeat(3) { loadOlderPage() }
         assertEquals(posts.size, repo.relayFeed.value.size)
         assertEquals(posts, repo.relayFeed.value)
     }
@@ -161,6 +171,14 @@ class OlderRelayPagesTest {
         (signals as MutableSharedFlow<String>).tryEmit(subId)
     }
 
+    /** Both relays say once more that they sent all of [subId], to whoever still reads that name. */
+    private fun endedAgain(subId: String) {
+        val watched = RelayPool::class.java.getDeclaredField("watched").apply { isAccessible = true }.get(relays.pool)
+        @Suppress("UNCHECKED_CAST")
+        val reader = (watched as Map<String, Channel<RelayPool.RelayAnswer>>)[subId] ?: return
+        for (url in PostRelays.HASHTAGS) reader.trySend(RelayPool.RelayAnswer(url, event = null))
+    }
+
     private fun until(what: String, check: () -> Boolean) = runBlocking {
         try { withTimeout(20_000) { while (!check()) delay(20) } } catch (e: Exception) { throw AssertionError("never: $what", e) }
     }
@@ -195,9 +213,12 @@ class OlderRelayPagesTest {
             }
         }
         val made = constructor.newInstance(*args.toTypedArray()) as FeedSubscriptionManager
+        set(made, "postReader", PostReader(relays.pool, timeoutMs = 2_000))
         // Reactions and zaps for new posts need the parts left empty, so none are asked for here.
-        FeedSubscriptionManager::class.java.getDeclaredField("engagedEventIds").apply { isAccessible = true }
-            .set(made, object : LinkedHashSet<String>() { override fun add(element: String) = false })
+        set(made, "engagedEventIds", object : LinkedHashSet<String>() { override fun add(element: String) = false })
         return made
     }
+
+    private fun set(on: FeedSubscriptionManager, name: String, value: Any) =
+        FeedSubscriptionManager::class.java.getDeclaredField(name).apply { isAccessible = true }.set(on, value)
 }
