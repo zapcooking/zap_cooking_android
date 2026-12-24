@@ -11,6 +11,7 @@ import cooking.zap.app.viewmodel.FeedViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import java.util.concurrent.ConcurrentHashMap
 
 /** The app's repositories behind the Bites screen. */
 object BitesWiring {
@@ -39,9 +40,18 @@ object BitesWiring {
         return found.clip
     }
 
+    private val linkRelays = ConcurrentHashMap<String, List<String>>()
+
+    /** A post was opened by a link naming these relays. Deleting it from any screen has to reach them. */
+    fun openedByLink(id: String, relays: List<String>) {
+        if (relays.isNotEmpty()) linkRelays[id] = relays
+    }
+
+    fun relaysInLink(id: String): List<String> = linkRelays[id].orEmpty()
+
     /** Where a clip was seen, and what its link names. */
-    fun seenOn(app: FeedViewModel, clip: NostrEvent, linkRelays: List<String> = emptyList()): List<String> =
-        linkRelays + app.eventRepo.getEventRelays(clip.id)
+    fun seenOn(app: FeedViewModel, clip: NostrEvent, hint: String? = null): List<String> =
+        listOfNotNull(hint) + relaysInLink(clip.id) + app.eventRepo.getEventRelays(clip.id)
 
     fun sources(context: Context, app: FeedViewModel): BitesViewModel.Sources {
         val hidden = hiddenList(context, app)

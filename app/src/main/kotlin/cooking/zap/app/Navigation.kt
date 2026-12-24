@@ -2723,6 +2723,7 @@ fun WispNavHost(
             val threadViewModel: ThreadViewModel = viewModel()
             LaunchedEffect(eventId) {
                 feedViewModel.pauseEngagement()
+                if (biteDeletion != null) BitesWiring.openedByLink(eventId, linkRelays)
                 threadViewModel.loadThread(
                     eventId = eventId,
                     eventRepo = feedViewModel.eventRepo,
@@ -2806,7 +2807,7 @@ fun WispNavHost(
                 val clip = remember(eventId) { arrayOfNulls<NostrEvent>(1) }
                 threadRoot?.takeIf { it.id == eventId && BiteRules.isClipKind(it.kind) }?.let { clip[0] = it }
                 val bitePage = cooking.zap.app.ui.screen.rememberBitePage(
-                    clip[0], { BitesWiring.seenOn(feedViewModel, it, linkRelays) }, biteDeletion, BitesWiring.deleted, eventId,
+                    clip[0], { BitesWiring.seenOn(feedViewModel, it) }, biteDeletion, BitesWiring.deleted, eventId,
                 )
                 if (bitePage.page != BitePage.SHOWN) {
                     cooking.zap.app.ui.screen.BitePageScreen(
@@ -3642,7 +3643,7 @@ fun WispNavHost(
             val isBite = FeatureFlags.BITES_ENABLED && BiteRules.isClipKind(linkedBite?.kind)
             if (biteDeletion != null) {
                 val bitePage = cooking.zap.app.ui.screen.rememberBitePage(
-                    linkedBite?.takeIf { isBite }, { BitesWiring.seenOn(feedViewModel, it, listOfNotNull(relayHint)) },
+                    linkedBite?.takeIf { isBite }, { BitesWiring.seenOn(feedViewModel, it, relayHint) },
                     biteDeletion, BitesWiring.deleted, link = "$kind:$author:$dTag",
                 )
                 if (bitePage.page != BitePage.SHOWN) {
@@ -3664,7 +3665,7 @@ fun WispNavHost(
                 onMoreBites = if (isBite) ({ navController.navigate(Routes.BITES) { launchSingleTop = true } }) else null,
                 onDelete = deleteBite?.let { delete ->
                     linkedBite?.takeIf { isBite && canDeleteBites && it.pubkey == feedViewModel.getUserPubkey() }
-                        ?.let { clip -> { delete(clip, BitesWiring.seenOn(feedViewModel, clip, listOfNotNull(relayHint))) } }
+                        ?.let { clip -> { delete(clip, BitesWiring.seenOn(feedViewModel, clip, relayHint)) } }
                 },
                 eventRepo = feedViewModel.eventRepo,
                 onBack = { navController.popBackStack() },

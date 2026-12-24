@@ -7,6 +7,8 @@ import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.SignerRejectedException
 import cooking.zap.app.relay.FakeRelays
+import cooking.zap.app.ui.screen.BitePageState
+import cooking.zap.app.ui.screen.bitePageState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
@@ -221,6 +223,36 @@ class BiteDeletionTest {
         }
         val byBen = event(5, now, listOf(listOf("a", "34236:$anaHex:x")), by = ben)
         assertFalse(BiteRules.names(byBen, "34236:$anaHex:x"))
+    }
+
+    @Test fun `once deleted, a clip stays deleted on its page, and a newer version still opens`() {
+        val old = clip("x", now - 90)
+        val new = clip("x", now - 10)
+        val link = "34236:$anaHex:x"
+        fun page(clip: NostrEvent?, gone: String? = null, shown: String? = null) = bitePageState(clip, link, gone, shown, emptyList()).page
+        assertEquals(BitePage.CHECKING, page(old))
+        assertEquals(BitePage.SHOWN, page(old, shown = old.id))
+        assertEquals(BitePage.DELETED, page(old, gone = old.id, shown = old.id))
+        assertEquals("not found again", BitePage.DELETED, page(null, gone = old.id))
+        assertEquals(BitePage.CHECKING, page(new, gone = old.id, shown = old.id))
+        assertEquals(BitePage.SHOWN, page(new, gone = old.id, shown = new.id))
+        assertEquals("not a Bite, or still loading", BitePage.SHOWN, page(null))
+    }
+
+    @Test fun `the cook's own deletion shows at once, also when the clip can't be found`() {
+        val clip = clip("x")
+        val mine = listOf(request(listOf(clip)))
+        for (found in listOf(clip, null)) {
+            assertEquals(BitePageState(BitePage.DELETED, byYou = true), bitePageState(found, "34236:$anaHex:x", null, clip.id, mine))
+        }
+    }
+
+    @Test fun `the relays in a clip's link are kept for deleting it`() {
+        val id = clip(kind = 22).id
+        BitesWiring.openedByLink(id, listOf(hint))
+        BitesWiring.openedByLink(id, emptyList())
+        assertEquals(listOf(hint), BitesWiring.relaysInLink(id))
+        assertEquals(emptyList<String>(), BitesWiring.relaysInLink(clip().id))
     }
 
     @Test fun `a clip is found on the relay its link names, however slow the others are`() = runBlocking {

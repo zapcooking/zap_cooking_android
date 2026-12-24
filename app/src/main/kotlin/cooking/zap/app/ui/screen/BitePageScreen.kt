@@ -51,17 +51,34 @@ fun rememberBitePage(
     link: String,
 ): BitePageState {
     val mine by deleted.collectAsState()
-    if (clip == null) {
-        val gone = mine.any { BiteRules.names(it, link) }
-        return BitePageState(if (gone) BitePage.DELETED else BitePage.SHOWN, byYou = gone)
+    // Both are kept while the cook is on another screen: coming back doesn't start over.
+    var goneId by rememberSaveable(link) { mutableStateOf<String?>(null) }
+    var shownId by rememberSaveable(link) { mutableStateOf<String?>(null) }
+    LaunchedEffect(clip?.id) {
+        if (clip == null || clip.id == goneId) return@LaunchedEffect
+        deletion.watch(clip, seenOn(clip)).collect {
+            if (it == BitePage.SHOWN) shownId = clip.id
+            if (it == BitePage.DELETED) goneId = clip.id
+        }
     }
-    // Kept while the cook is on another screen: coming back asks again, without the wait.
-    var page by rememberSaveable(clip.id) { mutableStateOf(BitePage.CHECKING) }
-    LaunchedEffect(clip.id) {
-        deletion.watch(clip, seenOn(clip)).collect { if (it != BitePage.CHECKING) page = it }
+    return bitePageState(clip, link, goneId, shownId, mine)
+}
+
+/**
+ * @param goneId the version last found to be deleted. It stays so, whatever a relay says or
+ * doesn't say later. A newer version at the same address has another id, and still opens.
+ * @param shownId the version last found not to be.
+ */
+internal fun bitePageState(
+    clip: NostrEvent?, link: String, goneId: String?, shownId: String?, mine: List<NostrEvent>,
+): BitePageState {
+    val byYou = mine.any { if (clip == null) BiteRules.names(it, link) else BiteRules.isDeletedBy(it, clip) }
+    val gone = byYou || (goneId != null && (clip == null || clip.id == goneId))
+    return when {
+        gone -> BitePageState(BitePage.DELETED, byYou)
+        clip == null || clip.id == shownId -> BitePageState(BitePage.SHOWN)
+        else -> BitePageState(BitePage.CHECKING)
     }
-    if (mine.any { BiteRules.isDeletedBy(it, clip) }) return BitePageState(BitePage.DELETED, byYou = true)
-    return BitePageState(page)
 }
 
 /** In place of a clip that was deleted, or while that's being checked. */
