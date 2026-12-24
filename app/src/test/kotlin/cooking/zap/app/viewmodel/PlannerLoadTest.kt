@@ -1733,6 +1733,8 @@ class PlannerLoadTest {
         val vm = reopen(old)
         open(vm)
         assertAsksSoupOrPizza(awaitNewer(vm))
+        // The load is over, without an answer. Otherwise it could still get one below.
+        withTimeout(10_000) { vm.staleWeeks.first { week in it } }
         vm.keepMine(week)
         assertEquals(listOf("Pizza", "Ramen"), saved())
         goOnline()
