@@ -67,6 +67,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.NonCancellable
@@ -2215,16 +2216,15 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             var sentToAll = false
             try {
                 val req = ClientMessage.req(subId, filter)
-                var reqSent = relayPool.sendToWriteRelays(req)
-                if (reqSent == 0 && relayPool.ensureWriteRelaysConnected(2_000) > 0) {
-                    reqSent = relayPool.sendToWriteRelays(req)
-                }
-                if (reqSent == 0) {
-                    relayPool.sendToAllRelays(req)
-                    sentToAll = true
-                }
+                relayPool.ensureWriteRelaysConnected(2_000)
                 withTimeoutOrNull(2_000) {
-                    relayPool.events.collect { event ->
+                    // Asked only once this is listening, or a quick relay's answer is missed.
+                    relayPool.events.onSubscription {
+                        if (relayPool.sendToWriteRelays(req) == 0) {
+                            sentToAll = true
+                            relayPool.sendToAllRelays(req)
+                        }
+                    }.collect { event ->
                         if (event.kind != Nip37.KIND_DRAFT) return@collect
                         if (event.pubkey != signer.pubkeyHex) return@collect
                         val dTag = event.tags.firstOrNull { it.size >= 2 && it[0] == "d" }?.get(1) ?: return@collect

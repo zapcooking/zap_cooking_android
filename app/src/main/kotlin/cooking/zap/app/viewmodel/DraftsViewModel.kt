@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -96,18 +97,16 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
             for (event in waitingDrafts.of(signer.pubkeyHex)) show(event, signer)
             if (loaded) return@launch
 
-            // Ensure write relays are connected before querying — they may be idle right after launch,
-            // in which case a bare REQ reaches 0 relays and the drafts list comes back empty.
-            val req = ClientMessage.req(draftsSubId, filter)
-            var reqSent = relayPool.sendToWriteRelays(req)
-            if (reqSent == 0 && relayPool.ensureWriteRelaysConnected(2_000) > 0) {
-                reqSent = relayPool.sendToWriteRelays(req)
-            }
-            // Match the save fallback: drafts may live on read relays for accounts without
-            // reachable write relays, so query every connected relay when write relays yield none.
-            if (reqSent == 0) relayPool.sendToAllRelays(req)
-
-            relayPool.events.collect { event ->
+            // Write relays may be idle right after launch.
+            relayPool.ensureWriteRelaysConnected(2_000)
+            // Asked only once this is listening, or a quick relay's answer is missed.
+            relayPool.events.onSubscription {
+                val req = ClientMessage.req(draftsSubId, filter)
+                // Mirror saveDraft's fallback: a draft may have been persisted via sendToAllRelays when
+                // the user had no reachable write relays, so query every connected relay when write
+                // relays yield none.
+                if (relayPool.sendToWriteRelays(req) == 0) relayPool.sendToAllRelays(req)
+            }.collect { event ->
                 if (event.kind != Nip37.KIND_DRAFT) return@collect
                 if (event.pubkey != signer.pubkeyHex) return@collect
                 // Signature checked: a forged copy must not throw out what waits here.
