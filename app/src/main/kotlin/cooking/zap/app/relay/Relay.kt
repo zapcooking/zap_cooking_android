@@ -192,7 +192,7 @@ class Relay(
         val sent = synchronized(sendLock) {
             val ws = webSocket
             if (ws == null || !isConnected) {
-                if (pendingMessages.size < maxPendingMessages) pendingMessages.add(message)
+                queue(message)
                 null
             } else {
                 ws.send(message)
@@ -204,6 +204,16 @@ class Relay(
         }
         onBytesSent?.invoke(config.url, message.length)
         return sent
+    }
+
+    /** Call with [sendLock] held. When the queue is full, an event takes the place of the oldest request or close. */
+    private fun queue(message: String) {
+        if (pendingMessages.size >= maxPendingMessages) {
+            val oldest = if (isEvent(message)) pendingMessages.firstOrNull { !isEvent(it) } else null
+            if (oldest == null) return
+            pendingMessages.remove(oldest)
+        }
+        pendingMessages.add(message)
     }
 
     private fun isEvent(message: String) = message.startsWith("[\"EVENT\"")

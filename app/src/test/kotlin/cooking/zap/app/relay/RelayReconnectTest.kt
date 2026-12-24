@@ -275,4 +275,34 @@ class RelayReconnectTest {
         Thread.sleep(400)
         assertEquals(listOf(1, 1, 1, 1), clients.map { it.sockets.size })
     }
+
+    @Test
+    fun aQueueFullOfCloses_stillTakesAnEvent() {
+        val client = FakeSocketClient()
+        val relay = droppedRelay(client)
+        val closes = List(50) { """["CLOSE","feed-$it"]""" }
+        closes.forEach { relay.send(it) }
+
+        relay.send(event)
+
+        assertTrue(waitUntil { client.sockets.size == 2 })
+        client.sockets[1].open()
+        assertEquals(closes.drop(1) + event, client.sockets[1].sent.toList())
+    }
+
+    @Test
+    fun queuedEvents_areNeverDroppedForSomethingElse() {
+        val client = FakeSocketClient()
+        val relay = fakeRelay(client)
+        val events = List(50) { """["EVENT",{"id":"made up $it"}]""" }
+        events.forEach { relay.send(it) }
+
+        relay.send("""["CLOSE","feed"]""")
+        relay.send(event)
+
+        relay.connect()
+        assertTrue(waitUntil { client.sockets.size == 1 })
+        client.sockets[0].open()
+        assertEquals(events, client.sockets[0].sent.toList())
+    }
 }
