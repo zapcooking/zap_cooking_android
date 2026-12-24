@@ -37,10 +37,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import cooking.zap.app.R
-import cooking.zap.app.fresh.FreshFeedLayout
-import cooking.zap.app.viewmodel.FeedType
 import cooking.zap.app.viewmodel.FeedViewModel
 import cooking.zap.app.viewmodel.InitLoadingState
+import cooking.zap.app.viewmodel.StartupFeed
 import kotlinx.coroutines.delay
 
 @Composable
@@ -53,8 +52,8 @@ fun LoadingScreen(
     val initialLoadDone by viewModel.initialLoadDone.collectAsState()
     val feedType by viewModel.feedType.collectAsState()
     val freshState by viewModel.freshState.collectAsState()
-    // Fresh draws its own empty and failure messages, so it is ready without posts.
-    val freshSettled = feedType == FeedType.FRESH && FreshFeedLayout.settled(freshState)
+    val relayFeedStatus by viewModel.relayFeedStatus.collectAsState()
+    val ownMessage = StartupFeed.hasOwnMessage(feedType, relayFeedStatus, freshState)
 
     var minTimeElapsed by remember { mutableStateOf(false) }
     var timedOut by remember { mutableStateOf(false) }
@@ -91,29 +90,20 @@ fun LoadingScreen(
         timedOut = true
     }
 
-    // Navigate when ready: require Done + feed content, with a brief settle delay.
-    // Early exit: if min time elapsed and we already have 5+ notes, go to feed even
-    // before EOSE — notes will continue trickling in via the open subscription.
-    LaunchedEffect(minTimeElapsed, initLoadingState, timedOut, feed.size, initialLoadDone, freshSettled) {
-        val initDone = initLoadingState == InitLoadingState.Done
-        val feedReady = feed.isNotEmpty() || freshSettled
-        if (timedOut && feedReady) {
-            viewModel.markLoadingComplete()
-            onReady()
-        } else if (timedOut && initDone) {
-            // Safety: init finished but no notes arrived — don't wait forever
-            viewModel.markLoadingComplete()
-            onReady()
-        } else if (minTimeElapsed && initDone && feedReady) {
-            // Brief settle so "Done" state is visible
-            delay(300)
-            viewModel.markLoadingComplete()
-            onReady()
-        } else if (minTimeElapsed && feed.size >= 5) {
-            // Early exit: enough notes to show a useful feed, don't wait for full EOSE
-            viewModel.markLoadingComplete()
-            onReady()
-        }
+    // Go to the feed once it has posts, or a message of its own. See StartupFeed.
+    LaunchedEffect(minTimeElapsed, initLoadingState, timedOut, feed.size, initialLoadDone, ownMessage) {
+        val next = StartupFeed.next(
+            minTimeElapsed = minTimeElapsed,
+            timedOut = timedOut,
+            initDone = initLoadingState == InitLoadingState.Done,
+            posts = feed.size,
+            ownMessage = ownMessage,
+        )
+        if (next == StartupFeed.Next.WAIT) return@LaunchedEffect
+        // Brief settle so "Done" state is visible
+        if (next == StartupFeed.Next.OPEN_AFTER_A_MOMENT) delay(300)
+        viewModel.markLoadingComplete()
+        onReady()
     }
 
     val isWarmStart = initLoadingState is InitLoadingState.WarmLoading ||
