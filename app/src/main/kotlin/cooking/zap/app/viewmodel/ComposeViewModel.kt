@@ -2177,7 +2177,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         val filter = Filter(
             kinds = listOf(Nip37.KIND_DRAFT),
             authors = listOf(signer.pubkeyHex),
-            limit = Nip37.DRAFTS_LIMIT
+            limit = 20
         )
 
         viewModelScope.launch(Dispatchers.Default) {
