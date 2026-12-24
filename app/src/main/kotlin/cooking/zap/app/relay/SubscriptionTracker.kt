@@ -13,7 +13,7 @@ class SubscriptionTracker {
         const val SOFT_CAP = 20
         private val PRIORITY_PREFIXES = listOf(
             "dms", "notif", "feed", "onlyfood-", "self-data", "thread-", "user-engage", "extnet-",
-            "wallet-backup", "auto-check", "relay-backup", "grp-"
+            "wallet-backup", "auto-check", "relay-backup", "grp-", "bites-"
         )
     }
 
