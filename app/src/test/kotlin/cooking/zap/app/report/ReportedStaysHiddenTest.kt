@@ -32,7 +32,7 @@ class ReportedStaysHiddenTest {
         override fun getSharedPreferences(name: String, mode: Int) = files.getOrPut(name) { FakeSharedPreferences() }
     }
     private val author = "cd".repeat(32)
-    private val reported = ReportedPosts(context)
+    private val reported = ReportedPosts.of(context)
     private val events = EventRepository().also {
         it.deletedEventsRepo = DeletedEventsRepository(context, "one", reported)
     }

@@ -217,7 +217,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     val muteRepo = MuteRepository(app, pubkeyHex)
     val nip05Repo = Nip05Repository()
     val relayHintStore = RelayHintStore(app)
-    val deletedEventsRepo = DeletedEventsRepository(app, pubkeyHex, cooking.zap.app.report.ReportedPosts(app))
+    val deletedEventsRepo = DeletedEventsRepository(app, pubkeyHex, cooking.zap.app.report.ReportedPosts.of(app))
     val eventPersistence: EventPersistence? = if (WispObjectBox.isInitialized) {
         EventPersistence(pubkeyHex)
     } else null
