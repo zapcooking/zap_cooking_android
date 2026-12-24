@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
+import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.Nip13
@@ -137,6 +138,39 @@ class RecipeCommentPublishTest {
         assertTrue(runBlocking { relays.pool.ensureWriteRelaysConnected(10_000) } > 0)
         runBlocking { delay(500) }
         assertEquals(emptySet<String>(), sentIds())
+    }
+
+    /** The comment is sent again once one relay is back, so one still down holds it twice. */
+    @Test fun `a refused comment is taken back completely from a relay that was down`() {
+        relays.all = FakeRelays.Mode.DOWN
+        relays.takes = { _, _ -> false }
+        relays.pool.updateRelays(listOf("wss://nos.lol", "wss://relay.damus.io").map { RelayConfig(it, read = true, write = true) })
+        val comment = NostrEvent.create(ann.privkey, ann.pubkey, Nip22.KIND_COMMENT, "nice", Nip22.buildRecipeCommentTags(recipe, "")!!, 200)
+        val msg = ClientMessage.event(comment)
+        var sends = 0
+        val sent = runBlocking {
+            sendRecipeComment(
+                event = comment,
+                eventRepo = events,
+                results = relays.pool.publishResults,
+                send = { sends++; relays.pool.sendToWriteRelays(msg) },
+                reconnect = {
+                    relays.modes["nos.lol"] = FakeRelays.Mode.ANSWERS
+                    relays.pool.ensureWriteRelaysConnected(10_000)
+                },
+                trackPublish = relays.pool::trackPublish,
+                forget = { relays.pool.forget(msg) },
+                timeoutMs = 1_500,
+            )
+        }
+        assertEquals(0, sent)
+        assertEquals("queued, then sent again", 2, sends)
+        assertTrue("nos.lol was asked", relays.published.any { it.first == "nos.lol" })
+
+        relays.all = FakeRelays.Mode.ANSWERS
+        assertEquals(2, runBlocking { relays.pool.ensureAllRelaysConnected(10_000) })
+        runBlocking { delay(500) }
+        assertEquals(emptyList<String>(), relays.published.map { it.first }.filter { it == "relay.damus.io" })
     }
 
     @Test fun `a private reply saved as a draft opens as a private one`() {
