@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Text
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.painter.BitmapPainter
+import cooking.zap.app.report.isIn
 import cooking.zap.app.util.MediaHashDecoder
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -1793,6 +1794,12 @@ fun QuotedNote(
     val event = remember(eventId, version) { eventRepo.getEvent(eventId) }
     val profile = remember(event, version) { event?.let { eventRepo.getProfileData(it.pubkey) } }
 
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    if (eventId in hiddenHere || event?.isIn(hiddenHere) == true) {
+        ReportedNotice()
+        return
+    }
+
     // A blocked author's event is never cached (dropped on ingest), so it would
     // otherwise spin forever. Resolve the author from the nevent pointer, or —
     // for a bare note1 — from the id we recorded when the event was dropped.
@@ -2122,6 +2129,12 @@ private fun QuotedAddressableNote(
     quoteDepth: Int = 0,
     style: TextStyle
 ) {
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    if ("$kind:$author:$dTag" in hiddenHere) {
+        ReportedNotice()
+        return
+    }
+
     val version by eventRepo.quotedEventVersion.collectAsState()
     val event = remember(kind, author, dTag, version) {
         eventRepo.findAddressableEvent(kind, author, dTag)
@@ -2261,6 +2274,12 @@ private fun ArticleCard(
     onArticleClick: ((Int, String, String) -> Unit)?,
     onProfileClick: ((String) -> Unit)?
 ) {
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    if ("30023:$author:$dTag" in hiddenHere) {
+        ReportedNotice()
+        return
+    }
+
     val version by eventRepo.quotedEventVersion.collectAsState()
     val event = remember(author, dTag, version) {
         eventRepo.findAddressableEvent(30023, author, dTag)

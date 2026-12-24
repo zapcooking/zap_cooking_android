@@ -105,6 +105,7 @@ fun VideoScreen(
     val repostVersion by eventRepo.repostVersion.collectAsState()
     val profileVersion by eventRepo.profileVersion.collectAsState()
     val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    val isReported = video?.isIn(hiddenHere) == true
 
     val authorPubkey = video?.pubkey
     val profile = remember(authorPubkey, profileVersion) { authorPubkey?.let { eventRepo.getProfileData(it) } }
@@ -115,7 +116,7 @@ fun VideoScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = title ?: "Video",
+                        text = title?.takeUnless { isReported } ?: "Video",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -135,7 +136,7 @@ fun VideoScreen(
         }
     ) { padding ->
         when {
-            video?.isIn(hiddenHere) == true -> ReportedNotice(Modifier.padding(padding))
+            isReported -> ReportedNotice(Modifier.padding(padding))
             isLoading -> {
                 Box(
                     modifier = Modifier.fillMaxSize().padding(padding),

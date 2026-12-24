@@ -24,6 +24,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -34,6 +35,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.SubcomposeAsyncImage
+import cooking.zap.app.report.isIn
 import cooking.zap.app.nostr.RecipeParser
 
 private val POSTER_SHAPE = RoundedCornerShape(16.dp)
@@ -58,6 +60,13 @@ fun RecipeCard(
     /** Optional mark aligned to the bottom-end of the title block (e.g. Nourish leaf). */
     titleAccessory: (@Composable () -> Unit)? = null,
 ) {
+    // A pack or another list on screen can still hold it.
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    if (recipe.isIn(hiddenHere)) {
+        ReportedNotice(modifier)
+        return
+    }
+
     Column(
         modifier = modifier
             .fillMaxWidth()

@@ -67,7 +67,6 @@ import cooking.zap.app.ui.component.LocalReporter
 import cooking.zap.app.ui.component.ReportOverflowMenu
 import cooking.zap.app.ui.component.ReportedNotice
 import cooking.zap.app.report.ReportTarget
-import cooking.zap.app.report.isIn
 import cooking.zap.app.ui.component.RichContent
 import cooking.zap.app.ui.component.CollapsedRepliesRow
 import cooking.zap.app.ui.component.threadConnector
@@ -80,6 +79,8 @@ import cooking.zap.app.viewmodel.thread.ThreadItem
 @Composable
 fun ArticleScreen(
     viewModel: ArticleViewModel,
+    /** "kind:author:name". Known before the article loads, and when it's hidden and never does. */
+    address: String,
     eventRepo: EventRepository,
     onBack: () -> Unit,
     onProfileClick: (String) -> Unit = {},
@@ -116,6 +117,7 @@ fun ArticleScreen(
     val repostVersion by eventRepo.repostVersion.collectAsState()
     val profileVersion by eventRepo.profileVersion.collectAsState()
     val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    val isReported = address in hiddenHere
 
     val authorPubkey = article?.pubkey
     val profile = remember(authorPubkey, profileVersion) { authorPubkey?.let { eventRepo.getProfileData(it) } }
@@ -137,7 +139,7 @@ fun ArticleScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = title ?: "Article",
+                        text = title?.takeUnless { isReported } ?: "Article",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -157,7 +159,7 @@ fun ArticleScreen(
         }
     ) { padding ->
         when {
-            article?.isIn(hiddenHere) == true -> ReportedNotice(Modifier.padding(padding))
+            isReported -> ReportedNotice(Modifier.padding(padding))
             isLoading -> {
                 Box(
                     modifier = Modifier.fillMaxSize().padding(padding),

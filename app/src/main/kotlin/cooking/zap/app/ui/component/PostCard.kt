@@ -1667,6 +1667,11 @@ private fun EventCommentCard(
 ) {
     val addressable = ref as? Nip22.EventRootRef.Addressable
     if (addressable == null || addressable.kind != RecipeParser.RECIPE_KIND) return
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    if ("${addressable.kind}:${addressable.pubkey}:${addressable.dTag}" in hiddenHere) {
+        ReportedNotice()
+        return
+    }
 
     val version by eventRepo.quotedEventVersion.collectAsState()
     val subject = remember(addressable.pubkey, addressable.dTag, version) {

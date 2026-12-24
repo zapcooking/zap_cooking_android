@@ -3373,6 +3373,7 @@ fun WispNavHost(
 
             ArticleScreen(
                 viewModel = articleViewModel,
+                address = cooking.zap.app.repo.DeletedEventsRepository.addressCoord(kind, author, dTag),
                 eventRepo = feedViewModel.eventRepo,
                 onBack = { navController.popBackStack() },
                 onProfileClick = { pubkey -> navController.navigate("profile/$pubkey") },
@@ -3751,6 +3752,9 @@ fun WispNavHost(
 
             RecipeDetailScreen(
                 viewModel = recipeDetailViewModel,
+                address = cooking.zap.app.repo.DeletedEventsRepository.addressCoord(
+                    cooking.zap.app.nostr.RecipeParser.RECIPE_KIND, author, dTag,
+                ),
                 eventRepo = feedViewModel.eventRepo,
                 onComputeNourish = {
                     recipeDetailViewModel.computeNourish(feedViewModel.zapCookingApi, feedViewModel.signer)

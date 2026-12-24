@@ -57,7 +57,6 @@ import cooking.zap.app.ui.component.LocalReporter
 import cooking.zap.app.ui.component.ReportMenuItem
 import cooking.zap.app.ui.component.ReportedNotice
 import cooking.zap.app.report.ReportTarget
-import cooking.zap.app.report.isIn
 import cooking.zap.app.ui.component.NourishCard
 import cooking.zap.app.ui.component.NourishComputePanel
 import cooking.zap.app.ui.component.NourishMessagePanel
@@ -80,6 +79,8 @@ import cooking.zap.app.ui.util.noteZapOfferable
 @Composable
 fun RecipeDetailScreen(
     viewModel: cooking.zap.app.viewmodel.RecipeDetailViewModel,
+    /** "kind:author:name". Known before the recipe loads, and when it's hidden and never does. */
+    address: String,
     eventRepo: EventRepository,
     onBack: () -> Unit,
     onShare: (() -> Unit)? = null,
@@ -137,6 +138,7 @@ fun RecipeDetailScreen(
     val profileVersion by eventRepo.profileVersion.collectAsState()
     val reporter = LocalReporter.current
     val hiddenHere by reporter.reported.hidden.collectAsState()
+    val isReported = address in hiddenHere
 
     val authorPubkey = recipe?.author
     val profile = remember(authorPubkey, profileVersion) { authorPubkey?.let { eventRepo.getProfileData(it) } }
@@ -149,7 +151,7 @@ fun RecipeDetailScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = recipe?.title ?: "Recipe",
+                        text = recipe?.title?.takeUnless { isReported } ?: "Recipe",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -238,7 +240,7 @@ fun RecipeDetailScreen(
     ) { padding ->
         val current = recipe
         when {
-            event?.isIn(hiddenHere) == true -> ReportedNotice(Modifier.padding(padding))
+            isReported -> ReportedNotice(Modifier.padding(padding))
             isLoading && current == null -> {
                 Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)

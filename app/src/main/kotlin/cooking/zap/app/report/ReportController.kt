@@ -29,7 +29,8 @@ data class ReportTarget(
             pubkey = event.pubkey,
             eventId = event.id,
             address = ReportedPosts.addressOf(event),
-            isPrivate = isPrivate,
+            // An unsigned post was never public, whatever the caller knows about it.
+            isPrivate = isPrivate || event.sig.isBlank(),
         )
     }
 }

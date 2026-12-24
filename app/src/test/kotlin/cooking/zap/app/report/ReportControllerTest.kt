@@ -169,6 +169,21 @@ class ReportControllerTest {
     }
 
     @Test
+    fun `an unsigned post is only reported to us, even when nothing marks it as private`() {
+        val unsigned = NostrEvent.createUnsigned(other, 1, "made-up words", emptyList())
+        report(ReportTarget.of(unsigned), ReportCategory.SPAM)
+        assertEquals(unsigned.id, saved.single().eventId)
+        assertFalse(state!!.isPublic)
+        assertTrue(state!!.sent)
+        assertTrue(published.isEmpty())
+        assertEquals(0, (signer as FakeNip98Signer).signCount)
+
+        reporter.close()
+        report(ReportTarget.of(unsigned.withSignature("0".repeat(128))), ReportCategory.SPAM)
+        assertEquals(1, published.size)
+    }
+
+    @Test
     fun `a spam report from a group also goes to its admins and relay`() {
         val group = ReportTarget.Group("g", "wss://group.example", listOf("34".repeat(32)))
         report(post.copy(group = group), ReportCategory.SPAM)

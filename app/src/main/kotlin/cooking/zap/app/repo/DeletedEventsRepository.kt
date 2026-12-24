@@ -33,6 +33,10 @@ class DeletedEventsRepository(
     fun isDeleted(eventId: String): Boolean =
         deletedIds.contains(eventId) || reported?.isHidden(eventId) == true
 
+    /** [isDeleted], and also any edit of a post reported on this phone. */
+    fun isDeletedOrReported(event: NostrEvent): Boolean =
+        isDeleted(event.id) || reported?.isHidden(event) == true
+
     /**
      * Mark an addressable event coordinate as deleted as of [deletedAt] (the
      * deletion event's created_at). Keeps the newest deletion time seen. Coord

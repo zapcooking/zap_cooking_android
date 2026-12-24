@@ -50,6 +50,9 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Close
+import cooking.zap.app.ui.component.ReportedNotice
+import cooking.zap.app.ui.component.LocalReporter
+import cooking.zap.app.report.isIn
 import cooking.zap.app.nostr.Nip30
 import cooking.zap.app.nostr.toNpub
 import cooking.zap.app.ui.component.Nip05Badge
@@ -2179,6 +2182,12 @@ private fun ProfileArticleCard(
     onArticleClick: ((Int, String, String) -> Unit)?,
     onProfileClick: ((String) -> Unit)?
 ) {
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    if (event.isIn(hiddenHere)) {
+        ReportedNotice()
+        return
+    }
+
     val title = remember(event) { event.tags.firstOrNull { it.size >= 2 && it[0] == "title" }?.get(1) }
     val summary = remember(event) { event.tags.firstOrNull { it.size >= 2 && it[0] == "summary" }?.get(1) }
     val image = remember(event) { event.tags.firstOrNull { it.size >= 2 && it[0] == "image" }?.get(1) }

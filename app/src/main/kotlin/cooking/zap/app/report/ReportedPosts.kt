@@ -2,6 +2,8 @@ package cooking.zap.app.report
 
 import android.content.Context
 import android.content.SharedPreferences
+import cooking.zap.app.nostr.RecipeParser
+import cooking.zap.app.nostr.RecipeFormats
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.repo.recipeCoordinate
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,3 +47,6 @@ class ReportedPosts(private val prefs: SharedPreferences) {
 /** For screens, which collect [ReportedPosts.hidden] and so redraw when it changes. */
 fun NostrEvent.isIn(hidden: Set<String>): Boolean =
     hidden.isNotEmpty() && (id in hidden || ReportedPosts.addressOf(this)?.let { it in hidden } == true)
+
+fun RecipeParser.Recipe.isIn(hidden: Set<String>): Boolean =
+    hidden.isNotEmpty() && (id in hidden || RecipeFormats.active.any { "${it.kind}:$author:$dTag" in hidden })
