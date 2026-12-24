@@ -91,22 +91,18 @@ object PlanCombine {
         val was = parts(base)
         val here = parts(mine)
         val there = parts(newer)
-        val asSaved = shownAsSaved?.let(::parts)
-        // A deletion has no id, and isn't made from anything.
-        val isOurs = version.id.isNotEmpty() && sent.any { it.version == version }
-        val older = sent.filter { version.id.isNotEmpty() && it.version.at < version.at }.map { parts(it.plan) }
+        val before = sent.map { parts(it.plan) }
 
         val apply = LinkedHashMap<Key, JsonElement?>()
         val both = LinkedHashMap<Key, JsonElement?>()
-        for (key in here.keys + was.keys + there.keys) {
+        for (key in here.keys + was.keys + before.flatMap { it.keys }) {
             val (b, m, t) = Triple(was[key], here[key], there[key])
             if (same(m, t)) continue
-            val changedThere = !same(t, b) && (asSaved == null || !same(t, asSaved[key]))
+            val changedThere = !same(t, b)
+            val isOurs = changedThere && before.any { same(it[key], t) }
+            if (same(m, b) && !isOurs) continue
             when {
-                key.spot?.let { it in ask } == true -> both[key] = m
                 !changedThere || isOurs -> apply[key] = m
-                // Only changed there. Unless a save in between said the same, and this is it changed back.
-                same(m, b) && older.none { same(it[key], t) } -> Unit
                 // Nobody can be asked about a field this app doesn't know, and nobody changed it here.
                 key.spot != null -> both[key] = m
             }

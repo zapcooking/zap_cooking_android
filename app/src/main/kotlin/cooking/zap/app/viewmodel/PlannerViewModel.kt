@@ -505,7 +505,6 @@ class PlannerViewModel : ViewModel() {
                 val mine = PlannerLogic.planOf(_weeks.value[weekId]) ?: return false
                 // An earlier save from here turned up. It holds none of what the cook is choosing
                 // about, so the choice stands, and is saved over it.
-                if (record.choice?.aboutEarlier == false && record.sent.any { it.version == found.version }) return false
                 if (found.readOnly) {
                     record.choice = null
                     hold(weekId, NewerVersion(other = found.plan))
@@ -541,31 +540,25 @@ class PlannerViewModel : ViewModel() {
         val later = PlannerLogic.planOf(_weeks.value[weekId]) ?: return false
         // Unsaved until these are too, even if nothing else is.
         record.edits++
-        // First on what relays had, since they may have some of it already. What the cook has
-        // changed since is the difference between that and the screen.
         val onRelays = record.base ?: Schema.createEmptyMealPlan(weekId)
-        val left = PlanCombine.combine(
+        val combined = PlanCombine.combine(
             base = earlier.base ?: Schema.createEmptyMealPlan(weekId),
             mine = earlier.mine,
-            newer = onRelays,
-            version = record.shown,
+            newer = later,
             sent = earlier.sent,
-            shownAsSaved = earlier.unchecked,
         )
-        val combined = PlanCombine.combine(base = onRelays, mine = left.mine, newer = later, ask = left.conflicts.toSet())
         if (combined.conflicts.isNotEmpty()) {
             // What's on screen is what the cook sees as theirs.
             val both = PlanCombine.Combined(combined.newer, combined.mine, combined.conflicts, mineChanged = true, newerChanged = true)
             val base = Found.Newer(onRelays, readOnly = false, record.shown)
             record.choice = Choice(base, both, aboutEarlier = true)
             hold(weekId, NewerVersion(both.mine, both.newer, both.conflicts))
-            remember()
             return false
         }
         tookEarlier(record)
         putWeek(weekId, PlannerWeekState.Loaded(combined.mine, readOnly = false))
         remember()
-        return addEarlier(weekId, record)
+        return true
     }
 
     /**
@@ -574,7 +567,7 @@ class PlannerViewModel : ViewModel() {
      */
     private fun tookEarlier(record: WeekRecord) {
         val earlier = record.earlier ?: return
-        record.earlier = earlier.earlier
+        record.earlier = null
         record.sent = (earlier.sent.filter { it.version.isNewerThan(record.shown) } + record.sent).takeLast(SENT_KEPT)
     }
 
@@ -595,7 +588,7 @@ class PlannerViewModel : ViewModel() {
         record.unchecked = null
         forgetNewer(weekId)
         // An unconfirmed save dated later than this would win if it's on a relay, so save over it.
-        val done = !changed && record.sent.isEmpty()
+        val done = !changed
         if (done) settled(weekId, record)
         putWeek(
             weekId,
