@@ -1,6 +1,7 @@
 package cooking.zap.app.repo
 
 import cooking.zap.app.nostr.ClientMessage
+import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.HiddenRecipes
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.RecipeFormats
@@ -360,25 +361,13 @@ class RecipeRepository(
             }
             // Page over the SAME widened union as the newest-window query.
             val filters = RecipeFormats.active.map { it.feedFilter(pageSize, until) }
-            val req = ClientMessage.req(subId, filters)
-            var sent = 0
-            for (url in readRelays()) {
-                if (relayPool.sendToRelayOrEphemeral(url, req)) sent++
-            }
             try {
-                // sent == 0 (no relay accepted) → don't wait the full timeout for
-                // EOSEs that can't arrive; just clean up and let the next scroll
-                // retry. Don't exhaust — we never actually asked.
-                if (sent > 0) {
-                    // NOTE: no grace window here — paging keeps the exact EOSE
-                    // semantics, so exhaustion stays a real full-EOSE signal.
-                    val eoseCount = subManager.awaitEoseCount(subId, expectedCount = sent, timeoutMs = 8_000)
-                    // Full round (all relays EOSE'd) with nothing new ⇒ exhausted.
-                    // Partial (timeout) ⇒ leave the trigger live to retry. The
-                    // epoch guard drops a page invalidated by an interleaved refresh.
-                    if (epoch == startedEpoch && eoseCount >= sent && newCoordinates == 0) {
-                        _exhausted.value = true
-                    }
+                val everyRelayDone = askForPage(subId, filters)
+                // Every relay done with nothing new ⇒ exhausted. One that refused
+                // or timed out may have more ⇒ leave the trigger live to retry. The
+                // epoch guard drops a page invalidated by an interleaved refresh.
+                if (epoch == startedEpoch && everyRelayDone && newCoordinates == 0) {
+                    _exhausted.value = true
                 }
                 // Before isLoadingMore drops, so whoever sees it drop can read this.
                 if (epoch == startedEpoch) {
@@ -389,6 +378,25 @@ class RecipeRepository(
                 subManager.closeSubscription(subId)
                 _isLoadingMore.value = false
             }
+        }
+    }
+
+    /**
+     * Asks [readRelays] for one older page and waits until each is done or refuses, 8 seconds at
+     * most. True only if every relay asked said it sent everything. The caller collects the
+     * recipes and closes [subId].
+     */
+    private suspend fun askForPage(subId: String, filters: List<Filter>): Boolean {
+        val answers = relayPool.watchSubscription(subId)
+        try {
+            val asked = readRelays().filter { relayPool.askRelay(it, subId, filters) }.toSet()
+            if (asked.isEmpty()) return false
+            val everyRelayDone = subManager.awaitEachDone(answers, asked, timeoutMs = 7_800)
+            // The collector runs on its own: let it keep a recipe that came just before the end.
+            delay(200)
+            return everyRelayDone
+        } finally {
+            relayPool.unwatchSubscription(subId)
         }
     }
 
@@ -597,7 +605,7 @@ class RecipeRepository(
                 if (result.newCoordinates == 0) {
                     // Real exhaustion (full EOSE, nothing new) → stop immediately.
                     // A timed-out empty page (slow relay) → allow one retry, then stop.
-                    if (result.fullEose || ++consecutiveEmpty >= 2) break
+                    if (result.everyRelayDone || ++consecutiveEmpty >= 2) break
                 } else {
                     consecutiveEmpty = 0
                 }
@@ -628,26 +636,17 @@ class RecipeRepository(
             }
         }
         val filters = RecipeFormats.active.map { it.feedFilter(pageSize, until) }
-        val req = ClientMessage.req(subId, filters)
-        var sent = 0
-        for (url in readRelays()) {
-            if (relayPool.sendToRelayOrEphemeral(url, req)) sent++
-        }
-        var fullEose = false
-        try {
-            if (sent > 0) {
-                val eoseCount = subManager.awaitEoseCount(subId, expectedCount = sent, timeoutMs = 8_000)
-                fullEose = eoseCount >= sent
-            }
+        val everyRelayDone = try {
+            askForPage(subId, filters)
         } finally {
             collector.cancel()
             subManager.closeSubscription(subId)
         }
-        return PageResult(newCoordinates, fullEose)
+        return PageResult(newCoordinates, everyRelayDone)
     }
 
-    /** Outcome of one [collectRecipePage]: new coordinates added + full-EOSE flag. */
-    private data class PageResult(val newCoordinates: Int, val fullEose: Boolean)
+    /** Outcome of one [collectRecipePage]: new coordinates added, and what [askForPage] said. */
+    private data class PageResult(val newCoordinates: Int, val everyRelayDone: Boolean)
 
     /**
      * One **author-scoped recipe query and its results**, owned end-to-end: its
@@ -956,17 +955,10 @@ class RecipeRepository(
             }
 
             val filters = RecipeFormats.active.map { it.tagFeedFilter(tag, pageSize, until) }
-            val req = ClientMessage.req(subId, filters)
-            var sent = 0
-            for (url in readRelays()) {
-                if (relayPool.sendToRelayOrEphemeral(url, req)) sent++
-            }
             try {
-                if (sent > 0) {
-                    val eoseCount = subManager.awaitEoseCount(subId, expectedCount = sent, timeoutMs = 8_000)
-                    if (tagEpoch == startedEpoch && eoseCount >= sent && newCoordinates == 0) {
-                        _tagExhausted.value = true
-                    }
+                val everyRelayDone = askForPage(subId, filters)
+                if (tagEpoch == startedEpoch && everyRelayDone && newCoordinates == 0) {
+                    _tagExhausted.value = true
                 }
             } finally {
                 collector.cancel()

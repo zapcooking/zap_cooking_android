@@ -78,15 +78,19 @@ class SubscriptionManager(private val relayPool: RelayPool) {
      * [awaitEoseCount] can't tell relays apart, and a relay that was still connecting can get a
      * request twice and end it twice. Get [answers] from [RelayPool.watchSubscription] before
      * sending the request, and end it with [RelayPool.unwatchSubscription].
+     *
+     * Returns true only if every relay said it sent everything. One that refused or didn't
+     * finish in time may have more.
      */
     suspend fun awaitEachDone(
         answers: ReceiveChannel<RelayPool.RelayAnswer>,
         relays: Set<String>,
         timeoutMs: Long,
-        settleMs: Long,
-        wanted: (NostrEvent) -> Boolean,
-    ) {
+        settleMs: Long = timeoutMs,
+        wanted: (NostrEvent) -> Boolean = { false },
+    ): Boolean {
         val waiting = relays.toMutableSet()
+        val notDone = relays.toMutableSet()
         var foundAt: Long? = null
         withTimeoutOrNull(timeoutMs) {
             while (waiting.isNotEmpty()) {
@@ -100,11 +104,13 @@ class SubscriptionManager(private val relayPool: RelayPool) {
                 val event = answer.event
                 if (event == null) {
                     waiting -= answer.relayUrl
+                    if (!answer.refused) notDone -= answer.relayUrl
                 } else if (foundAt == null && wanted(event)) {
                     foundAt = System.nanoTime()
                 }
             }
         }
+        return notDone.isEmpty()
     }
 
     /**

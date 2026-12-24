@@ -53,10 +53,15 @@ internal class FakeRelays : AutoCloseable {
     val closed = CopyOnWriteArrayList<Pair<String, String>>()
 
     /** What answers a request again, for each one that arrived. */
-    private val again = CopyOnWriteArrayList<Pair<String, () -> Unit>>()
+    private val again = CopyOnWriteArrayList<Triple<String, String, () -> Unit>>()
 
-    /** Answers every request [host] has had, as it would now. For one that was left waiting. */
-    fun answerOpen(host: String) = again.filter { it.first == host }.forEach { it.second() }
+    /**
+     * Answers every request [host] has had, as it would now. For one that was left waiting.
+     * [name] limits it to requests that start with it: an event sent for a request the app
+     * already closed is dropped, and so is its next copy.
+     */
+    fun answerOpen(host: String, name: String = "") =
+        again.filter { it.first == host && it.second.startsWith(name) }.forEach { it.third() }
 
     /** End every request twice, as when the pool asks twice while a relay connects. */
     @Volatile var endsTwice = false
@@ -100,7 +105,7 @@ internal class FakeRelays : AutoCloseable {
                         if (m[0].jsonPrimitive.content == "CLOSE") closed += host to m[1].jsonPrimitive.content
                         if (m[0].jsonPrimitive.content != "REQ") return
                         requests += host to m[1].jsonPrimitive.content
-                        again += host to { answer(webSocket, m) }
+                        again += Triple(host, m[1].jsonPrimitive.content) { answer(webSocket, m) }
                         if (host in wantsLogin && !loggedIn) {
                             webSocket.send("[\"AUTH\",\"$challenge\"]")
                             webSocket.send("[\"CLOSED\",${m[1]},\"auth-required: log in first\"]")
