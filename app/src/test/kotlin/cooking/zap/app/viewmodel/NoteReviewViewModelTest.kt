@@ -18,6 +18,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -25,6 +26,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -1281,6 +1283,25 @@ class NoteReviewViewModelTest {
         awaitPhase(NoteReview.Phase.ERROR)
     }
 
+    @Test
+    fun aRefusalThatArrivesAfterTheClose_leavesTheNextSheetAlone() = withAMainThreadOfItsOwn {
+        val publisher = LateRefusalPublisher()
+        vm = NoteReviewViewModel()
+        vm.open(parent = parentEvent, imageUrls = listOf(imageUrl))
+        landDraft()
+        vm.post(publisher, signer, clientTagEnabled = true)
+        val closedPost = postJob()
+        assertTrue(publisher.asked.await(10, TimeUnit.SECONDS))
+
+        vm.onSheetClosed()
+        vm.open(parent = parentEvent.copy(id = "ef".repeat(32)), imageUrls = listOf(imageUrl))
+        val nextSheet = vm.state.value
+        publisher.refuses.complete(Unit)
+        await(closedPost)
+
+        assertEquals(nextSheet, vm.state.value)
+    }
+
     /**
      * A main thread of its own, as in the app. The usual test dispatcher turns a request
      * that fails after the close into a cancellation, which hides the problem.
@@ -1294,6 +1315,29 @@ class NoteReviewViewModelTest {
 
     private fun requestJob() =
         NoteReviewViewModel::class.java.getDeclaredField("requestJob").apply { isAccessible = true }.get(vm) as Job
+
+    private fun postJob() =
+        NoteReviewViewModel::class.java.getDeclaredField("postJob").apply { isAccessible = true }.get(vm) as Job
+
+    /** Reports a refused signature once [refuses] completes, even if the post was cancelled meanwhile. */
+    private class LateRefusalPublisher : NoteReviewReplyPublisher {
+        val asked = CountDownLatch(1)
+        val refuses = CompletableDeferred<Unit>()
+
+        override suspend fun publish(
+            content: String,
+            parent: NostrEvent,
+            signer: NostrSigner,
+            clientTagEnabled: Boolean,
+        ): NoteReviewReplyPublisher.Outcome {
+            asked.countDown()
+            withContext(NonCancellable) { refuses.await() }
+            return NoteReviewReplyPublisher.Outcome.SignRejected
+        }
+
+        override suspend fun publishSigned(event: NostrEvent, parent: NostrEvent) =
+            error("nothing was signed")
+    }
 
     /** Signs once [signs] opens, even if the request was cancelled meanwhile. */
     private class SlowSigner(private val signer: NostrSigner) : NostrSigner by signer {
