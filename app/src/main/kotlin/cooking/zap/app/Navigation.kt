@@ -208,7 +208,7 @@ object Routes {
     const val RELAYS = "relays"
     const val PROFILE_EDIT = "profile/edit"
     const val USER_PROFILE = "profile/{pubkey}"
-    const val THREAD = "thread/{eventId}"
+    const val THREAD = "thread/{eventId}?relays={relays}"
     const val DM_LIST = "dms"
     const val DM_CONVERSATION = "dm/{pubkey}"
     const val DM_CONVERSATION_GROUP = "dm/group/{conversationKey}"
@@ -301,6 +301,11 @@ object Routes {
     fun recipe(author: String, dTag: String): String =
         "recipe/$author/${encodePathArg(dTag)}"
 
+    /** A post opened by its link, with the relays the link names. */
+    fun thread(eventId: String, relays: List<String>): String =
+        if (relays.isEmpty()) "thread/$eventId"
+        else "thread/$eventId?relays=${encodePathArg(relays.joinToString(","))}"
+
     /**
      * Encode a value for one path segment. Navigation decodes path arguments
      * itself (`Uri.decode`), so the destination must use the argument as is:
@@ -388,7 +393,7 @@ private fun zapRecipientHasLud16(vm: cooking.zap.app.viewmodel.FeedViewModel, pu
  */
 fun NostrUriData.toRoute(): String? = when (this) {
     is NostrUriData.ProfileRef -> "profile/$pubkey"
-    is NostrUriData.NoteRef -> "thread/$eventId"
+    is NostrUriData.NoteRef -> Routes.thread(eventId, relays)
     is NostrUriData.AddressRef ->
         when {
             kind == 30023 && author != null -> Routes.article(kind, author, dTag)
@@ -869,7 +874,6 @@ fun WispNavHost(
         )
     }
 
-    // Add Note to List dialog — shared across all screens
     // Deleting a Bite: one dialog for every place that offers it.
     val biteDeletion = remember(feedViewModel) { if (FeatureFlags.BITES_ENABLED) BitesWiring.deletion(feedViewModel) else null }
     val deleteBite: ((NostrEvent, List<String>) -> Unit)? = if (FeatureFlags.BITES_ENABLED) {
@@ -887,6 +891,7 @@ fun WispNavHost(
     }
     val canDeleteBites = signingMode != SigningMode.READ_ONLY
 
+    // Add Note to List dialog — shared across all screens
     if (addToListEventId != null) {
         val ownSets by feedViewModel.bookmarkSetRepo.ownSets.collectAsState()
         val bookmarkedIds by feedViewModel.bookmarkRepo.bookmarkedIds.collectAsState()
@@ -2704,9 +2709,17 @@ fun WispNavHost(
 
         composable(
             Routes.THREAD,
-            arguments = listOf(navArgument("eventId") { type = NavType.StringType })
+            arguments = listOf(
+                navArgument("eventId") { type = NavType.StringType },
+                navArgument("relays") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                },
+            )
         ) { backStackEntry ->
             val eventId = backStackEntry.arguments?.getString("eventId") ?: return@composable
+            val linkRelays = backStackEntry.arguments?.getString("relays")?.split(",").orEmpty()
             val threadViewModel: ThreadViewModel = viewModel()
             LaunchedEffect(eventId) {
                 feedViewModel.pauseEngagement()
@@ -2724,7 +2737,10 @@ fun WispNavHost(
                     spamClassifier = feedViewModel.nspamClassifier,
                     spamAuthorCache = feedViewModel.spamAuthorCache,
                     safetyPrefs = feedViewModel.safetyPrefs,
-                    contactRepo = feedViewModel.contactRepo
+                    contactRepo = feedViewModel.contactRepo,
+                    findClip = biteDeletion?.let { deletion ->
+                        { id -> BitesWiring.findClip(feedViewModel, deletion, id, linkRelays) }
+                    },
                 )
                 // Returning from the reply composer: scroll to the reply we just
                 // published, since chronological ordering can put it below the fold.
@@ -2790,7 +2806,7 @@ fun WispNavHost(
                 val clip = remember(eventId) { arrayOfNulls<NostrEvent>(1) }
                 threadRoot?.takeIf { it.id == eventId && BiteRules.isClipKind(it.kind) }?.let { clip[0] = it }
                 val bitePage = cooking.zap.app.ui.screen.rememberBitePage(
-                    clip[0], { BitesWiring.seenOn(feedViewModel, it) }, biteDeletion, BitesWiring.deleted,
+                    clip[0], { BitesWiring.seenOn(feedViewModel, it, linkRelays) }, biteDeletion, BitesWiring.deleted, eventId,
                 )
                 if (bitePage.page != BitePage.SHOWN) {
                     cooking.zap.app.ui.screen.BitePageScreen(
@@ -3626,7 +3642,8 @@ fun WispNavHost(
             val isBite = FeatureFlags.BITES_ENABLED && BiteRules.isClipKind(linkedBite?.kind)
             if (biteDeletion != null) {
                 val bitePage = cooking.zap.app.ui.screen.rememberBitePage(
-                    linkedBite?.takeIf { isBite }, { BitesWiring.seenOn(feedViewModel, it, relayHint) }, biteDeletion, BitesWiring.deleted,
+                    linkedBite?.takeIf { isBite }, { BitesWiring.seenOn(feedViewModel, it, listOfNotNull(relayHint)) },
+                    biteDeletion, BitesWiring.deleted, link = "$kind:$author:$dTag",
                 )
                 if (bitePage.page != BitePage.SHOWN) {
                     cooking.zap.app.ui.screen.BitePageScreen(
@@ -3647,7 +3664,7 @@ fun WispNavHost(
                 onMoreBites = if (isBite) ({ navController.navigate(Routes.BITES) { launchSingleTop = true } }) else null,
                 onDelete = deleteBite?.let { delete ->
                     linkedBite?.takeIf { isBite && canDeleteBites && it.pubkey == feedViewModel.getUserPubkey() }
-                        ?.let { clip -> { delete(clip, BitesWiring.seenOn(feedViewModel, clip, relayHint)) } }
+                        ?.let { clip -> { delete(clip, BitesWiring.seenOn(feedViewModel, clip, listOfNotNull(relayHint))) } }
                 },
                 eventRepo = feedViewModel.eventRepo,
                 onBack = { navController.popBackStack() },

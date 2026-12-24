@@ -125,6 +125,15 @@ object BiteRules {
     }
 
     /**
+     * Whether this request, one of the cook's own, names what a link points at: a clip's address
+     * or its id. For when the clip itself can't be found any more.
+     */
+    fun names(deletion: NostrEvent, link: String): Boolean = deletion.kind == 5 && deletion.tags.any {
+        it.getOrNull(1) == link &&
+            (it[0] == "e" || (it[0] == "a" && link.split(":", limit = 3).getOrNull(1) == deletion.pubkey))
+    }
+
+    /**
      * What marks two events of one creator as the same video: file hash, or URL. A deletion
      * goes by this, so only the video's own `imeta` counts: a logo or cover shared by two
      * clips doesn't make them one.

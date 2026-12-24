@@ -31,9 +31,17 @@ object BitesWiring {
         },
     )
 
+    /** The clip a link names by id. Not one the cook just deleted: a relay can go on serving it. */
+    suspend fun findClip(app: FeedViewModel, deletion: BiteDeletion, id: String, linkRelays: List<String>): NostrEvent? {
+        if (deleted.value.any { BiteRules.names(it, id) }) return null
+        val found = deletion.findClip(id, linkRelays) ?: return null
+        app.eventRepo.addEventRelay(id, found.url)
+        return found.clip
+    }
+
     /** Where a clip was seen, and what its link names. */
-    fun seenOn(app: FeedViewModel, clip: NostrEvent, hint: String? = null): List<String> =
-        listOfNotNull(hint) + app.eventRepo.getEventRelays(clip.id)
+    fun seenOn(app: FeedViewModel, clip: NostrEvent, linkRelays: List<String> = emptyList()): List<String> =
+        linkRelays + app.eventRepo.getEventRelays(clip.id)
 
     fun sources(context: Context, app: FeedViewModel): BitesViewModel.Sources {
         val hidden = hiddenList(context, app)

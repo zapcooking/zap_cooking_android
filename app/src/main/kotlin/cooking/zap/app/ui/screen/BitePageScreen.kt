@@ -19,7 +19,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,18 +36,30 @@ import kotlinx.coroutines.flow.StateFlow
 /** What to show for a clip opened on its own. [byYou]: deleted on this phone just now. */
 data class BitePageState(val page: BitePage, val byYou: Boolean = false)
 
-/** Asks for the creator's deletion of [clip]. Null, for anything that isn't a Bite, asks nothing. */
+/**
+ * Asks for the creator's deletion of [clip]. Null, for anything that isn't a Bite, asks nothing.
+ *
+ * @param link the address or id the page was opened with. The cook's own deleted clip often
+ * can't be found again, and is still said to be deleted.
+ */
 @Composable
 fun rememberBitePage(
     clip: NostrEvent?,
     seenOn: (NostrEvent) -> List<String>,
     deletion: BiteDeletion,
     deleted: StateFlow<List<NostrEvent>>,
+    link: String,
 ): BitePageState {
-    if (clip == null) return BitePageState(BitePage.SHOWN)
     val mine by deleted.collectAsState()
-    var page by remember(clip.id) { mutableStateOf(BitePage.CHECKING) }
-    LaunchedEffect(clip.id) { deletion.watch(clip, seenOn(clip)).collect { page = it } }
+    if (clip == null) {
+        val gone = mine.any { BiteRules.names(it, link) }
+        return BitePageState(if (gone) BitePage.DELETED else BitePage.SHOWN, byYou = gone)
+    }
+    // Kept while the cook is on another screen: coming back asks again, without the wait.
+    var page by rememberSaveable(clip.id) { mutableStateOf(BitePage.CHECKING) }
+    LaunchedEffect(clip.id) {
+        deletion.watch(clip, seenOn(clip)).collect { if (it != BitePage.CHECKING) page = it }
+    }
     if (mine.any { BiteRules.isDeletedBy(it, clip) }) return BitePageState(BitePage.DELETED, byYou = true)
     return BitePageState(page)
 }

@@ -211,6 +211,31 @@ class BiteDeletionTest {
         assertEquals(listOf(BitePage.CHECKING, BitePage.SHOWN), deletion(relays).watch(clip, emptyList()).toList())
     }
 
+    @Test fun `a link says the cook's own clip is deleted, and nothing else is`() {
+        val clip = clip("x")
+        val short = clip(kind = 22)
+        val request = request(listOf(clip, short))
+        for (link in listOf("34236:$anaHex:x", clip.id, short.id)) assertTrue(link, BiteRules.names(request, link))
+        for (link in listOf("34236:$anaHex:y", "34236:${clip(by = ben).pubkey}:x", "34236", clip().id)) {
+            assertFalse(link, BiteRules.names(request, link))
+        }
+        val byBen = event(5, now, listOf(listOf("a", "34236:$anaHex:x")), by = ben)
+        assertFalse(BiteRules.names(byBen, "34236:$anaHex:x"))
+    }
+
+    @Test fun `a clip is found on the relay its link names, however slow the others are`() = runBlocking {
+        val clip = clip(kind = 22)
+        val relays = BiteRelays { url, _, _ -> if (url == hint) BiteRelays.Answer(listOf(clip(), clip)) else awaitCancellation() }
+        assertEquals(BiteDeletion.Found(clip, hint), withTimeout(5_000) { deletion(relays).findClip(clip.id, listOf(hint)) })
+    }
+
+    @Test fun `no relay has it, or it isn't a clip`() = runBlocking {
+        val note = event(1, now, emptyList())
+        assertEquals(null, deletion(holding(clip())).findClip(clip().id, emptyList()))
+        assertEquals(null, deletion(holding(note)).findClip(note.id, emptyList()))
+        assertEquals(null, deletion(dead).findClip(note.id, emptyList()))
+    }
+
     @Test fun `the clip shows when no relay answers`() = runBlocking {
         assertEquals(listOf(BitePage.CHECKING, BitePage.SHOWN), deletion(dead).watch(clip(), emptyList()).toList())
     }

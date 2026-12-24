@@ -16,6 +16,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.joinAll
@@ -135,6 +136,22 @@ class BiteDeletion(
             async { url.takeIf { relays.askSafely(url, listOf(Filter(ids = listOf(id))), FIND_MS).events.any { it.id == id } } }
         }.awaitAll().filterNotNull()
     }
+
+    /** A clip and the relay that had it. */
+    data class Found(val clip: NostrEvent, val url: String)
+
+    /**
+     * The clip with this id, from the first relay that has it. Bites keeps its clips out of the
+     * app's other feeds, so a link to one usually starts with nothing.
+     */
+    suspend fun findClip(id: String, linkRelays: List<String>): Found? = channelFlow {
+        val filters = listOf(Filter(ids = listOf(id), kinds = CLIP_KINDS))
+        for (url in relaysFor(linkRelays)) launch {
+            relays.askSafely(url, filters, ANSWER_MS).events
+                .firstOrNull { it.id == id && it.kind in CLIP_KINDS }
+                ?.let { send(Found(it, url)) }
+        }
+    }.flowOn(Dispatchers.Default).firstOrNull()
 
     /**
      * Whether the creator deleted this clip, since a relay can keep serving it. Checking until
