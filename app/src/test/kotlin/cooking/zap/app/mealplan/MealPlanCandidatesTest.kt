@@ -11,6 +11,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Pure Cheffy candidate discovery — event mapper, merge, and saved fill.
@@ -284,10 +285,31 @@ class MealPlanCandidatesTest {
         assertTrue("the one that failed isn't an empty one", merged.incomplete)
     }
 
+    /** With every source: the saved list is asked for again, the rest is kept, and the limit still holds. */
+    @Test
+    fun mergeLoaders_askingRelays_repeatsOnlyTheSavedPart() = runBlocking {
+        val old = candidate("pasta", "Old")
+        val new = candidate("soup", "New")
+        val explore = candidate("salad", "Explore")
+        var exploreRuns = 0
+        val first = MealPlanCandidates.mergeLoaders(
+            listOf(
+                { MealPlanCandidates.Discovery(listOf(old), askRelays = { MealPlanCandidates.Discovery(listOf(new, old)) }) },
+                { exploreRuns++; MealPlanCandidates.Discovery(listOf(explore)) },
+            ),
+        )
+        assertEquals(listOf(old, explore), first.candidates)
+        val again = first.askRelays!!()
+        assertEquals(listOf(new, old, explore), again.candidates)
+        assertEquals(1, exploreRuns)
+        assertNull("only once", again.askRelays)
+        assertEquals(listOf(new, old), first.take(2).askRelays!!().candidates)
+    }
+
     // --- saved fill ---
 
     @Test
-    fun saved_chunkingRespectsCap_andDropsUnresolved() = runBlocking {
+    fun saved_respectsBothLimits_andDropsUnresolved() = runBlocking {
         val coords = (1..70).map { "30023:$author:r$it" }
         val lists = listOf(cookbookList(*coords.toTypedArray()))
         val networkCalls = AtomicInteger(0)
@@ -306,14 +328,31 @@ class MealPlanCandidatesTest {
                 if (dTag == "r1") event(dTag = dTag) else null
             },
             networkCap = 64,
-            chunkSize = 8,
+            atOnce = 8,
             timeoutMs = 5_000,
         )
 
         assertEquals(64, networkCalls.get())
-        assertTrue("chunk size 8, saw ${maxInFlight.get()} in flight", maxInFlight.get() <= 8)
+        assertTrue("8 at once, saw ${maxInFlight.get()} in flight", maxInFlight.get() <= 8)
         assertEquals(1, result.candidates.size)
         assertEquals("30023:$author:r1", result.candidates[0].a)
+    }
+
+    /** One slow lookup in each eight. In groups, the last eight would start after 1.5 seconds. */
+    @Test
+    fun saved_oneSlowLookup_doesNotHoldUpTheOthers() = runBlocking {
+        val lastStarted = AtomicLong()
+        val start = System.nanoTime()
+        MealPlanCandidates.resolveSaved(
+            lists = listOf(cookbookList(*(0 until 32).map { coord("r$it") }.toTypedArray())),
+            cacheLookup = { _, _, _ -> null },
+            networkFetch = { _, _, dTag, _ ->
+                lastStarted.set((System.nanoTime() - start) / 1_000_000)
+                if (dTag.drop(1).toInt() % 8 == 0) delay(500)
+                null
+            },
+        )
+        assertTrue("the last one started after ${lastStarted.get()} ms", lastStarted.get() < 1_000)
     }
 
     @Test
