@@ -201,13 +201,25 @@ class GroceryLoadTest {
 
     private fun setAll(mode: Mode) = urls.forEach { modes[it] = mode }
 
+    /** How often each relay was asked to connect while it was down. */
+    private val turnedAway = ConcurrentHashMap<String, Int>()
+
+    /** Relays are down, then work again just after the app was turned away. It now waits six seconds to try again. */
+    private suspend fun backJustAfterATry() {
+        withTimeout(10_000) { while (urls.any { (turnedAway[it] ?: 0) < 2 }) delay(20) }
+        setAll(Mode.ANSWERS)
+    }
+
     @Before
     fun up() = runBlocking {
         setAll(Mode.ANSWERS)
         server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val url = "wss://" + request.path!!.trim('/')
-                if (modes[url] == Mode.DOWN) return MockResponse().setResponseCode(503)
+                if (modes[url] == Mode.DOWN) {
+                    turnedAway.merge(url, 1, Int::plus)
+                    return MockResponse().setResponseCode(503)
+                }
                 return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         val m = Json.parseToJsonElement(text).jsonArray
@@ -980,6 +992,39 @@ class GroceryLoadTest {
         // What the app does when it's back online.
         pool.reconnectAll()
         awaitSaved("Milk", "Eggs")
+    }
+
+    private suspend fun goOffline() {
+        setAll(Mode.DOWN)
+        client.dispatcher.cancelAll()
+        withTimeout(10_000) { pool.connectedCount.first { it == 0 } }
+    }
+
+    @Test
+    fun relaysAreBack_tryAgainLoadsWithoutWaitingToReconnect() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        setAll(Mode.DOWN)
+        open(); load()
+        assertTrue(status().loadFailed)
+        backJustAfterATry()
+        load { repo.retry() }
+        assertFalse(status().loadFailed)
+        assertEquals(listOf("Milk"), shown())
+    }
+
+    @Test
+    fun relaysAreBack_tryAgainSavesWithoutWaitingToReconnect() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        goOffline()
+        add("Eggs")
+        repo.saveNow("a")
+        assertEquals(NotSaved.UNCONFIRMED, notice()!!.why)
+        backJustAfterATry()
+        repo.retrySave("a")
+        withTimeoutOrNull(4_000) { while (repo.isDirty("a")) delay(20) }
+        assertFalse("still unsaved", repo.isDirty("a"))
+        assertEquals(listOf("Milk", "Eggs"), saved())
     }
 
     // ---- deleting ------------------------------------------------------------------

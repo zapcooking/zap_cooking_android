@@ -189,8 +189,18 @@ class PlannerLoadTest {
 
     private fun setAll(mode: Mode) = urls.forEach { modes[it] = mode }
 
+    /** How often each relay was asked to connect while it was down. */
+    private val turnedAway = ConcurrentHashMap<String, Int>()
+
+    /** Relays are down, then work again just after the app was turned away. It now waits six seconds to try again. */
+    private suspend fun backJustAfterATry() {
+        withTimeout(10_000) { while (urls.any { (turnedAway[it] ?: 0) < 2 }) delay(20) }
+        setAll(Mode.ANSWERS)
+    }
+
     private suspend fun goOffline() {
         setAll(Mode.DOWN)
+        turnedAway.clear()
         pool.reconnectAll()
         withTimeout(10_000) { pool.connectedCount.first { it == 0 } }
     }
@@ -211,7 +221,10 @@ class PlannerLoadTest {
         server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val url = "wss://" + request.path!!.trim('/')
-                if (modes[url] == Mode.DOWN) return MockResponse().setResponseCode(503)
+                if (modes[url] == Mode.DOWN) {
+                    turnedAway.merge(url, 1, Int::plus)
+                    return MockResponse().setResponseCode(503)
+                }
                 return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         val m = Json.parseToJsonElement(text).jsonArray
@@ -1278,6 +1291,32 @@ class PlannerLoadTest {
         awaitSaved("Cod", "Soup", "Pizza")
         awaitClean(vm)
         assertEquals(listOf("Cod", "Soup", "Pizza"), shown(vm))
+    }
+
+    @Test
+    fun relaysAreBack_retryLoadsWithoutWaitingToReconnect() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        setAll(Mode.DOWN)
+        val vm = planner()
+        open(vm)
+        assertCantTouch(vm)
+        backJustAfterATry()
+        retry(vm)
+        assertEquals(listOf("Cod"), shown(vm))
+    }
+
+    @Test
+    fun relaysAreBack_retrySavesWithoutWaitingToReconnect() = runBlocking {
+        val vm = openThenOffline()
+        vm.resendMs = emptyList()
+        assertTrue(add(vm, "tue", "Soup"))
+        saveNow(vm)
+        awaitWhy(vm, NotSaved.UNCONFIRMED)
+        backJustAfterATry()
+        vm.retrySave(week)
+        withTimeoutOrNull(4_000) { while (vm.isDirty(week)) delay(20) }
+        assertFalse("still unsaved", vm.isDirty(week))
+        assertEquals(listOf("Cod", "Soup"), saved())
     }
 
     @Test

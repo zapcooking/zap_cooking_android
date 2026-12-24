@@ -529,7 +529,10 @@ class GroceryRepository(
      * The cook tapped Try again: load, and ask their signer again, once, for [listId], or for
      * every locked list, even if they declined before. Another decline ends it.
      */
-    fun retry(listId: String? = null) = load(userPubkeyProvider(), retry = true, listId = listId)
+    fun retry(listId: String? = null) {
+        relayPool.connectNow()
+        load(userPubkeyProvider(), retry = true, listId = listId)
+    }
 
     private fun load(pubkey: String?, retry: Boolean, listId: String?) {
         val author = pubkey?.trim().orEmpty()
@@ -805,6 +808,7 @@ class GroceryRepository(
             state.tapped = true
             state.refused = false
         }
+        relayPool.connectNow()
         saver.cancel(id)
         scope.launch(processingContext) { save(id) }
     }

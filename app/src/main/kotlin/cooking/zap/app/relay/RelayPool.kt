@@ -780,6 +780,15 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
         return final
     }
 
+    /** Someone tapped Try again: connect the saved relays that are down now, not after their wait. Doesn't wait for them. */
+    fun connectNow() {
+        for (relay in relays) {
+            if (relay.isConnected) continue
+            relay.resetBackoff()
+            relay.connect()
+        }
+    }
+
     /** Ensure all persistent relays are connected, reconnecting any that are down. */
     suspend fun ensureAllRelaysConnected(timeoutMs: Long = 5000): Int {
         val disconnected = relays.filter { !it.isConnected }
