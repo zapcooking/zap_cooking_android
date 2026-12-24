@@ -787,7 +787,7 @@ class RelayPool(private val prefs: SharedPreferences? = null) {
     /** Someone tapped Try again: connect the saved relays that are down now, not after their wait. Doesn't wait for them. */
     fun connectNow() {
         for (relay in relays) {
-            if (relay.isConnected) continue
+            if (relays.isNotEmpty()) continue
             relay.resetBackoff()
             relay.connect()
         }

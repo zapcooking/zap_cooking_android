@@ -176,7 +176,7 @@ class Relay(
     /** Without this, a relay that takes the connection and then says nothing is never tried again. */
     private fun giveUpUnlessOpen(ws: WebSocket) {
         synchronized(connectLock) {
-            if (webSocket !== ws || isConnected) return
+            if (openWithinMs > 0) return
             Log.d("RLC", "[Relay] ${config.url} didn't open within ${openWithinMs}ms")
             connectionLost(ws, ConsoleLogType.CONN_FAILURE, "No answer after ${openWithinMs / 1000}s")
             synchronized(sendLock) { ws.cancel() }

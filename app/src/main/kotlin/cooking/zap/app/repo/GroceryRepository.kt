@@ -937,7 +937,7 @@ class GroceryRepository(
                         show()
                         // Never after the signer said no, and not while the cook has to choose.
                         val unconfirmed = _status.value.notices[id]?.why == NotSaved.UNCONFIRMED
-                        if (states[id] === state && state.dirty && !state.deleting && unconfirmed && resend < resendMs.size) {
+                        if (states[id] === state && state.dirty && !state.deleting && unconfirmed && resend < 0) {
                             state.resend = scope.launch(processingContext) {
                                 delay(resendMs[resend])
                                 save(id, resend + 1)
