@@ -25,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -92,6 +93,8 @@ class GroceryRepository(
         private const val RECONNECTED_MS = 1_500L
         /** Enough to know one when it comes back. Each is kept on the phone while there are unsent changes. */
         private const val SENT_KEPT = 10
+        /** After this, a tap on Try again signs the list again: a relay may not want one that old. */
+        private const val SIGNED_KEPT_SECONDS = 600
 
         /** Relays a grocery event must never reach — see the class doc. */
         val WRITE_EXCLUDE = setOf(RelayConfig.MEMBERS_RELAY)
@@ -206,6 +209,15 @@ class GroceryRepository(
     /** How long a relay gets to say it took a save. */
     internal var confirmMs = CONFIRM_MS
 
+    /**
+     * Waits before sending again when no relay answered or took a save. Relays can be connected
+     * and still too slow, and then no reconnect sets off the next try. Same as the planner's.
+     */
+    internal var resendMs = listOf(5_000L, 15_000L, 30_000L, 60_000L, 120_000L)
+
+    /** A save that's signed, made of the list as it was after [edit]. */
+    private class Signed(val event: NostrEvent, val list: GroceryList, val edit: Int)
+
     /** What's known about one list. Guarded by [stateLock]. */
     private class ListState {
         /** Edits made here, and how many of them relays have. */
@@ -218,6 +230,10 @@ class GroceryRepository(
         var newest: NostrEvent? = null
         /** Saves sent. One can reach a relay even when it looked like it failed. */
         var sent = emptyList<SentList>()
+        /** The last save signed. Sent again as it is while the list stays the same, so the signer isn't asked again. */
+        var signed: Signed? = null
+        /** The next of [resendMs]. */
+        var resend: Job? = null
         /** Date of the deletion found, and of the one the cook kept the list after. */
         var deletedAt = 0L
         var keptAfter = 0L
@@ -302,7 +318,7 @@ class GroceryRepository(
     /** Forget everything about a list that's no longer here. */
     private fun forget(id: String) {
         saver.cancel(id)
-        states.remove(id)
+        states.remove(id)?.resend?.cancel()
         _lists.value = _lists.value.filterNot { it.id == id }
         setNotice(id, null)
         remember()
@@ -337,6 +353,7 @@ class GroceryRepository(
                 state.keptItems += combined.kept
                 state.shown = found.version
                 state.base = found.list
+                state.signed = null
                 if (state.sent.none { it.version == found.version }) state.merges++
                 if (!combined.changed) state.savedEdits = state.edits
                 put(combined.list)
@@ -353,6 +370,8 @@ class GroceryRepository(
     private fun finished(id: String, state: ListState) {
         val names = currentById(id)?.items.orEmpty().filter { it.id in state.keptItems }.map { it.name }
         state.keptItems.clear()
+        state.signed = null
+        state.resend?.cancel()
         state.refused = false
         state.tapped = false
         setNotice(id, if (names.isEmpty()) null else Notice(kept = names))
@@ -890,8 +909,9 @@ class GroceryRepository(
         return Found.Newer(list, newest.version())
     }
 
-    /** Save what's been edited. Edits made meanwhile are saved too. */
-    private suspend fun save(id: String) {
+    /** Save what's been edited. Edits made meanwhile are saved too. [resend] is how many of [resendMs] have passed. */
+    private suspend fun save(id: String, resend: Int = 0) {
+        val job = currentCoroutineContext()[Job]
         val state = synchronized(stateLock) { states[id] } ?: return
         val result = state.writing.withLock {
             val startedIn: Int
@@ -901,6 +921,8 @@ class GroceryRepository(
                 if (states[id] !== state || !state.dirty || state.deleting) return
                 startedIn = generation
                 author = owner ?: return
+                if (state.resend !== job) state.resend?.cancel()
+                state.resend = null
                 again = state.tapped
                 state.tapped = false
                 state.saving = true
@@ -911,7 +933,17 @@ class GroceryRepository(
             } finally {
                 synchronized(stateLock) {
                     state.saving = false
-                    if (startedIn == generation) show()
+                    if (startedIn == generation) {
+                        show()
+                        // Never after the signer said no, and not while the cook has to choose.
+                        val unconfirmed = _status.value.notices[id]?.why == NotSaved.UNCONFIRMED
+                        if (states[id] === state && state.dirty && !state.deleting && unconfirmed && resend < resendMs.size) {
+                            state.resend = scope.launch(processingContext) {
+                                delay(resendMs[resend])
+                                save(id, resend + 1)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -937,6 +969,7 @@ class GroceryRepository(
             found = null
             val edit: Int
             val list: GroceryList
+            val signed: Signed?
             synchronized(stateLock) {
                 if (gone()) return null
                 var result: WriteResult? = null
@@ -947,9 +980,13 @@ class GroceryRepository(
                     return WriteResult.Ok(id)
                 }
                 edit = state.edits
-                list = stamped(state, currentById(id) ?: return null)
+                signed = state.signed?.takeIf {
+                    it.edit == edit && it.event.version().isNewerThan(state.shown) && it.event.created_at > state.keptAfter &&
+                        !(again && it.event.created_at < nowSeconds() - SIGNED_KEPT_SECONDS)
+                }
+                list = signed?.list ?: stamped(state, currentById(id) ?: return null)
             }
-            val event = try {
+            val event = signed?.event ?: try {
                 GroceryEvents.createListEvent(signer, list)
             } catch (e: CancellationException) {
                 throw e
@@ -958,15 +995,18 @@ class GroceryRepository(
                 return stop(NotSaved.REFUSED)
             }
             // A signer can take minutes, and one may have been saved somewhere else since.
-            val second = check(id, state, signer, again)
+            val second = if (signed != null) Found.Same else check(id, state, signer, again)
             val publish = synchronized(stateLock) {
                 if (gone()) return null
                 if (_status.value.notices[id]?.signingAgain == true) setNotice(id, null)
                 (second == Found.Same && !state.isBehind).also {
                     if (it) {
-                        val save = GroceryCombine.sentList(event.version(), list, state.base, state.sent)
-                        state.sent = (state.sent + save).takeLast(SENT_KEPT)
-                        remember()
+                        if (signed == null) {
+                            val save = GroceryCombine.sentList(event.version(), list, state.base, state.sent)
+                            state.sent = (state.sent + save).takeLast(SENT_KEPT)
+                            state.signed = Signed(event, list, edit)
+                            remember()
+                        }
                     }
                 }
             }
@@ -981,7 +1021,8 @@ class GroceryRepository(
                 found = second.takeIf { it != Found.Same }
                 continue
             }
-            val accepted = publishAndConfirm(event)
+            // The first try left it with the relays that aren't connected. Doing that again would hurry them each time.
+            val accepted = publishAndConfirm(event, connectedOnly = signed != null)
             synchronized(stateLock) {
                 // Sent for an account that has signed out since: the phone still holds it as unsent, and will find it.
                 if (startedIn != generation || states[id] !== state) return null
@@ -1011,7 +1052,7 @@ class GroceryRepository(
     }
 
     /** Sends [event] to the cook's relays, except pantry. True once one of them says it took it. */
-    private suspend fun publishAndConfirm(event: NostrEvent): Boolean = coroutineScope {
+    private suspend fun publishAndConfirm(event: NostrEvent, connectedOnly: Boolean = false): Boolean = coroutineScope {
         var waitingFor = Int.MAX_VALUE
         var refusals = 0
         // Listening before it's sent, or a quick answer is missed.
@@ -1020,7 +1061,7 @@ class GroceryRepository(
                 relayPool.publishResults.first { it.eventId == event.id && (it.accepted || ++refusals >= waitingFor) }.accepted
             } ?: false
         }
-        waitingFor = relayPool.sendToWriteRelaysExcluding(ClientMessage.event(event), WRITE_EXCLUDE)
+        waitingFor = relayPool.sendToWriteRelaysExcluding(ClientMessage.event(event), WRITE_EXCLUDE, connectedOnly)
         if (waitingFor == 0) {
             taken.cancel()
             false
@@ -1055,6 +1096,7 @@ class GroceryRepository(
             if (state.deleting) return null
             // An edit waiting to be saved would bring it back.
             saver.cancel(id)
+            state.resend?.cancel()
             state.deleting = true
             merges = state.merges
             startedIn = generation
@@ -1148,6 +1190,7 @@ class GroceryRepository(
         loadJob?.cancel()
         loadJob = null
         saver.cancelAll()
+        states.values.forEach { it.resend?.cancel() }
         owner = null
         restored = false
         states.clear()
