@@ -1,0 +1,179 @@
+package cooking.zap.app.relay
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/** How a [Relay] notices that its connection ended, and when it tries again. Nothing here goes online. */
+class RelayReconnectTest {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val server = MockWebServer()
+    private val relays = CopyOnWriteArrayList<Relay>()
+
+    /** When each connection was asked for, in milliseconds. */
+    private val asked = CopyOnWriteArrayList<Long>()
+
+    /** What the server does with a connection that opened, by its number from 0. */
+    @Volatile private var onOpened: (Int, WebSocket) -> Unit = { _, _ -> }
+
+    @After
+    fun tearDown() {
+        relays.forEach { it.disconnect() }
+        scope.cancel()
+        runCatching { server.shutdown() }
+    }
+
+    private fun relayOnServer(wait: ReconnectWait = ReconnectWait()): Relay {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val number = asked.size
+                asked += System.nanoTime() / 1_000_000
+                return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) = onOpened(number, webSocket)
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        webSocket.close(1000, null)
+                    }
+                })
+            }
+        }
+        server.start()
+        val url = "ws://${server.hostName}:${server.port}"
+        return Relay(RelayConfig(url), OkHttpClient(), scope, wait).also { relays += it }
+    }
+
+    private fun fakeRelay(client: OkHttpClient, wait: ReconnectWait = ReconnectWait(firstMs = 50)) =
+        Relay(RelayConfig("wss://one.example"), client, scope, wait).also { relays += it }
+
+    private fun states(relay: Relay) = CopyOnWriteArrayList<Boolean>().also { seen ->
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { relay.connectionState.collect { seen += it } }
+    }
+
+    @Test
+    fun aRelayThatCloses_isNoticedAtOnce_andConnectedToAgain() = noticesClose(1001)
+
+    @Test
+    fun aRelayThatClosesNormally_isConnectedToAgainToo() = noticesClose(1000)
+
+    private fun noticesClose(code: Int) {
+        onOpened = { number, socket -> if (number == 0) socket.close(code, "bye") }
+        val relay = relayOnServer(ReconnectWait(firstMs = 200))
+        val states = states(relay)
+
+        relay.connect()
+
+        assertTrue("asked ${asked.size} times", waitUntil { asked.size == 2 && relay.isConnected })
+        assertTrue("$states", waitUntil { states.toList() == listOf(true, false, true) })
+    }
+
+    @Test
+    fun aRelayThatClosesEveryTime_isAskedLessAndLessOften_butNeverGivenUp() {
+        onOpened = { _, socket -> socket.close(1001, "go away") }
+        val relay = relayOnServer(ReconnectWait(firstMs = 100, maxMs = 800))
+
+        relay.connect()
+
+        assertTrue("asked ${asked.size} times", waitUntil(20_000) { asked.size >= 7 })
+        val gaps = asked.zipWithNext { a, b -> b - a }
+        for ((gap, least) in gaps.zip(listOf(100L, 200, 400, 800, 800, 800))) {
+            assertTrue("waits were $gaps", gap >= least - 5)
+        }
+    }
+
+    @Test
+    fun aDroppedConnection_isTriedAgainAfterThreeSeconds() {
+        onOpened = { number, socket -> if (number == 0) socket.cancel() }
+        val relay = relayOnServer()
+
+        relay.connect()
+
+        assertTrue(waitUntil(20_000) { asked.size == 2 && relay.isConnected })
+        val waited = asked[1] - asked[0]
+        assertTrue("waited $waited ms", waited in 2_990..9_000)
+    }
+
+    @Test
+    fun lateNewsFromAnOldSocket_changesNothing() {
+        val client = FakeSocketClient()
+        val relay = fakeRelay(client)
+        relay.connect()
+        assertTrue(waitUntil { client.sockets.size == 1 })
+        client.sockets[0].open()
+        relay.disconnect()
+        relay.connect()
+        assertTrue(waitUntil { client.sockets.size == 2 })
+        client.sockets[1].open()
+        assertTrue(relay.isConnected)
+        val states = states(relay)
+        states.clear()
+
+        val old = client.sockets[0]
+        old.listener.onClosing(old, 1001, "late")
+        old.listener.onClosed(old, 1001, "late")
+        old.listener.onFailure(old, IOException("late"), null)
+        old.open()
+
+        Thread.sleep(300)
+        assertTrue(relay.isConnected)
+        assertEquals(emptyList<Boolean>(), states.toList())
+        assertEquals(2, client.sockets.size)
+        relay.send("still here")
+        assertEquals(listOf("still here"), client.sockets[1].sent.toList())
+    }
+
+    @Test
+    fun aRelayLetGoWhileItDrops_staysAway() {
+        val client = FakeSocketClient()
+        val relay = fakeRelay(client)
+        relay.connect()
+        assertTrue(waitUntil { client.sockets.size == 1 })
+        client.sockets[0].open()
+        // Runs inside the news that the connection is gone, before the next try is planned.
+        scope.launch(Dispatchers.Unconfined) { relay.connectionState.collect { if (!it) relay.disconnect() } }
+
+        val socket = client.sockets[0]
+        socket.listener.onFailure(socket, IOException("dropped"), null)
+
+        Thread.sleep(400)
+        assertFalse(relay.isConnected)
+        assertEquals(1, client.sockets.size)
+    }
+
+    @Test
+    fun aRelayLetGoBeforeItsTurnToConnect_staysAway() {
+        // Relays connect four at a time. Keep all four busy.
+        val goOn = CountDownLatch(1)
+        val busy = FakeSocketClient { goOn.await(10, TimeUnit.SECONDS) }
+        val others = List(4) { fakeRelay(busy) }
+        others.forEach { it.connect() }
+        assertTrue(waitUntil { busy.sockets.size == 4 })
+        val client = FakeSocketClient()
+        val relay = fakeRelay(client)
+
+        relay.connect()
+        relay.disconnect()
+        goOn.countDown()
+
+        Thread.sleep(300)
+        assertEquals(0, client.sockets.size)
+    }
+}

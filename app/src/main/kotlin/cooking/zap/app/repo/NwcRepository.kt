@@ -9,6 +9,7 @@ import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Nip47
 import cooking.zap.app.nostr.RelayMessage
 import cooking.zap.app.nostr.toHex
+import cooking.zap.app.relay.ReconnectWait
 import cooking.zap.app.relay.Relay
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
@@ -114,7 +115,9 @@ class NwcRepository(private val context: Context, private val relayPool: RelayPo
         scope = newScope
 
         val client = Relay.createClient()
-        val r = Relay(RelayConfig(conn.relayUrl), client, scope = newScope)
+        // Always 3 seconds between tries: this relay isn't in the pool, so nothing shortens the wait
+        // when the app or the network comes back, and a payment may be waiting for it.
+        val r = Relay(RelayConfig(conn.relayUrl), client, scope = newScope, reconnectWait = ReconnectWait(maxMs = 3_000L))
         relay = r
 
         emitStatus("Connecting to relay ${conn.relayUrl}...")
