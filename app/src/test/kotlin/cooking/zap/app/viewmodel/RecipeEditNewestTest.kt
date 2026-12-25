@@ -211,6 +211,42 @@ class RecipeEditNewestTest {
         assertEquals("My pasta", title(published()))
     }
 
+    @Test
+    fun onlyASignedCopyOnThisPhone_countsAsANewerVersion() {
+        everywhere(old)
+        events.cacheEvent(recipe("Not signed", after = 10).copy(sig = ""))
+        open()
+        assertEquals("Pasta", editor.title.value)
+        editor.setTitle("My pasta")
+        assertEquals(PublishState.Published(me, "pasta"), publish())
+        assertEquals("My pasta", title(published()))
+    }
+
+    @Test
+    fun aSignedNewerCopyOnThisPhone_isOpened() {
+        everywhere(old)
+        events.cacheEvent(recipe("Pasta 2", after = 10))
+        open()
+        assertEquals("Pasta 2", editor.title.value)
+    }
+
+    @Test
+    fun edit_ofACopyThatIsNotSigned_opensTheSignedOne() {
+        everywhere(old)
+        // Also when it has the same id as the signed one.
+        open(recipe("Not signed", after = 10).copy(id = old.id))
+        assertEquals("Pasta", editor.title.value)
+        assertFalse(editor.editUnchecked.value)
+    }
+
+    @Test
+    fun edit_ofACopyThatIsNotSigned_doesNotOpen_whenNoSignedOneIsFound() {
+        open(old.copy(sig = ""))
+        assertTrue(editor.editUnavailable.value)
+        assertFalse(editor.editUnchecked.value)
+        assertEquals("", editor.title.value)
+    }
+
     // ---- publishing ----------------------------------------------------------
 
     @Test

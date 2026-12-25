@@ -52,10 +52,12 @@ class RecipeVersions(
     /**
      * For opening the editor. Goes on once enough relays have answered: a slow one doesn't
      * keep the member waiting, because [beforePublishing] asks it again.
+     * If [shown] isn't signed, any signed version is newer.
      */
     suspend fun beforeEditing(shown: NostrEvent): Found = check(shown) { own, allKnown ->
         val read = read(shown, own, skip = own.toSet())
-        newerThan(Replaces(shown), read.copies.values, known(shown))
+        val from = if (shown.verifySignature()) shown else shown.copy(id = "", created_at = 0)
+        newerThan(Replaces(from), read.copies.values, known(shown))
             ?: if (read.complete && allKnown) Found.Newest else Found.NotChecked()
     }
 
@@ -99,8 +101,9 @@ class RecipeVersions(
             counted = own, also = relays.others() + RelayConfig.ARTICLES_RELAYS, skip = skip,
         )
 
-    /** The newest version on this phone, which may not have reached a relay yet. */
-    private fun known(of: NostrEvent) = eventRepo.findAddressableEvent(of.kind, of.pubkey, RecipeParser.dTag(of))
+    /** The newest version on this phone, which may not have reached a relay yet. Only a signed copy. */
+    private fun known(of: NostrEvent) =
+        eventRepo.findAddressableEvent(of.kind, of.pubkey, RecipeParser.dTag(of))?.takeIf { it.verifySignature() }
 
     companion object {
         /** Null when there's nothing newer than what [replaces] says. */

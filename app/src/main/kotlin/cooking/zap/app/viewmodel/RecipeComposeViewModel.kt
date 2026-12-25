@@ -282,9 +282,10 @@ class RecipeComposeViewModel : ViewModel() {
                 _editLoad.value = EditLoad.DELETED
                 return@launch
             }
-            _editUnchecked.value = found is RecipeVersions.Found.NotChecked
+            val version = (found as? RecipeVersions.Found.Newer)?.event ?: shown.takeIf { it.verifySignature() }
+            _editUnchecked.value = version != null && found is RecipeVersions.Found.NotChecked
             // Blocked, not blank — see markEditUnavailable.
-            if (!prefillFromEvent((found as? RecipeVersions.Found.Newer)?.event ?: shown)) markEditUnavailable()
+            if (version == null || !prefillFromEvent(version)) markEditUnavailable()
             _editLoad.value = EditLoad.NONE
         }
     }
