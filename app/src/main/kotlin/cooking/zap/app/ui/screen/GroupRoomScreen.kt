@@ -154,6 +154,7 @@ import cooking.zap.app.ui.component.EmojiReactionPopup
 import cooking.zap.app.ui.component.EmojiShortcodePopup
 import cooking.zap.app.ui.component.pendingEmojiReactCallback
 import cooking.zap.app.ui.component.MentionOutputTransformation
+import cooking.zap.app.ui.component.closesShortcode
 import cooking.zap.app.ui.component.insertEmojiShortcode
 import cooking.zap.app.ui.component.NoteActions
 import cooking.zap.app.ui.component.ProfilePicture
@@ -2215,7 +2216,7 @@ private fun detectGroupAutocomplete(tfv: TextFieldValue): AutocompleteState? {
                 return null
             }
             c == ':' -> {
-                // Only trigger on a lone ':' — not a closing ':' (which would have non-space chars before it)
+                if (closesShortcode(text, i)) return null
                 val query = text.substring(i + 1, cursor)
                 if (!query.contains(' ') && !query.contains('\n') && !query.contains(':')) {
                     return AutocompleteState(AutocompleteMode.EMOJI, i, query)

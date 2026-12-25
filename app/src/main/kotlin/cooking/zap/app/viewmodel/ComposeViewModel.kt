@@ -922,6 +922,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         /** [composeSession] when deferred — identifies the editor the snapshot came from. */
         val session: Long,
         val outboxRouter: OutboxRouter? = null,
+        val emojiTags: List<List<String>> = emptyList(),
     )
 
     private var deferredDraftSave: DeferredDraftSave? = null
@@ -960,7 +961,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             currentDraftId = draftId
             lastPersistedContent = d.fingerprint
         }
-        persistDraft(draftId, d.text, d.media, d.replyTo, d.quoteTo, d.signer, d.relayPool, d.outboxRouter)
+        persistDraft(draftId, d.text, d.media, d.replyTo, d.quoteTo, d.signer, d.relayPool, d.outboxRouter, d.emojiTags)
     }
 
     private var restoredReplyRelayHint: String = ""
@@ -2303,6 +2304,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         signer: NostrSigner?,
         quoteTo: NostrEvent? = null,
         outboxRouter: OutboxRouter? = null,
+        resolvedEmojis: Map<String, String> = emptyMap(),
     ) {
         // Materialize @mentions into nostr:nprofile URIs so the draft is restorable as a standalone text.
         val (materialized, _) = materializeMentions(_content.value.text, _mentions.value)
@@ -2314,12 +2316,14 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         // Untouched since it was restored/saved — nothing to persist, and no "Draft saved".
         val fingerprint = draftFingerprint(text, media)
         if (!shouldSaveDraft(fingerprint, currentDraftId, lastPersistedContent)) return
+        val emojiTags = Nip30.buildEmojiTagsForContent(text, resolvedEmojis)
         // A publish of this content is pending (backed out during the undo countdown, or while
         // it's in flight): no cache write, no relay publish, no "Draft saved". Keep a snapshot in
         // case the publish doesn't happen — settleDeferredDraftSave persists it then.
         if (publishPending()) {
             deferredDraftSave = DeferredDraftSave(
-                relayPool, replyTo, quoteTo, signer, text, media, fingerprint, currentDraftId, composeSession, outboxRouter
+                relayPool, replyTo, quoteTo, signer, text, media, fingerprint, currentDraftId, composeSession, outboxRouter,
+                emojiTags
             )
             return
         }
@@ -2327,7 +2331,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         val draftId = reusableDraftId(currentDraftId, signer) ?: Nip37.newDraftId()
         currentDraftId = draftId
         lastPersistedContent = fingerprint
-        persistDraft(draftId, text, media, replyTo, quoteTo, signer, relayPool, outboxRouter)
+        persistDraft(draftId, text, media, replyTo, quoteTo, signer, relayPool, outboxRouter, emojiTags)
     }
 
     /**
@@ -2350,6 +2354,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         signer: NostrSigner,
         relayPool: RelayPool,
         outboxRouter: OutboxRouter? = null,
+        emojiTags: List<List<String>> = emptyList(),
     ) {
         // The local last-draft cache backs top-level "continue where you left off". Only populate
         // it for top-level composers — reply/quote drafts carry context that restoreLatestDraft
@@ -2377,6 +2382,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                     innerKind = draftKind
                     innerTags.addAll(replyTags)
                 }
+                innerTags.addAll(emojiTags)
                 // Every attachment as a private imeta record, in slot order —
                 // undescribed ones carry just url/m/dim/thumbhash (no `alt`
                 // slot), keeping the draft restorable. The published note
