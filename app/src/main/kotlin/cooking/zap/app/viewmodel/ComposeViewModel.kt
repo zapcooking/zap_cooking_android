@@ -2256,6 +2256,11 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                             return@collect
                         }
                         val draft = Nip37.parseDraft(event, decrypted) ?: return@collect
+                        // An article draft would be saved back, or discarded, as a note.
+                        if (!draft.isEditable) {
+                            applyVerdict(DraftRestoreVerdict.SkipUnrestorable, dTag, ts, null)
+                            return@collect
+                        }
                         // Skip reply/quote drafts: their context (NIP-10 "e"/NIP-18 "q" tags) isn't
                         // restored by loadDraft, so loading one into a fresh top-level composer would
                         // post a reply/quote as a root note.

@@ -1731,7 +1731,11 @@ fun WispNavHost(
             DraftsScreen(
                 viewModel = draftsViewModel,
                 onBack = { navController.popBackStack() },
-                onDraftClick = { draft ->
+                onDraftClick = onDraftClick@{ draft ->
+                    if (!draft.isEditable) {
+                        Toast.makeText(context, R.string.draft_not_editable, Toast.LENGTH_LONG).show()
+                        return@onDraftClick
+                    }
                     val replyCtx = cooking.zap.app.nostr.Nip37.extractReplyTargetContext(draft)
                     replyTarget = if (replyCtx != null) {
                         feedViewModel.eventRepo.getEvent(replyCtx.eventId) ?: replyCtx.stubEvent

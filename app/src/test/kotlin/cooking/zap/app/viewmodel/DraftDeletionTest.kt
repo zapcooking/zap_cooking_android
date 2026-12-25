@@ -208,4 +208,20 @@ class DraftDeletionTest {
         runBlocking { withTimeout(20_000) { vm.content.first { it.text == "soup tonight" } } }
         assertEquals("a", vm.currentDraftId)
     }
+
+    @Test fun `the composer doesn't bring back an article draft, only the note before it`() {
+        val inner = Nip37.serializeDraftContent(signer.pubkeyHex, 30023, "# Biscuits", listOf(listOf("title", "Biscuits")))
+        val article = runBlocking {
+            signer.signEvent(
+                Nip37.KIND_DRAFT, signer.nip44Encrypt(inner, signer.pubkeyHex), Nip37.buildDraftTags("article", 30023), 200
+            )
+        }
+        relays.events += "nos.lol" to article
+        relays.events += "nos.lol" to wrapper("a", "soup tonight", 100)
+        val vm = composer()
+        vm.restoreLatestDraft(relays.pool, signer)
+        runBlocking { withTimeout(20_000) { vm.content.first { it.text.isNotEmpty() } } }
+        assertEquals("soup tonight", vm.content.value.text)
+        assertEquals("a", vm.currentDraftId)
+    }
 }

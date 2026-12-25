@@ -20,7 +20,21 @@ object Nip37 {
         val tags: List<List<String>>,
         val createdAt: Long,
         val wrapperEventId: String = ""
-    )
+    ) {
+        /**
+         * Whether the note composer can open this draft and save it back as what it was. It only
+         * writes notes and comment replies, so anything else (an article, a comment whose parent
+         * can't be read) would be overwritten by a plain note under the same d tag.
+         */
+        val isEditable: Boolean
+            get() = kind == 1 || (kind == Nip22.KIND_COMMENT && extractReplyTargetContext(this) != null)
+
+        /** A NIP-23 article or recipe, or NIP-23's own draft kind. */
+        val isArticle: Boolean get() = kind == 30023 || kind == 30024
+
+        fun tagValue(name: String): String? =
+            tags.firstOrNull { it.size >= 2 && it[0] == name }?.get(1)?.takeIf { it.isNotBlank() }
+    }
 
     fun newDraftId(): String = UUID.randomUUID().toString()
 
@@ -53,7 +67,9 @@ object Nip37 {
     fun parseDraft(wrapperEvent: NostrEvent, decryptedJson: String): Draft? {
         return try {
             val obj = json.parseToJsonElement(decryptedJson).jsonObject
-            val kind = obj["kind"]?.jsonPrimitive?.content?.toIntOrNull() ?: 1
+            val kind = obj["kind"]?.jsonPrimitive?.content?.toIntOrNull()
+                ?: wrapperEvent.tags.firstOrNull { it.size >= 2 && it[0] == "k" }?.get(1)?.toIntOrNull()
+                ?: 1
             val content = obj["content"]?.jsonPrimitive?.content ?: ""
             val tags = obj["tags"]?.jsonArray?.map { tagArr ->
                 tagArr.jsonArray.map { it.jsonPrimitive.content }
