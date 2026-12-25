@@ -420,8 +420,14 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { inboxMover.moveNow(signer) }
     }
 
+    /** Looks for a newer version before an edit to one of the member's recipes is opened or published. */
+    val recipeVersions = cooking.zap.app.repo.RecipeVersions(
+        relayPool, outboxRouter, eventRepo,
+        userReadRelaysProvider = { getUserPubkey()?.let { relayListRepo.getReadRelays(it) } ?: emptyList() },
+    )
+
     /** Recipe create spine — sign + publish kind-30023 (Sous Chef Publish, concern 2.2). */
-    val recipePublisher = cooking.zap.app.repo.RecipePublisher(relayPool, eventRepo, blossomRepo)
+    val recipePublisher = cooking.zap.app.repo.RecipePublisher(relayPool, eventRepo, blossomRepo, recipeVersions)
 
     /** Note Review publish spine — explicit-with-timeout kind-1 reply (Phase 3). */
     val noteReviewPublisher: cooking.zap.app.repo.NoteReviewReplyPublisher =

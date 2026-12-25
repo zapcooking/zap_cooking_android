@@ -11,6 +11,8 @@ import cooking.zap.app.nostr.RecipeFormats
 import cooking.zap.app.nostr.RecipeParser
 import cooking.zap.app.repo.BlossomRepository
 import cooking.zap.app.repo.RecipePublisher
+import cooking.zap.app.repo.RecipeVersions
+import cooking.zap.app.repo.Replaces
 import cooking.zap.app.ui.util.MediaCompressor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -51,7 +53,12 @@ class RecipeComposeViewModel : ViewModel() {
         data object Publishing : PublishState
         data class Error(val message: String) : PublishState
         data class Published(val author: String, val dTag: String) : PublishState
+        /** An edit that wasn't published: the member has to decide, or try again. */
+        data class Stopped(val found: RecipeVersions.Found) : PublishState
     }
+
+    /** Opening a recipe to edit it. */
+    enum class EditLoad { NONE, CHECKING, DELETED }
 
     private val _title = MutableStateFlow("")
     val title: StateFlow<String> = _title
@@ -141,6 +148,20 @@ class RecipeComposeViewModel : ViewModel() {
      * is the deletion this build exists to avoid.
      */
     private var editing: NostrEvent? = null
+
+    /** What publishing the edit may replace without asking. Grows when the member says so. */
+    private var replaces: Replaces? = null
+
+    private val _editLoad = MutableStateFlow(EditLoad.NONE)
+    val editLoad: StateFlow<EditLoad> = _editLoad
+
+    /** The editor was opened without being able to look for a newer version. */
+    private val _editUnchecked = MutableStateFlow(false)
+    val editUnchecked: StateFlow<Boolean> = _editUnchecked
+
+    /** The newer version the member is reading, on top of the editor. */
+    private val _newerVersion = MutableStateFlow<RecipeParser.Recipe?>(null)
+    val newerVersion: StateFlow<RecipeParser.Recipe?> = _newerVersion
 
     /** True once [prefillFromEvent] has put the screen in edit mode. */
     private val _isEditing = MutableStateFlow(false)
@@ -247,6 +268,29 @@ class RecipeComposeViewModel : ViewModel() {
     }
 
     /**
+     * Opens [shown] to edit it, or the newest version the relays have. The form stays away
+     * until that's known. Null when the recipe isn't on this phone any more.
+     */
+    fun openForEdit(shown: NostrEvent?, versions: RecipeVersions) {
+        if (prefilled || _editLoad.value != EditLoad.NONE) return
+        if (shown == null) return markEditUnavailable()
+        _isEditing.value = true
+        _editLoad.value = EditLoad.CHECKING
+        viewModelScope.launch {
+            val found = versions.beforeEditing(shown)
+            if (found is RecipeVersions.Found.Deleted) {
+                _editLoad.value = EditLoad.DELETED
+                return@launch
+            }
+            val version = (found as? RecipeVersions.Found.Newer)?.event ?: shown.takeIf { it.verifySignature() }
+            _editUnchecked.value = version != null && found is RecipeVersions.Found.NotChecked
+            // Blocked, not blank — see markEditUnavailable.
+            if (version == null || !prefillFromEvent(version)) markEditUnavailable()
+            _editLoad.value = EditLoad.NONE
+        }
+    }
+
+    /**
      * Seed the form from an existing recipe [event] and put the screen in
      * **edit** mode — [publish] then republishes at the same address instead of
      * creating a second recipe.
@@ -275,6 +319,7 @@ class RecipeComposeViewModel : ViewModel() {
         resetForm()
         val recipe = format.parse(event)
         editing = event
+        replaces = Replaces(event)
         _isEditing.value = true
 
         _title.value = recipe.title.orEmpty()
@@ -439,9 +484,49 @@ class RecipeComposeViewModel : ViewModel() {
      * One entry point for both, because everything before the final call is the
      * same snapshot-and-validate: a second `publishEdit` method here would be
      * that whole body copied, and the copy is what drifts.
+     *
+     * An edit can end as [PublishState.Stopped]. The form isn't touched by that.
      */
     fun publish(publisher: RecipePublisher, signer: NostrSigner?, clientTagEnabled: Boolean) {
-        if (_publishState.value == PublishState.Publishing) return
+        publish(publisher, signer, clientTagEnabled, silentBefore = emptySet())
+    }
+
+    /** The member's answer to [PublishState.Stopped]: publish this edit, or try the check again. */
+    fun publishAfterStop(publisher: RecipePublisher, signer: NostrSigner?, clientTagEnabled: Boolean) {
+        val found = (_publishState.value as? PublishState.Stopped)?.found ?: return
+        // Only what they were asked about. If there's something newer still, they're asked again.
+        when (found) {
+            is RecipeVersions.Found.Newer -> replaces = replaces?.copy(version = found.event)
+            is RecipeVersions.Found.Deleted -> replaces = replaces?.copy(deletedAt = found.at)
+            is RecipeVersions.Found.NotChecked, RecipeVersions.Found.Newest -> Unit
+        }
+        val silent = (found as? RecipeVersions.Found.NotChecked)?.silent.orEmpty()
+        publish(publisher, signer, clientTagEnabled, silentBefore = silent)
+    }
+
+    /** Back to the form after [PublishState.Stopped]. */
+    fun keepEditing() {
+        if (_publishState.value is PublishState.Stopped) _publishState.value = PublishState.Idle
+    }
+
+    /** Read the newer version that stopped the publish. */
+    fun showNewerVersion() {
+        val newer = ((_publishState.value as? PublishState.Stopped)?.found as? RecipeVersions.Found.Newer)?.event ?: return
+        _newerVersion.value = (RecipeFormats.forEvent(newer) ?: RecipeFormats.primary).parse(newer)
+        keepEditing()
+    }
+
+    fun closeNewerVersion() {
+        _newerVersion.value = null
+    }
+
+    private fun publish(
+        publisher: RecipePublisher,
+        signer: NostrSigner?,
+        clientTagEnabled: Boolean,
+        silentBefore: Set<String>,
+    ) {
+        if (_publishState.value == PublishState.Publishing || _editLoad.value != EditLoad.NONE) return
         if (signer == null) {
             _publishState.value = PublishState.Error("Sign in to publish recipes.")
             return
@@ -458,6 +543,8 @@ class RecipeComposeViewModel : ViewModel() {
         val imageUrls = hostedImageUrls
         val categories = _categories.value
         val original = editing
+        val replaces = replaces
+        val altTexts = _altTexts.value
         val recipe = RecipeParser.Recipe(
             id = original?.id.orEmpty(),
             author = signer.pubkeyHex,
@@ -487,30 +574,36 @@ class RecipeComposeViewModel : ViewModel() {
         )
         _publishState.value = PublishState.Publishing
         viewModelScope.launch {
-            _publishState.value = when (
-                val r = if (original != null) {
-                    publisher.publishEdit(
-                        original = original,
-                        recipe = recipe,
-                        categories = categories,
-                        imageUrls = imageUrls,
-                        signer = signer,
-                        includeClientTag = clientTagEnabled,
-                        altByImageUrl = _altTexts.value,
-                    )
-                } else {
-                    publisher.publish(
-                        recipe = recipe,
-                        categories = categories,
-                        imageUrls = imageUrls,
-                        signer = signer,
-                        includeClientTag = clientTagEnabled,
-                        altByImageUrl = _altTexts.value,
-                    )
+            _publishState.value = if (original != null) {
+                val r = publisher.publishEdit(
+                    original = original,
+                    replaces = replaces ?: Replaces(original),
+                    recipe = recipe,
+                    categories = categories,
+                    imageUrls = imageUrls,
+                    signer = signer,
+                    includeClientTag = clientTagEnabled,
+                    altByImageUrl = altTexts,
+                    silentBefore = silentBefore,
+                )
+                when (r) {
+                    is RecipePublisher.EditResult.Published -> PublishState.Published(r.author, r.dTag)
+                    is RecipePublisher.EditResult.Stopped -> PublishState.Stopped(r.found)
+                    is RecipePublisher.EditResult.Error -> PublishState.Error(r.message)
                 }
-            ) {
-                is RecipePublisher.Result.Published -> PublishState.Published(r.author, r.dTag)
-                is RecipePublisher.Result.Error -> PublishState.Error(r.message)
+            } else {
+                val r = publisher.publish(
+                    recipe = recipe,
+                    categories = categories,
+                    imageUrls = imageUrls,
+                    signer = signer,
+                    includeClientTag = clientTagEnabled,
+                    altByImageUrl = altTexts,
+                )
+                when (r) {
+                    is RecipePublisher.Result.Published -> PublishState.Published(r.author, r.dTag)
+                    is RecipePublisher.Result.Error -> PublishState.Error(r.message)
+                }
             }
         }
     }

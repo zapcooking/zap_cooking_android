@@ -17,7 +17,14 @@ data class OwnRecords(
     val silent: List<String> = emptyList(),
     /** Date (seconds) of the cook's newest deletion of each record asked about, by d-tag. */
     val deletedAt: Map<String, Long> = emptyMap(),
-)
+    /** How far each of the cook's own relays was read. */
+    val reads: List<OwnRecordReader.RelayRead> = emptyList(),
+    /** What each relay had, own or not. Only after [OwnRecordReader.readBeforeWrite]. */
+    val copies: Map<String, Copy> = emptyMap(),
+) {
+    /** One relay's newest version of a record, and the date of its newest deletion there. */
+    data class Copy(val event: NostrEvent? = null, val deletedAt: Long = 0)
+}
 
 /**
  * Reads records the signed-in cook saved, and says whether the answer can be trusted to
@@ -126,7 +133,7 @@ class OwnRecordReader(
             event.tags.firstOrNull { it.size >= 2 && it[0] == "d" }?.get(1).orEmpty()
 
         /** NIP-01: with equal dates, the lowest id wins. */
-        private fun isNewer(a: NostrEvent, b: NostrEvent?) =
+        internal fun isNewer(a: NostrEvent, b: NostrEvent?) =
             b == null || a.created_at > b.created_at || (a.created_at == b.created_at && a.id < b.id)
     }
 
@@ -204,6 +211,7 @@ class OwnRecordReader(
         val newest = LinkedHashMap<String, NostrEvent>()
         val deletedAt = HashMap<String, Long>()
         val silent = ArrayList<String>()
+        val copies = HashMap<String, OwnRecords.Copy>()
         val subId = "$subIdPrefix${subCounter.getAndIncrement()}"
         val answers = relayPool.watchSubscription(subId)
         try {
@@ -242,11 +250,20 @@ class OwnRecordReader(
                     if (dTags.isEmpty() || !event.verifySignature()) return
                     if (read != null) reads[answer.relayUrl] = read.copy(found = true)
                     for (d in dTags) deletedAt[d] = maxOf(event.created_at, deletedAt[d] ?: 0L)
+                    if (waitForAllBut != null) {
+                        val copy = copies[answer.relayUrl] ?: OwnRecords.Copy()
+                        copies[answer.relayUrl] = copy.copy(deletedAt = maxOf(copy.deletedAt, event.created_at))
+                    }
                     return
                 }
+                if (filter?.dTags != null && dTag(event) !in filter.dTags) return
                 if (filter != null && event.kind in filter.kinds.orEmpty() && event.verifySignature()) {
                     if (read != null) reads[answer.relayUrl] = read.copy(found = true)
                     if (isNewer(event, newest[dTag(event)])) newest[dTag(event)] = event
+                    if (waitForAllBut != null) {
+                        val copy = copies[answer.relayUrl] ?: OwnRecords.Copy()
+                        if (isNewer(event, copy.event)) copies[answer.relayUrl] = copy.copy(event = event)
+                    }
                 }
             }
 
@@ -284,7 +301,7 @@ class OwnRecordReader(
             relayPool.unwatchSubscription(subId)
             relayPool.closeOnAllRelays(subId)
         }
-        return OwnRecords(newest.values.toList(), isComplete(reads.values), silent, deletedAt)
+        return OwnRecords(newest.values.toList(), isComplete(reads.values), silent, deletedAt, reads.values.toList(), copies)
     }
 
     private fun now() = System.nanoTime() / 1_000_000
