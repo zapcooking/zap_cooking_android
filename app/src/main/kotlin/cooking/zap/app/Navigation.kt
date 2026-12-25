@@ -3840,8 +3840,8 @@ fun WispNavHost(
                 // is not signed by the author replaces nothing. The publisher
                 // re-checks authorship before signing, exactly as delete does.
                 //
-                // Routed by the event's id, so the editor opens the version this
-                // screen is showing.
+                // Routed by the event's id, so the editor starts from the version this
+                // screen is showing. It opens a newer one if the relays have it.
                 onEdit = if (
                     feedViewModel.signer != null &&
                     recipeDetailEvent != null &&
@@ -4175,11 +4175,10 @@ fun WispNavHost(
             LaunchedEffect(Unit) {
                 if (editEventId != null) {
                     feedViewModel.pendingComposeMarkdown = null
-                    val original = feedViewModel.eventRepo.getEvent(editEventId)
-                    if (original == null || !recipeComposeViewModel.prefillFromEvent(original)) {
-                        // Blocked, not blank — see markEditUnavailable.
-                        recipeComposeViewModel.markEditUnavailable()
-                    }
+                    recipeComposeViewModel.openForEdit(
+                        feedViewModel.eventRepo.getEvent(editEventId),
+                        feedViewModel.recipeVersions,
+                    )
                 } else {
                     feedViewModel.pendingComposeMarkdown?.let { md ->
                         feedViewModel.pendingComposeMarkdown = null
@@ -4201,6 +4200,13 @@ fun WispNavHost(
                 },
                 onPublish = {
                     recipeComposeViewModel.publish(
+                        publisher = feedViewModel.recipePublisher,
+                        signer = feedViewModel.signer,
+                        clientTagEnabled = feedViewModel.interfacePrefs.isClientTagEnabled(),
+                    )
+                },
+                onPublishAfterStop = {
+                    recipeComposeViewModel.publishAfterStop(
                         publisher = feedViewModel.recipePublisher,
                         signer = feedViewModel.signer,
                         clientTagEnabled = feedViewModel.interfacePrefs.isClientTagEnabled(),

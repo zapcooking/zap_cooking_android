@@ -116,7 +116,7 @@ class PublishedEventsTest {
         val event = signCacheAndBroadcast(signer, 30023, "# Soup", listOf(listOf("d", "soup")), repo) {
             assertTrue("announced before it was broadcast", seen.isEmpty())
             broadcasts += it
-        }
+        }!!
 
         assertEquals(listOf(event), broadcasts)
         assertEquals(listOf(event), seen)

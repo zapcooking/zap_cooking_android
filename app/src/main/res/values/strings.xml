@@ -1526,6 +1526,20 @@
     -->
     <string name="title_edit_recipe">Edit recipe</string>
     <string name="btn_publish_recipe_update">Publish Update</string>
+    <!-- Prep's texts, https://github.com/zapcooking/zap_cooking_android/issues/510 -->
+    <string name="recipe_edit_unchecked">Couldn\'t check for a newer version of this recipe. You can still edit this copy. We\'ll check again before publishing.</string>
+    <string name="recipe_edit_newer_title">There\'s a newer version of this recipe</string>
+    <string name="recipe_edit_newer_body">It was saved somewhere else. Your edit hasn\'t been published, and it\'s still here. If you publish yours, it replaces the newer version.</string>
+    <string name="recipe_edit_see_newer">See the newer version</string>
+    <string name="recipe_edit_publish_instead">Publish mine instead</string>
+    <string name="recipe_edit_keep_editing">Keep editing</string>
+    <string name="recipe_edit_not_checked_title">Your edit isn\'t published yet</string>
+    <string name="recipe_edit_not_checked_body">We couldn\'t check for a newer version of this recipe. Your edit is still here. Check your connection and try again.</string>
+    <string name="recipe_edit_try_again">Try again</string>
+    <string name="recipe_edit_deleted_title">This recipe was deleted somewhere else</string>
+    <string name="recipe_edit_deleted_body">Your edit hasn\'t been published, and it\'s still here. If you publish it, the recipe comes back.</string>
+    <string name="recipe_edit_publish_mine">Publish mine</string>
+    <string name="recipe_edit_was_deleted">This recipe was deleted somewhere else.</string>
     <!--
       The create-mode branches of the same two widgets, extracted verbatim from
       the literals at RecipeComposeScreen.kt:118 and :314. A resource on the edit
