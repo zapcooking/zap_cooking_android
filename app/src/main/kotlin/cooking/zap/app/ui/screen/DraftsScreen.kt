@@ -59,6 +59,8 @@ import cooking.zap.app.nostr.Nip05
 import cooking.zap.app.nostr.toNpub
 import cooking.zap.app.nostr.Nip30
 import cooking.zap.app.nostr.Nip37
+import cooking.zap.app.nostr.RecipeParser
+import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.ProfileData
 import cooking.zap.app.ui.component.ProfilePicture
 import cooking.zap.app.ui.component.RichContent
@@ -305,7 +307,7 @@ private fun DraftItem(
                     )
                 }
             }
-            if (isReply) {
+            if (isReply && !draft.isArticle) {
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer,
                     shape = RoundedCornerShape(4.dp)
@@ -336,6 +338,11 @@ private fun DraftItem(
 
         Spacer(Modifier.height(6.dp))
 
+        if (draft.isArticle) {
+            ArticleDraftContent(draft)
+            return@Column
+        }
+
         // Note content — full RichContent
         RichContent(
             content = draft.content.ifBlank { stringResource(R.string.empty_content) },
@@ -348,6 +355,54 @@ private fun DraftItem(
 
         Spacer(Modifier.height(4.dp))
     }
+}
+
+/** Badge, title and a short excerpt, matching how articles and recipes look in the feed. */
+@Composable
+private fun ArticleDraftContent(draft: Nip37.Draft) {
+    // The same gate the feed's badge uses; it only reads the kind, tags and content.
+    val isRecipe = remember(draft) {
+        RecipeParser.isRecipe(
+            NostrEvent(
+                id = "", pubkey = "", created_at = draft.createdAt, kind = RecipeParser.RECIPE_KIND,
+                tags = draft.tags, content = draft.content, sig = ""
+            )
+        )
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Surface(
+            shape = RoundedCornerShape(4.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
+            modifier = Modifier.padding(end = 8.dp)
+        ) {
+            Text(
+                text = stringResource(if (isRecipe) R.string.badge_recipe else R.string.badge_article),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+            )
+        }
+        Text(
+            text = draft.tagValue("title") ?: stringResource(R.string.draft_untitled),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+    }
+    val excerpt = draft.tagValue("summary") ?: draft.content.trim()
+    if (excerpt.isNotEmpty()) {
+        Text(
+            text = excerpt,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 4.dp)
+        )
+    }
+    Spacer(Modifier.height(4.dp))
 }
 
 /**

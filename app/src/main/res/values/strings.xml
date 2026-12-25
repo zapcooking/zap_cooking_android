@@ -1261,6 +1261,8 @@
     <string name="no_scheduled_posts">No scheduled posts</string>
     <string name="draft_label">Draft</string>
     <string name="reply_label">Reply</string>
+    <string name="draft_untitled">Untitled</string>
+    <string name="draft_not_editable">This kind of draft can\'t be edited here yet. Open it in the app you wrote it in.</string>
     <string name="delete_draft">Delete draft</string>
     <string name="empty_content">(empty)</string>
     <string name="remove_from_schedule">Remove from schedule</string>
