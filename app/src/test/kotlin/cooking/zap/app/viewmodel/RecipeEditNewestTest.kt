@@ -1,5 +1,6 @@
 package cooking.zap.app.viewmodel
 
+import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.NostrEvent
@@ -25,6 +26,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -88,11 +91,11 @@ class RecipeEditNewestTest {
         Dispatchers.resetMain()
     }
 
-    private fun recipe(title: String, after: Long): NostrEvent = runBlocking {
+    private fun recipe(title: String, after: Long, dTag: String = "pasta"): NostrEvent = runBlocking {
         signer.signEvent(
             30023, "## Ingredients\n- pasta\n\n## Directions\n1. Boil.",
             listOf(
-                listOf("d", "pasta"), listOf("title", title), listOf("image", "https://example.com/a.jpg"),
+                listOf("d", dTag), listOf("title", title), listOf("image", "https://example.com/a.jpg"),
                 listOf("t", "zapcooking"), listOf("t", "zapcooking-italian"),
             ),
             start + after,
@@ -193,6 +196,19 @@ class RecipeEditNewestTest {
         everywhere(again, *deletion(old, after = 10).toTypedArray())
         open(again)
         assertEquals("Pasta again", editor.title.value)
+    }
+
+    @Test
+    fun anotherOfTheirRecipes_isNeverTakenForANewerVersion() {
+        everywhere(old)
+        // A relay that sends recipes nobody asked for.
+        val soup = Json.parseToJsonElement(ClientMessage.event(recipe("Soup", after = 10, dTag = "soup"))).jsonArray[1]
+        relays.sendsFirst = { sub -> if (sub.startsWith("recipe-check-")) listOf("[\"EVENT\",\"$sub\",$soup]") else emptyList() }
+        open()
+        assertEquals("Pasta", editor.title.value)
+        editor.setTitle("My pasta")
+        assertEquals(PublishState.Published(me, "pasta"), publish())
+        assertEquals("My pasta", title(published()))
     }
 
     // ---- publishing ----------------------------------------------------------

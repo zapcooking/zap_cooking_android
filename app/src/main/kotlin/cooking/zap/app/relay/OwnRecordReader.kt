@@ -256,6 +256,7 @@ class OwnRecordReader(
                     }
                     return
                 }
+                if (filter?.dTags != null && dTag(event) !in filter.dTags) return
                 if (filter != null && event.kind in filter.kinds.orEmpty() && event.verifySignature()) {
                     if (read != null) reads[answer.relayUrl] = read.copy(found = true)
                     if (isNewer(event, newest[dTag(event)])) newest[dTag(event)] = event
