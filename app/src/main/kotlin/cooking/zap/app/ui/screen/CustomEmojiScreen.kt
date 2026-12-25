@@ -8,11 +8,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -57,6 +59,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
@@ -154,18 +157,7 @@ fun CustomEmojiScreen(
                             )
                         }
                     }
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.clickable { showEmojiLibrary = true }
-                    ) {
-                        Text(
-                            text = "+",
-                            fontSize = 24.sp,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(8.dp)
-                        )
-                    }
+                    AddEmojiButton(onClick = { showEmojiLibrary = true })
                 }
             }
 
@@ -184,43 +176,23 @@ fun CustomEmojiScreen(
                 )
             }
             item {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val directEmojis = userEmojiList?.emojis ?: emptyList()
-                    directEmojis.forEach { emoji ->
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.clickable {
-                                val updated = directEmojis.toMutableList()
-                                updated.remove(emoji)
-                                onPublishEmojiList(updated, userEmojiList?.setReferences ?: emptyList())
-                            }
-                        ) {
-                            AsyncImage(
-                                model = emoji.url,
-                                contentDescription = emoji.shortcode,
-                                modifier = Modifier.size(32.dp)
+                val directEmojis = userEmojiList?.emojis ?: emptyList()
+                if (directEmojis.isEmpty()) {
+                    AddEmojiButton(onClick = { showAddDirectEmojiDialog = true })
+                } else {
+                    // The trailing null is the add button.
+                    EmojiGrid(directEmojis + null) { emoji ->
+                        if (emoji != null) {
+                            EmojiCell(
+                                shortcode = emoji.shortcode,
+                                url = emoji.url,
+                                modifier = Modifier.clickable {
+                                    onPublishEmojiList(directEmojis - emoji, userEmojiList?.setReferences ?: emptyList())
+                                }
                             )
-                            Text(
-                                text = ":${emoji.shortcode}:",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                        } else {
+                            AddEmojiButton(onClick = { showAddDirectEmojiDialog = true })
                         }
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.clickable { showAddDirectEmojiDialog = true }
-                    ) {
-                        Text(
-                            text = "+",
-                            fontSize = 24.sp,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(8.dp)
-                        )
                     }
                 }
             }
@@ -259,46 +231,14 @@ fun CustomEmojiScreen(
                         resolvedEmojis.filter { it.key !in removedShortcodes }
                     } else resolvedEmojis
 
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        displayEmojis.forEach { (shortcode, url) ->
-                            Box {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    AsyncImage(
-                                        model = url,
-                                        contentDescription = shortcode,
-                                        modifier = Modifier.size(32.dp)
-                                    )
-                                    Text(
-                                        text = ":$shortcode:",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                if (managingEmojis) {
-                                    Surface(
-                                        shape = RoundedCornerShape(50),
-                                        color = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier
-                                            .size(18.dp)
-                                            .align(Alignment.TopEnd)
-                                            .offset(x = 4.dp, y = (-4).dp)
-                                            .clickable {
-                                                removedShortcodes = removedShortcodes + shortcode
-                                            }
-                                    ) {
-                                        Icon(
-                                            Icons.Default.Close,
-                                            contentDescription = "Remove",
-                                            tint = MaterialTheme.colorScheme.onError,
-                                            modifier = Modifier.size(14.dp).padding(2.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                    EmojiGrid(displayEmojis.toList()) { (shortcode, url) ->
+                        EmojiCell(
+                            shortcode = shortcode,
+                            url = url,
+                            onRemove = if (managingEmojis) {
+                                { removedShortcodes = removedShortcodes + shortcode }
+                            } else null
+                        )
                     }
                 }
                 if (managingEmojis) {
@@ -478,7 +418,90 @@ fun CustomEmojiScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+private val EmojiCellMinWidth = 80.dp
+private val EmojiGridGap = 8.dp
+
+/** Equal-width columns, so long shortcodes can't push emojis out of line. */
+@Composable
+private fun <T> EmojiGrid(items: List<T>, cell: @Composable (T) -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val columns = ((maxWidth + EmojiGridGap) / (EmojiCellMinWidth + EmojiGridGap)).toInt().coerceAtLeast(1)
+        Column(verticalArrangement = Arrangement.spacedBy(EmojiGridGap)) {
+            items.chunked(columns).forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(EmojiGridGap)) {
+                    row.forEach { item ->
+                        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { cell(item) }
+                    }
+                    repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmojiCell(
+    shortcode: String,
+    url: String,
+    modifier: Modifier = Modifier,
+    onRemove: (() -> Unit)? = null
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Box {
+            AsyncImage(
+                model = url,
+                contentDescription = shortcode,
+                modifier = Modifier.size(32.dp)
+            )
+            if (onRemove != null) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = 10.dp, y = (-4).dp)
+                        .size(18.dp)
+                        .clickable(onClick = onRemove)
+                ) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "Remove",
+                        tint = MaterialTheme.colorScheme.onError,
+                        modifier = Modifier.padding(2.dp)
+                    )
+                }
+            }
+        }
+        Text(
+            text = ":$shortcode:",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun AddEmojiButton(onClick: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.primaryContainer,
+        modifier = Modifier.clickable(onClick = onClick)
+    ) {
+        Box(Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 44.dp), contentAlignment = Alignment.Center) {
+            Text(
+                text = "+",
+                fontSize = 24.sp,
+                color = MaterialTheme.colorScheme.onPrimaryContainer
+            )
+        }
+    }
+}
+
 @Composable
 private fun EmojiSetCard(
     set: EmojiSet,
@@ -528,25 +551,9 @@ private fun EmojiSetCard(
                 }
             }
             if (expanded) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(top = 8.dp)
-                ) {
-                    set.emojis.forEach { emoji ->
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            AsyncImage(
-                                model = emoji.url,
-                                contentDescription = emoji.shortcode,
-                                modifier = Modifier.size(32.dp)
-                            )
-                            Text(
-                                text = ":${emoji.shortcode}:",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
+                Spacer(Modifier.height(8.dp))
+                EmojiGrid(set.emojis) { emoji ->
+                    EmojiCell(shortcode = emoji.shortcode, url = emoji.url)
                 }
             }
         }

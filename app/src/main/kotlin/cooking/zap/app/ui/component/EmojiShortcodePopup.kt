@@ -23,6 +23,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import cooking.zap.app.nostr.Nip30
 
 // ── Emoji shortcode autocomplete detection ───────────────────────────────
 
@@ -30,6 +31,10 @@ data class EmojiAutocompleteState(
     val triggerIndex: Int,  // index of ':' in the text
     val query: String       // text after ':' up to cursor
 )
+
+/** Whether the ':' at [index] closes a finished `:shortcode:` rather than starting a new one. */
+fun closesShortcode(text: String, index: Int): Boolean =
+    Nip30.shortcodeRegex.findAll(text).any { it.range.last == index }
 
 /** Walk backwards from cursor to detect an active `:` shortcode trigger. */
 fun detectEmojiAutocomplete(tfv: TextFieldValue): EmojiAutocompleteState? {
@@ -42,6 +47,7 @@ fun detectEmojiAutocomplete(tfv: TextFieldValue): EmojiAutocompleteState? {
         val c = text[i]
         when {
             c == ':' -> {
+                if (closesShortcode(text, i)) return null
                 val query = text.substring(i + 1, cursor)
                 if (!query.contains(' ') && !query.contains('\n') && !query.contains(':')) {
                     return EmojiAutocompleteState(i, query)

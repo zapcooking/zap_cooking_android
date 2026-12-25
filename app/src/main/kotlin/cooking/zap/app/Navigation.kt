@@ -1638,7 +1638,8 @@ fun WispNavHost(
                             replyTarget,
                             activeSigner,
                             quoteTarget,
-                            feedViewModel.outboxRouter
+                            feedViewModel.outboxRouter,
+                            feedViewModel.customEmojiRepo.resolvedEmojis.value
                         )
                     } else {
                         // Emptying a restored top-level draft = discard it: clear the fast-path
@@ -1722,8 +1723,10 @@ fun WispNavHost(
             val userProfile = remember(userPubkey, profileVersion) {
                 userPubkey?.let { feedViewModel.eventRepo.getProfileData(it) }
             }
+            val draftResolvedEmojis by feedViewModel.customEmojiRepo.resolvedEmojis.collectAsState()
             DraftsScreen(
                 viewModel = draftsViewModel,
+                resolvedEmojis = draftResolvedEmojis,
                 onBack = { navController.popBackStack() },
                 onDraftClick = { draft ->
                     val replyCtx = cooking.zap.app.nostr.Nip37.extractReplyTargetContext(draft)
