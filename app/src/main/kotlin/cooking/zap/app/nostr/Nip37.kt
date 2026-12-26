@@ -23,11 +23,16 @@ object Nip37 {
     ) {
         /**
          * Whether the note composer can open this draft and save it back as what it was. It only
-         * writes notes and comment replies, so anything else (an article, a comment whose parent
-         * can't be read) would be overwritten by a plain note under the same d tag.
+         * writes notes and replies to comments. Anything else (an article, a comment on a note or
+         * a recipe) would be overwritten by a plain note under the same d tag.
          */
         val isEditable: Boolean
-            get() = kind == 1 || (kind == Nip22.KIND_COMMENT && extractReplyTargetContext(this) != null)
+            get() = kind == 1 || (kind == Nip22.KIND_COMMENT && answersComment)
+
+        /** Its parent is a comment too, and it names what they are about. */
+        private val answersComment: Boolean
+            get() = tagValue("k") == Nip22.KIND_COMMENT.toString() &&
+                extractReplyTargetContext(this)?.let { Nip22.buildReplyTags(it.stubEvent) } != null
 
         /** A NIP-23 article or recipe, or NIP-23's own draft kind. */
         val isArticle: Boolean get() = kind == 30023 || kind == 30024

@@ -1,5 +1,6 @@
 package cooking.zap.app.nostr
 
+import cooking.zap.app.viewmodel.buildDraftReplyTags
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -31,9 +32,31 @@ class ArticleDraftTest {
         }
     }
 
-    @Test fun `a comment opens only when its parent can be read`() {
-        assertTrue(draft(1111, listOf("E", id, "", ""), listOf("e", id, "", "")).isEditable)
-        assertFalse(draft(1111, listOf("I", "https://example.com")).isEditable)
+    private val root = listOf("E", id, "", "")
+    private val parent = listOf("e", "d".repeat(64), "", "")
+
+    @Test fun `a comment opens only when its parent is a comment that can be read`() {
+        assertTrue(draft(1111, root, listOf("K", "1"), parent, listOf("k", "1111")).isEditable)
+        assertFalse("on a note", draft(1111, root, listOf("K", "1"), listOf("e", id, "", ""), listOf("k", "1")).isEditable)
+        assertFalse("doesn't say", draft(1111, root, parent).isEditable)
+        assertFalse("no parent", draft(1111, root, listOf("k", "1111")).isEditable)
+        assertFalse("doesn't say what it's about", draft(1111, parent, listOf("k", "1111")).isEditable)
+        assertFalse("on a page", draft(1111, listOf("I", "https://example.com"), listOf("k", "web")).isEditable)
+    }
+
+    /** With the parent on the phone, that is what a draft is saved for. It must stay the same kind. */
+    @Test fun `a comment that opens is saved back as a comment`() {
+        fun held(kind: Int, vararg tags: List<String>) = NostrEvent("d".repeat(64), "b".repeat(64), 1L, kind, tags.toList(), "", "")
+
+        val (kind, tags) = buildDraftReplyTags(held(1111, root, listOf("K", "1"), listOf("e", id), listOf("k", "1")))
+        assertEquals(1111, kind)
+        assertTrue(draft(kind, *tags.toTypedArray()).isEditable)
+
+        for (answered in listOf(held(1), held(30023, listOf("d", "biscuits"), listOf("t", "zapcooking")))) {
+            val scope = listOf(listOf("E", answered.id), listOf("K", "${answered.kind}"), listOf("e", answered.id), listOf("k", "${answered.kind}"))
+            assertEquals("the composer only writes a plain reply to it", 1, buildDraftReplyTags(answered).first)
+            assertFalse("${answered.kind}", draft(1111, *scope.toTypedArray()).isEditable)
+        }
     }
 
     @Test fun `other kinds don't open`() = assertFalse(draft(20).isEditable)
