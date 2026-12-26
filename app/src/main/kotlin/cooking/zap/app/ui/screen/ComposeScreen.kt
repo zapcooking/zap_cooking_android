@@ -148,6 +148,8 @@ import cooking.zap.app.nostr.Nip19
 import cooking.zap.app.nostr.toNpub
 import cooking.zap.app.nostr.Nip88
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.nostr.SendChoices
+import cooking.zap.app.nostr.PollEnds
 import cooking.zap.app.nostr.OnlyFoodCompose
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.EventRepository
@@ -256,6 +258,8 @@ fun ComposeScreen(
     val mentionCandidates by viewModel.mentionCandidates.collectAsState()
     val mentionQuery by viewModel.mentionQuery.collectAsState()
     val explicit by viewModel.explicit.collectAsState()
+    val sendChoices by viewModel.sendChoices.collectAsState()
+    val pollEnds by viewModel.pollEnds.collectAsState()
     val hashtags by viewModel.hashtags.collectAsState()
     val powEnabled by viewModel.powEnabled.collectAsState()
     val galleryMode by viewModel.galleryMode.collectAsState()
@@ -594,6 +598,8 @@ fun ComposeScreen(
                             }
                         }
                     }
+
+                    OnlySomeRelaysRow(sendChoices, onSendToEveryone = { viewModel.sendToEveryone() })
 
                     // NSFW feedback banner
                     AnimatedVisibility(
@@ -1345,6 +1351,25 @@ fun ComposeScreen(
                                     )
                                 }
                             }
+                            pollEnds?.let { ends ->
+                                pollEndsText(ends)?.let { text ->
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = text,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        IconButton(onClick = { viewModel.clearPollEnds() }) {
+                                            Icon(
+                                                Icons.Filled.Close,
+                                                contentDescription = stringResource(R.string.cd_remove_poll_end),
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             // Zap poll settings
                             if (isZapPoll) {
                                 Row(
@@ -1371,6 +1396,8 @@ fun ComposeScreen(
                             }
                         }
                     }
+
+                    OnlySomeRelaysRow(sendChoices, onSendToEveryone = { viewModel.sendToEveryone() })
 
                     // NSFW feedback banner
                     AnimatedVisibility(
@@ -2454,4 +2481,38 @@ private fun FoodTagSuggestionRow(
             )
         }
     }
+}
+
+/** A draft that web limited to the Pantry or to some relays says so, since there's no control for it here. */
+@Composable
+private fun OnlySomeRelaysRow(choices: SendChoices, onSendToEveryone: () -> Unit) {
+    if (!choices.isNarrowed) return
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = if (choices.audience == SendChoices.Audience.PANTRY) {
+                stringResource(R.string.compose_only_pantry)
+            } else {
+                stringResource(R.string.compose_only_relays, choices.relays.joinToString { it.substringAfter("://").trimEnd('/') })
+            },
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(onClick = onSendToEveryone) { Text(stringResource(R.string.compose_send_to_everyone)) }
+    }
+}
+
+/** Null for a poll that stays open. */
+@Composable
+private fun pollEndsText(ends: PollEnds): String? {
+    val length = ends.length
+    if (length != null) {
+        val days = (length / 86_400).toInt()
+        val hours = ((length + 3_599) / 3_600).toInt()
+        val spelled = if (length % 86_400 == 0L) pluralStringResource(R.plurals.poll_length_days, days, days)
+        else pluralStringResource(R.plurals.poll_length_hours, hours, hours)
+        return stringResource(R.string.poll_closes_after, spelled)
+    }
+    val at = ends.closesAt(0) ?: return null
+    return stringResource(R.string.poll_closes_at, SimpleDateFormat("MMM d, yyyy 'at' h:mm a", Locale.getDefault()).format(Date(at * 1000)))
 }

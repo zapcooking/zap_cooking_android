@@ -36,7 +36,11 @@ import cooking.zap.app.nostr.Nip88
 import cooking.zap.app.nostr.OnlyFoodCompose
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
+import cooking.zap.app.nostr.NoteDraft
+import cooking.zap.app.nostr.PollEnds
 import cooking.zap.app.nostr.RelayHints
+import cooking.zap.app.nostr.SendChoices
+import cooking.zap.app.nostr.hexToByteArray
 import cooking.zap.app.nostr.toHex
 import cooking.zap.app.nostr.toNpub
 import cooking.zap.app.relay.OutboxRouter
@@ -225,6 +229,17 @@ internal fun draftFingerprint(
     }
 }
 
+/** The same for a whole draft. A plain note's is that of its text and attachments. */
+internal fun draftFingerprint(note: NoteDraft): String = draftFingerprint(note.text.trim(), note.media) + buildString {
+    // Not when each choice was made: turning one on and off again isn't an edit.
+    val send = note.send
+    if (note.poll != null) append('\u0000').append(note.poll)
+    if (note.gallery) append("\u0000gallery")
+    if (note.privateReply) append("\u0000private")
+    if (send.isNarrowed) append('\u0000').append(send.audience).append(send.relays)
+    if (send.sensitive) append("\u0000sensitive")
+}
+
 /** Per-event outcome for the slow-path draft restore. See [draftRestoreVerdict]. */
 internal sealed class DraftRestoreVerdict {
     /** An older copy of a coordinate we've already seen a newer version of — ignore. */
@@ -233,7 +248,7 @@ internal sealed class DraftRestoreVerdict {
     object RegistryDeleted : DraftRestoreVerdict()
     /** Empty replacement = a NIP-37 deletion of this coordinate. */
     object Tombstone : DraftRestoreVerdict()
-    /** Decrypts fine but can't be continued as a fresh top-level note (blank / reply / quote). */
+    /** Decrypts fine but can't be continued as a fresh top-level note (blank / reply). */
     object SkipUnrestorable : DraftRestoreVerdict()
     /** A restorable draft and the newest good copy of its coordinate so far. */
     object Candidate : DraftRestoreVerdict()
@@ -263,7 +278,7 @@ internal fun draftRestoreSkipsBeforeDecrypt(
  * 31234) event's created_at — the clock NIP-09 deletion and replaceable "newest wins" both key
  * on — not [Nip37.Draft.createdAt] (the inner draft's timestamp, which can differ). The pre-decrypt
  * cases ([draftRestoreSkipsBeforeDecrypt]) still apply; past those, an empty decrypt is a
- * [Tombstone], a blank/reply/quote draft is [SkipUnrestorable], and anything else is a [Candidate].
+ * [Tombstone], a blank or reply draft is [SkipUnrestorable], and anything else is a [Candidate].
  */
 internal fun draftRestoreVerdict(
     wrapperCreatedAt: Long,
@@ -271,11 +286,11 @@ internal fun draftRestoreVerdict(
     registryDeletionTime: Long?,
     decryptedBlank: Boolean,
     contentBlank: Boolean,
-    isReplyOrQuote: Boolean
+    isReply: Boolean
 ): DraftRestoreVerdict {
     draftRestoreSkipsBeforeDecrypt(wrapperCreatedAt, newestSeenForCoord, registryDeletionTime)?.let { return it }
     if (decryptedBlank) return DraftRestoreVerdict.Tombstone
-    if (contentBlank || isReplyOrQuote) return DraftRestoreVerdict.SkipUnrestorable
+    if (contentBlank || isReply) return DraftRestoreVerdict.SkipUnrestorable
     return DraftRestoreVerdict.Candidate
 }
 
@@ -443,8 +458,31 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     val explicit: StateFlow<Boolean> = _explicit
 
     fun toggleExplicit() {
-        _explicit.value = !_explicit.value
+        val on = !_explicit.value
+        setSendChoices(_sendChoices.value.copy(sensitive = on, sensitiveReason = "", sensitiveAt = System.currentTimeMillis()))
     }
+
+    /** Who a draft is for, and whether it's sensitive. Web can limit a note to the Pantry or to some relays. */
+    private val _sendChoices = MutableStateFlow(SendChoices())
+    val sendChoices: StateFlow<SendChoices> = _sendChoices
+
+    private fun setSendChoices(choices: SendChoices) {
+        _sendChoices.value = choices
+        _explicit.value = choices.sensitive
+        // Kept with the text: a restored note must not go to more relays than was chosen.
+        savedStateHandle["draft_send"] = choices.toTags().map { it.joinToString("\u0000") }.toTypedArray()
+    }
+
+    fun sendToEveryone() {
+        setSendChoices(
+            _sendChoices.value.copy(
+                audience = SendChoices.Audience.ALL, relays = emptyList(), audienceAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    /** See [NoteDraft.carried]. */
+    private var carriedTags: List<List<String>> = emptyList()
 
     private val _privateReply = MutableStateFlow(false)
     val privateReply: StateFlow<Boolean> = _privateReply
@@ -738,6 +776,9 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     }
 
     init {
+        savedStateHandle.get<Array<String>>("draft_send")?.let { tags ->
+            setSendChoices(SendChoices.fromTags(tags.map { it.split('\u0000') }))
+        }
         cooking.zap.app.ui.component.decodeMediaFromCache(
             savedStateHandle.get<String>("draft_media")
         ).takeIf { it.isNotEmpty() }?.let { media ->
@@ -778,6 +819,12 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
 
     private val _zapPollConsensus = MutableStateFlow<Int?>(null)
     val zapPollConsensus: StateFlow<Int?> = _zapPollConsensus
+
+    /** When a poll from another device closes. It can be taken off here, not chosen. */
+    private val _pollEnds = MutableStateFlow<PollEnds?>(null)
+    val pollEnds: StateFlow<PollEnds?> = _pollEnds
+
+    fun clearPollEnds() { _pollEnds.value = null }
 
     private val _scheduleEnabled = MutableStateFlow(false)
     val scheduleEnabled: StateFlow<Boolean> = _scheduleEnabled
@@ -873,7 +920,10 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         val zapPollConsensus: Int?,
         val scheduleEnabled: Boolean,
         val scheduleTimestamp: Long?,
-        val powEnabled: Boolean
+        val powEnabled: Boolean,
+        val pollEnds: PollEnds?,
+        val send: SendChoices,
+        val carriedTags: List<List<String>>,
     )
 
     private fun snapshotPublishInputs() = PublishInputs(
@@ -893,8 +943,48 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         zapPollConsensus = _zapPollConsensus.value,
         scheduleEnabled = _scheduleEnabled.value,
         scheduleTimestamp = _scheduleTimestamp.value,
-        powEnabled = _powEnabled.value
+        powEnabled = _powEnabled.value,
+        pollEnds = _pollEnds.value,
+        send = _sendChoices.value,
+        carriedTags = carriedTags,
     )
+
+    /** What the editor holds. [text] is without mentions still to be written out. */
+    private fun noteDraft(text: String) = NoteDraft(
+        text = text,
+        media = mediaSnapshot(),
+        poll = if (!_pollEnabled.value) null else NoteDraft.Poll(
+            options = _pollOptions.value,
+            multiple = _pollType.value == Nip88.PollType.MULTIPLECHOICE,
+            ends = _pollEnds.value,
+            zap = if (!_isZapPoll.value) null else {
+                NoteDraft.ZapLimits(_zapPollMinSats.value, _zapPollMaxSats.value, _zapPollConsensus.value)
+            },
+        ),
+        gallery = _galleryMode.value,
+        privateReply = _privateReply.value,
+        send = _sendChoices.value,
+        carried = carriedTags,
+    )
+
+    /** Whether leaving the composer has something to keep. */
+    fun hasContent(): Boolean = !noteDraft(_content.value.text).isEmpty
+
+    /** Everything in the editor that isn't its text or attachments. */
+    private fun setDraftOptions(note: NoteDraft) {
+        _galleryMode.value = note.gallery
+        _pollEnabled.value = note.poll != null
+        _pollOptions.value = note.poll?.options ?: listOf("", "")
+        _pollType.value = if (note.poll?.multiple == true) Nip88.PollType.MULTIPLECHOICE else Nip88.PollType.SINGLECHOICE
+        _pollEnds.value = note.poll?.ends
+        _isZapPoll.value = note.poll?.zap != null
+        _zapPollMinSats.value = note.poll?.zap?.minSats
+        _zapPollMaxSats.value = note.poll?.zap?.maxSats
+        _zapPollConsensus.value = note.poll?.zap?.consensus
+        applyScheduleOptions(scheduleOptions().scheduleOff().withPrivateReply(note.privateReply))
+        setSendChoices(note.send)
+        carriedTags = note.carried
+    }
 
     /** The pending publish's owned draft id, while one is pending; see
      *  [restoreSkipsPendingPublishDraft]. Cleared when the publish settles. Volatile: the slow
@@ -918,10 +1008,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     private class DeferredDraftSave(
         val relayPool: RelayPool,
         val replyTo: NostrEvent?,
-        val quoteTo: NostrEvent?,
         val signer: NostrSigner,
-        val text: String,
-        val media: List<cooking.zap.app.ui.component.ComposerMedia>,
+        val note: NoteDraft,
         val fingerprint: String,
         val draftId: String?,
         /** [composeSession] when deferred — identifies the editor the snapshot came from. */
@@ -965,7 +1053,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             currentDraftId = draftId
             lastPersistedContent = d.fingerprint
         }
-        persistDraft(draftId, d.text, d.media, d.replyTo, d.quoteTo, d.signer, d.relayPool, d.outboxRouter)
+        persistDraft(draftId, d.note, d.replyTo, d.signer, d.relayPool, d.outboxRouter)
     }
 
     private var restoredReplyRelayHint: String = ""
@@ -1538,7 +1626,13 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     ): Int {
         val tags = mutableListOf<List<String>>()
         if (inputs.explicit) {
-            tags.add(listOf("content-warning", ""))
+            tags.add(listOf("content-warning", inputs.send.sensitiveReason))
+        }
+        // Chosen on web, and kept with the draft: it goes to these relays and to no others.
+        val onlyTo = when (inputs.send.audience) {
+            SendChoices.Audience.ALL -> null
+            SendChoices.Audience.PANTRY -> listOf(cooking.zap.app.relay.RelayConfig.MEMBERS_RELAY)
+            SendChoices.Audience.RELAYS -> inputs.send.relays
         }
         // NIP-22: a reply to a kind-1111 comment must itself be kind 1111,
         // carrying the parent's root scope (E/A/I + K + P) forward verbatim —
@@ -1610,6 +1704,14 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             content
         }
 
+        // Notes linked in the text are quotes too (NIP-18), and their authors hear about it.
+        val textQuotes = NoteDraft.quoteTags(content)
+        val quotedAuthors = textQuotes.mapNotNull { it.getOrNull(3) }
+        with(NoteDraft) {
+            tags.addNew(textQuotes)
+            tags.addNew(quotedAuthors.map { listOf("p", it) })
+        }
+
         for (hashtag in inputs.hashtags) {
             tags.add(listOf("t", hashtag))
         }
@@ -1664,7 +1766,14 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 _publishing.value = false
                 return 0
             }
-            val pollRelays = relayPool.getWriteRelayUrls()
+            val pollRelays = onlyTo ?: relayPool.getWriteRelayUrls()
+            val postedAt = inputs.scheduleTimestamp?.takeIf { inputs.scheduleEnabled } ?: (System.currentTimeMillis() / 1000)
+            val closesAt = inputs.pollEnds?.closesAt(postedAt)
+            if (closesAt != null && closesAt <= postedAt) {
+                _error.value = getApplication<Application>().getString(R.string.error_poll_ended)
+                _publishing.value = false
+                return 0
+            }
             if (inputs.isZapPoll) {
                 val zapPollOptions = nonBlankOptions.mapIndexed { i, label ->
                     Nip69.ZapPollOption(i, label.trim())
@@ -1674,6 +1783,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                     valueMinimum = inputs.zapPollMinSats,
                     valueMaximum = inputs.zapPollMaxSats,
                     consensusThreshold = inputs.zapPollConsensus,
+                    closedAt = closesAt,
                     relayUrls = pollRelays
                 ))
                 eventKind = Nip69.KIND_ZAP_POLL
@@ -1681,7 +1791,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 val nip88Options = nonBlankOptions.mapIndexed { i, label ->
                     Nip88.PollOption(i.toString(), label.trim())
                 }
-                tags.addAll(Nip88.buildPollTags(nip88Options, inputs.pollType, relayUrls = pollRelays))
+                tags.addAll(Nip88.buildPollTags(nip88Options, inputs.pollType, endsAt = closesAt, relayUrls = pollRelays))
                 eventKind = Nip88.KIND_POLL
             }
         } else {
@@ -1712,6 +1822,12 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         // Add emoji tags for any :shortcode: references in the content
         tags.addAll(Nip30.buildEmojiTagsForContent(content, resolvedEmojis))
 
+        // What another app put in the draft.
+        with(NoteDraft) {
+            tags.replaceAll { withKeptDetails(it, inputs.carriedTags) }
+            tags.addNew(publishedExtras(inputs.carriedTags, content))
+        }
+
         if (interfacePrefs.isClientTagEnabled()) {
             tags.add(Nip89.clientTag())
         }
@@ -1725,6 +1841,12 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             if (scheduledAt == null) {
                 // Never fall through to an immediate publish of a post the user meant to schedule.
                 _error.value = getApplication<Application>().getString(R.string.error_schedule_date_required)
+                _publishing.value = false
+                return 0
+            }
+            // The scheduler also posts to public relays.
+            if (onlyTo != null) {
+                _error.value = getApplication<Application>().getString(R.string.schedule_error_only_some_relays)
                 _publishing.value = false
                 return 0
             }
@@ -1756,11 +1878,12 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             replyTo = replyTo,
             rootAuthor = resolvedReplyRootAuthor,
             quoteTo = quoteTo,
-            mentionedPubkeys = mentionedPubkeys,
+            mentionedPubkeys = mentionedPubkeys + quotedAuthors,
         )
 
-        // Hand off to PowManager for background mining if PoW enabled
-        if (inputs.powEnabled && powManager != null) {
+        // Hand off to PowManager for background mining if PoW enabled. It sends to public relays,
+        // which a post for some relays only must not reach.
+        if (inputs.powEnabled && powManager != null && onlyTo == null) {
             powManager.submitNote(
                 signer = signer,
                 content = finalContent,
@@ -1793,15 +1916,18 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 relayPool.sendToWriteRelays(msg)
             }
         }
+        val onlyToCount = onlyTo?.let { sendOnlyTo(relayPool, it, event) }
         val sentCount = sendSignedNote(
             event = event,
             eventRepo = eventRepo,
-            send = send,
-            reconnect = { relayPool.ensureWriteRelaysConnected() },
-            trackPublish = relayPool::trackPublish,
+            send = { onlyToCount ?: send() },
+            reconnect = { if (onlyTo == null) relayPool.ensureWriteRelaysConnected() else 0 },
+            trackPublish = { id, count -> if (onlyTo == null) relayPool.trackPublish(id, count) },
         )
         if (sentCount == 0) {
-            _error.value = getApplication<Application>().getString(R.string.error_no_relays_connected)
+            _error.value = getApplication<Application>().getString(
+                if (onlyTo == null) R.string.error_no_relays_connected else R.string.error_only_some_relays_refused
+            )
             _publishing.value = false
             return 0
         }
@@ -2052,20 +2178,14 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         restoredReplyRelayHint = replyCtx?.replyRelayHint.orEmpty()
         restoredRootRelayHint = replyCtx?.rootRelayHint.orEmpty()
         restoredRootAuthorPubkey = replyCtx?.rootAuthorPubkey
-        // The draft's imeta records ARE the attachment slots (one per
-        // attachment, in order — undescribed included, since a draft is
-        // private bookkeeping).
-        val media = cooking.zap.app.ui.component.parseAttachmentTags(draft.tags)
-        // Migration: drafts saved when URLs lived in the text carry them as
-        // boundary lines — strip exactly those (a URL inside a sentence is
-        // authored prose and survives) or publishing would append them twice.
-        val text = cooking.zap.app.ui.component.stripAttachmentUrlLines(
-            draft.content,
-            media.map { it.url }.toSet()
-        )
-        _content.value = TextFieldValue(text, TextRange(text.length))
-        savedStateHandle["draft_content"] = text
-        applyRestoredMedia(media)
+        val note = NoteDraft.from(draft)
+        _content.value = TextFieldValue(note.text, TextRange(note.text.length))
+        savedStateHandle["draft_content"] = note.text
+        _mentions.value = emptyList()
+        savedStateHandle.remove<Array<String>>("draft_mentions")
+        detectHashtags(note.text)
+        applyRestoredMedia(note.media)
+        setDraftOptions(note)
         lastPersistedContent = currentDraftFingerprint()
     }
 
@@ -2116,7 +2236,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     /** The editor's current [draftFingerprint], computed exactly as [saveDraft] computes it. */
     private fun currentDraftFingerprint(): String {
         val (materialized, _) = materializeMentions(_content.value.text, _mentions.value)
-        return draftFingerprint(materialized.trim(), mediaSnapshot())
+        return draftFingerprint(noteDraft(materialized.trim()))
     }
 
     // Local deletion registry, so publishing a draft tombstones its coordinate on-device (parity
@@ -2140,16 +2260,16 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         deletedEventsRepo: DeletedEventsRepository? = null
     ) {
         if (signer == null) return
-        if (restoringDraft || currentDraftId != null || _content.value.text.isNotBlank()) return
+        if (restoringDraft || currentDraftId != null || hasContent()) return
         restoringDraft = true
 
         // Fast path: restore the local last-draft cache instantly (covers the common
         // close-then-reopen case and cold starts without waiting on relays).
-        val cached = lastDraftCache.getContent(signer.pubkeyHex)
+        val cached = cachedDraft(signer.pubkeyHex)
         val cachedIdForPending = lastDraftCache.getId(signer.pubkeyHex)
         // The cached draft is the one a pending publish is about to post: not restorable, but
         // keep the cache (Undo needs it) — fall through to the slow path, which skips it too.
-        if (!cached.isNullOrBlank() && !restoreSkipsPendingPublishDraft(cachedIdForPending, pendingPublishDraftId)) {
+        if (cached != null && !restoreSkipsPendingPublishDraft(cachedIdForPending, pendingPublishDraftId)) {
             val cachedId = cachedIdForPending
             val cachedDeletionTime = cachedId?.let {
                 deletedEventsRepo?.deletionTimeForAddress(Nip37.KIND_DRAFT, signer.pubkeyHex, it)
@@ -2159,19 +2279,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 // through to the slow path, which compares created_at against the deletion time.
                 lastDraftCache.clear(signer.pubkeyHex)
             } else {
-                currentDraftId = cachedId
-                restoredDraftId = cachedId
-                _content.value = TextFieldValue(cached, TextRange(cached.length))
-                savedStateHandle["draft_content"] = cached
-                // The cache's media copy rehydrates the attachment slots — old
-                // caches (URL-in-text era) have none, and their text keeps the
-                // URLs, so they still publish unchanged.
-                applyRestoredMedia(
-                    cooking.zap.app.ui.component.decodeMediaFromCache(
-                        lastDraftCache.getMedia(signer.pubkeyHex)
-                    )
-                )
-                lastPersistedContent = currentDraftFingerprint()
+                applyLoadedDraft(cached)
+                restoredDraftId = cached.dTag
                 restoringDraft = false
                 return
             }
@@ -2257,21 +2366,19 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                         }
                         val draft = Nip37.parseDraft(event, decrypted) ?: return@collect
                         // An article draft would be saved back, or discarded, as a note.
-                        if (!draft.isEditable) {
+                        if (!draft.isEditable || draft.isExpired()) {
                             applyVerdict(DraftRestoreVerdict.SkipUnrestorable, dTag, ts, null)
                             return@collect
                         }
-                        // Skip reply/quote drafts: their context (NIP-10 "e"/NIP-18 "q" tags) isn't
-                        // restored by loadDraft, so loading one into a fresh top-level composer would
-                        // post a reply/quote as a root note.
-                        val isReplyOrQuote = draft.tags.any { it.isNotEmpty() && (it[0] == "e" || it[0] == "q") }
+                        // A reply needs the note it answers, which a new post's composer doesn't have.
+                        val isReply = draft.tags.any { it.isNotEmpty() && it[0] == "e" }
                         val verdict = draftRestoreVerdict(
                             wrapperCreatedAt = ts,
                             newestSeenForCoord = newestSeen,
                             registryDeletionTime = regTime,
                             decryptedBlank = false,
-                            contentBlank = draft.content.isBlank(),
-                            isReplyOrQuote = isReplyOrQuote
+                            contentBlank = NoteDraft.from(draft).isEmpty,
+                            isReply = isReply
                         )
                         applyVerdict(verdict, dTag, ts, draft)
                     }
@@ -2290,7 +2397,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 // NonCancellable so the load still runs if the scope is winding down; guarded so
                 // it never clobbers text the user began typing during the fetch window.
                 withContext(NonCancellable + Dispatchers.Main) {
-                    if (chosen != null && currentDraftId == null && _content.value.text.isBlank()) {
+                    if (chosen != null && currentDraftId == null && !hasContent()) {
                         // Defensive final re-check: a kind-5 for this coord may have landed in the
                         // registry (via EventRepository) during the fetch window. Cheap map lookup,
                         // no signer IPC.
@@ -2309,6 +2416,18 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         }
     }
 
+    private fun cachedDraft(pubkeyHex: String): Nip37.Draft? {
+        val id = lastDraftCache.getId(pubkeyHex) ?: return null
+        val wrapper = NostrEvent("", pubkeyHex, 0L, Nip37.KIND_DRAFT, Nip37.buildDraftTags(id, 1), "", "")
+        val draft = lastDraftCache.getInner(pubkeyHex)?.takeIf { it.isNotEmpty() }?.let { Nip37.parseDraft(wrapper, it) }
+            // Kept by an older version: the text and the attachments only.
+            ?: NoteDraft(
+                text = lastDraftCache.getContent(pubkeyHex).orEmpty(),
+                media = cooking.zap.app.ui.component.decodeMediaFromCache(lastDraftCache.getMedia(pubkeyHex)),
+            ).toInner().let { Nip37.Draft(id, it.kind, it.content, it.tags, 0L) }
+        return draft.takeUnless { NoteDraft.from(it).isEmpty }
+    }
+
     fun saveDraft(
         relayPool: RelayPool,
         replyTo: NostrEvent?,
@@ -2318,20 +2437,25 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     ) {
         // Materialize @mentions into nostr:nprofile URIs so the draft is restorable as a standalone text.
         val (materialized, _) = materializeMentions(_content.value.text, _mentions.value)
-        val text = materialized.trim()
-        val media = mediaSnapshot()
-        // A media-only draft (empty caption) is worth saving too — the slots
-        // carry the note now that URLs no longer live in the text.
-        if ((text.isBlank() && media.isEmpty()) || signer == null) return
+        val edited = noteDraft(materialized.trim()).let { if (replyTo == null) it.copy(privateReply = false) else it }
+        if (edited.isEmpty || signer == null) return
         // Untouched since it was restored/saved — nothing to persist, and no "Draft saved".
-        val fingerprint = draftFingerprint(text, media)
+        val fingerprint = draftFingerprint(edited)
+        // The quoted note goes in the text, where every app that opens this draft finds it.
+        val note = if (quoteTo == null) edited else {
+            val hint = outboxRouter?.getRelayHint(quoteTo.pubkey, quoteTo.id).orEmpty()
+            val link = "nostr:" + Nip19.neventEncode(
+                quoteTo.id.hexToByteArray(), listOfNotNull(RelayHints.sanitizeOrNull(hint)), quoteTo.pubkey.hexToByteArray()
+            )
+            edited.copy(text = "${edited.text}\n\n$link".trim())
+        }
         if (!shouldSaveDraft(fingerprint, currentDraftId, lastPersistedContent)) return
         // A publish of this content is pending (backed out during the undo countdown, or while
         // it's in flight): no cache write, no relay publish, no "Draft saved". Keep a snapshot in
         // case the publish doesn't happen — settleDeferredDraftSave persists it then.
         if (publishPending()) {
             deferredDraftSave = DeferredDraftSave(
-                relayPool, replyTo, quoteTo, signer, text, media, fingerprint, currentDraftId, composeSession, outboxRouter
+                relayPool, replyTo, signer, note, fingerprint, currentDraftId, composeSession, outboxRouter
             )
             return
         }
@@ -2339,7 +2463,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         val draftId = reusableDraftId(currentDraftId, signer) ?: Nip37.newDraftId()
         currentDraftId = draftId
         lastPersistedContent = fingerprint
-        persistDraft(draftId, text, media, replyTo, quoteTo, signer, relayPool, outboxRouter)
+        persistDraft(draftId, note, replyTo, signer, relayPool, outboxRouter)
     }
 
     /**
@@ -2355,62 +2479,34 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
      *  event, which waits on the phone until a relay has it. "Draft saved" once either is kept. */
     private fun persistDraft(
         draftId: String,
-        text: String,
-        media: List<cooking.zap.app.ui.component.ComposerMedia>,
+        note: NoteDraft,
         replyTo: NostrEvent?,
-        quoteTo: NostrEvent?,
         signer: NostrSigner,
         relayPool: RelayPool,
         outboxRouter: OutboxRouter? = null,
     ) {
-        // The local last-draft cache backs top-level "continue where you left off". Only populate
-        // it for top-level composers — reply/quote drafts carry context that restoreLatestDraft
-        // can't rehydrate, so caching one would let it be restored (and posted) as a root note.
-        val isTopLevel = replyTo == null && quoteTo == null
+        // Snapshot restored/outbox reply hints synchronously before leaving the screen may call clear().
+        val reply = replyTo?.let {
+            val hints = resolveReplyHints(it, outboxRouter)
+            buildDraftReplyTags(it, hints.replyHint, hints.rootHint, hints.rootAuthor)
+        }
+        val inner = note.toInner(reply)
+        val innerJson = Nip37.serializeDraftContent(signer.pubkeyHex, inner.kind, inner.content, inner.tags)
+        // The local last-draft cache backs top-level "continue where you left off". A reply stays
+        // out of it: it would be restored, and posted, as a new note.
+        val isTopLevel = replyTo == null
         if (isTopLevel) {
-            lastDraftCache.save(signer.pubkeyHex, text, draftId, cooking.zap.app.ui.component.encodeMediaForCache(media))
+            lastDraftCache.save(
+                signer.pubkeyHex, note.text, draftId,
+                cooking.zap.app.ui.component.encodeMediaForCache(note.media), innerJson
+            )
             _draftSaved.tryEmit(Unit)
         }
 
-        // Snapshot restored/outbox reply hints synchronously before leaving the screen may call clear().
-        val resolvedReplyHints = replyTo?.let { resolveReplyHints(it, outboxRouter) }
-
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
             try {
-                val innerTags = mutableListOf<List<String>>()
-                var innerKind = 1
-                if (replyTo != null && resolvedReplyHints != null) {
-                    val (draftKind, replyTags) = buildDraftReplyTags(
-                        replyTo = replyTo,
-                        replyHint = resolvedReplyHints.replyHint,
-                        rootRelayHint = resolvedReplyHints.rootHint,
-                        rootAuthorPubkey = resolvedReplyHints.rootAuthor,
-                    )
-                    innerKind = draftKind
-                    innerTags.addAll(replyTags)
-                }
-                // Every attachment as a private imeta record, in slot order —
-                // undescribed ones carry just url/m/dim/thumbhash (no `alt`
-                // slot), keeping the draft restorable. The published note
-                // still emits imeta per its own rules at publish time.
-                // sanitizeAltText on the way out too: every re-entry path
-                // re-sanitizes, so a stored description can't bypass the cap.
-                for (m in media) {
-                    val parts = mutableListOf("imeta", "url ${m.url}")
-                    m.mimeType?.let { parts.add("m $it") }
-                    m.dimensions?.let { parts.add("dim $it") }
-                    m.thumbhash?.let { parts.add("thumbhash $it") }
-                    m.alt?.let { cooking.zap.app.ui.component.sanitizeAltText(it) }?.let { parts.add("alt $it") }
-                    innerTags.add(parts)
-                }
-                val innerJson = Nip37.serializeDraftContent(
-                    pubkeyHex = signer.pubkeyHex,
-                    innerKind = innerKind,
-                    content = text,
-                    tags = innerTags
-                )
                 val encrypted = signer.nip44Encrypt(innerJson, signer.pubkeyHex)
-                val wrapperTags = Nip37.buildDraftTags(draftId, innerKind)
+                val wrapperTags = Nip37.buildDraftTags(draftId, inner.kind)
                 val event = signer.signEvent(
                     kind = Nip37.KIND_DRAFT,
                     content = encrypted,
@@ -2448,7 +2544,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 isTopLevel = isTopLevel,
                 currentDraftId = currentDraftId,
                 restoredDraftId = restoredDraftId,
-                textIsBlank = _content.value.text.isBlank(),
+                textIsBlank = !hasContent(),
                 mediaIsEmpty = _uploadedUrls.value.isEmpty()
             )
         ) return
@@ -2474,6 +2570,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         _altTexts.value = emptyMap()
         _galleryHasVideo.value = false
         persistUploadsToState()
+        setDraftOptions(NoteDraft(""))
         _error.value = null
     }
 
@@ -2507,6 +2604,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 _uploadedMediaMeta.clear()
                 _altTexts.value = emptyMap()
                 persistUploadsToState()
+                setSendChoices(SendChoices())
+                carriedTags = emptyList()
                 _error.value = null
                 resetSessionExtras()
             }
@@ -2592,7 +2691,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         _error.value = null
         _uploadedUrls.value = emptyList()
         _uploadProgress.value = null
-        _explicit.value = false
+        setSendChoices(SendChoices())
+        carriedTags = emptyList()
         _hashtags.value = emptyList()
         _foodTagSuggestions.value = false
         _powEnabled.value = false
@@ -2610,6 +2710,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         _zapPollMinSats.value = null
         _zapPollMaxSats.value = null
         _zapPollConsensus.value = null
+        _pollEnds.value = null
         _scheduleEnabled.value = false
         _scheduleTimestamp.value = null
         clearMentionState()

@@ -1634,11 +1634,7 @@ fun WispNavHost(
             // Auto-save draft when leaving compose screen (back button, navigation, etc.)
             DisposableEffect(Unit) {
                 onDispose {
-                    // Attachment slots count as content too — a media-only
-                    // draft must save, not fall into the discard branch.
-                    if (composeViewModel.content.value.text.isNotBlank() ||
-                        composeViewModel.uploadedUrls.value.isNotEmpty()
-                    ) {
+                    if (composeViewModel.hasContent()) {
                         composeViewModel.saveDraft(
                             feedViewModel.relayPool,
                             replyTarget,

@@ -36,7 +36,14 @@ class ArticleDraftTest {
         assertFalse(draft(1111, listOf("I", "https://example.com")).isEditable)
     }
 
-    @Test fun `other kinds don't open`() = assertFalse(draft(20).isEditable)
+    @Test fun `polls and galleries open`() {
+        for (kind in listOf(1068, 6969, 20, 21, 22)) assertTrue("$kind", draft(kind).isEditable)
+    }
+
+    @Test fun `other kinds don't open`() = assertFalse(draft(1311).isEditable)
+
+    @Test fun `a reply whose parent can't be read doesn't open as a new note`() =
+        assertFalse(draft(1, listOf("e", id)).isEditable)
 
     @Test fun `a draft without its own kind uses the wrapper's`() {
         assertEquals(30023, Nip37.parseDraft(wrapper(30023), """{"content":"text","tags":[]}""")!!.kind)

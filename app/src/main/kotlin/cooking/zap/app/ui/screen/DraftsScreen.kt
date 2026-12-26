@@ -61,9 +61,11 @@ import cooking.zap.app.nostr.Nip30
 import cooking.zap.app.nostr.Nip37
 import cooking.zap.app.nostr.RecipeParser
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.nostr.NoteDraft
 import cooking.zap.app.nostr.ProfileData
 import cooking.zap.app.ui.component.ProfilePicture
 import cooking.zap.app.ui.component.RichContent
+import cooking.zap.app.ui.component.composeNoteContent
 import cooking.zap.app.ui.component.parseImetaTags
 import cooking.zap.app.R
 import cooking.zap.app.api.ScheduleStatus
@@ -344,14 +346,25 @@ private fun DraftItem(
         }
 
         // Note content — full RichContent
-        RichContent(
-            content = draft.content.ifBlank { stringResource(R.string.empty_content) },
+        val note = remember(draft) { NoteDraft.from(draft) }
+        val body = composeNoteContent(note.text, note.media)
+        val options = note.poll?.options.orEmpty().filter { it.isNotBlank() }
+        if (body.isNotBlank() || options.isEmpty()) RichContent(
+            content = body.ifBlank { stringResource(R.string.empty_content) },
             style = MaterialTheme.typography.bodyLarge,
-            color = if (draft.content.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant
+            color = if (body.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant
                     else MaterialTheme.colorScheme.onSurface,
             emojiMap = emojiMap,
             imetaMap = imetaMap
         )
+        options.forEach { option ->
+            Text(
+                text = "${if (note.poll?.multiple == true) "☐" else "○"} $option",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
 
         Spacer(Modifier.height(4.dp))
     }
@@ -360,9 +373,10 @@ private fun DraftItem(
 /** Badge, title and a short excerpt, matching how articles and recipes look in the feed. */
 @Composable
 private fun ArticleDraftContent(draft: Nip37.Draft) {
-    // The same gate the feed's badge uses; it only reads the kind, tags and content.
+    // Web says which it is. Without that, the same gate the feed's badge uses, which only reads
+    // the kind, tags and content.
     val isRecipe = remember(draft) {
-        RecipeParser.isRecipe(
+        draft.type?.let { it == "recipe" } ?: RecipeParser.isRecipe(
             NostrEvent(
                 id = "", pubkey = "", created_at = draft.createdAt, kind = RecipeParser.RECIPE_KIND,
                 tags = draft.tags, content = draft.content, sig = ""

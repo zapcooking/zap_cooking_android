@@ -21,12 +21,14 @@ class LastDraftCache internal constructor(private val store: Store) {
         SharedPrefsStore(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
     )
 
-    fun save(pubkeyHex: String, content: String, draftId: String, mediaEncoded: String = "") {
+    /** [inner] is the draft's whole inner event, for what isn't text or attachments, such as a poll. */
+    fun save(pubkeyHex: String, content: String, draftId: String, mediaEncoded: String = "", inner: String = "") {
         store.putAll(
             mapOf(
                 contentKey(pubkeyHex) to content,
                 idKey(pubkeyHex) to draftId,
-                mediaKey(pubkeyHex) to mediaEncoded
+                mediaKey(pubkeyHex) to mediaEncoded,
+                innerKey(pubkeyHex) to inner
             )
         )
     }
@@ -43,10 +45,13 @@ class LastDraftCache internal constructor(private val store: Store) {
      */
     fun getMedia(pubkeyHex: String): String? = store.get(mediaKey(pubkeyHex))
 
+    /** Null or empty for a cache written before it was kept. */
+    fun getInner(pubkeyHex: String): String? = store.get(innerKey(pubkeyHex))
+
     /** Clear the cache for a single account only (discard / account switch). Other accounts'
      *  pubkey-keyed entries are untouched. */
     fun clear(pubkeyHex: String) {
-        store.remove(listOf(contentKey(pubkeyHex), idKey(pubkeyHex), mediaKey(pubkeyHex)))
+        store.remove(listOf(contentKey(pubkeyHex), idKey(pubkeyHex), mediaKey(pubkeyHex), innerKey(pubkeyHex)))
     }
 
     /** Wipe every account's cache (full logout — no accounts remain on the device). */
@@ -67,6 +72,7 @@ class LastDraftCache internal constructor(private val store: Store) {
     private fun contentKey(pubkeyHex: String) = "content_$pubkeyHex"
     private fun idKey(pubkeyHex: String) = "id_$pubkeyHex"
     private fun mediaKey(pubkeyHex: String) = "media_$pubkeyHex"
+    private fun innerKey(pubkeyHex: String) = "inner_$pubkeyHex"
 
     /** Minimal key-value seam over the backing store; batched writes mirror a SharedPreferences edit. */
     internal interface Store {
