@@ -4,6 +4,7 @@ import android.content.Context
 import cooking.zap.app.db.GroupPersistence
 import cooking.zap.app.db.WispObjectBox
 import cooking.zap.app.nostr.Nip29
+import cooking.zap.app.nostr.SimpleGroupEntry
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.util.concurrent.ConcurrentHashMap
@@ -34,6 +35,13 @@ data class GroupRoom(
     val reactionEmojiUrls: Map<String, String> = emptyMap()  // shortcode → URL for custom emoji reactions
 )
 
+/**
+ * Whether [me] gets an admin's buttons in [room]: only when the relay's admin list names them.
+ * A room [me] created in this session shows them until that list arrives.
+ */
+internal fun canManageRoom(room: GroupRoom?, me: String?, createdHere: Boolean): Boolean =
+    room != null && me != null && (me in room.admins || (createdHere && room.admins.isEmpty()))
+
 class GroupRepository(private val context: Context, pubkeyHex: String? = null) {
     private var prefs = context.getSharedPreferences("group_rooms_${pubkeyHex ?: "anon"}", Context.MODE_PRIVATE)
     private var ownerPubkey: String? = pubkeyHex
@@ -51,6 +59,13 @@ class GroupRepository(private val context: Context, pubkeyHex: String? = null) {
      * Critical sections are short (a list copy + trim at most).
      */
     private val roomsLock = Any()
+    /**
+     * Held while the account's list is changed, and while the account itself changes. Taken before
+     * [roomsLock], never inside it.
+     */
+    private val listLock = Any()
+    /** False from [clear] until [reload] has loaded an account: until then there is no list here to save or send. */
+    private var loaded = true
 
     private val _joinedGroups = MutableStateFlow<List<GroupRoom>>(emptyList())
     val joinedGroups: StateFlow<List<GroupRoom>> = _joinedGroups
@@ -75,6 +90,10 @@ class GroupRepository(private val context: Context, pubkeyHex: String? = null) {
 
     private fun loadPersistedGroups() {
         val stored = prefs.getStringSet("rooms", emptySet()) ?: emptySet()
+        // The first start of 1.10.2: these are compared with the published list once.
+        if (ownerPubkey != null && !prefs.contains(TO_COMPARE)) {
+            prefs.edit().putStringSet(TO_COMPARE, (stored + offPhone()).toMutableSet()).apply()
+        }
 
         // Load persisted metadata + messages from ObjectBox, keyed by "relayUrl|groupId"
         val storedRooms = if (persistence != null && ownerPubkey != null) {
@@ -92,12 +111,13 @@ class GroupRepository(private val context: Context, pubkeyHex: String? = null) {
                 val metadata = when {
                     persisted != null && (persisted.name != null || persisted.picture != null) ->
                         Nip29.GroupMetadata(groupId, persisted.name, persisted.picture,
-                            persisted.about, persisted.isPrivate, persisted.isClosed,
-                            persisted.isRestricted, persisted.isHidden)
+                            persisted.about, persisted.settings)
                     else -> {
                         // Fall back to locally-stored name in SharedPreferences
                         val localName = prefs.getString("local_name_$key", null)
-                        if (!localName.isNullOrEmpty()) Nip29.GroupMetadata(groupId, localName, null, null, false, false) else null
+                        if (!localName.isNullOrEmpty()) {
+                            Nip29.GroupMetadata(groupId, localName, null, null, persisted?.settings)
+                        } else null
                     }
                 }
 
@@ -120,10 +140,103 @@ class GroupRepository(private val context: Context, pubkeyHex: String? = null) {
         emit()
     }
 
-    fun addGroup(relayUrl: String, groupId: String, localName: String? = null) {
+    /** Rooms this account took off this phone without leaving them, as "relayUrl|groupId". */
+    private fun offPhone(): Set<String> = prefs.getStringSet(OFF_PHONE, emptySet()) ?: emptySet()
+
+    /** Another app may write the relay's address in the member's list a little differently. */
+    private fun offPhoneAs(relayUrl: String, groupId: String): String? = offPhone().firstOrNull {
+        val (relay, id) = it.split("|", limit = 2)
+        id == groupId && relay.trimEnd('/').equals(relayUrl.trimEnd('/'), ignoreCase = true)
+    }
+
+    /**
+     * The rooms this account took off this phone: relay, id and name. They are still on the member's
+     * own list, which must neither bring them back here nor lose them.
+     */
+    fun roomsOffPhone(): List<Triple<String, String, String?>> = offPhone().map {
+        val (relay, id) = it.split("|", limit = 2)
+        Triple(relay, id, prefs.getString(OFF_PHONE_NAME + it, null))
+    }
+
+    fun isOffPhone(relayUrl: String, groupId: String): Boolean = offPhoneAs(relayUrl, groupId) != null
+
+    /** Take a room off this phone, until the member joins it again here. */
+    fun takeOffPhone(relayUrl: String, groupId: String) = whenLoaded {
+        val room = getRoom(relayUrl, groupId) ?: return@whenLoaded
+        val key = roomKey(relayUrl, groupId)
+        // First, so a list that is made right now has the room either way.
+        prefs.edit().putStringSet(OFF_PHONE, offPhone() + key).putString(OFF_PHONE_NAME + key, room.metadata?.name).apply()
+        dropRoom(relayUrl, groupId)
+    }
+
+    /** Whether rooms an earlier version saved for [pubkey] still have to be compared with their published list. */
+    fun hasOldRooms(pubkey: String): Boolean {
+        var some = false
+        ifListOf(pubkey) { some = !prefs.getStringSet(TO_COMPARE, null).isNullOrEmpty() }
+        return some
+    }
+
+    private fun sameRoom(key: String): String {
+        val (relay, id) = key.split("|", limit = 2).takeIf { it.size == 2 } ?: return key
+        return "${relay.trimEnd('/').lowercase()}|$id"
+    }
+
+    /**
+     * Take the old rooms out that aren't in [published], [pubkey]'s own list, and that one of
+     * [others] has here as well. What's known of them stays on this phone, in the [SetAsideFile].
+     */
+    fun compareOldRooms(pubkey: String, published: List<SimpleGroupEntry>, others: Set<String>): SetAside {
+        var result = SetAside.FAILED
+        ifListOf(pubkey) {
+            val theirs = published.mapTo(HashSet()) { sameRoom(roomKey(it.relayUrl, it.groupId)) }
+            val elsewhere = others.flatMapTo(HashSet()) { other ->
+                val file = context.getSharedPreferences("group_rooms_$other", Context.MODE_PRIVATE)
+                (file.getStringSet("rooms", null).orEmpty() + file.getStringSet(OFF_PHONE, null).orEmpty()).map(::sameRoom)
+            }
+            // Without the ones they left in the meantime.
+            val here = (getJoinedGroupKeys().map { (relay, id) -> roomKey(relay, id) } + offPhone()).toSet()
+            val old = prefs.getStringSet(TO_COMPARE, null).orEmpty().filter { it in here }
+            val another = old.filter { sameRoom(it) !in theirs && sameRoom(it) in elsewhere }
+            if (another.isNotEmpty()) {
+                val aside = context.getSharedPreferences(SetAsideFile.name(pubkey), Context.MODE_PRIVATE)
+                if (!SetAsideFile.keep(aside, mapOf("rooms" to another.toSet()))) return@ifListOf
+                for (key in another) {
+                    val (relayUrl, groupId) = key.split("|", limit = 2)
+                    setNotified(relayUrl, groupId, false)
+                    removeGroup(relayUrl, groupId)
+                }
+            }
+            prefs.edit().putStringSet(TO_COMPARE, mutableSetOf()).apply()
+            result = if (another.isEmpty()) SetAside.EMPTY else SetAside.KEPT
+        }
+        return result
+    }
+
+    private fun forgetOffPhone(relayUrl: String, groupId: String) {
+        val key = offPhoneAs(relayUrl, groupId) ?: return
+        prefs.edit().putStringSet(OFF_PHONE, offPhone() - key).remove(OFF_PHONE_NAME + key).apply()
+    }
+
+    /** Add a room from the member's own list, unless they took it off this phone. */
+    fun addFromList(relayUrl: String, groupId: String, name: String?) = whenLoaded {
+        if (!isOffPhone(relayUrl, groupId)) add(relayUrl, groupId, localName = name)
+    }
+
+    /** Add a room the member joined, made or opened. It doesn't have to be compared any more. */
+    fun addGroup(relayUrl: String, groupId: String, localName: String? = null) = whenLoaded {
+        val key = sameRoom(roomKey(relayUrl, groupId))
+        val old = prefs.getStringSet(TO_COMPARE, null).orEmpty()
+        if (old.any { sameRoom(it) == key }) {
+            prefs.edit().putStringSet(TO_COMPARE, old.filter { sameRoom(it) != key }.toMutableSet()).apply()
+        }
+        add(relayUrl, groupId, localName)
+    }
+
+    private fun add(relayUrl: String, groupId: String, localName: String?) {
+        forgetOffPhone(relayUrl, groupId)
         val key = roomKey(relayUrl, groupId)
         val metadata = if (!localName.isNullOrEmpty()) {
-            Nip29.GroupMetadata(groupId, localName, null, null, false, false)
+            Nip29.GroupMetadata(groupId, localName, null, null)
         } else null
         val room = GroupRoom(groupId, relayUrl, metadata, emptyList(), 0L)
         val currentRoom = synchronized(roomsLock) {
@@ -138,7 +251,12 @@ class GroupRepository(private val context: Context, pubkeyHex: String? = null) {
         emit()
     }
 
-    fun removeGroup(relayUrl: String, groupId: String) {
+    fun removeGroup(relayUrl: String, groupId: String) = whenLoaded {
+        forgetOffPhone(relayUrl, groupId)
+        dropRoom(relayUrl, groupId)
+    }
+
+    private fun dropRoom(relayUrl: String, groupId: String) {
         val key = roomKey(relayUrl, groupId)
         synchronized(roomsLock) { rooms.remove(key) }
         prefs.edit().remove("local_name_$key").apply()
@@ -147,12 +265,33 @@ class GroupRepository(private val context: Context, pubkeyHex: String? = null) {
         emit()
     }
 
-    fun updateMetadata(relayUrl: String, groupId: String, metadata: Nip29.GroupMetadata) {
+    fun updateMetadata(relayUrl: String, groupId: String, metadata: Nip29.GroupMetadata) = whenLoaded {
         val key = roomKey(relayUrl, groupId)
         val updated = synchronized(roomsLock) {
             val existing = rooms[key] ?: GroupRoom(groupId, relayUrl, null, emptyList(), 0L)
             val mergedName = metadata.name?.takeIf { it.isNotEmpty() } ?: existing.metadata?.name
             val u = existing.copy(metadata = metadata.copy(name = mergedName))
+            rooms[key] = u
+            u
+        }
+        ownerPubkey?.let { persistence?.upsertRoomMeta(it, updated) }
+        emit()
+    }
+
+    /**
+     * Show an admin's edit before the relay's new record arrives. Blank fields weren't edited.
+     * The settings stay as they are, also when they aren't known.
+     */
+    fun applyEdit(relayUrl: String, groupId: String, name: String, about: String, picture: String) {
+        val key = roomKey(relayUrl, groupId)
+        val updated = synchronized(roomsLock) {
+            val existing = rooms[key] ?: return
+            val shown = existing.metadata ?: Nip29.GroupMetadata(groupId, null, null, null)
+            val u = existing.copy(metadata = shown.copy(
+                name = name.trim().ifEmpty { shown.name },
+                about = about.trim().ifEmpty { shown.about },
+                picture = picture.trim().ifEmpty { shown.picture }
+            ))
             rooms[key] = u
             u
         }
@@ -301,7 +440,7 @@ class GroupRepository(private val context: Context, pubkeyHex: String? = null) {
     fun isNotified(relayUrl: String, groupId: String): Boolean =
         roomKey(relayUrl, groupId) in _notifiedGroups.value
 
-    fun setNotified(relayUrl: String, groupId: String, enabled: Boolean) {
+    fun setNotified(relayUrl: String, groupId: String, enabled: Boolean) = whenLoaded {
         val key = roomKey(relayUrl, groupId)
         val current = _notifiedGroups.value.toMutableSet()
         if (enabled) current.add(key) else {
@@ -351,7 +490,9 @@ class GroupRepository(private val context: Context, pubkeyHex: String? = null) {
         _unreadGroups.value = unread
     }
 
-    fun clear() {
+    /** Empties what is in memory. What is saved stays, and nothing is saved until [reload]. */
+    fun clear() = synchronized(listLock) {
+        loaded = false
         synchronized(roomsLock) {
             rooms.clear()
             seenMessages.clear()
@@ -360,12 +501,26 @@ class GroupRepository(private val context: Context, pubkeyHex: String? = null) {
         emit()
     }
 
-    fun reload(newPubkey: String?) {
+    fun reload(newPubkey: String?) = synchronized(listLock) {
+        clear()
         ownerPubkey = newPubkey
         prefs = context.getSharedPreferences("group_rooms_${newPubkey ?: "anon"}", Context.MODE_PRIVATE)
-        clear()
         loadPersistedGroups()
         loadNotificationState()
+        loaded = true
+    }
+
+    private inline fun whenLoaded(block: () -> Unit) {
+        synchronized(listLock) { if (loaded) block() }
+    }
+
+    /**
+     * Run [block] only if the list here is [pubkey]'s. It stays theirs until [block] is done.
+     *
+     * @return whether it ran.
+     */
+    fun ifListOf(pubkey: String, block: () -> Unit): Boolean = synchronized(listLock) {
+        (loaded && ownerPubkey == pubkey).also { if (it) block() }
     }
 
     private fun persistRooms() {
@@ -380,6 +535,10 @@ class GroupRepository(private val context: Context, pubkeyHex: String? = null) {
     }
 
     companion object {
+        private const val OFF_PHONE = "off_phone"
+        /** Rooms saved before 1.10.2 that weren't compared with the member's published list yet. */
+        private const val TO_COMPARE = "rooms_to_compare"
+        private const val OFF_PHONE_NAME = "off_phone_name_"
         /** Max messages retained in memory per room (newest kept). Older history stays
          *  in ObjectBox and is reloaded on open; this only bounds the live Compose list. */
         private const val MAX_ROOM_MESSAGES = 1000

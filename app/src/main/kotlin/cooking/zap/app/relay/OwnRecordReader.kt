@@ -17,7 +17,15 @@ data class OwnRecords(
     val silent: List<String> = emptyList(),
     /** Date (seconds) of the cook's newest deletion of each record asked about, by d-tag. */
     val deletedAt: Map<String, Long> = emptyMap(),
-)
+    /** How each of the cook's own relays answered. */
+    val reads: List<OwnRecordReader.RelayRead> = emptyList(),
+) {
+    /**
+     * None of the cook's own relays is still missing, so none can hold something newer. A relay
+     * that never takes these records can't either, whatever it answers.
+     */
+    val allAnswered get() = reads.all { it.done || OwnRecordReader.refuses(it.url) }
+}
 
 /**
  * Reads records the signed-in cook saved, and says whether the answer can be trusted to
@@ -28,6 +36,9 @@ data class OwnRecords(
  * the records aren't known beforehand: relays cap how much they send at once, so it reads
  * each one page by page, all the way back. [readBeforeWrite] is for checking a record just
  * before it's replaced or deleted.
+ *
+ * Every event is checked: its kind, author and signature. When only bad copies came, there
+ * may be a genuine one, so that is never "there is nothing".
  */
 class OwnRecordReader(
     private val relayPool: RelayPool,
@@ -99,6 +110,9 @@ class OwnRecordReader(
 
         /** The app's default relays that do store them. */
         private val STORE = RelayConfig.DEFAULTS.map { RelayConfig.normalizeForCompare(it.url) }.toSet() - REFUSE
+
+        /** The relay never takes these records. */
+        fun refuses(url: String): Boolean = RelayConfig.normalizeForCompare(url) in REFUSE
 
         /**
          * Can these reads be trusted to have found every record? Same rule as web:
@@ -204,6 +218,7 @@ class OwnRecordReader(
         val newest = LinkedHashMap<String, NostrEvent>()
         val deletedAt = HashMap<String, Long>()
         val silent = ArrayList<String>()
+        var bad = false
         val subId = "$subIdPrefix${subCounter.getAndIncrement()}"
         val answers = relayPool.watchSubscription(subId)
         try {
@@ -244,7 +259,11 @@ class OwnRecordReader(
                     for (d in dTags) deletedAt[d] = maxOf(event.created_at, deletedAt[d] ?: 0L)
                     return
                 }
-                if (filter != null && event.kind in filter.kinds.orEmpty() && event.verifySignature()) {
+                if (filter == null || event.kind !in filter.kinds.orEmpty()) return
+                if (filter.dTags != null && dTag(event) !in filter.dTags) return
+                if (!event.verifySignature()) {
+                    bad = true
+                } else {
                     if (read != null) reads[answer.relayUrl] = read.copy(found = true)
                     if (isNewer(event, newest[dTag(event)])) newest[dTag(event)] = event
                 }
@@ -284,7 +303,8 @@ class OwnRecordReader(
             relayPool.unwatchSubscription(subId)
             relayPool.closeOnAllRelays(subId)
         }
-        return OwnRecords(newest.values.toList(), isComplete(reads.values), silent, deletedAt)
+        val complete = isComplete(reads.values) && !(bad && newest.isEmpty())
+        return OwnRecords(newest.values.toList(), complete, silent, deletedAt, reads.values.toList())
     }
 
     private fun now() = System.nanoTime() / 1_000_000

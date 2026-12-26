@@ -22,7 +22,12 @@ class BlossomRepository(private val context: Context, pubkeyHex: String? = null)
     private var activePubkey = pubkeyHex
     private var prefs: SharedPreferences =
         context.getSharedPreferences(prefsName(pubkeyHex), Context.MODE_PRIVATE)
+    private var aside: SharedPreferences =
+        context.getSharedPreferences(SetAsideFile.name(pubkeyHex), Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true }
+
+    /** Whether the saved list came from a checked event, and its date. */
+    val date = CheckedDate({ prefs }, "blossom_servers_updated", listOf("blossom_servers")) { aside }
     private val keyRepo = KeyRepository(context)
 
     private val _servers = MutableStateFlow(loadServers())
@@ -44,15 +49,28 @@ class BlossomRepository(private val context: Context, pubkeyHex: String? = null)
             writeTimeoutSeconds = 60
         )
 
-    fun updateFromEvent(event: NostrEvent) {
+    /** @param event checked by the caller. @param certain see [CheckedDate.accepts]. */
+    @Synchronized
+    fun updateFromEvent(event: NostrEvent, certain: Boolean = false) {
         if (event.kind != Blossom.KIND_SERVER_LIST) return
-        val urls = Blossom.parseServerList(event)
-        saveBlossomServers(urls)
+        if (!date.accepts(event.created_at, certain)) return
+        saveBlossomServers(Blossom.parseServerList(event), date.save(prefs.edit(), event.created_at))
     }
 
-    fun saveBlossomServers(urls: List<String>) {
+    fun saveBlossomServers(urls: List<String>) = saveBlossomServers(urls, date.note(prefs.edit()))
+
+    /** Stop using a list saved before 1.10.2, and keep it apart. */
+    @Synchronized
+    fun setAside(): SetAside {
+        val hadSome = _servers.value.any { it != Blossom.DEFAULT_SERVER }
+        if (!date.setAside()) return SetAside.FAILED
+        _servers.value = listOf(Blossom.DEFAULT_SERVER)
+        return if (hadSome) SetAside.KEPT else SetAside.EMPTY
+    }
+
+    private fun saveBlossomServers(urls: List<String>, editor: SharedPreferences.Editor) {
         val list = urls.ifEmpty { listOf(Blossom.DEFAULT_SERVER) }
-        prefs.edit().putString("blossom_servers", json.encodeToString(list)).apply()
+        editor.putString("blossom_servers", json.encodeToString(list)).apply()
         _servers.value = list
     }
 
@@ -69,6 +87,7 @@ class BlossomRepository(private val context: Context, pubkeyHex: String? = null)
         activePubkey = pubkeyHex
         prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
         prefs = context.getSharedPreferences(prefsName(pubkeyHex), Context.MODE_PRIVATE)
+        aside = context.getSharedPreferences(SetAsideFile.name(pubkeyHex), Context.MODE_PRIVATE)
         prefs.registerOnSharedPreferenceChangeListener(prefsListener)
         _servers.value = loadServers()
     }

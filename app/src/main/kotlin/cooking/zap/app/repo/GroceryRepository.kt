@@ -372,11 +372,10 @@ class GroceryRepository(
         eventRepo.deletedEventsRepo?.markDeletedAddress(KIND, author, GroceryEvents.dTagFor(id), at)
     }
 
-    private fun isList(event: NostrEvent): Boolean =
-        GroceryEvents.listIdFrom(event) != null && eventRepo.deletedEventsRepo?.isDeleted(event.id) != true
+    private fun isList(event: NostrEvent): Boolean = GroceryEvents.listIdFrom(event) != null
 
     private fun isWanted(event: NostrEvent): Boolean =
-        GroceryEvents.listIdFrom(event) != null && eventRepo.deletedEventsRepo?.isEventDeleted(event) != true
+        isList(event) && eventRepo.deletedEventsRepo?.isDeletedByAddress(event) != true
 
     // ---- changes waiting on the phone ----------------------------------------
 

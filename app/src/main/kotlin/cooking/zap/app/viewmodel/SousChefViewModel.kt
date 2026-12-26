@@ -60,8 +60,8 @@ class SousChefViewModel : ViewModel() {
         data object Idle : PublishState
         data object Publishing : PublishState
         /**
-         * @param savedToCookbook true when this publish was the Cookbook-save
-         * path (publish + default Saved list), so the UI can toast accordingly.
+         * @param savedToCookbook true when the recipe was also saved to the default
+         * Saved list, so the UI can toast accordingly.
          */
         data class Published(
             val author: String,
@@ -258,18 +258,20 @@ class SousChefViewModel : ViewModel() {
                             author = r.author,
                             dTag = r.dTag,
                         )
-                        try {
-                            saveToCookbook.addCoordinates(listOf(coord))
+                        // Null when it couldn't be saved. The list's own message tells the member why.
+                        val saved = try {
+                            saveToCookbook.addCoordinates(listOf(coord), automatic = false) != null
                         } catch (e: kotlinx.coroutines.CancellationException) {
                             throw e
                         } catch (_: Exception) {
                             // Publish succeeded; Cookbook write is best-effort —
                             // still land on the published recipe.
+                            false
                         }
                         _publishState.value = PublishState.Published(
                             author = r.author,
                             dTag = r.dTag,
-                            savedToCookbook = true,
+                            savedToCookbook = saved,
                         )
                     } else {
                         _publishState.value = PublishState.Published(r.author, r.dTag)
