@@ -60,6 +60,7 @@ object BitesWiring {
             refreshHidden = hidden::refresh,
             rules = { FreshFeedWiring.readerRules(app.muteRepo) },
             rulesChanged = FreshFeedWiring.rulesChanged(app.muteRepo),
+            reported = app.reporter.reported.hidden,
             hasRecipe = { hasRecipe(app.recipeRepo, it) },
         )
     }

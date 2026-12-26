@@ -85,9 +85,12 @@ import cooking.zap.app.nostr.toNpub
 import cooking.zap.app.relay.ConnectivityFlow
 import cooking.zap.app.relay.ConnectivityStatus
 import cooking.zap.app.repo.EventRepository
+import cooking.zap.app.report.ReportTarget
 import cooking.zap.app.ui.component.BitePlayer
+import cooking.zap.app.ui.component.LocalReporter
 import cooking.zap.app.ui.component.PipController
 import cooking.zap.app.ui.component.ProfilePicture
+import cooking.zap.app.ui.component.ReportMenuItem
 import cooking.zap.app.ui.component.findHostActivity
 import cooking.zap.app.viewmodel.BitesViewModel
 import kotlinx.coroutines.flow.map
@@ -327,12 +330,12 @@ private fun BiteButtons(
         }
         context.startActivity(Intent.createChooser(intent, null))
     }
-    // Report joins this menu before Bites is switched on.
-    if (onBlock != null || onDelete != null) {
+    if (LocalReporter.current.canReport(bite.event.pubkey) || onBlock != null || onDelete != null) {
         var open by remember { mutableStateOf(false) }
         Box {
             RoundButton(Icons.Filled.MoreVert, stringResource(R.string.bites_menu)) { open = true }
             DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                ReportMenuItem(ReportTarget.of(bite.event)) { open = false }
                 if (onBlock != null) {
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.btn_block)) },

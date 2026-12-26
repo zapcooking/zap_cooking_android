@@ -38,6 +38,7 @@ class BitesViewModelTest {
     @Volatile private var blocked = emptySet<String>()
     @Volatile private var recipeFound = false
     private val rulesChanged = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    private val reported = MutableStateFlow<Set<String>>(emptySet())
     private var hiddenAsked = 0
     private val retries = ArrayList<Boolean>()
     private var recipeAsked = 0
@@ -61,6 +62,7 @@ class BitesViewModelTest {
         refreshHidden = { hiddenAsked++ },
         rules = { FreshReaderRules(isUserBlocked = { it in blocked }) },
         rulesChanged = rulesChanged,
+        reported = reported,
         hasRecipe = { recipeAsked++; recipeFound },
     )
 
@@ -112,6 +114,26 @@ class BitesViewModelTest {
         blocked = setOf(ana, ben)
         rulesChanged.emit(Unit)
         assertTrue("clips were found, so this isn't an empty Bites", until { it.bites.isEmpty() }.found)
+    }
+
+    @Test fun `a reported clip leaves at once, and stays out after it is edited and Bites starts over`() = runBlocking {
+        val clips = listOf(clip(1), clip(2), clip(3, by = ben))
+        relay = holds(clips, size = 10)
+        onMain { vm.open(sources) }
+        until { it.bites.size == 3 && it.ended }
+        reported.value = setOf(clips[0].id, "34236:$ana:c1")
+        assertEquals(listOf(clips[1].id, clips[2].id), until { it.bites.size == 2 }.ids)
+        relay = holds(listOf(clips[0].copy(id = "f".repeat(64), created_at = now), clips[1], clips[2]), size = 10)
+        onMain { vm.load() }
+        assertEquals("the creator's other clips stay", listOf(clips[1].id, clips[2].id), until { it.ended }.ids)
+    }
+
+    @Test fun `a clip without an address is hidden by its id`() = runBlocking {
+        val short = clip(1).copy(kind = 22)
+        relay = holds(listOf(short, clip(2)), size = 10)
+        reported.value = setOf(short.id)
+        onMain { vm.open(sources) }
+        assertEquals(listOf(clip(2).id), until { it.ended }.ids)
     }
 
     @Test fun `a clip that can't play leaves until Bites starts over`() = runBlocking {

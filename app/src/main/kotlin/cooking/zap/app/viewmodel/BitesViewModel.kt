@@ -9,6 +9,7 @@ import cooking.zap.app.bites.BitesList
 import cooking.zap.app.fresh.FreshReaderRules
 import cooking.zap.app.nostr.Nip71
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.report.isIn
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
@@ -30,7 +31,7 @@ data class BitesUi(
     val found: Boolean = false,
 )
 
-/** The Bites screen: the feed, without what the cook muted or this phone couldn't play. */
+/** The Bites screen: the feed, without what the cook muted or reported, or this phone couldn't play. */
 class BitesViewModel : ViewModel() {
     /** What the screen needs from the app. */
     class Sources(
@@ -38,6 +39,8 @@ class BitesViewModel : ViewModel() {
         val refreshHidden: suspend () -> Unit,
         val rules: () -> FreshReaderRules,
         val rulesChanged: Flow<Unit>,
+        /** What was reported on this phone. */
+        val reported: StateFlow<Set<String>>,
         val hasRecipe: suspend (Nip71.Coordinate) -> Boolean,
     )
 
@@ -69,10 +72,12 @@ class BitesViewModel : ViewModel() {
         val feed = from.feed(viewModelScope, retry).also { feed = it }
         reading = viewModelScope.launch {
             launch {
-                combine(feed.state, skipped, from.rulesChanged.onStart { emit(Unit) }) { state, gone, _ ->
+                combine(feed.state, skipped, from.rulesChanged.onStart { emit(Unit) }, from.reported) { state, gone, _, reported ->
                     val rules = from.rules()
                     BitesUi(
-                        bites = state.bites.filter { it.key !in gone && !BitesList.isMuted(it.event, rules) },
+                        bites = state.bites.filter {
+                            it.key !in gone && !BitesList.isMuted(it.event, rules) && !it.event.isIn(reported)
+                        },
                         ended = state.done && !state.loading,
                         answered = state.answered,
                         found = state.bites.isNotEmpty(),
