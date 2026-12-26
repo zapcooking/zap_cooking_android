@@ -201,6 +201,7 @@ import cooking.zap.app.viewmodel.SplashViewModel
 import cooking.zap.app.viewmodel.LiveStreamViewModel
 import cooking.zap.app.viewmodel.WalletViewModel
 import cooking.zap.app.viewmodel.underWay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -1205,6 +1206,11 @@ fun WispNavHost(
                         }
                     }
                     removedPubkey?.let { composeViewModel.keptPosts.forget(it) }
+                    removedPubkey?.let { left ->
+                        drawerScope.launch(Dispatchers.IO) {
+                            cooking.zap.app.bites.BiteShots.run { forget(root(context), left) }
+                        }
+                    }
                     if (hasRemaining) {
                         // logOut() already switched to the first remaining account
                         reloadForNewAccount()
