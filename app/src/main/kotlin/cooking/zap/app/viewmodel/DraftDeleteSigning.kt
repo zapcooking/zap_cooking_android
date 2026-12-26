@@ -64,9 +64,10 @@ object DraftDeleteSigning {
     /**
      * The event that deletes draft [dTag] under NIP-37: a replacement whose content is an empty
      * string. Not encrypted, since NIP-44 has no empty text. Null if it couldn't be signed.
+     * [kind] is the draft's own: web skips a recipe's delete that names another kind.
      */
-    suspend fun blankOrNull(signer: NostrSigner, dTag: String): NostrEvent? {
-        val tags = Nip37.buildDraftTags(dTag, 1)
+    suspend fun blankOrNull(signer: NostrSigner, dTag: String, kind: Int = 1): NostrEvent? {
+        val tags = Nip37.buildDraftTags(dTag, kind)
         return signOrNull(
             label = "draft delete (empty replacement)",
             normal = { signer.signEvent(kind = Nip37.KIND_DRAFT, content = "", tags = tags) },

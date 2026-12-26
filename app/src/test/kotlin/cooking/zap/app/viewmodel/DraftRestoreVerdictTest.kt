@@ -65,8 +65,8 @@ class DraftRestoreVerdictTest {
         regTime: Long? = null,
         decryptedBlank: Boolean = false,
         contentBlank: Boolean = false,
-        isReplyOrQuote: Boolean = false
-    ) = draftRestoreVerdict(ts, newestSeen, regTime, decryptedBlank, contentBlank, isReplyOrQuote)
+        isReply: Boolean = false
+    ) = draftRestoreVerdict(ts, newestSeen, regTime, decryptedBlank, contentBlank, isReply)
 
     @Test
     fun `empty decrypt is a tombstone`() {
@@ -76,7 +76,7 @@ class DraftRestoreVerdictTest {
     @Test
     fun `blank content or reply-quote is unrestorable`() {
         assertEquals(DraftRestoreVerdict.SkipUnrestorable, verdict(contentBlank = true))
-        assertEquals(DraftRestoreVerdict.SkipUnrestorable, verdict(isReplyOrQuote = true))
+        assertEquals(DraftRestoreVerdict.SkipUnrestorable, verdict(isReply = true))
     }
 
     @Test

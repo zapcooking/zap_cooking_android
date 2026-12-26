@@ -141,7 +141,7 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
         // Another account may have been opened while the signer was asked.
         if (loadedFor != signer.pubkeyHex) return false
         latestCreatedAt[dTag] = event.created_at
-        if (draft == null || (draft.content.isBlank() && draft.tags.isEmpty())) {
+        if (draft == null || draft.isExpired() || (draft.content.isBlank() && draft.tags.isEmpty())) {
             removeDraftLocally(dTag)
         } else {
             addDraftLocally(draft)
@@ -227,6 +227,7 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
         deletedEventsRepo: DeletedEventsRepository? = null
     ) {
         if (signer == null) return
+        val kind = _drafts.value.firstOrNull { it.dTag == dTag }?.kind ?: 1
         removeDraftLocally(dTag)
         waitingDrafts.remove(signer.pubkeyHex, dTag)
         // Drop the local compose fast-path cache when it points at this draft — otherwise the
@@ -251,7 +252,7 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
             // use the replace-by-address semantics of NIP-37) still observe deletion. Skip it when
             // the kind-5 sign already failed terminally, so we don't re-launch the signer UI a
             // second time for the same user action.
-            val replacement = if (deleteEvent == null) null else DraftDeleteSigning.blankOrNull(signer, dTag)
+            val replacement = if (deleteEvent == null) null else DraftDeleteSigning.blankOrNull(signer, dTag, kind)
             if (replacement != null) {
                 val kept = waitingDrafts.keep(replacement)
                 waitingDrafts.send(relayPool, replacement, kept == WaitingDrafts.Kept.YES)

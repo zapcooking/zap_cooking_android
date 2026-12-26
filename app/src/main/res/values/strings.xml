@@ -1302,6 +1302,23 @@
     <string name="schedule_picker_too_far">Pick a time within 90 days.</string>
     <string name="schedule_unavailable_private_reply">Private replies can\'t be scheduled</string>
     <string name="schedule_pow_unavailable">Not used for scheduled posts</string>
+    <string name="schedule_error_only_some_relays">A post for only some relays can\'t be scheduled here. Remove the schedule, or send it to everyone.</string>
+    <string name="error_only_some_relays_refused">Not posted. The relay it\'s for didn\'t take it. Try again, or send it to everyone.</string>
+    <string name="error_poll_ended">This poll\'s closing time has passed. Remove the closing time to post it.</string>
+    <string name="compose_only_pantry">Only goes to the Pantry</string>
+    <string name="compose_only_relays">Only goes to %1$s</string>
+    <string name="compose_send_to_everyone">Send to everyone</string>
+    <string name="poll_closes_after">Closes %1$s after posting</string>
+    <plurals name="poll_length_days">
+        <item quantity="one">%d day</item>
+        <item quantity="other">%d days</item>
+    </plurals>
+    <plurals name="poll_length_hours">
+        <item quantity="one">%d hour</item>
+        <item quantity="other">%d hours</item>
+    </plurals>
+    <string name="poll_closes_at">Closes %1$s</string>
+    <string name="cd_remove_poll_end">Remove closing time</string>
     <string name="schedule_error_private_reply">Private replies can\'t be scheduled. Remove the schedule to send this reply now.</string>
     <!-- Scheduled posts API: one line per failure (docs/schedule-contract.md in zapcooking/frontend) -->
     <string name="schedule_error_generic">Couldn\'t schedule this post. Please try again.</string>

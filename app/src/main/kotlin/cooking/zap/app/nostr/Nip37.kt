@@ -11,6 +11,12 @@ import java.util.UUID
 
 object Nip37 {
     const val KIND_DRAFT = 31234
+
+    /** In a draft's encrypted part only: the reply was set to private. Never published. */
+    const val PRIVATE_REPLY_TAG = "private-reply"
+
+    fun isPrivateReply(draft: Draft): Boolean = draft.tags.any { it.firstOrNull() == PRIVATE_REPLY_TAG }
+
     private val json = Json { ignoreUnknownKeys = true }
 
     data class Draft(
@@ -19,15 +25,26 @@ object Nip37 {
         val content: String,
         val tags: List<List<String>>,
         val createdAt: Long,
-        val wrapperEventId: String = ""
+        val wrapperEventId: String = "",
+        /** Web's "recipe" or "article", which both have kind 30023. */
+        val type: String? = null,
+        /** When relays drop it (NIP-40), in seconds. */
+        val expiresAt: Long? = null,
     ) {
         /**
-         * Whether the note composer can open this draft and save it back as what it was. It only
-         * writes notes and comment replies, so anything else (an article, a comment whose parent
-         * can't be read) would be overwritten by a plain note under the same d tag.
+         * Whether the note composer can open this draft and save it back as what it was. Anything
+         * else (an article, a reply whose parent can't be read) would be overwritten by a plain
+         * note under the same d tag.
          */
         val isEditable: Boolean
-            get() = kind == 1 || (kind == Nip22.KIND_COMMENT && extractReplyTargetContext(this) != null)
+            get() = when {
+                extractReplyTargetContext(this) != null -> kind == 1 || kind == Nip22.KIND_COMMENT
+                tags.any { it.size >= 2 && it[0] == "e" && it.getOrNull(3) != "mention" } -> false
+                else -> kind in NoteDraft.KINDS
+            }
+
+        fun isExpired(nowSeconds: Long = System.currentTimeMillis() / 1000): Boolean =
+            expiresAt != null && expiresAt <= nowSeconds
 
         /** A NIP-23 article or recipe, or NIP-23's own draft kind. */
         val isArticle: Boolean get() = kind == 30023 || kind == 30024
@@ -38,10 +55,18 @@ object Nip37 {
 
     fun newDraftId(): String = UUID.randomUUID().toString()
 
-    fun buildDraftTags(dTag: String, innerKind: Int): List<List<String>> {
+    /** How long relays keep a draft after its last save: 90 days, as on web. */
+    const val RELAYS_KEEP_SECONDS = 90L * 86_400
+
+    fun buildDraftTags(
+        dTag: String,
+        innerKind: Int,
+        nowSeconds: Long = System.currentTimeMillis() / 1000,
+    ): List<List<String>> {
         return listOf(
             listOf("d", dTag),
-            listOf("k", innerKind.toString())
+            listOf("k", innerKind.toString()),
+            listOf("expiration", (nowSeconds + RELAYS_KEEP_SECONDS).toString())
         )
     }
 
@@ -65,10 +90,11 @@ object Nip37 {
     }
 
     fun parseDraft(wrapperEvent: NostrEvent, decryptedJson: String): Draft? {
+        fun wrapperTag(name: String) = wrapperEvent.tags.firstOrNull { it.size >= 2 && it[0] == name }?.get(1)
         return try {
             val obj = json.parseToJsonElement(decryptedJson).jsonObject
             val kind = obj["kind"]?.jsonPrimitive?.content?.toIntOrNull()
-                ?: wrapperEvent.tags.firstOrNull { it.size >= 2 && it[0] == "k" }?.get(1)?.toIntOrNull()
+                ?: wrapperTag("k")?.toIntOrNull()
                 ?: 1
             val content = obj["content"]?.jsonPrimitive?.content ?: ""
             val tags = obj["tags"]?.jsonArray?.map { tagArr ->
@@ -77,8 +103,7 @@ object Nip37 {
             val createdAt = obj["created_at"]?.jsonPrimitive?.content?.toLongOrNull()
                 ?: wrapperEvent.created_at
 
-            val dTag = wrapperEvent.tags.firstOrNull { it.size >= 2 && it[0] == "d" }?.get(1)
-                ?: return null
+            val dTag = wrapperTag("d") ?: return null
 
             Draft(
                 dTag = dTag,
@@ -86,7 +111,9 @@ object Nip37 {
                 content = content,
                 tags = tags,
                 createdAt = createdAt,
-                wrapperEventId = wrapperEvent.id
+                wrapperEventId = wrapperEvent.id,
+                type = wrapperTag("draft-type"),
+                expiresAt = wrapperTag("expiration")?.toLongOrNull()?.takeIf { it > 0 },
             )
         } catch (_: Exception) {
             null

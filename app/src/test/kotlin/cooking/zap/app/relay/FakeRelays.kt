@@ -60,6 +60,9 @@ internal class FakeRelays : AutoCloseable {
     /** Hosts that want a login before a request, and repeat one challenge per connection, like our inbox. */
     val wantsLogin = CopyOnWriteArrayList<String>()
 
+    /** Hosts that want a login before they take an event, like the Pantry. */
+    val wantsLoginToPost = CopyOnWriteArrayList<String>()
+
     private val server = MockWebServer()
     val pool: RelayPool
 
@@ -77,6 +80,11 @@ internal class FakeRelays : AutoCloseable {
                         val m = Json.parseToJsonElement(text).jsonArray
                         if (m[0].jsonPrimitive.content == "EVENT") {
                             val event = NostrEvent.fromJson(m[1].toString())
+                            if (host in wantsLoginToPost && !loggedIn) {
+                                webSocket.send("[\"AUTH\",\"$challenge\"]")
+                                webSocket.send("""["OK","${event.id}",false,"auth-required: log in first"]""")
+                                return
+                            }
                             published += host to event
                             takes(host, event)?.let {
                                 if (it) events += host to event

@@ -112,7 +112,7 @@ class DraftDeletionTest {
         runBlocking { withTimeout(20_000) { while (blanks().isEmpty()) delay(20) } }
         val blank = blanks().single()
         assertEquals("empty, not encrypted", "", blank.content)
-        assertEquals(listOf(listOf("d", dTag), listOf("k", "1")), blank.tags)
+        assertEquals(listOf(listOf("d", dTag), listOf("k", "1")), blank.tags.filter { it[0] != "expiration" })
         assertTrue(blank.verifySignature())
         return blank
     }
