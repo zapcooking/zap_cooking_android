@@ -193,22 +193,19 @@ fun BitesScreen(
                 .padding(12.dp),
         ) {
             BiteButton(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.cd_back), onBack)
-            if (!online) {
-                Spacer(Modifier.width(12.dp))
-                Text(
-                    text = stringResource(R.string.bites_offline),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Color.White,
-                    modifier = Modifier
-                        .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(12.dp))
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                        .weight(1f, fill = false),
-                )
+            Box(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                if (!online) {
+                    Text(
+                        text = stringResource(R.string.bites_offline),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.White,
+                        modifier = Modifier
+                            .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
             }
-            if (studio != null) {
-                Spacer(Modifier.weight(1f))
-                MakeButton(studio, making)
-            }
+            if (studio != null) MakeButton(studio, making)
         }
     }
 }
