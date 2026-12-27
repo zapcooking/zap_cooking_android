@@ -27,6 +27,7 @@ import cooking.zap.app.repo.BalanceUnit
 import cooking.zap.app.repo.NofferClient
 import cooking.zap.app.repo.NwcLiveness
 import cooking.zap.app.repo.NwcRepository
+import cooking.zap.app.repo.OwnProfilePublisher
 import cooking.zap.app.repo.SparkRepository
 import cooking.zap.app.repo.StableBalanceState
 import cooking.zap.app.repo.StoredPhrase
@@ -54,8 +55,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.yield
 import okhttp3.OkHttpClient
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
 
 sealed class WalletState {
     object NotConnected : WalletState()
@@ -1324,39 +1323,29 @@ class WalletViewModel(
     fun addAddressToNostrBio() {
         val address = _registeredAddress.value ?: return
         val signer = buildSigner() ?: return
-        val pubkeyHex = keyRepo.getPubkeyHex() ?: return
         _showBioPrompt.value = false
+        _lightningAddressLoading.value = true
 
         viewModelScope.launch {
-            try {
-                val profile = eventRepo.getProfileData(pubkeyHex)
-
-                // Build kind 0 JSON preserving all existing fields
-                val content = buildJsonObject {
-                    // Preserve existing fields
-                    if (profile != null) {
-                        profile.name?.let { put("name", JsonPrimitive(it)) }
-                        profile.displayName?.let { put("display_name", JsonPrimitive(it)) }
-                        profile.about?.let { put("about", JsonPrimitive(it)) }
-                        profile.picture?.let { put("picture", JsonPrimitive(it)) }
-                        profile.banner?.let { put("banner", JsonPrimitive(it)) }
-                        profile.nip05?.let { put("nip05", JsonPrimitive(it)) }
-                    }
-                    // Set the lightning address
-                    put("lud16", JsonPrimitive(address))
-                }.toString()
-
-                val event = signer.signEvent(kind = 0, content = content)
-                val msg = ClientMessage.event(event)
-                relayPool.sendToWriteRelays(msg)
-                // Update local profile cache so the UI reflects the change immediately
-                eventRepo.cacheEvent(event)
+            val published = try {
+                // Changes only the lightning address. The rest of the profile stays as it is.
+                OwnProfilePublisher(relayPool, eventRepo).publish(signer, mapOf("lud16" to address)) ==
+                    OwnProfilePublisher.Result.PUBLISHED
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
-                // Silently fail — profile update is best-effort
+                false
+            } finally {
+                _lightningAddressLoading.value = false
             }
 
             _registeredAddress.value = null
-            navigateBack()
+            if (published) {
+                navigateBack()
+            } else {
+                _lightningAddressError.value =
+                    "Your address is registered, but it couldn't be added to your profile. You can add it in Edit Profile."
+            }
         }
     }
 

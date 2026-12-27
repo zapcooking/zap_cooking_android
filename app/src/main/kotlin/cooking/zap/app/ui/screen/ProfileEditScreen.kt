@@ -34,6 +34,8 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -69,6 +71,8 @@ fun ProfileEditScreen(
     val error by viewModel.error.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val currentOnBack by rememberUpdatedState(onBack)
+    LaunchedEffect(viewModel) { viewModel.saved.collect { currentOnBack() } }
 
     @Composable
     fun Modifier.scrollOnFocus(): Modifier {
@@ -218,7 +222,7 @@ fun ProfileEditScreen(
 
             Button(
                 onClick = {
-                    if (viewModel.publishProfile(relayPool, signer = signer)) onBack()
+                    viewModel.publishProfile(relayPool, signer = signer)
                 },
                 enabled = !publishing,
                 modifier = Modifier.fillMaxWidth()
