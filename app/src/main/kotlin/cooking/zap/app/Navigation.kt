@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.ime
 import androidx.compose.ui.Alignment
@@ -956,9 +957,22 @@ fun WispNavHost(
 
     // Deleting a Bite: one dialog for every place that offers it.
     val biteDeletion = remember(feedViewModel) { if (FeatureFlags.BITES_ENABLED) BitesWiring.deletion(feedViewModel) else null }
-    val deleteBite: ((NostrEvent, List<String>) -> Unit)? = if (FeatureFlags.BITES_ENABLED) {
-        val biteDeleteViewModel: cooking.zap.app.viewmodel.BiteDeleteViewModel = viewModel()
-        val sources = remember(feedViewModel) { BitesWiring.deleteSources(feedViewModel) }
+    val biteDeleteViewModel: cooking.zap.app.viewmodel.BiteDeleteViewModel? =
+        if (FeatureFlags.BITES_ENABLED) viewModel<cooking.zap.app.viewmodel.BiteDeleteViewModel>() else null
+    // Making and posting a Bite, for every place that starts one.
+    val biteStudio: cooking.zap.app.ui.component.BiteStudio? = if (biteDeleteViewModel != null) {
+        val making: cooking.zap.app.viewmodel.BiteMakerViewModel = viewModel()
+        val posting: cooking.zap.app.viewmodel.BitePostingViewModel = viewModel()
+        remember(making, posting, feedViewModel, biteDeleteViewModel) {
+            cooking.zap.app.ui.component.BiteStudio(making, posting, feedViewModel, context) {
+                biteDeleteViewModel.ui.value != null
+            }
+        }
+    } else null
+    val deleteBite: ((NostrEvent, List<String>) -> Unit)? = if (biteDeleteViewModel != null && biteStudio != null) {
+        val sources = remember(feedViewModel, biteStudio) {
+            BitesWiring.deleteSources(context.applicationContext, feedViewModel, biteStudio.posting)
+        }
         cooking.zap.app.ui.component.BiteDeleteDialog(biteDeleteViewModel, activeSigner?.pubkeyHex)
         remember(biteDeleteViewModel, sources) {
             { clip: NostrEvent, seenOn: List<String> -> biteDeleteViewModel.open(clip, seenOn, sources) }
@@ -970,6 +984,24 @@ fun WispNavHost(
         }
     }
     val canDeleteBites = signingMode != SigningMode.READ_ONLY
+    if (biteStudio != null) {
+        cooking.zap.app.ui.component.BiteStudioHost(biteStudio, activeSigner?.pubkeyHex) { onPick, onDismiss ->
+            val cookbookViewModel: CookbookViewModel = viewModel()
+            LaunchedEffect(Unit) {
+                cookbookViewModel.bind(feedViewModel.recipeBookmarkRepo, feedViewModel.recipeRepo) { feedViewModel.getUserPubkey() }
+            }
+            cooking.zap.app.ui.component.RecipePickerSheet(
+                cookbookViewModel = cookbookViewModel,
+                recipeRepo = feedViewModel.recipeRepo,
+                userPubkey = activeSigner?.pubkeyHex,
+                onSelect = { address, title -> onPick(cooking.zap.app.bites.BiteDraft.Recipe(address, title)) },
+                onDismiss = onDismiss,
+                // The Bite would have to be closed for these.
+                onBrowseRecipes = null,
+                onCreateRecipe = null,
+            )
+        }
+    }
 
     // Add Note to List dialog — shared across all screens
     if (addToListEventId != null) {
@@ -1148,6 +1180,9 @@ fun WispNavHost(
                 onCheffy = { closeDrawerAndNavigate(Routes.CHEFFY) },
                 onMemories = { closeDrawerAndNavigate(Routes.MEMORIES) },
                 onBites = if (FeatureFlags.BITES_ENABLED) ({ closeDrawerAndNavigate(Routes.BITES) }) else null,
+                hasWaitingBite = {
+                    biteStudio != null && feedViewModel.getUserPubkey()?.let { BitesWiring.isWaiting(context, it) } == true
+                },
                 onLists = { closeDrawerAndNavigate(Routes.LISTS_HUB) },
                 onDrafts = { closeDrawerAndNavigate(Routes.DRAFTS) },
                 onGadgets = {
@@ -1185,6 +1220,8 @@ fun WispNavHost(
                     // Capture the account being removed BEFORE clearSigner()/logOut() switch away,
                     // so we can drop exactly its draft cache (and never a remaining account's).
                     val removedPubkey = feedViewModel.getUserPubkey()
+                    // Before its folder goes: one that's being posted would put its draft back.
+                    biteStudio?.accountChanged(null)
                     groupListViewModel.reset()
                     feedViewModel.clearSigner()
                     feedViewModel.resetForAccountSwitch()
@@ -1865,7 +1902,8 @@ fun WispNavHost(
                 onNotePublished = { feedViewModel.refreshNotifRepliesEtag() },
                 powManager = feedViewModel.powManager,
                 powPrefs = feedViewModel.powPrefs,
-                resolvedEmojis = feedViewModel.customEmojiRepo.resolvedEmojis.collectAsState().value
+                resolvedEmojis = feedViewModel.customEmojiRepo.resolvedEmojis.collectAsState().value,
+                studio = biteStudio?.takeIf { activeSigner != null },
             )
         }
 
@@ -4851,6 +4889,7 @@ fun WispNavHost(
                 onDelete = deleteBite?.takeIf { canDeleteBites }?.let { delete ->
                     { bite: cooking.zap.app.bites.Bite -> delete(bite.event, bite.relays) }
                 },
+                studio = biteStudio?.takeIf { activeSigner != null },
             )
         }
 
@@ -5932,6 +5971,22 @@ fun WispNavHost(
                 )
             }
         }
+    }
+
+    // The composer has its own, under what's being written.
+    if (biteStudio != null && currentRoute != Routes.COMPOSE) {
+        cooking.zap.app.ui.component.BitePostingStrip(
+            posting = biteStudio.posting,
+            onView = { clip ->
+                navController.navigate(
+                    Routes.video(clip.kind, clip.pubkey, Nip71.dTagOf(clip), cooking.zap.app.bites.BiteDeletion.CONFIRM.first()),
+                )
+            },
+            // Under the buttons at the top of Bites.
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 68.dp),
+        )
     }
 
     FloatingVideoPlayer(

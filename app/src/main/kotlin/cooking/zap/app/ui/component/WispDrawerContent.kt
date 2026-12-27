@@ -124,6 +124,8 @@ fun WispDrawerContent(
     onMemories: () -> Unit = {},
     /** Null leaves the entry out. */
     onBites: (() -> Unit)? = null,
+    /** Whether a Bite would be lost by logging out. Reads the disk. */
+    hasWaitingBite: () -> Boolean = { false },
     onMyKitchen: () -> Unit = {},
     onMessages: () -> Unit,
     onWallet: () -> Unit,
@@ -697,6 +699,7 @@ fun WispDrawerContent(
         )
 
         if (showLogoutDialog) {
+            val loses = remember { hasWaitingBite() }
             AlertDialog(
                 onDismissRequest = { showLogoutDialog = false },
                 title = { Text(stringResource(R.string.btn_logout)) },
@@ -732,6 +735,23 @@ fun WispDrawerContent(
                                 Spacer(Modifier.width(10.dp))
                                 Text(
                                     stringResource(R.string.logout_backup_wallet),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                        if (loses) {
+                            Spacer(Modifier.height(14.dp))
+                            Row(verticalAlignment = Alignment.Top) {
+                                Icon(
+                                    Icons.Outlined.SmartDisplay,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(20.dp),
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    stringResource(R.string.bites_logout),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
