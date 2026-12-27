@@ -189,6 +189,34 @@ object RecipeParser {
         additionalMarkdown = ADDITIONAL.find(markdown)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() },
     )
 
+    /**
+     * What [parseContent] doesn't read, such as `## Tips`, as written. Each part is under the
+     * section it comes after, or "" at the start. An edit puts them back, or they'd be deleted.
+     */
+    fun unreadParts(markdown: String): Map<String, String> {
+        val read = listOf(
+            "Chef's notes" to CHEF_NOTES, "Details" to DETAILS, "Ingredients" to INGREDIENTS,
+            "Directions" to DIRECTIONS, "Additional Resources" to ADDITIONAL,
+        ).mapNotNull { (name, section) -> section.find(markdown)?.let { name to it.range } }
+            .sortedBy { (_, range) -> range.first }
+        val parts = LinkedHashMap<String, String>()
+        var after = ""
+        var end = 0
+        fun keepUpTo(start: Int) {
+            val text = markdown.substring(end, maxOf(end, start)).trim()
+            if (text.isNotEmpty()) parts[after] = text
+        }
+        for ((name, range) in read) {
+            // A `### Directions` is read from its second `#`. The first one goes with it.
+            keepUpTo(range.first - markdown.take(range.first).takeLastWhile { it == '#' }.length)
+            if (range.last < end) continue // Inside the section before it.
+            after = name
+            end = range.last + 1
+        }
+        keepUpTo(markdown.length)
+        return parts
+    }
+
     private fun parseDetails(body: String?): RecipeDetails {
         if (body == null) return RecipeDetails()
         return RecipeDetails(

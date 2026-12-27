@@ -46,7 +46,7 @@ object Nip23RecipeFormat : RecipeFormat {
         original: NostrEvent,
     ): UnsignedRecipeEvent = UnsignedRecipeEvent(
         kind = RecipeParser.RECIPE_KIND,
-        content = RecipeSerializer.toContent(recipe),
+        content = RecipeSerializer.toContent(recipe, RecipeParser.unreadParts(original.content)),
         tags = RecipeSerializer.mergeForEdit(
             originalTags = original.tags,
             newTags = RecipeSerializer.toTags(

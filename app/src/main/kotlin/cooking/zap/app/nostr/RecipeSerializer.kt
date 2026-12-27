@@ -29,11 +29,20 @@ object RecipeSerializer {
         // and the "same title → same d-tag" guarantee.
         title.lowercase(java.util.Locale.ROOT).replace(" ", "-")
 
-    /** Structured body → `##`-section markdown (mirrors web `createMarkdown`). */
-    fun toContent(recipe: RecipeParser.Recipe): String {
+    /** An item is one line: a second one isn't part of the list, and then this isn't read as a recipe. */
+    private fun oneLine(item: String): String = item.trim().replace(Regex("\\s*[\\r\\n]\\s*"), " ")
+
+    /**
+     * Structured body → `##`-section markdown (mirrors web `createMarkdown`).
+     * [unread] is what the form has no field for, from [RecipeParser.unreadParts].
+     */
+    fun toContent(recipe: RecipeParser.Recipe, unread: Map<String, String> = emptyMap()): String {
         val c = recipe.content
         return buildString {
+            fun unreadAfter(section: String) { unread[section]?.let { append("\n$it\n") } }
+            unreadAfter("")
             c.chefNotes?.takeIf { it.isNotBlank() }?.let { append("\n## Chef's notes\n\n$it\n") }
+            unreadAfter("Chef's notes")
 
             val d = c.details
             if (d.prepTime != null || d.cookTime != null || d.servings != null) {
@@ -42,19 +51,23 @@ object RecipeSerializer {
                 d.cookTime?.let { append("- 🍳 Cook time: $it\n") }
                 d.servings?.let { append("- 🍽️ Servings: $it\n") }
             }
+            unreadAfter("Details")
 
             if (c.ingredients.isNotEmpty()) {
                 append("\n## Ingredients\n\n")
-                c.ingredients.forEach { append("- $it\n") }
+                c.ingredients.forEach { append("- ${oneLine(it)}\n") }
             }
+            unreadAfter("Ingredients")
 
             if (c.directions.isNotEmpty()) {
                 append("\n\n## Directions\n\n")
-                c.directions.forEachIndexed { i, step -> append("${i + 1}. $step\n") }
+                c.directions.forEachIndexed { i, step -> append("${i + 1}. ${oneLine(step)}\n") }
             }
+            unreadAfter("Directions")
 
             c.additionalMarkdown?.takeIf { it.isNotBlank() }
                 ?.let { append("\n\n## Additional Resources\n\n$it\n\n") }
+            unreadAfter("Additional Resources")
         }
     }
 

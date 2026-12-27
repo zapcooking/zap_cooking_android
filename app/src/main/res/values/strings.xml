@@ -1292,6 +1292,7 @@
 
     <!-- Compose Errors -->
     <string name="error_post_empty">Post cannot be empty</string>
+    <string name="error_upload_running">Wait for your photo or video to finish uploading</string>
     <string name="error_not_logged_in">Not logged in</string>
     <string name="error_schedule_date_required">Pick a date and time to schedule</string>
     <!-- Shown after a successful schedule. Must say "scheduled" and when; never "posted". %1$s = date and time -->

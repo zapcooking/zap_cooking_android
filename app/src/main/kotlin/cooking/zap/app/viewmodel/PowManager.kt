@@ -45,6 +45,8 @@ class PowManager(
         kind: Int = 1,
         replyToPubkey: String? = null,
         inboxPubkeys: Collection<String> = replyToPubkey?.let { listOf(it) } ?: emptyList(),
+        /** Mining was stopped or failed, or no relay was connected. */
+        onNotPublished: (() -> Unit)? = null,
         onPublished: (() -> Unit)? = null
     ) {
         miningJob?.cancel()
@@ -52,6 +54,12 @@ class PowManager(
         val createdAt = System.currentTimeMillis() / 1000
 
         miningJob = scope.launch {
+            // Called once at most, and never when the note is out.
+            var notPublished = onNotPublished
+            fun giveBack() {
+                notPublished?.invoke()
+                notPublished = null
+            }
             try {
                 _status.value = PowStatus.Mining(kind, 0, difficulty)
 
@@ -92,21 +100,25 @@ class PowManager(
                 )
 
                 if (sentCount == 0) {
+                    giveBack()
                     _status.value = PowStatus.Failed("No relays connected")
                     delay(3000)
                     _status.value = PowStatus.Idle
                     return@launch
                 }
 
+                notPublished = null
                 onPublished?.invoke()
 
                 _status.value = PowStatus.Done("Published to $sentCount relay${if (sentCount != 1) "s" else ""}")
                 delay(3000)
                 _status.value = PowStatus.Idle
             } catch (e: kotlinx.coroutines.CancellationException) {
+                giveBack()
                 _status.value = PowStatus.Idle
                 throw e
             } catch (e: Exception) {
+                giveBack()
                 _status.value = PowStatus.Failed(e.message ?: "Mining failed")
                 delay(3000)
                 _status.value = PowStatus.Idle
