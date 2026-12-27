@@ -261,7 +261,11 @@ private fun FillTheScreen() {
             // Without this the window keeps clear of the bars by itself but still has the height of the
             // whole screen, and the buttons at the bottom end up below the edge.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                window.attributes = window.attributes.apply { fitInsetsTypes = 0 }
+                window.attributes = window.attributes.apply {
+                    fitInsetsTypes = 0
+                    // A camera hole or notch isn't one of the bars.
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                }
             } else {
                 window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN)
             }
