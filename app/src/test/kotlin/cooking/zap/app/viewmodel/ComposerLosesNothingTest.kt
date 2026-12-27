@@ -16,6 +16,7 @@ import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.Nip19
 import cooking.zap.app.nostr.Nip37
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.ProfileData
 import cooking.zap.app.nostr.toHex
 import cooking.zap.app.nostr.toNpub
@@ -55,7 +56,14 @@ import java.util.concurrent.CountDownLatch
 class ComposerLosesNothingTest {
     private val ann = Keys.generate()
     private val bob = Keys.generate()
-    private val signer = LocalSigner(ann.privkey, ann.pubkey)
+    private val key = LocalSigner(ann.privkey, ann.pubkey)
+
+    /** Deleting a draft encrypts an empty text, which [LocalSigner] refuses. The app's message about
+     *  that can't be shown here, and the error would fail whichever test runs next. */
+    private val signer = object : NostrSigner by key {
+        override suspend fun nip44Encrypt(plaintext: String, peerPubkeyHex: String) =
+            if (plaintext.isEmpty()) "" else key.nip44Encrypt(plaintext, peerPubkeyHex)
+    }
     private val me = signer.pubkeyHex
     private val files = HashMap<String, SharedPreferences>()
     private val app = object : Application() {
