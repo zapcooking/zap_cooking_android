@@ -1,6 +1,7 @@
 package cooking.zap.app.bites
 
 import android.content.Context
+import androidx.compose.runtime.mutableStateListOf
 import java.io.File
 import java.io.IOException
 
@@ -12,15 +13,16 @@ import java.io.IOException
  * closed between the two, the next [open] does it. So open them once, and never during a shot.
  * What can't be read stays in the folder until the cook says it may go.
  *
- * Works with files: not for the main thread, and for one caller at a time.
+ * The screens see it change. For one caller at a time, and [open] reads every file, so not on the
+ * main thread.
  */
 class BiteShots private constructor(private val folder: File) {
     data class Shot(val file: File, val seconds: Double)
 
-    private val _shots = ArrayList<Shot>()
+    private val _shots = mutableStateListOf<Shot>()
     val shots: List<Shot> get() = _shots.toList()
 
-    private val _unreadable = ArrayList<File>()
+    private val _unreadable = mutableStateListOf<File>()
     /** Found by [open], but not readable now. It may be later. */
     val unreadable: List<File> get() = _unreadable.toList()
 
@@ -74,13 +76,13 @@ class BiteShots private constructor(private val folder: File) {
 
     /** Once the Bite is live or discarded. Takes the unreadable ones too. The folder stays. */
     fun deleteAll() {
-        filesIn(folder).forEach(::delete)
+        empty(folder)
         _shots.clear()
         _unreadable.clear()
     }
 
     companion object {
-        /** In seconds, for all shots together. */
+        /** In seconds, for all shots together. A chosen video has limits of its own. */
         const val LONGEST = 15.0
         const val SHORTEST = 1.0
         private const val RECORDING = "recording.mp4"
@@ -108,9 +110,32 @@ class BiteShots private constructor(private val folder: File) {
             }
         }
 
-        /** Whether something was recorded and not posted. Doesn't open anything. */
-        fun isWaiting(folder: File): Boolean =
-            folder.listFiles().orEmpty().any { number(it) != null || it.name == RECORDING }
+        /** Whether something was recorded, chosen or written, and not posted. Doesn't open anything. */
+        fun isWaiting(folder: File): Boolean = folder.listFiles().orEmpty().any {
+            number(it) != null || it.name == RECORDING || it.name == BiteDraft.NAME || it.name in CHOSEN
+        }
+
+        // A chosen video, instead of shots.
+
+        private const val CHOSEN_MP4 = "chosen.mp4"
+        private const val CHOSEN_MOV = "chosen.mov"
+        private val CHOSEN = listOf(CHOSEN_MP4, CHOSEN_MOV)
+
+        fun chosen(folder: File): File? = CHOSEN.map { File(folder, it) }.firstOrNull { it.exists() }
+
+        /** Moves [file] there, over the one before. When that fails, the one before is still there. */
+        fun setChosen(file: File, isQuickTime: Boolean, folder: File) {
+            // There may be no shots, so also no folder yet.
+            makeFolder(folder)
+            val place = File(folder, if (isQuickTime) CHOSEN_MOV else CHOSEN_MP4)
+            if (!file.renameTo(place)) throw IOException("Couldn't keep the video")
+            CHOSEN.map { File(folder, it) }.filter { it != place }.forEach(::delete)
+        }
+
+        fun deleteChosen(folder: File) = CHOSEN.forEach { File(folder, it).delete() }
+
+        /** Everything in it goes, also the draft. The folder stays, so that the next shot has a place. */
+        fun empty(folder: File) = filesIn(folder).forEach(::delete)
 
         /** The account leaves this phone. */
         fun forget(root: File, pubkey: String) {
