@@ -151,4 +151,18 @@ class BiteShotsTest {
         BiteShots.forget(root, "b")
         assertThrows(IOException::class.java) { gone.keep(4.0) }
     }
+
+    @Test fun `a chosen video takes the place of the one before, and goes with the rest`() {
+        val folder = BiteShots.folder(root, "a")
+        fun video(words: String) = temp.newFile().also { it.writeText(words) }
+        BiteShots.setChosen(video("first"), isQuickTime = true, folder)
+        assertTrue(BiteShots.isWaiting(folder))
+        BiteShots.setChosen(video("second"), isQuickTime = false, folder)
+        assertEquals(listOf("chosen.mp4"), folder.list().orEmpty().toList())
+        assertThrows(IOException::class.java) { BiteShots.setChosen(File(temp.root, "gone"), isQuickTime = true, folder) }
+        assertEquals("second", BiteShots.chosen(folder)?.readText())
+        assertTrue("it isn't a shot", open().shots.isEmpty())
+        open().deleteAll()
+        assertFalse(BiteShots.isWaiting(folder))
+    }
 }
