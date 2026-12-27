@@ -123,4 +123,16 @@ class RecipeSerializerTest {
         assertTrue("category tag slugified", tags.contains(listOf("t", "zapcooking-italian")))
         assertTrue("image tag", tags.contains(listOf("image", "u")))
     }
+
+    @Test
+    fun toContent_keepsAnItemWithLineBreaksOnOneLine_soItIsStillARecipe() {
+        val recipe = tuscan().run {
+            copy(content = content.copy(ingredients = listOf("2 eggs,\nbeaten"), directions = listOf("Mix.\n\n Rest.", "Bake.")))
+        }
+        val content = RecipeSerializer.toContent(recipe)
+        assertTrue(content, RecipeParser.isRecipeContent(content))
+        val read = RecipeParser.parseContent(content)
+        assertEquals(listOf("2 eggs, beaten"), read.ingredients)
+        assertEquals(listOf("Mix. Rest.", "Bake."), read.directions)
+    }
 }

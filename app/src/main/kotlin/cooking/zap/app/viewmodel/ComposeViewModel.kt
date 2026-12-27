@@ -332,8 +332,22 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     private val _draftSaved = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val draftSaved: SharedFlow<Unit> = _draftSaved
 
+    /** Whose note the editor holds. Saved with the note, which outlives the app's process too. */
+    private var editorAccount: String?
+        get() = savedStateHandle["draft_account"]
+        set(pubkey) { savedStateHandle["draft_account"] = pubkey }
+
+    init {
+        if ("draft_account" !in savedStateHandle) editorAccount = keyRepo.getPubkeyHex()
+    }
+
+    /** Called when the account may have changed. */
     fun reloadBlossomRepo() {
-        blossomRepo.reload(keyRepo.getPubkeyHex())
+        val account = keyRepo.getPubkeyHex()
+        blossomRepo.reload(account)
+        // Sign-up's first post doesn't clear the editor: it would carry the last account's photo.
+        if (account != editorAccount) clear()
+        editorAccount = account
     }
 
     private val _content = MutableStateFlow(
@@ -843,7 +857,10 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     private var composeSession = 0L
 
     /** Who a publish belongs to, captured when it's queued — never re-read at completion. */
-    private class PublishOwner(val draftId: String?, val session: Long)
+    private class PublishOwner(val draftId: String?, val session: Long) {
+        /** The post as a draft, for when proof of work ends without it going out. */
+        var unsent: DeferredDraftSave? = null
+    }
 
     /**
      * Everything publishNote builds the event from besides the text, snapshotted when the post is
@@ -941,12 +958,35 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         val d = deferredDraftSave ?: return
         deferredDraftSave = null
         if (published) return
-        val signer = d.signer
-        val reusable = reusableDraftId(d.draftId, signer)
         // Same session = the very editor the snapshot was taken from, untouched since (a save is
         // only deferred from the composer's onDispose, and dispose doesn't start a session).
         // Identity, not content: a new session that happens to hold equal text is still new.
-        val sameSession = d.session == composeSession
+        keepAsDraft(d, sameSession = d.session == composeSession)
+    }
+
+    /** What [saveDraft] would keep. For a pending publish, when it takes a snapshot and saves nothing. */
+    private fun draftSnapshot(
+        relayPool: RelayPool,
+        replyTo: NostrEvent?,
+        signer: NostrSigner,
+        quoteTo: NostrEvent?,
+        outboxRouter: OutboxRouter?,
+    ): DeferredDraftSave? {
+        val deferred = deferredDraftSave
+        val persisted = lastPersistedContent
+        deferredDraftSave = null
+        lastPersistedContent = null // Posting deletes a saved draft, so it's needed unchanged as well.
+        saveDraft(relayPool, replyTo, signer, quoteTo, outboxRouter)
+        return deferredDraftSave.also {
+            deferredDraftSave = deferred
+            lastPersistedContent = persisted
+        }
+    }
+
+    /** [sameSession]: the editor still holds [d]. */
+    private fun keepAsDraft(d: DeferredDraftSave, sameSession: Boolean) {
+        val signer = d.signer
+        val reusable = reusableDraftId(d.draftId, signer)
         // A new session may hold an older copy of the same coordinate (opened from the Drafts
         // list mid-countdown). Never write the snapshot over a different editor's coordinate —
         // give it its own id then.
@@ -1064,8 +1104,13 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         }
     }
 
+    /** Uploads not finished yet, of the note being written. Pasted pictures can overlap picked ones. */
+    private var uploadsRunning = 0
+
     fun uploadMedia(uris: List<Uri>, contentResolver: ContentResolver, signer: NostrSigner? = null) {
         _error.value = null // An earlier refusal isn't about these.
+        val session = composeSession
+        uploadsRunning++
         viewModelScope.launch {
             val total = uris.size
             for ((index, uri) in uris.withIndex()) {
@@ -1095,16 +1140,18 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 try {
                     _uploadProgress.value = if (total > 1) "Uploading ${index + 1}/$total..." else "Uploading..."
                     val (rawBytes, rawMime, rawExt) = readFileFromUri(contentResolver, uri)
-                    processAndUploadBytes(rawBytes, rawMime, rawExt, signer)
+                    processAndUploadBytes(rawBytes, rawMime, rawExt, signer, session)
                 } catch (e: MediaNotCleanException) {
                     // Keep going: the others can still be uploaded.
-                    _error.value = uploadErrorText(getApplication(), e)
+                    if (session == composeSession) _error.value = uploadErrorText(getApplication(), e)
                 } catch (e: Exception) {
-                    _error.value = uploadErrorText(getApplication(), e)
+                    if (session == composeSession) _error.value = uploadErrorText(getApplication(), e)
                     break
                 }
+                // The editor holds another note now, which these aren't for.
+                if (session != composeSession) return@launch
             }
-            _uploadProgress.value = null
+            if (session == composeSession && --uploadsRunning == 0) _uploadProgress.value = null
         }
     }
 
@@ -1146,7 +1193,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         rawBytes: ByteArray,
         rawMime: String,
         rawExt: String,
-        signer: NostrSigner?
+        signer: NostrSigner?,
+        session: Long
     ) {
         // Transcode/compress/hash are CPU-heavy — keep them off viewModelScope's Main dispatcher.
         val (media, dims, thumbhash) = withContext(Dispatchers.Default) {
@@ -1165,6 +1213,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         }
         val (bytes, mime, ext) = media
         val url = blossomRepo.uploadMedia(bytes, mime, ext, signer)
+        if (session != composeSession) return
         // Record meta BEFORE emitting the URL so composerMedia observers never
         // see a slot without its metadata.
         _uploadedMediaMeta[url] = UploadedMediaMeta(
@@ -1256,6 +1305,11 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
 
         val newText = text.substring(0, match.range.first) + "nostr:" + text.substring(match.range.first)
         val cursorShift = if (value.selection.start > match.range.first) 6 else 0
+        // Mentions after it move too, or their links are written into the middle of other text.
+        _mentions.value = _mentions.value.map { m ->
+            if (m.start > match.range.first) m.copy(start = m.start + 6, end = m.end + 6) else m
+        }
+        saveMentionsToState()
         return TextFieldValue(newText, TextRange(value.selection.start + cursorShift))
     }
 
@@ -1364,6 +1418,11 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         powPrefs: cooking.zap.app.repo.PowPreferences? = null,
         resolvedEmojis: Map<String, String> = emptyMap()
     ) {
+        if (uploadsRunning > 0) {
+            // It would go out without the picture still on its way.
+            _error.value = getApplication<Application>().getString(R.string.error_upload_running)
+            return
+        }
         val rawText = _content.value.text
         val (materialized, _) = materializeMentions(rawText, _mentions.value)
         val prose = materialized.trim()
@@ -1418,6 +1477,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         pendingPublishDraftId = owner.draftId
 
         _publishing.value = true
+        if (inputs.powEnabled) owner.unsent = draftSnapshot(relayPool, replyTo, s, quoteTo, outboxRouter)
         // A scheduled post skips the undo countdown; see [useUndoCountdown].
         if (!useUndoCountdown(useTimer, timerSeconds, scheduled = _scheduleEnabled.value)) {
             launchPublish(owner, inputs, text, s, relayPool, replyTo, quoteTo, outboxRouter, onSuccess, onNotePublished, powManager, powPrefs, resolvedEmojis)
@@ -1762,6 +1822,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 tags = tags,
                 kind = eventKind,
                 inboxPubkeys = inboxPubkeys,
+                // The editor was emptied when mining began, so this is the only copy.
+                onNotPublished = { owner.unsent?.let { keepAsDraft(it, sameSession = false) } },
                 onPublished = {
                     if (replyTo != null) {
                         eventRepo?.addReplyCount(replyTo.id, "pow-pending")
@@ -2028,6 +2090,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     /** Open [draft] from the Drafts list — a new editor session. */
     fun loadDraft(draft: Nip37.Draft) {
         composeSession++
+        uploadsRunning = 0
+        _uploadProgress.value = null
         // Drafts are opened from the Drafts screen, not the OnlyFood feed —
         // drop any compose-context flag a previous composer session left.
         _foodTagSuggestions.value = false
@@ -2590,6 +2654,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         savedStateHandle.remove<Array<String>>("draft_mentions")
         _error.value = null
         _uploadedUrls.value = emptyList()
+        uploadsRunning = 0
         _uploadProgress.value = null
         _explicit.value = false
         _hashtags.value = emptyList()
@@ -2602,6 +2667,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         _galleryHasVideo.value = false
         _uploadedMediaMeta.clear()
         _altTexts.value = emptyMap()
+        persistUploadsToState() // Or the pictures are back after Android restarts the app.
         _pollEnabled.value = false
         _pollOptions.value = listOf("", "")
         _pollType.value = Nip88.PollType.SINGLECHOICE

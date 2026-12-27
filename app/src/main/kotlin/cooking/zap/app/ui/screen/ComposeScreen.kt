@@ -1645,7 +1645,7 @@ fun ComposeScreen(
                         // validation — gallery posts need an upload (caption optional),
                         // everything else needs text or an attachment slot (the URLs
                         // are appended at publish, so media alone is a publishable note).
-                        enabled = !publishing && !isMiningBusy &&
+                        enabled = !publishing && !isMiningBusy && uploadProgress == null &&
                             (if (galleryMode) uploadedUrls.isNotEmpty()
                              else content.text.isNotBlank() || uploadedUrls.isNotEmpty()),
                         modifier = Modifier.fillMaxWidth().height(44.dp),

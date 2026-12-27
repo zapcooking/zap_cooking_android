@@ -292,4 +292,38 @@ class RecipeEditSerializerTest {
         assertEquals(expected, produced.tags)
         assertEquals(event.content, produced.content)
     }
+
+    // --- Sections the form has no field for ----------------------------------
+
+    private val withExtras = "# Cake\n\nA line first.\n\n## Details\n\n- 🍳 Cook time: 10 min\n\n## Storage\n\nTwo days." +
+        "\n\n## Ingredients\n\n- egg\n\n## Equipment\n\n- pan\n\n## Directions\n\n1. Bake.\n\n## Tips\n\n  - kept *as is* in C#" +
+        "\n\n## Wine\n\nRed.\n\n## Additional Resources\n\nhttps://x.example\n\n## More\n\nLast, in C#"
+
+    private fun lines(text: String) = text.trim().replace(Regex("\n+"), "\n")
+
+    @Test
+    fun edit_keepsSectionsTheFormDoesNotKnow_whereTheyWere() {
+        val original = published("Cake", "cake", images = listOf("i")).copy(content = withExtras)
+        val edited = edit(original, newTitle = "Cakes").content
+        assertEquals(lines(withExtras), lines(edited))
+        assertTrue(RecipeParser.isRecipeContent(edited))
+        assertEquals("a second edit changes nothing", edited, edit(original.copy(content = edited)).content)
+    }
+
+    @Test
+    fun edit_keepsWhatTheReaderSkips_whenAnotherHeadingIsReadInstead() {
+        // The reader takes the first "## Ingredients" it finds, here inside "### Ingredients".
+        val content = "## Sauce\n\n### Ingredients\n\n- wine\n\n## Ingredients\n\n- egg\n\n## Directions\n\n1. Bake.\n"
+        val edited = edit(published("Cake", "cake", images = listOf("i")).copy(content = content)).content
+        for (text in listOf("## Sauce", "- wine", "- egg", "1. Bake.")) {
+            assertEquals(text, 2, edited.split(text).size)
+        }
+    }
+
+    @Test
+    fun edit_ofARecipeWithoutExtraSections_isUnchanged() {
+        val original = published("Cake", "cake", images = listOf("i"))
+        assertEquals(emptyMap<String, String>(), RecipeParser.unreadParts(original.content))
+        assertEquals(original.content, edit(original).content)
+    }
 }
