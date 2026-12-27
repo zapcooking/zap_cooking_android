@@ -2,6 +2,7 @@ package cooking.zap.app.bites
 
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.relay.PublishResult
 import cooking.zap.app.relay.RelayPool
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -32,19 +33,32 @@ class PoolBiteSender(
         }.awaitAll().filterNotNull()
     }
 
-    private suspend fun takes(url: String, id: String, message: String): Boolean = coroutineScope {
+    /** What one relay says to it. */
+    suspend fun answer(event: NostrEvent, url: String): BitePost.Answer {
+        val said = withTimeoutOrNull(answerMs) { ask(url, event.id, ClientMessage.event(event)) }
+        return when {
+            said == null -> BitePost.Answer.Silent
+            said.accepted -> BitePost.Answer.Took
+            else -> BitePost.Answer.Refused(said.message)
+        }
+    }
+
+    private suspend fun takes(url: String, id: String, message: String): Boolean = ask(url, id, message)?.accepted == true
+
+    /** Null when it couldn't be sent. */
+    private suspend fun ask(url: String, id: String, message: String): PublishResult? = coroutineScope {
         // Listening before it's sent, or a quick answer is missed.
         val answer = async(start = CoroutineStart.UNDISPATCHED) {
             // A no that only wants a login first isn't the answer yet: the pool sends it again.
-            pool.publishResults.first { it.eventId == id && it.relayUrl == url && !it.sentAgain }.accepted
+            pool.publishResults.first { it.eventId == id && it.relayUrl == url && !it.sentAgain }
         }
         // The creator is waiting for this: try a relay that failed a moment ago as well.
         pool.clearCooldown(url)
         pool.pinEphemeral(url)
         try {
-            pool.awaitRelayConnected(url, connectMs) &&
-                pool.sendToRelayOrEphemeral(url, message, skipBadCheck = true, write = true) &&
-                answer.await()
+            val sent = pool.awaitRelayConnected(url, connectMs) &&
+                pool.sendToRelayOrEphemeral(url, message, skipBadCheck = true, write = true)
+            if (sent) answer.await() else null
         } finally {
             answer.cancel()
             pool.unpinEphemeral(url)

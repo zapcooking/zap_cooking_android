@@ -128,14 +128,7 @@ class BlossomRepository(private val context: Context, pubkeyHex: String? = null)
         val mediaType = mimeType.toMediaType()
         val body = fileBytes.toRequestBody(mediaType)
 
-        // Build ordered server list with Primal as final fallback
-        // nostr.build uses blossom.band for their Blossom endpoint — substitute transparently
-        val serverList = loadServers().map { url ->
-            if (url.trimEnd('/').equals("https://nostr.build", ignoreCase = true)) {
-                "https://blossom.band"
-            } else url
-        }
-        val candidates = (serverList + Blossom.DEFAULT_SERVER).distinct()
+        val candidates = uploadOrder(loadServers())
 
         var lastException: Exception? = null
         for (server in candidates) {
@@ -214,12 +207,7 @@ class BlossomRepository(private val context: Context, pubkeyHex: String? = null)
         }
         val body = encrypted.encryptedBytes.toRequestBody("application/octet-stream".toMediaType())
 
-        val serverList = loadServers().map { url ->
-            if (url.trimEnd('/').equals("https://nostr.build", ignoreCase = true)) {
-                "https://blossom.band"
-            } else url
-        }
-        val candidates = (serverList + Blossom.DEFAULT_SERVER).distinct()
+        val candidates = uploadOrder(loadServers())
 
         var lastException: Exception? = null
         for (server in candidates) {
@@ -277,6 +265,14 @@ class BlossomRepository(private val context: Context, pubkeyHex: String? = null)
             if (pubkeyHex != null) "wisp_prefs_$pubkeyHex" else "wisp_prefs"
 
         private val serversJson = Json { ignoreUnknownKeys = true }
+
+        /**
+         * Which servers to try, with Primal as the last one. nostr.build uses
+         * blossom.band for its Blossom endpoint, so that takes its place.
+         */
+        fun uploadOrder(servers: List<String>): List<String> = (servers.map { url ->
+            if (url.trimEnd('/').equals("https://nostr.build", ignoreCase = true)) "https://blossom.band" else url
+        } + Blossom.DEFAULT_SERVER).distinct()
 
         /**
          * The account's configured Blossom servers straight from its prefs

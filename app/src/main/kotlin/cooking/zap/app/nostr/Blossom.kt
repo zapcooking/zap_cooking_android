@@ -7,6 +7,7 @@ object Blossom {
     const val KIND_SERVER_LIST = 10063
     const val KIND_AUTH = 24242
     const val DEFAULT_SERVER = "https://blossom.primal.net"
+    private const val AUTH_SECONDS = 300L
 
     fun parseServerList(event: NostrEvent): List<String> {
         return event.tags.mapNotNull { tag ->
@@ -39,17 +40,19 @@ object Blossom {
         return encodeAuthHeader(event)
     }
 
+    /** @param validSeconds some servers check the date only once all of the file is in. */
     suspend fun createUploadAuth(
         signer: NostrSigner,
-        sha256Hex: String
+        sha256Hex: String,
+        validSeconds: Long = AUTH_SECONDS
     ): String {
-        val tags = uploadAuthTags(sha256Hex)
+        val tags = uploadAuthTags(sha256Hex, validSeconds)
         val event = signer.signEvent(kind = KIND_AUTH, content = "Upload", tags = tags)
         return encodeAuthHeader(event)
     }
 
-    private fun uploadAuthTags(sha256Hex: String): List<List<String>> {
-        val expiration = (System.currentTimeMillis() / 1000 + 300).toString()
+    private fun uploadAuthTags(sha256Hex: String, validSeconds: Long = AUTH_SECONDS): List<List<String>> {
+        val expiration = (System.currentTimeMillis() / 1000 + validSeconds).toString()
         return listOf(
             listOf("t", "upload"),
             listOf("x", sha256Hex),
