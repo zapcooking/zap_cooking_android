@@ -294,6 +294,27 @@ class BitePostingViewModelTest {
         assertEquals("failed: publishing", name(posting.phase.value))
     }
 
+    @Test fun `stopped just too late, nothing is kept to post again, unless it was changed since`() {
+        for (changed in listOf(false, true)) {
+            File(folder, "1.mp4").writeText("shot")
+            test {
+                takes = false
+                finds = true
+                holds = "sending"
+                step = ""
+                val posting = posting()
+                posting.start(draft(), null, by)
+                until { step == "sending" }
+                posting.accountChanged(null)
+                if (changed) BiteDraft.load(folder)!!.copy(caption = "Stew").save(folder)
+                holds = null
+                if (changed) delay(200) else until { files().isEmpty() }
+                assertEquals(if (changed) listOf("1.mp4", "draft.json") else emptyList<String>(), files())
+                assertEquals("idle", name(posting.phase.value))
+            }
+        }
+    }
+
     @Test fun `away for a moment, it goes on`() = test {
         holds = "upload"
         val posting = posting()
