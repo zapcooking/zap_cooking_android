@@ -32,8 +32,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
@@ -96,10 +97,12 @@ class ComposerLosesNothingTest {
 
     @After fun down() {
         uploadMayFinish.countDown()
-        screens.forEach { it.viewModelScope.cancel() }
-        scope.cancel()
+        val work = screens.map { it.viewModelScope.coroutineContext.job } + scope.coroutineContext.job
+        work.forEach { it.cancel() }
         relays.close()
         media.shutdown()
+        // Work that ends after Main is gone throws, which fails whichever test runs next.
+        runBlocking { withTimeout(20_000) { work.joinAll() } }
         Dispatchers.resetMain()
     }
 
