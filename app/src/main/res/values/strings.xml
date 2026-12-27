@@ -1300,6 +1300,7 @@
     <string name="schedule_picker_too_far">Pick a time within 90 days.</string>
     <string name="schedule_unavailable_private_reply">Private replies can\'t be scheduled</string>
     <string name="schedule_pow_unavailable">Not used for scheduled posts</string>
+    <string name="error_private_reply_no_parent">This private reply lost the note it answers, so it wasn\'t sent. Copy your text and reply to the note again.</string>
     <string name="schedule_error_private_reply">Private replies can\'t be scheduled. Remove the schedule to send this reply now.</string>
     <!-- Scheduled posts API: one line per failure (docs/schedule-contract.md in zapcooking/frontend) -->
     <string name="schedule_error_generic">Couldn\'t schedule this post. Please try again.</string>

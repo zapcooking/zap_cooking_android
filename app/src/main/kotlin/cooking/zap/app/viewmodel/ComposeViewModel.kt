@@ -7,6 +7,9 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
 import android.webkit.MimeTypeMap
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.AndroidViewModel
@@ -318,6 +321,17 @@ private fun restoreMentionsFromState(state: SavedStateHandle): List<Mention> {
     }
 }
 
+/** The longest text kept of a note being answered or quoted; Android limits what a screen may save. */
+private const val MAX_SAVED_TARGET_CONTENT = 8_000
+
+private fun SavedStateHandle.savedNote(key: String): NostrEvent? =
+    get<String>(key)?.let { runCatching { NostrEvent.fromJson(it) }.getOrNull() }
+
+private fun SavedStateHandle.saveNote(key: String, note: NostrEvent?) {
+    if (note == null) remove<String>(key)
+    else set(key, note.copy(content = note.content.take(MAX_SAVED_TARGET_CONTENT)).toJson())
+}
+
 class ComposeViewModel(app: Application, private val savedStateHandle: SavedStateHandle) : AndroidViewModel(app) {
     private val keyRepo = KeyRepository(app)
     private val interfacePrefs = InterfacePreferences(app)
@@ -340,6 +354,25 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         TextFieldValue(savedStateHandle.get<String>("draft_content") ?: "")
     )
     val content: StateFlow<TextFieldValue> = _content
+
+    // The note being answered or quoted lives with the text. Kept by the screen, it was lost when
+    // Android rebuilt the screen (dark mode, font size, language) or closed the app in the
+    // background: the text came back alone, and a private reply went out as a public note.
+    private var _replyTarget by mutableStateOf(savedStateHandle.savedNote("draft_reply_to"))
+    var replyTarget: NostrEvent?
+        get() = _replyTarget
+        set(note) {
+            _replyTarget = note
+            savedStateHandle.saveNote("draft_reply_to", note)
+        }
+
+    private var _quoteTarget by mutableStateOf(savedStateHandle.savedNote("draft_quote_of"))
+    var quoteTarget: NostrEvent?
+        get() = _quoteTarget
+        set(note) {
+            _quoteTarget = note
+            savedStateHandle.saveNote("draft_quote_of", note)
+        }
 
     private val _publishing = MutableStateFlow(false)
     val publishing: StateFlow<Boolean> = _publishing
@@ -441,8 +474,13 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         _explicit.value = !_explicit.value
     }
 
-    private val _privateReply = MutableStateFlow(false)
+    private val _privateReply = MutableStateFlow(savedStateHandle.get<Boolean>("draft_private_reply") ?: false)
     val privateReply: StateFlow<Boolean> = _privateReply
+
+    private fun setPrivateReply(on: Boolean) {
+        _privateReply.value = on
+        savedStateHandle["draft_private_reply"] = on
+    }
 
     // Locked = the user is replying to a private reply, so the new reply must also be private
     // (sending publicly would attach an e-tag to the rumor id on public relays, leaking metadata).
@@ -458,7 +496,11 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     /** Called by ComposeScreen when the screen mounts with [replyTo]; auto-enables
      *  + locks the private toggle if [replyTo] is itself a private reply we received. */
     fun configureForReply(replyTo: NostrEvent?) {
-        val isReplyingToPrivate = replyTo != null && eventRepo?.isPrivate(replyTo.id) == true
+        // Which notes are private is known in memory only, so the answer is remembered for this
+        // note: after a restart the list may be empty, and the reply must stay private.
+        val isReplyingToPrivate = replyTo != null &&
+            (eventRepo?.isPrivate(replyTo.id) == true || savedStateHandle.get<String>("draft_private_parent") == replyTo.id)
+        if (isReplyingToPrivate) savedStateHandle["draft_private_parent"] = replyTo?.id
         _privateReplyLocked.value = isReplyingToPrivate
         if (isReplyingToPrivate) applyScheduleOptions(scheduleOptions().withPrivateReply(true))
     }
@@ -496,7 +538,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         _scheduleTimestamp.value = options.scheduleTimestamp
         _powEnabled.value = options.powEnabled
         powBeforeSchedule = options.powBeforeSchedule
-        _privateReply.value = options.privateReply
+        setPrivateReply(options.privateReply)
     }
 
     private val _galleryMode = MutableStateFlow(false)
@@ -1392,6 +1434,12 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             return
         }
 
+        // Private with nobody to send it to: stop, never fall back to a public note.
+        if (_privateReply.value && replyTo == null) {
+            _error.value = getApplication<Application>().getString(R.string.error_private_reply_no_parent)
+            return
+        }
+
         if (_scheduleEnabled.value) {
             val ts = _scheduleTimestamp.value
             if (ts == null) {
@@ -1886,7 +1934,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         }
 
         completePublish(owner, relayPool, signer) {
-            _privateReply.value = false
+            setPrivateReply(false)
         }
 
         return result.sentCount
@@ -2031,6 +2079,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         // Drafts are opened from the Drafts screen, not the OnlyFood feed —
         // drop any compose-context flag a previous composer session left.
         _foodTagSuggestions.value = false
+        // A private reply left just before this must not make a plain note private.
+        if (Nip37.extractReplyTargetContext(draft) == null) setPrivateReply(false)
         applyLoadedDraft(draft)
     }
 
@@ -2596,7 +2646,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         _foodTagSuggestions.value = false
         _powEnabled.value = false
         powBeforeSchedule = null
-        _privateReply.value = false
+        setPrivateReply(false)
+        savedStateHandle.remove<String>("draft_private_parent")
         _privateReplyLocked.value = false
         _galleryMode.value = false
         _galleryHasVideo.value = false

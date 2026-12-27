@@ -503,8 +503,8 @@ fun WispNavHost(
         activeSigner?.let { feedViewModel.setSigner(it) }
     }
 
-    var replyTarget by remember { mutableStateOf<NostrEvent?>(null) }
-    var quoteTarget by remember { mutableStateOf<NostrEvent?>(null) }
+    var replyTarget by composeViewModel::replyTarget
+    var quoteTarget by composeViewModel::quoteTarget
     var scrollToTopTrigger by remember { mutableStateOf(0) }
     var addToListEventId by remember { mutableStateOf<String?>(null) }
 
