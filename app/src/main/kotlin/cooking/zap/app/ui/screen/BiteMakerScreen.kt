@@ -6,10 +6,12 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.TextureView
 import android.view.ViewGroup
+import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -253,6 +255,13 @@ private fun FillTheScreen() {
     DisposableEffect(view) {
         ((view as? DialogWindowProvider) ?: (view.parent as? DialogWindowProvider))?.window?.let { window ->
             window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            // Without this the window keeps clear of the bars by itself but still has the height of the
+            // whole screen, and the buttons at the bottom end up below the edge.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.attributes = window.attributes.apply { fitInsetsTypes = 0 }
+            } else {
+                window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN)
+            }
             window.setWindowAnimations(0)
             WindowCompat.getInsetsController(window, view).apply {
                 isAppearanceLightStatusBars = false
