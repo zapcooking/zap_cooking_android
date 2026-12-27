@@ -262,6 +262,8 @@ private fun FillTheScreen() {
             } else {
                 window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN)
             }
+            // The page makes room for the keyboard itself. Otherwise the window moves up as well.
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             window.setWindowAnimations(0)
             WindowCompat.getInsetsController(window, view).apply {
                 isAppearanceLightStatusBars = false
