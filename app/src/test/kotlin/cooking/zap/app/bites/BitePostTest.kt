@@ -203,6 +203,8 @@ class BitePostTest {
         val other = NostrEvent.create(ben.privkey, ben.pubkey, Nip71.KIND_ADDRESSABLE_SHORT_VIDEO, "x", listOf(listOf("d", "x")), start)
         val changes = listOf<(NostrEvent) -> NostrEvent>(
             { other },
+            // The right Bite, signed by the app's other account.
+            { NostrEvent.create(ben.privkey, ben.pubkey, it.kind, it.content, it.tags, it.created_at) },
             { it.copy(content = "changed") },
             { it.copy(tags = it.tags + listOf(listOf("location", "home"))) },
             { it.copy(created_at = it.created_at + 5) },

@@ -279,6 +279,21 @@ class BitePostingViewModelTest {
         }
     }
 
+    @Test fun `after a long pause nothing is sent, even before the app hears that it's back`() = test {
+        holds = "upload"
+        val posting = posting()
+        posting.start(draft(), null, by)
+        until { step == "upload" }
+        posting.left()
+        clock = 60_000
+        holds = null
+        posting.reaches("failed: publishing")
+        posting.back()
+        delay(50)
+        assertTrue(sent.isEmpty())
+        assertEquals("failed: publishing", name(posting.phase.value))
+    }
+
     @Test fun `away for a moment, it goes on`() = test {
         holds = "upload"
         val posting = posting()
