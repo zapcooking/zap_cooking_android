@@ -75,31 +75,34 @@ class BitePostingViewModelTest {
         while (holds == now) delay(5)
     }
 
-    private val by = BitePostingViewModel.Account(me.pubkeyHex, folder, client = { null }) { _, onProgress ->
-        BitePost(
-            owner = me.pubkeyHex,
-            upload = {
-                uploads++
-                onProgress(0.4)
-                reach("upload")
-                video
-            },
-            // These two go on when they're cancelled, as a signer app may.
-            poster = { withContext(NonCancellable) { reach("still") }; null },
-            sign = {
-                withContext(NonCancellable) { reach("signing") }
-                me.signEvent(Nip71.KIND_ADDRESSABLE_SHORT_VIDEO, it.content, it.tags, it.createdAt)
-            },
-            send = { event, url ->
-                if (url == BiteDeletion.CONFIRM[0]) sent += event
-                reach("sending")
-                if (takes) BitePost.Answer.Took else BitePost.Answer.Silent
-            },
-            relays = { _, _, _ -> BiteRelays.Answer(if (finds) sent.toList() else emptyList()) },
-            account = { account },
-            client = { null },
-            now = { 1_800_000_000 },
-        )
+    // The folder is only there once the test has started.
+    private val by by lazy {
+        BitePostingViewModel.Account(me.pubkeyHex, folder, client = { null }) { _, onProgress ->
+            BitePost(
+                owner = me.pubkeyHex,
+                upload = {
+                    uploads++
+                    onProgress(0.4)
+                    reach("upload")
+                    video
+                },
+                // These two go on when they're cancelled, as a signer app may.
+                poster = { withContext(NonCancellable) { reach("still") }; null },
+                sign = {
+                    withContext(NonCancellable) { reach("signing") }
+                    me.signEvent(Nip71.KIND_ADDRESSABLE_SHORT_VIDEO, it.content, it.tags, it.createdAt)
+                },
+                send = { event, url ->
+                    if (url == BiteDeletion.CONFIRM[0]) sent += event
+                    reach("sending")
+                    if (takes) BitePost.Answer.Took else BitePost.Answer.Silent
+                },
+                relays = { _, _, _ -> BiteRelays.Answer(if (finds) sent.toList() else emptyList()) },
+                account = { account },
+                client = { null },
+                now = { 1_800_000_000 },
+            )
+        }
     }
 
     private fun posting(awayMs: Long = 60_000) = BitePostingViewModel({ clock }, awayMs).also { made += it }
