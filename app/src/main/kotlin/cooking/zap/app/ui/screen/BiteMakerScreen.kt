@@ -143,6 +143,9 @@ import cooking.zap.app.viewmodel.BiteMakerViewModel
 import kotlinx.coroutines.delay
 
 private val Dim = Color.Black.copy(alpha = 0.75f)
+
+/** What lies partly on the video and partly on the black around it has to show on both. */
+private val Solid = Color(0xFF2B2930)
 private val Red = Color(0xFFFF3B30)
 
 /** More would push the picture off a small phone. A screen reader reads the names in any case. */
@@ -736,7 +739,7 @@ private fun Details(maker: BiteMaker, isSettled: Boolean, onPost: () -> Unit, on
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Dim, RoundedCornerShape(12.dp))
+                    .background(Solid, RoundedCornerShape(12.dp))
                     .heightIn(min = 48.dp)
                     .padding(12.dp)
                     .focusRequester(focus)
@@ -750,7 +753,7 @@ private fun Details(maker: BiteMaker, isSettled: Boolean, onPost: () -> Unit, on
         if (recipe == null) {
             Chip(stringResource(R.string.bites_link_recipe), Icons.Outlined.Restaurant, isSettled, onLinkRecipe)
         } else {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.background(Dim, CircleShape)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.background(Solid, CircleShape)) {
                 Icon(Icons.Outlined.Restaurant, contentDescription = null, modifier = Modifier.padding(start = 14.dp).size(20.dp))
                 Text(
                     recipe.title,
@@ -777,7 +780,7 @@ private fun Chip(name: String, icon: ImageVector, enabled: Boolean, onClick: () 
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier
             .clip(CircleShape)
-            .background(Dim)
+            .background(Solid)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .heightIn(min = 48.dp)
             .padding(horizontal = 14.dp),
