@@ -27,6 +27,7 @@ import cooking.zap.app.lazarus.getLazarusKindProfile
 import cooking.zap.app.lazarus.getLazarusKindProfiles
 import cooking.zap.app.lazarus.groupLazarusCandidates
 import cooking.zap.app.lazarus.isPastEmptyVersion
+import cooking.zap.app.lazarus.lazarusRepublishRelays
 import cooking.zap.app.lazarus.lazarusUnansweredRelays
 import cooking.zap.app.lazarus.mergeLazarusOlderPage
 import cooking.zap.app.lazarus.mergeLazarusRetry
@@ -464,7 +465,7 @@ class LazarusViewModel : ViewModel() {
                     signer = signer,
                     activePubkey = activePubkey,
                     localCopy = stores.localCopy(profile.kind, pubkey),
-                    respondingRelays = scan.respondingRelays,
+                    republishRelays = lazarusRepublishRelays(scan),
                     allowUnconfirmed = allowUnconfirmed,
                     onStage = { stage -> if (gen == generation) _restoreState.value = LazarusRestoreState.Working(stage) }
                 )

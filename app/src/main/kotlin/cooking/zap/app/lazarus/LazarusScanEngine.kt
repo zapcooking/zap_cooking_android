@@ -67,7 +67,7 @@ data class LazarusPublishReport(
     val accepted: List<String>,
     /** Write relays that rejected it, failed, or never answered. */
     val notAccepted: List<LazarusRelayRejection>,
-    /** Other relays that returned versions in the scan: sent the recovery as a best effort, uncounted. */
+    /** Other relays that answered the scan: sent the recovery as a best effort, uncounted. */
     val bestEffort: List<String>,
     /** True when a relay list restore was judged on the write relays the restored version names. */
     val judgedOnRestoredList: Boolean,
@@ -98,8 +98,13 @@ class LazarusScanEngine(
      * configured relay set), scanned too, so a version this app wrote is found.
      */
     private val appRelays: () -> List<String> = { emptyList() },
-    /** The configurable default set: scanned, and the stand-in write relays for a missing relay list. */
+    /** The configurable default set, scanned. */
     defaultRelays: List<String> = RelayConfig.DEFAULTS.map { it.url },
+    /**
+     * The defaults that stand in as write relays for a missing relay list. A
+     * default meant only for reading can't judge a write.
+     */
+    defaultWriteRelays: List<String> = RelayConfig.DEFAULTS.filter { it.write }.map { it.url },
     /** The configurable archival set, which keeps superseded versions. */
     archivalRelays: List<String> = Lazarus.ARCHIVAL_RELAYS,
     /** Signature check; injected so the JVM tests run without the secp256k1 native library. */
@@ -111,11 +116,12 @@ class LazarusScanEngine(
 ) : LazarusRelaySource {
 
     private val defaultRelays = distinctRelays(defaultRelays)
+    private val defaultWriteRelays = distinctRelays(defaultWriteRelays)
     private val archivalRelays = distinctRelays(archivalRelays)
     private val permits = Semaphore(maxConcurrent)
 
-    /** The configurable default set: the stand-in write relays for a missing relay list. */
-    fun standInDefaults(): List<String> = defaultRelays
+    /** The defaults that stand in as write relays for a missing relay list. */
+    fun standInDefaults(): List<String> = defaultWriteRelays
 
     /**
      * Relay lists this engine looked up itself (the app held no copy), per
@@ -167,7 +173,7 @@ class LazarusScanEngine(
             }
             answers.values.none { it.outcome == LazarusRelayOutcome.ANSWERED } ->
                 return LazarusRelayPlan(emptyList(), emptyList(), LazarusRelayListStatus.UNKNOWN)
-            else -> LazarusRelayPlan(emptyList(), defaultRelays, LazarusRelayListStatus.MISSING)
+            else -> LazarusRelayPlan(emptyList(), defaultWriteRelays, LazarusRelayListStatus.MISSING)
         }
         lookedUp[pubkey] = plan
         return plan
@@ -179,7 +185,7 @@ class LazarusScanEngine(
     }
 
     private fun planOf(read: List<String>, write: List<String>): LazarusRelayPlan =
-        if (write.isEmpty()) LazarusRelayPlan(read, defaultRelays, LazarusRelayListStatus.MISSING)
+        if (write.isEmpty()) LazarusRelayPlan(read, defaultWriteRelays, LazarusRelayListStatus.MISSING)
         else LazarusRelayPlan(read, write, LazarusRelayListStatus.FOUND)
 
     /**
@@ -307,16 +313,15 @@ class LazarusScanEngine(
      * (kind 10002) replaces the write relays themselves, so it's judged on
      * the write relays the restored version names (the current ones may be
      * the dead relays the restore is meant to fix; the defaults when it names
-     * none), and the current ones still get it as a best effort. The other
-     * relays that returned versions in the scan hold older copies and keep
-     * serving the clobbered one otherwise, so once a write relay accepted the
-     * recovery they get it too, as a best effort sent in the background: it
-     * never affects or delays the result.
+     * none), and the current ones still get it as a best effort. Once a write
+     * relay accepted the recovery, [republishRelays] (see
+     * [lazarusRepublishRelays]) get it too, as a best effort sent in the
+     * background: it never affects or delays the result.
      */
     suspend fun publish(
         event: NostrEvent,
         pubkey: String,
-        respondingRelays: List<String>
+        republishRelays: List<String>
     ): LazarusPublishReport {
         val plan = relayPlan(pubkey)
         val restoringRelayList = event.kind == RELAY_LIST_KIND
@@ -325,7 +330,7 @@ class LazarusScanEngine(
         } else emptyList()
         val write = when {
             restoredWrite.isNotEmpty() -> restoredWrite
-            restoringRelayList -> defaultRelays
+            restoringRelayList -> defaultWriteRelays
             else -> plan.write
         }
         val answers = coroutineScope {
@@ -341,7 +346,7 @@ class LazarusScanEngine(
         val accepted = answers.filter { it.second.accepted }.map { it.first }
         // Best effort, after success is judged and only once it succeeded
         val extra = if (accepted.isEmpty()) emptyList()
-        else distinctRelays(plan.write + respondingRelays).filter { it !in write }
+        else distinctRelays(plan.write + republishRelays).filter { it !in write }
         if (extra.isNotEmpty()) {
             backgroundScope.launch {
                 extra.map { url ->
