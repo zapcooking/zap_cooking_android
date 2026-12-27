@@ -1,0 +1,44 @@
+{
+  "shift-enter-mid": {
+    "kind": "app-bug",
+    "reason": "Compose 1.7.6 has no command for Shift+Enter and the composer adds none, so the key does nothing.",
+    "actual": "a‸b"
+  },
+  "shift-enter-end": {
+    "kind": "app-bug",
+    "reason": "Compose 1.7.6 has no command for Shift+Enter and the composer adds none, so the key does nothing.",
+    "actual": "abc‸"
+  },
+  "shift-enter-then-enter": {
+    "kind": "app-bug",
+    "reason": "Compose 1.7.6 has no command for Shift+Enter and the composer adds none, so the key does nothing.",
+    "actual": "one\ntwo‸"
+  },
+  "shift-enter-first": {
+    "kind": "app-bug",
+    "reason": "Compose 1.7.6 has no command for Shift+Enter and the composer adds none, so the key does nothing.",
+    "actual": "hi‸"
+  },
+  "word-bs-at-line-start": {
+    "kind": "platform",
+    "reason": "Compose's Ctrl+Backspace goes back to the start of the previous word, across the line break, so the word above goes too.",
+    "actual": "‸cd"
+  },
+  "paste-crlf": {
+    "kind": "app-bug",
+    "reason": "Neither Compose nor the composer turns a pasted \\r\\n into \\n, so the note keeps the \\r.",
+    "actual": "one\r\ntwo‸"
+  },
+  "rich-html-only": {
+    "kind": "cannot-build",
+    "reason": "Android refuses to make a clip that has HTML and no plain text (ClipData.Item throws), so no app can put this on the clipboard."
+  },
+  "rich-html-only-paragraphs": {
+    "kind": "cannot-build",
+    "reason": "Android refuses to make a clip that has HTML and no plain text (ClipData.Item throws), so no app can put this on the clipboard."
+  },
+  "rich-html-only-line-break": {
+    "kind": "cannot-build",
+    "reason": "Android refuses to make a clip that has HTML and no plain text (ClipData.Item throws), so no app can put this on the clipboard."
+  }
+}

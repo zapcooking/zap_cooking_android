@@ -26,6 +26,10 @@ lifecycle = "2.8.7"
 credentials = "1.3.0"
 googleid = "1.1.1"
 play-services-auth = "21.3.0"
+espresso = "3.5.0"
+robolectric = "4.16.1"
+# Must be the SDK 35 build that robolectric's DefaultSdkProvider names.
+robolectric-sdk35 = "15-robolectric-13954326-i7"
 
 [libraries]
 compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "compose-bom" }
@@ -76,6 +80,10 @@ androidx-credentials = { group = "androidx.credentials", name = "credentials", v
 androidx-credentials-play-services-auth = { group = "androidx.credentials", name = "credentials-play-services-auth", version.ref = "credentials" }
 googleid = { group = "com.google.android.libraries.identity.googleid", name = "googleid", version.ref = "googleid" }
 play-services-auth = { group = "com.google.android.gms", name = "play-services-auth", version.ref = "play-services-auth" }
+compose-ui-test-junit4 = { group = "androidx.compose.ui", name = "ui-test-junit4" }
+espresso-core = { group = "androidx.test.espresso", name = "espresso-core", version.ref = "espresso" }
+robolectric = { group = "org.robolectric", name = "robolectric", version.ref = "robolectric" }
+robolectric-sdk35 = { group = "org.robolectric", name = "android-all-instrumented", version.ref = "robolectric-sdk35" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

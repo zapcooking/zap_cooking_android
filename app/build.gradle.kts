@@ -168,6 +168,31 @@ android {
         compose = true
         buildConfig = true
     }
+
+    // The editor matrix (src/testZapstore) reads the app's real strings and theme.
+    testOptions.unitTests.isIncludeAndroidResources = true
+}
+
+// Robolectric's Android 15 (SDK 35) jar, about 200 MB. Fetched and cached by Gradle,
+// instead of downloaded by Robolectric mid-test.
+val robolectricSdk: Configuration by configurations.creating {
+    isTransitive = false
+}
+
+tasks.withType<Test>().configureEach {
+    if (name.startsWith("testZapstore")) {
+        val sdkJar: FileCollection = robolectricSdk
+        inputs.files(sdkJar).withPropertyName("robolectricSdk").withNormalizer(ClasspathNormalizer::class)
+        val report = layout.buildDirectory.file("reports/editor-matrix/$name.json").get().asFile
+        outputs.file(report).optional()
+        jvmArgumentProviders.add(CommandLineArgumentProvider {
+            listOf(
+                "-Drobolectric.offline=true",
+                "-Drobolectric.dependency.dir=${sdkJar.singleFile.parent}",
+                "-Deditormatrix.report=${report.path}",
+            )
+        })
+    }
 }
 
 // Refuse to produce a release artifact that nobody can ship.
@@ -227,6 +252,18 @@ dependencies {
     // verify for real. The app itself uses the -jni-android artifact below;
     // this one must never be on a main/release classpath.
     testImplementation(libs.secp256k1.kmp.jni.jvm)
+
+    // Editor matrix (src/testZapstore): the real composer on the JVM. One flavor
+    // only, since the composer is the same in both.
+    "testZapstoreImplementation"(libs.robolectric) {
+        // Keep the app's own Bouncy Castle on the test classpath.
+        exclude(group = "org.bouncycastle")
+    }
+    "testZapstoreImplementation"(platform(libs.compose.bom))
+    "testZapstoreImplementation"(libs.compose.ui.test.junit4)
+    // Already pulled in by ui-test-junit4; named here to set its idle timeout.
+    "testZapstoreImplementation"(libs.espresso.core)
+    robolectricSdk(libs.robolectric.sdk35)
 
     // Instrumented (connected) tests only — e.g. the live NIP-98 round-trip.
     // Not on the hermetic :app:testDebugUnitTest classpath.
