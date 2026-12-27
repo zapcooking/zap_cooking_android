@@ -1,9 +1,14 @@
 package cooking.zap.app.bites
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.net.Uri
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.math.roundToInt
@@ -54,6 +59,32 @@ object BiteMedia {
             frame, (frame.width * scale).roundToInt().coerceAtLeast(1), (frame.height * scale).roundToInt().coerceAtLeast(1), true,
         )
         ByteArrayOutputStream().also { small.compress(Bitmap.CompressFormat.JPEG, 80, it) }.toByteArray()
+    }
+
+    /** A copy of what was chosen, for the app to keep or delete. Stops once it's more than a Bite may be. */
+    suspend fun copy(context: Context, from: Uri): File = withContext(Dispatchers.IO) {
+        val to = File.createTempFile("bite-", ".video", context.cacheDir)
+        try {
+            val source = context.contentResolver.openInputStream(from) ?: throw BiteUpload.Unusable(BiteUpload.Problem.UNOPENED)
+            source.use { video ->
+                to.outputStream().use { file ->
+                    val part = ByteArray(64 * 1024)
+                    var size = 0L
+                    while (true) {
+                        ensureActive()
+                        val count = video.read(part)
+                        if (count < 0) break
+                        size += count
+                        if (size > BiteUpload.MOST_BYTES) throw BiteUpload.Unusable(BiteUpload.Problem.SIZE)
+                        file.write(part, 0, count)
+                    }
+                }
+            }
+            to
+        } catch (e: Throwable) {
+            to.delete()
+            throw e
+        }
     }
 
     private fun <T> read(file: File, act: (MediaMetadataRetriever) -> T?): T? {

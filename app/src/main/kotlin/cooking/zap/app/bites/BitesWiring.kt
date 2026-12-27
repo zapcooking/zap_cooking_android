@@ -3,9 +3,12 @@ package cooking.zap.app.bites
 import android.content.Context
 import cooking.zap.app.fresh.FreshFeedWiring
 import cooking.zap.app.nostr.Nip71
+import cooking.zap.app.nostr.Nip89
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.repo.RecipeRepository
 import cooking.zap.app.viewmodel.BiteDeleteViewModel
+import cooking.zap.app.viewmodel.BitePostingViewModel
 import cooking.zap.app.viewmodel.BitesViewModel
 import cooking.zap.app.viewmodel.FeedViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,12 +24,57 @@ object BitesWiring {
 
     fun deletion(app: FeedViewModel) = BiteDeletion(PoolBiteRelays(app.relayPool, retry = true), PoolBiteSender(app.relayPool))
 
-    fun deleteSources(app: FeedViewModel) = BiteDeleteViewModel.Sources(
+    /** The tag naming the app, unless the cook turned that off. */
+    private fun client(app: FeedViewModel): List<String>? = Nip89.clientTag().takeIf { app.interfacePrefs.isClientTagEnabled() }
+
+    fun folder(context: Context, pubkey: String) = BiteShots.folder(BiteShots.root(context), pubkey)
+
+    /** What the camera and the finished clip need from the phone and the app. */
+    fun makerParts(context: Context, app: FeedViewModel): BiteMaker.Parts {
+        val phone = context.applicationContext
+        val relays = PoolBiteRelays(app.relayPool, retry = true)
+        return BiteMaker.Parts(
+            rig = { CameraXRig(phone) },
+            length = BiteMedia::length,
+            room = { runCatching { phone.noBackupFilesDir.usableSpace }.getOrNull()?.takeIf { it > 0 } },
+            check = { BiteUpload.prepare(it).mime },
+            find = { BitePost.count(it.id, relays) },
+            join = { shots, to -> BiteJoin.join(phone, shots, to) },
+            client = { client(app) },
+        )
+    }
+
+    /** Who posts a Bite, for as long as it takes. Not a word goes out once someone else is signed in. */
+    fun poster(context: Context, app: FeedViewModel, signer: NostrSigner): BitePostingViewModel.Account {
+        val phone = context.applicationContext
+        val owner = signer.pubkeyHex
+        val relays = PoolBiteRelays(app.relayPool, retry = true)
+        val sender = PoolBiteSender(app.relayPool)
+        return BitePostingViewModel.Account(owner, folder(phone, owner), client = { client(app) }) { file, onProgress ->
+            BitePost(
+                owner = owner,
+                upload = { BiteUpload.video(phone, file ?: throw BiteUpload.Unusable(BiteUpload.Problem.MISSING), signer, onProgress) },
+                poster = { file?.let { BiteUpload.poster(phone, it, signer) } },
+                sign = { signer.signEvent(Nip71.KIND_ADDRESSABLE_SHORT_VIDEO, it.content, it.tags, it.createdAt) },
+                send = sender::answer,
+                relays = relays,
+                account = app::getUserPubkey,
+                client = { client(app) },
+            )
+        }
+    }
+
+    /** Whether this account has a Bite here that isn't posted. Reads the disk. */
+    fun isWaiting(context: Context, pubkey: String): Boolean = BiteShots.isWaiting(folder(context, pubkey))
+
+    /** @param posting has to forget a Bite that's deleted while it can still be sent again. */
+    fun deleteSources(context: Context, app: FeedViewModel, posting: BitePostingViewModel) = BiteDeleteViewModel.Sources(
         deletion = deletion(app),
         account = app::getUserPubkey,
         signer = { app.signer },
         onDeleted = { request ->
             _deleted.update { it + request }
+            posting.deleted(request, folder(context, request.pubkey), client(app))
             // The app's other feeds and saved posts drop it too.
             app.eventRepo.addEvent(request)
         },

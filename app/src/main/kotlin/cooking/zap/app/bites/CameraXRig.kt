@@ -2,7 +2,11 @@ package cooking.zap.app.bites
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.util.Log
 import android.view.Display
 import android.view.Surface
@@ -71,6 +75,13 @@ class CameraXRig(context: Context) : BiteRig {
         .setMirrorMode(MirrorMode.MIRROR_MODE_OFF)
         .build()
 
+    /** Music from another app would be recorded too. */
+    private val quiet = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+        .setAudioAttributes(
+            AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build(),
+        )
+        .build()
+
     private var watched: LiveData<CameraState>? = null
     private val watch = Observer<CameraState> { now ->
         when {
@@ -87,10 +98,12 @@ class CameraXRig(context: Context) : BiteRig {
     }
 
     override suspend fun start(back: Boolean, sound: Boolean): Boolean? {
-        hasSound = sound && context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_MICROPHONE)
+        hasSound = sound && context.packageManager.hasSystemFeature(PackageManager.FEATURE_MICROPHONE)
         val found = cameras ?: provider()?.also { cameras = it } ?: return null
         val side = listOf(back, !back).firstOrNull { has(found, it) } ?: return null
-        return side.takeIf { bind(found, it) }
+        if (!bind(found, side)) return null
+        if (hasSound) context.getSystemService(AudioManager::class.java)?.requestAudioFocus(quiet)
+        return side
     }
 
     override suspend fun use(back: Boolean): Boolean {
@@ -102,6 +115,11 @@ class CameraXRig(context: Context) : BiteRig {
     }
 
     override fun stop() {
+        context.getSystemService(AudioManager::class.java)?.abandonAudioFocusRequest(quiet)
+        unbind()
+    }
+
+    private fun unbind() {
         watched?.removeObserver(watch)
         watched = null
         cameras?.unbind(picture, film)
@@ -117,7 +135,7 @@ class CameraXRig(context: Context) : BiteRig {
     private fun has(cameras: ProcessCameraProvider, back: Boolean) = runCatching { cameras.hasCamera(side(back)) }.getOrDefault(false)
 
     private fun bind(cameras: ProcessCameraProvider, back: Boolean): Boolean {
-        stop()
+        unbind()
         turn()
         return try {
             val camera = cameras.bindToLifecycle(owner, side(back), picture, film)

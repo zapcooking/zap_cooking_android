@@ -1,6 +1,5 @@
 package cooking.zap.app.ui.screen
 
-import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -32,6 +31,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.IosShare
@@ -41,8 +41,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -59,7 +57,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
@@ -86,12 +83,15 @@ import cooking.zap.app.relay.ConnectivityFlow
 import cooking.zap.app.relay.ConnectivityStatus
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.report.ReportTarget
+import cooking.zap.app.ui.component.BiteButton
 import cooking.zap.app.ui.component.BitePlayer
+import cooking.zap.app.ui.component.BiteStudio
 import cooking.zap.app.ui.component.LocalReporter
 import cooking.zap.app.ui.component.PipController
 import cooking.zap.app.ui.component.ProfilePicture
 import cooking.zap.app.ui.component.ReportMenuItem
 import cooking.zap.app.ui.component.findHostActivity
+import cooking.zap.app.ui.component.shareBite
 import cooking.zap.app.viewmodel.BitesViewModel
 import kotlinx.coroutines.flow.map
 
@@ -107,13 +107,16 @@ fun BitesScreen(
     onBlock: (String) -> Unit,
     /** Null for an account that can only read. */
     onDelete: ((Bite) -> Unit)?,
+    /** Null for an account that can only read. */
+    studio: BiteStudio? = null,
 ) {
     val context = LocalContext.current
     val ui by viewModel.ui.collectAsState()
     val online by remember { ConnectivityFlow.observe(context).map { it !is ConnectivityStatus.Off } }.collectAsState(true)
     val muted by PipController.globalMuted.collectAsState()
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    val onScreen = lifecycle.isAtLeast(Lifecycle.State.RESUMED)
+    val making = studio?.isOpen == true
+    val onScreen = lifecycle.isAtLeast(Lifecycle.State.RESUMED) && !making
     val profileVersion by eventRepo.profileVersion.collectAsState()
 
     val keys = ui.bites.map { it.key }
@@ -189,7 +192,7 @@ fun BitesScreen(
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                 .padding(12.dp),
         ) {
-            RoundButton(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.cd_back), onBack)
+            BiteButton(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.cd_back), onBack)
             if (!online) {
                 Spacer(Modifier.width(12.dp))
                 Text(
@@ -198,9 +201,32 @@ fun BitesScreen(
                     color = Color.White,
                     modifier = Modifier
                         .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(12.dp))
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .weight(1f, fill = false),
                 )
             }
+            if (studio != null) {
+                Spacer(Modifier.weight(1f))
+                MakeButton(studio, making)
+            }
+        }
+    }
+}
+
+/** The camera, with a dot when a Bite wasn't posted yet. */
+@Composable
+private fun MakeButton(studio: BiteStudio, making: Boolean) {
+    val phase by studio.posting.phase.collectAsState()
+    var waiting by remember { mutableStateOf(false) }
+    // One that's being posted isn't waiting for anything.
+    LaunchedEffect(studio, making, phase::class) { waiting = !making && studio.isWaiting() }
+    Box {
+        BiteButton(Icons.Filled.PhotoCamera, stringResource(if (waiting) R.string.bites_finish else R.string.bites_make), studio::make)
+        if (waiting) {
+            Box(
+                Modifier.align(Alignment.TopEnd).size(14.dp)
+                    .background(MaterialTheme.colorScheme.primary, CircleShape),
+            )
         }
     }
 }
@@ -318,22 +344,18 @@ private fun BiteButtons(
     onDelete: (() -> Unit)?,
 ) {
     val context = LocalContext.current
-    RoundButton(
+    BiteButton(
         if (muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
         stringResource(if (muted) R.string.bites_sound_on else R.string.bites_sound_off),
         onSound,
     )
-    RoundButton(Icons.Outlined.IosShare, stringResource(R.string.btn_share)) {
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_TEXT, listOf(title, BitesList.shareUrl(bite)).filter { it.isNotEmpty() }.joinToString("\n"))
-        }
-        context.startActivity(Intent.createChooser(intent, null))
+    BiteButton(Icons.Outlined.IosShare, stringResource(R.string.btn_share)) {
+        shareBite(context, bite, title)
     }
     if (LocalReporter.current.canReport(bite.event.pubkey) || onBlock != null || onDelete != null) {
         var open by remember { mutableStateOf(false) }
         Box {
-            RoundButton(Icons.Filled.MoreVert, stringResource(R.string.bites_menu)) { open = true }
+            BiteButton(Icons.Filled.MoreVert, stringResource(R.string.bites_menu)) { open = true }
             DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
                 ReportMenuItem(ReportTarget.of(bite.event)) { open = false }
                 if (onBlock != null) {
@@ -358,17 +380,6 @@ private fun BiteButtons(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun RoundButton(icon: ImageVector, label: String, onClick: () -> Unit) {
-    IconButton(
-        onClick = onClick,
-        modifier = Modifier.size(48.dp).background(Color.Black.copy(alpha = 0.6f), CircleShape),
-        colors = IconButtonDefaults.iconButtonColors(contentColor = Color.White),
-    ) {
-        Icon(icon, contentDescription = label)
     }
 }
 

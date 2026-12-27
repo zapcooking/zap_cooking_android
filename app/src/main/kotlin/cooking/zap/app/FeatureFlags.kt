@@ -91,8 +91,9 @@ object FeatureFlags {
 
     /**
      * Bites, short cooking clips: the side menu entry, the screen, and "View recipe" and
-     * "More Bites" on a clip's own page. Off until Report, Delete, the camera and posting
-     * are in (PLANS: Bites in the iPhone and Android apps).
+     * "More Bites" on a clip's own page, the camera, and posting. Off until Seth says yes.
+     * Before that: a recording on a real phone, and a delete with a real signer app. The change
+     * that turns it on also moves RECORD_AUDIO from the debug manifest to the main one.
      */
     const val BITES_ENABLED = false
 }

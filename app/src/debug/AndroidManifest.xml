@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!--
+        The sound of a Bite. Only in test builds while Bites is switched off: a released app may
+        not ask for a permission that it doesn't use. It goes to the main manifest in the change
+        that sets FeatureFlags.BITES_ENABLED, and BiteMicrophoneTest fails until it does.
+    -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+</manifest>
