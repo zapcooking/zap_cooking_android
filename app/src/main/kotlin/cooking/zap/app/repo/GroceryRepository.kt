@@ -82,6 +82,8 @@ class GroceryRepository(
         eventRepo.eventPersistence?.getEventsByAuthorAndKind(author, KIND, limit = CACHE_LIMIT).orEmpty()
     },
     private val unsentStore: UnsentGroceryStore,
+    /** Where [LaterGroceryChanges] are kept. */
+    private val laterStore: UnsentGroceryStore,
     readTimeouts: OwnRecordReader.Timeouts = OwnRecordReader.Timeouts(),
 ) {
     companion object {
@@ -275,6 +277,8 @@ class GroceryRepository(
     private var restored = false
     /** By account, what hasn't been written to the phone yet. */
     private val unsentToWrite = HashMap<String, List<UnsentList>>()
+    /** By list, what was saved since signing in while [restored] was false. */
+    private val later = HashMap<String, LaterGroceryChanges>()
     /** One write at a time. Taken before [stateLock], never while holding it. */
     private val storeLock = Any()
 
@@ -351,6 +355,8 @@ class GroceryRepository(
                 val base = GroceryCombine.baseFor(found.version.id, found.list, state.base, state.sent)
                 val combined = GroceryCombine.combine(base, mine, found.list)
                 state.keptItems += combined.kept
+                // It holds a save made here.
+                if (base !== state.base) savedUnread(id, state.base, base)
                 state.shown = found.version
                 state.base = found.list
                 state.signed = null
@@ -409,7 +415,7 @@ class GroceryRepository(
         scope.launch(processingContext) { writeUnsent(author) }
     }
 
-    private fun writeUnsent(author: String) = synchronized(storeLock) {
+    private fun writeUnsent(author: String): Unit = synchronized(storeLock) {
         val lists = synchronized(stateLock) { unsentToWrite[author] } ?: return
         try {
             unsentStore.write(author, UnsentList.encode(lists))
@@ -419,20 +425,71 @@ class GroceryRepository(
             return
         }
         synchronized(stateLock) { if (unsentToWrite[author] === lists) unsentToWrite.remove(author) }
+        // What was just written has taken these into account.
+        try {
+            if (laterStore.read(author) != null) laterStore.write(author, null)
+        } catch (e: Exception) {
+            Log.w("Grocery", "Couldn't clear later changes", e)
+        }
+    }
+
+    /**
+     * Relays have what the cook changed from [was] to [saved]. If older changes on the phone
+     * haven't been read yet, note it, so they don't undo it: now, or after a restart. Call with
+     * [stateLock] held.
+     */
+    private fun savedUnread(id: String, was: GroceryList?, saved: GroceryList) {
+        if (restored || was == null) return
+        val author = owner ?: return
+        val changes = LaterGroceryChanges.between(was, saved)
+        if (changes == LaterGroceryChanges.NONE) return
+        later[id] = (later[id] ?: LaterGroceryChanges.NONE) + changes
+        scope.launch(processingContext) {
+            synchronized(storeLock) {
+                // Those have been read since, with this taken into account.
+                if (synchronized(stateLock) { restored && owner == author }) return@launch
+                try {
+                    val kept = readLater(author)
+                    laterStore.write(author, LaterGroceryChanges.encode(kept + (id to (kept[id] ?: LaterGroceryChanges.NONE) + changes)))
+                } catch (e: Exception) {
+                    // Known until the app closes.
+                    Log.w("Grocery", "Couldn't keep later changes", e)
+                }
+            }
+        }
+    }
+
+    /** Call with [storeLock] held. */
+    private fun readLater(author: String): Map<String, LaterGroceryChanges> = try {
+        laterStore.read(author)?.let(LaterGroceryChanges::decode).orEmpty()
+    } catch (e: Exception) {
+        Log.w("Grocery", "Couldn't read later changes", e)
+        emptyMap()
     }
 
     /** Puts back the changes that were unsent when the app closed, or when [author] signed out. */
     private fun restore(author: String) {
         synchronized(stateLock) { if (restored || owner != author) return }
+        val keptLater: Map<String, LaterGroceryChanges>
         val unsent = synchronized(storeLock) {
-            synchronized(stateLock) { unsentToWrite[author] } ?: readUnsent(author)
+            val unwritten = synchronized(stateLock) { unsentToWrite[author] }
+            // What wasn't written yet was read before, with these taken into account.
+            keptLater = if (unwritten == null) readLater(author) else emptyMap()
+            unwritten ?: readUnsent(author)
         } ?: return // Tried again at the next load, edit or reconnect. Until then nothing replaces it.
         synchronized(stateLock) {
             if (restored || owner != author) return
             restored = true
-            for (u in unsent) {
-                val state = stateOf(u.mine.id)
-                val current = currentById(u.mine.id)
+            for (stored in unsent) {
+                val id = stored.mine.id
+                val state = stateOf(id)
+                val current = currentById(id)
+                // Changed again since, saved or not: those stay.
+                val u = listOfNotNull(
+                    keptLater[id],
+                    later[id],
+                    current?.let { LaterGroceryChanges.between(state.base ?: it, it) },
+                ).fold(LaterGroceryChanges.NONE, LaterGroceryChanges::plus).appliedTo(stored)
                 if (current != null) {
                     // It loaded, and may have been changed, while the phone couldn't be read.
                     addStored(state, current, u)
@@ -448,6 +505,7 @@ class GroceryRepository(
                 }
                 put(u.mine)
             }
+            later.clear()
             remember()
             show()
         }
@@ -479,7 +537,7 @@ class GroceryRepository(
      * Puts the changes in [stored] together with [current], the list on screen: first onto the
      * version relays have, then the changes made here since on top, so those win. What neither
      * changed, like fields this app doesn't know, stays as the relays have it. Call with
-     * [stateLock] held.
+     * [stateLock] held. [stored] is without what was changed again since.
      */
     private fun addStored(state: ListState, current: GroceryList, stored: UnsentList) {
         val loaded = state.base ?: current
@@ -1030,6 +1088,7 @@ class GroceryRepository(
                     unlocked[event.id] = list
                     sawVersion(id, event)
                     state.savedEdits = edit
+                    savedUnread(id, state.base, list)
                     state.shown = event.version()
                     state.base = list
                     // Show the saved date, but never over an edit made while this was saving.
@@ -1195,6 +1254,7 @@ class GroceryRepository(
         restored = false
         states.clear()
         unlocked.clear()
+        later.clear()
         silentRelays.clear()
         unlocking = Mutex()
         decryptGate = SignerDecryptGate()

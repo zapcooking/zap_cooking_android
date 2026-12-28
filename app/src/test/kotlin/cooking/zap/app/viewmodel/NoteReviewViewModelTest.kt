@@ -24,7 +24,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -56,6 +55,7 @@ import java.util.concurrent.TimeUnit
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class NoteReviewViewModelTest {
+    private val ownWork = OwnWork(this)
 
     private lateinit var server: MockWebServer
     private lateinit var api: ZapCookingApi
@@ -92,7 +92,7 @@ class NoteReviewViewModelTest {
             nip98Cache = Nip98HeaderCache(),
         )
         signer = FakeNip98Signer()
-        vm = NoteReviewViewModel()
+        vm = ownWork.of(NoteReviewViewModel())
         vm.open(parent = parentEvent, imageUrls = listOf(imageUrl))
     }
 
@@ -109,8 +109,9 @@ class NoteReviewViewModelTest {
 
     @After
     fun tearDown() {
+        ownWork.cancel()
         server.shutdown()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     // --- applyResult: every API result → phase (pure, no HTTP) ---
@@ -632,7 +633,7 @@ class NoteReviewViewModelTest {
         jsonResponse(200, """{"ok":true,"status":"$status","balance":$balance}""")
 
     private fun landUpsell(pollIntervalMs: Long, inAppPayTimeoutMs: Long = 30_000) {
-        vm = NoteReviewViewModel(pollIntervalMs = pollIntervalMs, inAppPayTimeoutMs = inAppPayTimeoutMs)
+        vm = ownWork.of(NoteReviewViewModel(pollIntervalMs = pollIntervalMs, inAppPayTimeoutMs = inAppPayTimeoutMs))
         vm.open(parent = parentEvent, imageUrls = listOf(imageUrl))
         server.enqueue(jsonResponse(403, """{"ok":false,"code":"NOT_MEMBER","error":"members or sats"}"""))
         vm.choose(NoteReviewMode.COMMENT, api, signer)
@@ -979,7 +980,7 @@ class NoteReviewViewModelTest {
     @Test
     fun resume_pending_isReusedAtBuyTime_neverTwoInvoices() {
         val store = FakeInvoiceStore(stored = storedInvoice)
-        vm = NoteReviewViewModel(pollIntervalMs = 60_000)
+        vm = ownWork.of(NoteReviewViewModel(pollIntervalMs = 60_000))
         server.enqueue(statusResponse("pending")) // resume check keeps it
 
         vm.open(parent = parentEvent, imageUrls = listOf(imageUrl), api = api, signer = signer, prefs = store)
@@ -1116,7 +1117,7 @@ class NoteReviewViewModelTest {
 
         // Switch back to A: fresh session, A's signer, A's store.
         val signerA = FakeNip98Signer(pubkeyHex = accountA)
-        vm = NoteReviewViewModel(pollIntervalMs = 60_000)
+        vm = ownWork.of(NoteReviewViewModel(pollIntervalMs = 60_000))
         server.enqueue(statusResponse("paid", balance = 1))
         vm.open(parent = parentEvent, imageUrls = listOf(imageUrl), api = api, signer = signerA, prefs = storeA)
         val resumed = awaitState { it.resumeAck }
@@ -1243,7 +1244,7 @@ class NoteReviewViewModelTest {
                 return MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST)
             }
         }
-        vm = NoteReviewViewModel()
+        vm = ownWork.of(NoteReviewViewModel())
         vm.open(parent = parentEvent, imageUrls = listOf(imageUrl))
         vm.choose(NoteReviewMode.COMMENT, api, signer)
         val closedRequest = requestJob()
@@ -1266,7 +1267,7 @@ class NoteReviewViewModelTest {
         }
         val first = SlowSigner(signer)
         val next = SlowSigner(FakeNip98Signer(pubkeyHex = accountA))
-        vm = NoteReviewViewModel()
+        vm = ownWork.of(NoteReviewViewModel())
         vm.open(parent = parentEvent, imageUrls = listOf(imageUrl))
         vm.choose(NoteReviewMode.COMMENT, api, first)
         val closedRequest = requestJob()
@@ -1286,7 +1287,7 @@ class NoteReviewViewModelTest {
     @Test
     fun aRefusalThatArrivesAfterTheClose_leavesTheNextSheetAlone() = withAMainThreadOfItsOwn {
         val publisher = LateRefusalPublisher()
-        vm = NoteReviewViewModel()
+        vm = ownWork.of(NoteReviewViewModel())
         vm.open(parent = parentEvent, imageUrls = listOf(imageUrl))
         landDraft()
         vm.post(publisher, signer, clientTagEnabled = true)
@@ -1544,7 +1545,7 @@ class NoteReviewViewModelTest {
     fun paidAutoRun_carriesTheSelectedImageAndTheInSessionToggle() {
         // N6: the credited auto-run must reuse the live session state —
         // the picked photo and the member's toggle, never defaults.
-        vm = NoteReviewViewModel(pollIntervalMs = 50)
+        vm = ownWork.of(NoteReviewViewModel(pollIntervalMs = 50))
         vm.open(parent = parentEvent, imageUrls = threeImages)
         vm.selectImage(2)
 

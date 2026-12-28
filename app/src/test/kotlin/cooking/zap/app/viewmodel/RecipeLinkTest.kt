@@ -9,10 +9,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -25,6 +23,7 @@ import org.junit.Test
 /** Issue #189: a link doesn't say whether it leads to a recipe or an article, only the event does. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RecipeLinkTest {
+    private val ownWork = OwnWork(this)
     private val cook = "cd".repeat(32)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var relays: FakeRelays
@@ -42,9 +41,11 @@ class RecipeLinkTest {
 
     @After
     fun down() {
-        scope.cancel()
+        ownWork.of(vm)
+        ownWork.of("scope", scope)
+        ownWork.cancel()
         relays.close()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private fun event(content: String, dTag: String = "pasta") = NostrEvent.createUnsigned(

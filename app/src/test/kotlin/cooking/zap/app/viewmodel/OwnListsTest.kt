@@ -33,7 +33,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
@@ -57,6 +56,7 @@ import org.junit.rules.Timeout
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class OwnListsTest {
+    private val ownWork = OwnWork(this)
     @get:Rule val limit: Timeout = Timeout.seconds(120)
 
     private val relays = FakeRelays()
@@ -78,12 +78,12 @@ class OwnListsTest {
         phones.forEach { it.close() }
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private fun signer() = Keys.generate().let { LocalSigner(it.privkey, it.pubkey) }
     private fun phone(me: LocalSigner = signer(), storage: PhoneStorage = PhoneStorage()) =
-        OwnListsPhone(relays, me, storage, dir).also { phones += it }
+        OwnListsPhone(relays, me, storage, dir).also { phones += it; ownWork.of("OwnListsPhone", it.scope) }
 
     /** The app is closed and opened again. */
     private fun OwnListsPhone.restarted(): OwnListsPhone = close().let { phone(me, storage) }
@@ -675,6 +675,7 @@ class OwnListsTest {
         )
         AndroidViewModel::class.java.getDeclaredField("application").apply { isAccessible = true }.set(screens, app)
         ViewModel::class.java.getDeclaredField("impl").apply { isAccessible = true }.let { it.set(screens, it.get(object : ViewModel() {})) }
+        ownWork.of(screens)
         screens.migrateRecipeBookmarksIfNeeded()
         withTimeout(60_000) { screens.viewModelScope.coroutineContext.job.children.forEach { it.join() } }
         return storage.file("wisp_recipe_bookmark_migration_$pubkey").getBoolean("recipe_bookmarks_migrated_v1", false)
@@ -705,7 +706,7 @@ class OwnListsTest {
     /** Saves an imported recipe to My Kitchen, up to what the screen is told. */
     @Suppress("UNCHECKED_CAST")
     private suspend fun OwnListsPhone.saveImported(): SousChefViewModel.PublishState.Published {
-        val screen = SousChefViewModel()
+        val screen = ownWork.of(SousChefViewModel())
         val imported = RecipeParser.parse(cook.signEvent(
             30023, "## Ingredients\n- pasta\n\n## Directions\n1. Boil.",
             listOf(listOf("d", "imported"), listOf("title", "Imported"), listOf("image", "https://made-up.example/a.jpg"), listOf("t", "zapcooking")),

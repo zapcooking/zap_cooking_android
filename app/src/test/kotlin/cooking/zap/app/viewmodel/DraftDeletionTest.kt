@@ -4,8 +4,6 @@ import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.lifecycle.SavedStateHandle
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.Nip37
@@ -23,11 +21,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -55,7 +51,7 @@ class DraftDeletionTest {
     private val relays = FakeRelays()
     private val events = EventRepository()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val screens = mutableListOf<ViewModel>()
+    private val ownWork = OwnWork(this)
 
     @Before fun up() {
         Dispatchers.setMain(Dispatchers.Default)
@@ -65,11 +61,11 @@ class DraftDeletionTest {
     }
 
     @After fun down() {
-        screens.forEach { it.viewModelScope.cancel() }
-        scope.cancel()
+        ownWork.of("scope", scope)
+        ownWork.cancel()
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     /** An app such as Amber: refuses the first request for each kind, then signs without asking. */
@@ -94,10 +90,10 @@ class DraftDeletionTest {
         init(ProfileRepository(app), ContactRepository(app), relays.pool, events)
         // As the app does once it's open: a draft is deleted when a relay has its post.
         showKeptPosts(signer, relays.pool, DeletedEventsRepository(app, signer.pubkeyHex))
-        screens += this
+        ownWork.of(this)
     }
 
-    private fun list() = DraftsViewModel(app).also { screens += it }
+    private fun list() = DraftsViewModel(app).also { ownWork.of(it) }
 
     /** The Drafts list once it has read everything the relay holds. */
     private fun listed(vararg held: NostrEvent): List<String> {
