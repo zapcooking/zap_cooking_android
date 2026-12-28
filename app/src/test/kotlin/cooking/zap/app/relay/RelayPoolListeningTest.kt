@@ -8,6 +8,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
 
@@ -47,6 +48,26 @@ class RelayPoolListeningTest {
             assertEquals(event, withTimeoutOrNull(5_000) { answers.receive() }?.event)
         } finally {
             free.countDown()
+            relays.close()
+        }
+    }
+
+    /** After an account switch something may ask a relay before the account's own relays are set. */
+    @Test
+    fun relayThatWasOnlyAskedOnceBefore_isHeardAsOneOfTheAccountsRelays() = runBlocking {
+        val relays = FakeRelays()
+        try {
+            val own = "wss://own.example.com"
+            suspend fun answerTo(sub: String): Boolean {
+                val answers = relays.pool.watchSubscription(sub)
+                relays.pool.askRelay(own, sub, listOf(Filter(kinds = listOf(1))))
+                return withTimeoutOrNull(5_000) { answers.receive() } != null
+            }
+            assertTrue(answerTo("before"))
+            relays.pool.updateRelays(RelayConfig.DEFAULTS + RelayConfig(own, read = true, write = true))
+            assertTrue("answers after it became one of theirs", answerTo("after"))
+            assertEquals(emptyList<String>(), relays.pool.getEphemeralRelayUrls())
+        } finally {
             relays.close()
         }
     }

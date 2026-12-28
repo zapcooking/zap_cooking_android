@@ -1,5 +1,7 @@
 package cooking.zap.app.mealplan
 
+import cooking.zap.app.repo.ListVersion
+import cooking.zap.app.repo.SentPlan
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -69,31 +71,42 @@ object PlanCombine {
     private fun same(a: JsonElement?, b: JsonElement?) = comparable(a) == comparable(b)
 
     /**
-     * @param sent saves from this phone that no relay confirmed. One can reach a relay anyway,
-     * so what it held there isn't somebody else's change.
+     * @param version the one [newer] is.
+     * @param sent saves from this phone that no relay confirmed. One can reach a relay anyway.
+     * When it's [newer] itself, nobody else changed anything in it. When it's older, [newer] may
+     * have been made from it, or somebody may have made the same change: nothing says which, so
+     * the cook is asked rather than losing a meal. One that isn't older says nothing about [newer].
+     * @param shownAsSaved see [cooking.zap.app.repo.UnsentPlan.unchecked]. What it held isn't a change either.
+     * @param ask spots to ask about wherever [mine] and [newer] differ.
      */
     fun combine(
         base: Schema.MealPlan,
         mine: Schema.MealPlan,
         newer: Schema.MealPlan,
-        sent: List<Schema.MealPlan> = emptyList(),
+        version: ListVersion = ListVersion.NONE,
+        sent: List<SentPlan> = emptyList(),
+        shownAsSaved: Schema.MealPlan? = null,
+        ask: Set<Spot> = emptySet(),
     ): Combined {
         val was = parts(base)
         val here = parts(mine)
         val there = parts(newer)
-        val before = sent.map(::parts)
+        val asSaved = shownAsSaved?.let(::parts)
+        // A deletion has no id, and isn't made from anything.
+        val isOurs = version.id.isNotEmpty() && sent.any { it.version == version }
+        val older = sent.filter { version.id.isNotEmpty() && it.version.at < version.at }.map { parts(it.plan) }
 
         val apply = LinkedHashMap<Key, JsonElement?>()
         val both = LinkedHashMap<Key, JsonElement?>()
-        for (key in here.keys + was.keys + before.flatMap { it.keys }) {
+        for (key in here.keys + was.keys + there.keys) {
             val (b, m, t) = Triple(was[key], here[key], there[key])
             if (same(m, t)) continue
-            val changedThere = !same(t, b)
-            val isOurs = changedThere && before.any { same(it[key], t) }
-            // The same as at the start, but a save in between said otherwise: changed back.
-            if (same(m, b) && !isOurs) continue
+            val changedThere = !same(t, b) && (asSaved == null || !same(t, asSaved[key]))
             when {
+                key.spot?.let { it in ask } == true -> both[key] = m
                 !changedThere || isOurs -> apply[key] = m
+                // Only changed there. Unless a save in between said the same, and this is it changed back.
+                same(m, b) && older.none { same(it[key], t) } -> Unit
                 // Nobody can be asked about a field this app doesn't know, and nobody changed it here.
                 key.spot != null -> both[key] = m
             }

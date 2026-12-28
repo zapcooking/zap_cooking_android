@@ -444,8 +444,15 @@ class OutboxRouter(
         )
     }
 
-    /** Where [pubkey]'s own relay list says they publish, or null when we don't have their list. */
-    fun knownWriteRelays(pubkey: String): List<String>? = relayListRepo.getWriteRelays(pubkey)
+    /**
+     * Where [pubkey]'s own relay list says they publish, or null when we don't have their list
+     * or it was saved without checking its signature.
+     */
+    fun knownWriteRelays(pubkey: String): List<String>? =
+        if (relayListRepo.isChecked(pubkey)) relayListRepo.getWriteRelays(pubkey) else null
+
+    /** Keep the relay list [event], which is checked and surely the newest. */
+    fun useRelayList(event: cooking.zap.app.nostr.NostrEvent) = relayListRepo.updateFromEvent(event, certain = true)
 
     /**
      * Request kind 10002 relay lists for pubkeys we don't have cached yet.

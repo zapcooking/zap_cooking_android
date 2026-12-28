@@ -1,6 +1,7 @@
 package cooking.zap.app.repo
 
 import cooking.zap.app.nostr.ClientMessage
+import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.Nip89
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
@@ -37,12 +38,21 @@ class RecipePublisher(
     private val relayPool: RelayPool,
     private val eventRepo: EventRepository,
     private val blossomRepo: BlossomRepository,
+    private val versions: RecipeVersions,
     private val httpClient: OkHttpClient = HttpClientFactory.getGeneralClient(),
 ) {
     sealed interface Result {
         /** [author]/[dTag] address the just-published recipe (cached locally). */
         data class Published(val author: String, val dTag: String) : Result
         data class Error(val message: String) : Result
+    }
+
+    /** Outcome of [publishEdit]. */
+    sealed interface EditResult {
+        data class Published(val author: String, val dTag: String) : EditResult
+        /** Nothing was published. The member has to decide, or try again. */
+        data class Stopped(val found: RecipeVersions.Found) : EditResult
+        data class Error(val message: String) : EditResult
     }
 
     /**
@@ -79,7 +89,7 @@ class RecipePublisher(
         } catch (e: CancellationException) {
             throw e
         }
-        publishCore(recipe, categories, listOf(imageUrl), signer, includeClientTag, title)
+        publishNew(recipe, categories, listOf(imageUrl), signer, includeClientTag, title)
     }
 
     /**
@@ -103,7 +113,7 @@ class RecipePublisher(
             ?: return@withContext Result.Error("This recipe needs a title to publish.")
         val images = imageUrls.filter { it.isNotBlank() }
         if (images.isEmpty()) return@withContext Result.Error("Add an image to publish this recipe.")
-        publishCore(recipe, categories, images, signer, includeClientTag, title, altByImageUrl)
+        publishNew(recipe, categories, images, signer, includeClientTag, title, altByImageUrl)
     }
 
     /**
@@ -141,32 +151,70 @@ class RecipePublisher(
      * signed by anyone else replaces nothing, because a replaceable address is
      * `(kind, pubkey, d)`. Refused here rather than published, so the publisher
      * is never the one to sign an event that cannot do what the screen said.
+     *
+     * Nothing is published before the relays have been asked for anything newer than
+     * [replaces]; see [RecipeVersions.beforePublishing], also for [silentBefore].
      */
     suspend fun publishEdit(
         original: NostrEvent,
+        replaces: Replaces,
         recipe: RecipeParser.Recipe,
         categories: List<String>,
         imageUrls: List<String>,
         signer: NostrSigner?,
         includeClientTag: Boolean,
         altByImageUrl: Map<String, String> = emptyMap(),
-    ): Result = withContext(Dispatchers.IO) {
-        if (signer == null) return@withContext Result.Error("Sign in to edit recipes.")
+        silentBefore: Set<String> = emptySet(),
+    ): EditResult = withContext(Dispatchers.IO) {
+        if (signer == null) return@withContext EditResult.Error("Sign in to edit recipes.")
         if (original.pubkey != signer.pubkeyHex) {
-            return@withContext Result.Error("You can only edit your own recipes.")
+            return@withContext EditResult.Error("You can only edit your own recipes.")
         }
         val title = recipe.title?.takeIf { it.isNotBlank() }
-            ?: return@withContext Result.Error("This recipe needs a title to publish.")
+            ?: return@withContext EditResult.Error("This recipe needs a title to publish.")
         val images = imageUrls.filter { it.isNotBlank() }
-        if (images.isEmpty()) return@withContext Result.Error("Add an image to publish this recipe.")
+        if (images.isEmpty()) return@withContext EditResult.Error("Add an image to publish this recipe.")
         val format = RecipeFormats.forEvent(original)
-            ?: return@withContext Result.Error("This recipe can't be edited from this device.")
+            ?: return@withContext EditResult.Error("This recipe can't be edited from this device.")
 
-        publishCore(recipe, categories, images, signer, includeClientTag, title, altByImageUrl) {
+        var found = versions.beforePublishing(replaces, silentBefore)
+        if (found != RecipeVersions.Found.Newest) return@withContext EditResult.Stopped(found)
+        val result = publishCore(
+            recipe, categories, images, signer, includeClientTag, title, altByImageUrl,
+            after = replaces.newestDate,
+            maySend = {
+                // A signer app can take minutes, and a newer version may have been saved since.
+                if (signer !is LocalSigner) found = versions.beforePublishing(replaces, silentBefore)
+                found == RecipeVersions.Found.Newest
+            },
+        ) {
             format.serializeEdit(recipe, title, images, categories, original) to
                 RecipeParser.dTag(original)
         }
+        when (result) {
+            null -> EditResult.Stopped(found)
+            is Result.Published -> EditResult.Published(result.author, result.dTag)
+            is Result.Error -> EditResult.Error(result.message)
+        }
     }
+
+    private suspend fun publishNew(
+        recipe: RecipeParser.Recipe,
+        categories: List<String>,
+        imageUrls: List<String>,
+        signer: NostrSigner,
+        includeClientTag: Boolean,
+        title: String,
+        altByImageUrl: Map<String, String> = emptyMap(),
+    ): Result = checkNotNull(
+        publishCore(recipe, categories, imageUrls, signer, includeClientTag, title, altByImageUrl) {
+            // Serialize via the primary (write) format — NIP-23 today. The
+            // unsigned event is byte-identical to the previous direct
+            // RecipeSerializer call.
+            RecipeFormats.primary.serialize(recipe, title, imageUrls, categories) to
+                RecipeFormats.primary.slug(title)
+        },
+    )
 
     /**
      * Shared serialize → sign → broadcast core. [imageUrls] are final hosted
@@ -180,6 +228,9 @@ class RecipePublisher(
      * the title, the edit path takes both off the original event. Returning the
      * `d` separately from the encoder is how a future format that does not slug
      * its identifier from the title stays correct here without a second branch.
+     *
+     * The event is dated later than [after]. Null when [maySend], asked once the event is
+     * signed, said no: then nothing was cached or sent.
      */
     private suspend fun publishCore(
         recipe: RecipeParser.Recipe,
@@ -188,15 +239,11 @@ class RecipePublisher(
         signer: NostrSigner,
         includeClientTag: Boolean,
         title: String,
-        altByImageUrl: Map<String, String> = emptyMap(),
-        encode: () -> Pair<UnsignedRecipeEvent, String> = {
-            // Serialize via the primary (write) format — NIP-23 today. The
-            // unsigned event is byte-identical to the previous direct
-            // RecipeSerializer call.
-            RecipeFormats.primary.serialize(recipe, title, imageUrls, categories) to
-                RecipeFormats.primary.slug(title)
-        },
-    ): Result {
+        altByImageUrl: Map<String, String>,
+        after: Long = 0,
+        maySend: suspend () -> Boolean = { true },
+        encode: () -> Pair<UnsignedRecipeEvent, String>,
+    ): Result? {
         // Signing/publish can throw — convert to Result.Error (never leave the
         // caller stuck in "Publishing"); still propagate cancellation.
         return try {
@@ -214,7 +261,10 @@ class RecipePublisher(
             }
             if (includeClientTag) tags.add(Nip89.clientTag())
 
-            signCacheAndBroadcast(signer, unsigned.kind, unsigned.content, tags, eventRepo, ::broadcast)
+            val createdAt = maxOf(System.currentTimeMillis() / 1000, after + 1)
+            signCacheAndBroadcast(
+                signer, unsigned.kind, unsigned.content, tags, eventRepo, createdAt, maySend, ::broadcast,
+            ) ?: return null
 
             Result.Published(author = signer.pubkeyHex, dTag = dTag)
         } catch (e: CancellationException) {
@@ -402,7 +452,8 @@ class RecipePublisher(
  * Sign, cache, broadcast, announce — in that order. Cached first so the detail
  * screen renders optimistically (no relay round-trip); announced on
  * [EventRepository.publishedEvents] last, so a recipe whose signing or broadcast
- * threw is never announced as published.
+ * threw is never announced as published. Null when [maySend] said no to the signed event,
+ * and none of that was done.
  */
 internal suspend fun signCacheAndBroadcast(
     signer: NostrSigner,
@@ -410,9 +461,12 @@ internal suspend fun signCacheAndBroadcast(
     content: String,
     tags: List<List<String>>,
     eventRepo: EventRepository,
+    createdAt: Long = System.currentTimeMillis() / 1000,
+    maySend: suspend () -> Boolean = { true },
     broadcast: (NostrEvent) -> Unit,
-): NostrEvent {
-    val event = signer.signEvent(kind, content, tags)
+): NostrEvent? {
+    val event = signer.signEvent(kind, content, tags, createdAt)
+    if (!maySend()) return null
     eventRepo.cacheEvent(event)
     broadcast(event)
     eventRepo.announcePublished(event)
