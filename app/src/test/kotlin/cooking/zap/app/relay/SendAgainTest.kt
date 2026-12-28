@@ -181,6 +181,21 @@ class SendAgainTest {
         until("end") { pool.getEphemeralCount() == 0 }
     }
 
+    @Test fun `also when it fails before anything else could happen`() {
+        relays.modes[inbox] = Mode.DOWN
+        relays.takes = { _, _ -> true }
+        // Sending takes a while: another relay is just being written to.
+        val writing = Relay::class.java.getDeclaredField("sendLock").apply { isAccessible = true }.get(relay(one))
+        val started = java.util.concurrent.CountDownLatch(1)
+        kotlin.concurrent.thread { synchronized(writing) { started.countDown(); Thread.sleep(800) } }
+        started.await()
+        pool.sendToRelayOrEphemeral(url(inbox), ClientMessage.event(event("for a friend")), write = true)
+        Thread.sleep(500)
+        assertEquals(1, pool.getEphemeralCount())
+        relays.modes.remove(inbox)
+        until("event") { arrivals(inbox) == listOf("for a friend") }
+    }
+
     @Test fun `one that sent the connection away isn't tried again`() {
         relays.modes[inbox] = Mode.DOWN
         relays.downCode = 403

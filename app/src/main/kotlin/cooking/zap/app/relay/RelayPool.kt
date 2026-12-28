@@ -1261,7 +1261,6 @@ class RelayPool {
             wireByteTracking(relay)
             relayIndex[url] = relay
             collectMessages(relay)
-            relay.connect()
             relay
         }
         // Upgrade existing ephemeral to writable/reconnectable if requested
@@ -1270,13 +1269,18 @@ class RelayPool {
         }
         val subId = extractSubId(message)
         if (subId != null) {
-            if (!subscriptionTracker.hasCapacity(url, subId)) return false
+            if (!subscriptionTracker.hasCapacity(url, subId)) {
+                if (isNew) ephemeral.connect()
+                return false
+            }
             subscriptionTracker.track(url, subId)
             trackSubscription(url, subId, message)
             logSubStart(subId, message)
         }
         ephemeralLastUsed[url] = System.currentTimeMillis()
         val sent = ephemeral.send(message)
+        // Only now that it holds the message. Offline it can fail at once, and one that holds no event is let go.
+        if (isNew) ephemeral.connect()
         if (subId != null) {
             Log.d("SUBLOG", "SEND sub=$subId relay=$url connected=${ephemeral.isConnected} sent=$sent frame=${message.take(400)}")
         }
