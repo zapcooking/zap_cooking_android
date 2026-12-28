@@ -153,6 +153,6 @@ class FeedRelayHintTest {
     }
 
     private companion object {
-        const val NOW = 1_800_000_000L
+        const val NOW = 1_700_000_000L
     }
 }

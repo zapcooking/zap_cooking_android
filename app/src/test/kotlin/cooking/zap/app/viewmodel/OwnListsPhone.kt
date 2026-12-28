@@ -1,0 +1,279 @@
+package cooking.zap.app.viewmodel
+
+import android.app.Application
+import android.content.SharedPreferences
+import cooking.zap.app.nostr.ClientMessage
+import cooking.zap.app.nostr.Filter
+import cooking.zap.app.nostr.LocalSigner
+import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.nostr.NostrSigner
+import cooking.zap.app.relay.FakeRelays
+import cooking.zap.app.relay.OutboxRouter
+import cooking.zap.app.relay.OwnRecordReader
+import cooking.zap.app.relay.SubscriptionManager
+import cooking.zap.app.repo.MetadataFetcher
+import cooking.zap.app.repo.BlossomRepository
+import cooking.zap.app.repo.BookmarkRepository
+import cooking.zap.app.repo.BookmarkSetRepository
+import cooking.zap.app.repo.CheckedDate
+import cooking.zap.app.repo.ContactRepository
+import cooking.zap.app.repo.CustomEmojiRepository
+import cooking.zap.app.repo.DeletedEventsRepository
+import cooking.zap.app.repo.EventRepository
+import cooking.zap.app.repo.GroupRepository
+import cooking.zap.app.repo.InterestRepository
+import cooking.zap.app.repo.KeyRepository
+import cooking.zap.app.repo.ListRepository
+import cooking.zap.app.repo.MuteRepository
+import cooking.zap.app.repo.OwnLists
+import cooking.zap.app.repo.OwnRecord
+import cooking.zap.app.repo.PinRepository
+import cooking.zap.app.repo.ProfileRepository
+import cooking.zap.app.repo.RecipeBookmarkRepository
+import cooking.zap.app.repo.RelayListRepository
+import cooking.zap.app.repo.RelaySetRepository
+import cooking.zap.app.repo.WalletProvider
+import cooking.zap.app.repo.oldRooms
+import cooking.zap.app.repo.ownRecords
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+
+/** What a phone keeps while the app is closed. */
+internal class PhoneStorage {
+    private val files = ConcurrentHashMap<String, FakeSharedPreferences>()
+    fun file(name: String) = files.getOrPut(name) { FakeSharedPreferences() }
+
+    /** Names of the files that were written, as Android has them. */
+    fun saved(): List<String> = files.filterValues { it.values.isNotEmpty() }.keys.map { "$it.xml" }
+
+    /** Another account was used on this phone. It may be removed since: this file stays. */
+    fun usedBy(pubkey: String) = apply { file("wisp_prefs_$pubkey").values["onboarding_done"] = true }
+
+    /**
+     * As versions 1.10.0 and 1.10.1 would have saved the same things: checked, with their own marks.
+     */
+    fun asBeforeRepair() {
+        for ((name, file) in files) {
+            for (key in file.values.keys.filter { it.endsWith("_checked_2") || it == "unpublished_compared_2" }) {
+                file.values[key.removeSuffix("_2")] = file.values.remove(key)
+            }
+            file.values.keys.removeAll { it.endsWith("_since_2") || it == "unpublished_guessed" || it == "rooms_to_compare" }
+            if (name.startsWith("wisp_set_aside")) file.values.clear()
+        }
+    }
+
+    /** As a version of the app that didn't check signatures would have saved the same things. */
+    fun asEarlierVersion() {
+        asBeforeRepair()
+        for ((name, file) in files) file.values.keys.removeAll { key ->
+            key.endsWith("_checked") || key.startsWith("ok_") || key.startsWith("p_ok_") ||
+                key.startsWith("unpublished_") || key.startsWith("before_check_") || key.startsWith("signed_") ||
+                // Relay lists and media servers had no date.
+                (name.startsWith("wisp_prefs_") && key.endsWith("_updated"))
+        }
+    }
+
+    /** As a version that checked signatures, but didn't keep the signed list itself, would have saved them. */
+    fun asBeforeSignedLists() {
+        for (file in files.values) file.values.keys.removeAll { it.startsWith("signed_") }
+    }
+}
+
+/**
+ * What the app sent in the case that's running. An event goes to several relays, and a test goes on
+ * when the first one has it, so copies can still arrive after the next case has started. Only those
+ * are left out. An event of an account that no case used still counts.
+ */
+internal class SentLists(private val relays: FakeRelays) {
+    private val accounts = HashSet<String>()
+    private val ids = HashSet<String>()
+
+    fun of(kind: Int): List<NostrEvent> = relays.published.map { it.second }
+        .filter { it.kind == kind && it.id !in ids && it.pubkey !in accounts }.distinctBy { it.id }
+
+    /** The case before is over, and so are its [phones]. Their accounts aren't used again. */
+    fun nextCase(phones: List<OwnListsPhone>) {
+        accounts += phones.map { it.pubkey }
+        ids += relays.published.map { it.second.id }
+        relays.published.clear()
+    }
+}
+
+/** An object as Android would make it, without running its constructor, which needs a phone. */
+@Suppress("UNCHECKED_CAST")
+internal fun <T : Any> withoutConstructor(type: Class<T>, vararg fields: Pair<String, Any?>): T {
+    val unsafeType = Class.forName("sun.misc.Unsafe")
+    val unsafe = unsafeType.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+    val made = unsafeType.getMethod("allocateInstance", Class::class.java).invoke(unsafe, type) as T
+    for ((name, value) in fields) type.getDeclaredField(name).apply { isAccessible = true }.set(made, value)
+    return made
+}
+
+/**
+ * The app after a start, as far as the member's own lists go: the real pool, event router,
+ * repositories, [OwnLists] and the actions that sign. Make another one with the same [storage]
+ * to start the app again.
+ */
+internal class OwnListsPhone(
+    val relays: FakeRelays,
+    val me: LocalSigner,
+    val storage: PhoneStorage = PhoneStorage(),
+    dir: File,
+) : AutoCloseable {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val pool get() = relays.pool
+    val app = object : Application() {
+        override fun getSharedPreferences(name: String, mode: Int): SharedPreferences = storage.file(name)
+        override fun getFilesDir() = dir
+        override fun getApplicationContext(): android.content.Context = this
+    }
+    val pubkey = me.pubkeyHex
+    /** Who is signed in. Null while another account is. */
+    @Volatile var signedIn: String? = pubkey
+    /** Signs and unlocks for the member. */
+    @Volatile var signer: NostrSigner = me
+
+    val keys: KeyRepository = run {
+        storage.file("keys").values["pubkey"] = pubkey
+        KeyRepository(storage.file("keys"), storage::saved) { storage.file(it) }
+    }
+    val profiles = ProfileRepository(app).also { it.isOwn = { p -> p == pubkey } }
+    val mutes = MuteRepository(app, pubkey)
+    val events = EventRepository(profiles, mutes).also {
+        it.currentUserPubkey = pubkey
+        it.deletedEventsRepo = DeletedEventsRepository(app, pubkey)
+    }
+    val contacts = ContactRepository(app, pubkey)
+    val pins = PinRepository(app, pubkey)
+    val bookmarks = BookmarkRepository(app, pubkey)
+    val lists = ListRepository(app, pubkey).also { it.setOwner(pubkey) }
+    val bookmarkSets = BookmarkSetRepository(app, pubkey).also { it.setOwner(pubkey) }
+    val relaySets = RelaySetRepository(app, pubkey).also { it.setOwner(pubkey) }
+    val interests = InterestRepository(app, pubkey)
+    val emoji = CustomEmojiRepository(app, pubkey)
+    val groups = GroupRepository(app, pubkey)
+    val relayLists = RelayListRepository(app).also { it.isOwn = { p -> p == pubkey } }
+    val outbox = OutboxRouter(pool, relayLists)
+
+    /** Its constructor opens the phone's encrypted key storage. */
+    val blossom: BlossomRepository = run {
+        val file = storage.file("wisp_prefs_$pubkey")
+        val servers = MutableStateFlow(file.getString("blossom_servers", null)?.let { Json.decodeFromString<List<String>>(it) }.orEmpty())
+        withoutConstructor(
+            BlossomRepository::class.java,
+            "prefs" to file, "json" to Json { ignoreUnknownKeys = true },
+            "aside" to storage.file("wisp_set_aside_$pubkey"),
+            "date" to CheckedDate({ file }, "blossom_servers_updated", listOf("blossom_servers")) { storage.file("wisp_set_aside_$pubkey") },
+            "_servers" to servers, "servers" to servers,
+        )
+    }
+
+    private val timeouts = OwnRecordReader.Timeouts(connectMs = 800, silentMs = 800, slowGraceMs = 300, downGraceMs = 100)
+
+    val recipes: RecipeBookmarkRepository = RecipeBookmarkRepository(
+        relayPool = pool, outboxRouter = outbox, eventRepo = events, subManager = SubscriptionManager(pool), scope = scope,
+        userPubkeyProvider = { signedIn }, signerProvider = { me }, ownLists = { own },
+    )
+
+    val records: Map<Int, OwnRecord> = ownRecords(
+        events, contacts, mutes, pins, bookmarks, blossom, keys, relayLists, relaySets, lists, bookmarkSets,
+        interests, emoji, recipes, pool,
+        getUserPubkey = { signedIn }, getSigner = { signer },
+        useInboxList = { event, certain -> router.useInboxList(event, certain) },
+    )
+
+    val own: OwnLists by lazy {
+        OwnLists(
+            pool, outbox, { emptyList() }, { signedIn }, records,
+            mayBeAnothers = keys::mayBeAnothers, asideFile = keys::setAsideFile, oldRooms = oldRooms(groups, keys),
+            onSigned = { events.cacheEvent(it) }, readTimeouts = timeouts, askOnceMs = 1_500,
+        )
+    }
+
+    /** What the member was told. */
+    val messages = CopyOnWriteArrayList<String>()
+
+    val router: EventRouter = withoutConstructor(
+        EventRouter::class.java,
+        "relayPool" to pool, "eventRepo" to events, "muteRepo" to mutes, "relayListRepo" to relayLists,
+        "listRepo" to lists, "bookmarkSetRepo" to bookmarkSets, "customEmojiRepo" to emoji,
+        "interestRepo" to interests, "groupRepo" to groups, "relaySetRepo" to relaySets, "keyRepo" to keys, "ownLists" to own,
+        "selfDataTimestamps" to ConcurrentHashMap<String, Long>(), "getUserPubkey" to { signedIn },
+        "getFeedSubId" to { "feed" }, "getRelayFeedSubId" to { "relay-feed" },
+        "getIsTrendingFeed" to { false }, "getIsHashtagFeed" to { false },
+    )
+
+    private val pendingFollow = MutableStateFlow<String?>(null)
+    private val followChecked = MutableStateFlow(false)
+
+    /** Zaps under way, and what went wrong with one. */
+    private val zapping = MutableStateFlow<Set<String>>(emptySet())
+    private val zapErrors = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val zapMessages = CopyOnWriteArrayList<String>()
+
+    /** No wallet is set up. */
+    private val noWallet = java.lang.reflect.Proxy.newProxyInstance(
+        WalletProvider::class.java.classLoader, arrayOf(WalletProvider::class.java),
+    ) { _, method, _ -> if (method.name == "hasConnection") false else error("not used here: ${method.name}") } as WalletProvider
+
+    /** Follows, blocks, pins and zaps up to the payment, with the parts of the screens' model they use. */
+    val actions: SocialActionManager = withoutConstructor(
+        SocialActionManager::class.java,
+        "relayPool" to pool, "eventRepo" to events, "contactRepo" to contacts, "muteRepo" to mutes, "pinRepo" to pins,
+        "ownLists" to own, "scope" to scope, "getSigner" to { me as NostrSigner }, "getUserPubkey" to { signedIn },
+        "_pendingFirstFollow" to pendingFollow, "pendingFirstFollow" to pendingFollow,
+        "_firstFollowCheckDone" to followChecked, "firstFollowCheckDone" to followChecked,
+        "_zapInProgress" to zapping, "zapInProgress" to zapping, "_zapError" to zapErrors, "zapError" to zapErrors,
+        "getWalletProvider" to { noWallet },
+        "metadataFetcher" to MetadataFetcher(pool, outbox, SubscriptionManager(pool), profiles, events, scope, Dispatchers.Default),
+    )
+
+    /** Changes to people lists and bookmark sets, as from the lists screens. */
+    val crud: ListCrudManager = withoutConstructor(
+        ListCrudManager::class.java,
+        "relayPool" to pool, "eventRepo" to events, "listRepo" to lists, "bookmarkSetRepo" to bookmarkSets, "bookmarkRepo" to bookmarks,
+        "ownLists" to own, "scope" to scope, "getSigner" to { signer }, "getUserPubkey" to { signedIn },
+    )
+
+    init {
+        pool.clearSeenEvents() // the pool of an app that just started has seen nothing
+        pool.updateBlockedUrls(keys.getBlockedRelays()) // as StartupCoordinator does
+        // The same two listeners as StartupCoordinator. What the router does after the list is
+        // saved needs parts that aren't here, so that may fail.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            pool.relayEvents.collect { (event, url, sub) -> runCatching { router.processRelayEvent(event, url, sub) } }
+        }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { pool.invalidEvents.collect { events.removeBadCopy(it) } }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { own.messages.collect { messages += it } }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { zapErrors.collect { zapMessages += it } }
+    }
+
+    /** One relay is asked for these kinds, as at a start, and everything it sends is handled. */
+    suspend fun ask(vararg kinds: Int, from: String = "wss://relay.example.com") = ask("self-data-${asks++}", kinds, from)
+
+    /** The same for events of other people. */
+    suspend fun askForEvents(vararg kinds: Int) = ask("self-notes", kinds, "wss://relay.example.com")
+
+    private suspend fun ask(sub: String, kinds: IntArray, from: String) {
+        val done = scope.async(start = CoroutineStart.UNDISPATCHED) { pool.eoseSignals.first { it == sub } }
+        check(pool.sendToRelayOrEphemeral(from, ClientMessage.req(sub, Filter(kinds = kinds.toList()))))
+        withTimeout(10_000) { done.await() }
+        kotlinx.coroutines.delay(400) // events are handled apart from this signal
+    }
+    private var asks = 0
+
+    override fun close() = scope.cancel()
+}

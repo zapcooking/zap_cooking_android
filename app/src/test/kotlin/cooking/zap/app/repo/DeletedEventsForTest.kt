@@ -1,6 +1,8 @@
 package cooking.zap.app.repo
 
+import android.app.Application
 import android.content.SharedPreferences
+import cooking.zap.app.viewmodel.PhoneStorage
 import java.lang.reflect.Proxy
 
 /** The app's own record of what was deleted, without the phone storage it's normally kept in. */
@@ -23,3 +25,10 @@ internal fun deletedEventsForTest(): DeletedEventsRepository {
     set("deletedAddresses", HashMap<String, Long>())
     return repo
 }
+
+/** The same, read from and written to [storage], so it's still there after a restart. */
+internal fun deletedEventsForTest(storage: PhoneStorage) = DeletedEventsRepository(
+    object : Application() {
+        override fun getSharedPreferences(name: String, mode: Int): SharedPreferences = storage.file(name)
+    },
+)

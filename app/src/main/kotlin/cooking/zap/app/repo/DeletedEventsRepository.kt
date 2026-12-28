@@ -70,12 +70,18 @@ class DeletedEventsRepository(private val context: Context, pubkeyHex: String? =
      *  derive the coord from the event's own d-tag and honor the deletion timestamp. */
     fun isEventDeleted(event: NostrEvent): Boolean {
         if (deletedIds.contains(event.id)) return true
-        if (event.kind in 30000..39999) {
-            val dTag = event.tags.firstOrNull { it.size >= 2 && it[0] == "d" }?.get(1) ?: ""
-            val deletionTime = deletedAddresses[addressCoord(event.kind, event.pubkey, dTag)]
-            return deletionTime != null && event.created_at <= deletionTime
-        }
-        return false
+        return isDeletedByAddress(event)
+    }
+
+    /**
+     * Whether its author deleted the address of [event], an addressable event, at or after its
+     * date. Used for grocery lists and planned weeks, whose deletions name the address.
+     */
+    fun isDeletedByAddress(event: NostrEvent): Boolean {
+        if (event.kind !in 30000..39999) return false
+        val dTag = event.tags.firstOrNull { it.size >= 2 && it[0] == "d" }?.get(1) ?: ""
+        val deletionTime = deletedAddresses[addressCoord(event.kind, event.pubkey, dTag)]
+        return deletionTime != null && event.created_at <= deletionTime
     }
 
     fun clear() {
