@@ -38,6 +38,9 @@ data class ZapDetail(
     val receiptEventId: String? = null
 )
 
+/** One day: how far ahead of this phone's clock an event's date can still be a wrong clock. */
+internal const val MAX_AHEAD_SECONDS = 24L * 60 * 60
+
 class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: MuteRepository? = null, val relayHintStore: RelayHintStore? = null) {
     var metadataFetcher: MetadataFetcher? = null
     var deletedEventsRepo: DeletedEventsRepository? = null
@@ -394,6 +397,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         if (event.kind in intArrayOf(20, 21, 22)) {
             Log.d("GALLERY", "[EventRepo] addEvent kind=${event.kind} id=${event.id.take(12)} pubkey=${event.pubkey.take(8)} alreadySeen=${event.id in seenEventIds}")
         }
+        replaceBadCopy(event)
         if (!seenEventIds.add(event.id)) return  // atomic dedup across all relay threads
         if (event.created_at > System.currentTimeMillis() / 1000 + 30) return  // reject future-dated notes (30s grace for clock skew)
         if (muteRepo?.isBlocked(event.pubkey) == true) {
@@ -840,7 +844,10 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     }
 
     fun cacheEvent(event: NostrEvent) {
+        replaceBadCopy(event)
         if (eventCache.containsKey(event.id)) return
+        // Far enough ahead that no wrong clock explains it. Kept out, or it would stay the newest forever.
+        if (event.pubkey != currentUserPubkey && event.created_at > System.currentTimeMillis() / 1000 + MAX_AHEAD_SECONDS) return
         seenEventIds.add(event.id)
         eventCache[event.id] = event
         // Don't persist future-dated notes — they would poison the ObjectBox cache and the
@@ -860,6 +867,21 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         // NIP-38: process user status in cacheEvent path too (addEvent dedup may skip it)
         if (event.kind == 30315) processUserStatus(event)
         _quotedEventVersion.value++
+    }
+
+    /** Remove [event], which failed the signature check, unless a genuine copy took its place. */
+    fun removeBadCopy(event: NostrEvent) {
+        if (eventCache[event.id]?.sig != event.sig) return
+        removeEvent(event.id)
+        seenEventIds.remove(event.id) // a genuine copy may still come
+    }
+
+    /** Makes room for the genuine copy of an event when the one kept here has a bad signature. */
+    private fun replaceBadCopy(event: NostrEvent) {
+        val held = eventCache[event.id] ?: return
+        // Private messages are unsigned here.
+        if (held.sig == event.sig || held.sig.isEmpty() || isPrivate(event.id)) return
+        if (!held.verifySignature() && event.verifySignature()) removeBadCopy(held)
     }
 
     fun removeEvent(eventId: String) {
@@ -976,6 +998,8 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         for (event in events) {
             if (event.kind != 0 && event.kind != 1 && event.kind != Nip22.KIND_COMMENT && event.kind != 20 && event.kind != 21 && event.kind != 22 && event.kind != 1068 && event.kind != 6969 && event.kind != 30023) continue
             if (muteRepo?.isBlocked(event.pubkey) == true) continue
+            // Earlier versions saved profiles without checking them.
+            if (event.kind == 0 && !event.verifySignature()) continue
             if (!seenEventIds.add(event.id)) continue
             eventCache[event.id] = event
             if (event.kind == 0) {
@@ -990,6 +1014,21 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     fun bumpEventCacheVersion() { _eventCacheVersion.value++ }
 
     fun getProfileData(pubkey: String): ProfileData? = profileRepo?.get(pubkey)
+
+    /** The member's own profile for showing on screen, see [ProfileRepository.getToShow]. */
+    fun getProfileToShow(pubkey: String): ProfileData? = profileRepo?.getToShow(pubkey)
+
+    /** The member's own profile as they signed it, see [ProfileRepository.signed]. */
+    fun getSignedProfile(pubkey: String): NostrEvent? = profileRepo?.signed(pubkey)
+
+    /** Use the member's own profile. @param event checked by the caller. @param certain it's surely the newest one. */
+    fun useOwnProfile(event: NostrEvent, certain: Boolean) {
+        val updated = profileRepo?.updateFromEvent(event, certain) ?: return
+        profileDirty = true
+        markVersionDirty()
+        updateAccountRegistryIfKnownAccount(event.pubkey, updated)
+        cacheEvent(event)
+    }
 
     /**
      * Keep the drawer's account switcher in sync with the newest kind 0 for

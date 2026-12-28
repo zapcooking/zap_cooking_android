@@ -74,6 +74,8 @@ class MentionSearchRepository(
                 val nameMatch = profile.name?.lowercase()?.contains(lowerQuery) == true
                 val displayMatch = profile.displayName?.lowercase()?.contains(lowerQuery) == true
                 if (!nameMatch && !displayMatch) return@mapNotNull null
+                // Earlier versions saved profiles without checking them.
+                if (!event.verifySignature()) return@mapNotNull null
                 MentionCandidate(profile, isContact = false)
             }.take(remaining)
             localResults = contactResults + dbResults

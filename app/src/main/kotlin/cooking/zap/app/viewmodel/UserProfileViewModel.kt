@@ -25,6 +25,7 @@ import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.DiscoveryState
 import cooking.zap.app.repo.ExtendedNetworkRepository
 import cooking.zap.app.repo.KeyRepository
+import cooking.zap.app.repo.OwnLists
 import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.RecipeRepository
 import cooking.zap.app.repo.RelayHintStore
@@ -170,7 +171,7 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
         _recipesLoading.value = false
         requestedRecipePubkey = null
         // A name and picture cached before the block don't show either.
-        _profile.value = if (MuteRepository.isAppBlocked(pubkey)) null else eventRepo.getProfileData(pubkey)
+        _profile.value = if (MuteRepository.isAppBlocked(pubkey)) null else shownProfile(eventRepo, pubkey)
         _relayHints.value = relayHintStore?.getHints(pubkey) ?: emptySet()
         _isFollowing.value = contactRepo.isFollowing(pubkey)
         extendedNetworkRepoRef = extendedNetworkRepo
@@ -285,7 +286,7 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
                             if (event.created_at > latestProfileTimestamp) {
                                 latestProfileTimestamp = event.created_at
                                 eventRepo.cacheEvent(event)
-                                _profile.value = eventRepo.getProfileData(pubkey)
+                                _profile.value = shownProfile(eventRepo, pubkey)
                             }
                         }
                         1 -> {
@@ -600,24 +601,23 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
         repo.loadProfileAuthoredRecipes(pubkey)
     }
 
-    fun toggleFollow(
-        contactRepo: ContactRepository,
-        relayPool: RelayPool,
-        signer: NostrSigner? = null
-    ) {
-        val s = signer ?: keyRepo.getKeypair()?.let { LocalSigner(it.privkey, it.pubkey) } ?: return
-        val currentList = contactRepo.getFollowList()
-        val newList = if (contactRepo.isFollowing(targetPubkey)) {
-            Nip02.removeFollow(currentList, targetPubkey)
-        } else {
-            Nip02.addFollow(currentList, targetPubkey)
-        }
+    var ownLists: OwnLists? = null
 
-        val tags = Nip02.buildFollowTags(newList)
+    private fun shownProfile(eventRepo: EventRepository, pubkey: String) =
+        if (pubkey == eventRepo.currentUserPubkey) eventRepo.getProfileToShow(pubkey) else eventRepo.getProfileData(pubkey)
+
+    fun toggleFollow(contactRepo: ContactRepository, signer: NostrSigner? = null) {
+        val s = signer ?: keyRepo.getKeypair()?.let { LocalSigner(it.privkey, it.pubkey) } ?: return
+        val lists = ownLists ?: return
+        val pubkey = targetPubkey
+        val follow = !contactRepo.isFollowing(pubkey)
         viewModelScope.launch {
-            val event = s.signEvent(kind = 3, content = "", tags = tags)
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
-            contactRepo.updateFromEvent(event)
+            // When it can't be saved, OwnLists.messages says so.
+            lists.edit(s, 3) {
+                val now = contactRepo.getFollowList()
+                val changed = if (follow) Nip02.addFollow(now, pubkey) else Nip02.removeFollow(now, pubkey)
+                if (changed == now) null else OwnLists.Draft(Nip02.buildFollowTags(changed))
+            }
             _isFollowing.value = contactRepo.isFollowing(targetPubkey)
         }
     }

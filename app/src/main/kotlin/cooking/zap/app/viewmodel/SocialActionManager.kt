@@ -20,8 +20,11 @@ import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.ContactRepository
 import cooking.zap.app.repo.DmRepository
 import cooking.zap.app.repo.EventRepository
+import cooking.zap.app.repo.MetadataFetcher
 import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.NotificationRepository
+import cooking.zap.app.repo.OwnLists
+import cooking.zap.app.repo.OwnLists.Draft
 import cooking.zap.app.repo.PrivateReactionPublisher
 import cooking.zap.app.repo.RelayListRepository
 import cooking.zap.app.repo.WalletProvider
@@ -34,6 +37,7 @@ import cooking.zap.app.repo.ZapRefusedException
 import cooking.zap.app.repo.ZapSender
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -41,7 +45,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -65,12 +69,36 @@ class SocialActionManager(
     private val powPrefs: PowPreferences,
     private val interfacePrefs: InterfacePreferences,
     private val relayListRepo: RelayListRepository,
+    private val ownLists: OwnLists,
+    private val metadataFetcher: MetadataFetcher,
     private val scope: CoroutineScope,
     private val getSigner: () -> NostrSigner?,
     private val getUserPubkey: () -> String?
 ) {
     private val _zapInProgress = MutableStateFlow<Set<String>>(emptySet())
     val zapInProgress: StateFlow<Set<String>> = _zapInProgress
+
+    /**
+     * Marks a zap to [id] as under way, before the address is looked for, which can take a few
+     * seconds. False when one already is: a second one would be paid too.
+     */
+    private fun beginZap(id: String): Boolean {
+        while (true) {
+            val before = _zapInProgress.value
+            if (id in before) return false
+            if (_zapInProgress.compareAndSet(before, before + id)) return true
+        }
+    }
+
+    /** [beginZap], or false after telling the member why this one isn't sent. */
+    private fun beginZapOrTell(id: String): Boolean = beginZap(id).also { if (!it) _zapError.tryEmit(ZAP_ON_ITS_WAY) }
+
+    /** Runs a zap that [beginZap] allowed. */
+    private suspend fun <T> zapping(id: String, zap: suspend () -> T): T = try {
+        zap()
+    } finally {
+        _zapInProgress.update { it - id }
+    }
 
     private val _zapSuccess = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val zapSuccess: SharedFlow<String> = _zapSuccess
@@ -101,63 +129,48 @@ class SocialActionManager(
 
     fun toggleFollow(pubkey: String) {
         val s = getSigner() ?: return
-        val isCurrentlyFollowing = contactRepo.isFollowing(pubkey)
-        val currentList = contactRepo.getFollowList()
+        val follow = !contactRepo.isFollowing(pubkey)
 
-        if (!isCurrentlyFollowing && currentList.isEmpty()) {
+        if (follow && contactRepo.getFollowList().isEmpty()) {
             // Show the dialog immediately so the follow is blocked, then check relays in background.
             _pendingFirstFollow.value = pubkey
             _firstFollowCheckDone.value = false
 
             followCheckJob?.cancel()
             followCheckJob = scope.launch {
-                val relayList = fetchMyFollowListFromRelays()
+                val known = ownLists.learn(s.pubkeyHex, FOLLOWS)
                 if (_pendingFirstFollow.value == null) return@launch // user already dismissed
-                if (!relayList.isNullOrEmpty()) {
-                    // Relay returned an existing follow list — add and publish silently.
-                    _pendingFirstFollow.value = null
-                    _firstFollowCheckDone.value = false
-                    val newList = Nip02.addFollow(relayList, pubkey)
-                    val tags = Nip02.buildFollowTags(newList)
-                    val event = s.signEvent(kind = 3, content = "", tags = tags)
-                    relayPool.sendToWriteRelays(ClientMessage.event(event))
-                    contactRepo.updateFromEvent(event)
-                } else {
+                if (known && contactRepo.getFollowList().isEmpty()) {
                     // Confirmed no existing list — let user decide.
                     _firstFollowCheckDone.value = true
+                    return@launch
                 }
+                _pendingFirstFollow.value = null
+                _firstFollowCheckDone.value = false
+                // Relays have an existing follow list — add and publish silently.
+                if (known) changeFollows(s) { Nip02.addFollow(it, pubkey) }
             }
             return
         }
 
-        val newList = if (isCurrentlyFollowing) {
-            Nip02.removeFollow(currentList, pubkey)
-        } else {
-            Nip02.addFollow(currentList, pubkey)
-        }
-        val tags = Nip02.buildFollowTags(newList)
         scope.launch {
-            val event = s.signEvent(kind = 3, content = "", tags = tags)
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
-            contactRepo.updateFromEvent(event)
+            changeFollows(s) { if (follow) Nip02.addFollow(it, pubkey) else Nip02.removeFollow(it, pubkey) }
+        }
+    }
+
+    private suspend fun changeFollows(s: NostrSigner, change: (List<Nip02.FollowEntry>) -> List<Nip02.FollowEntry>) {
+        ownLists.edit(s, FOLLOWS) {
+            val now = contactRepo.getFollowList()
+            val changed = change(now)
+            if (changed == now) null else Draft(Nip02.buildFollowTags(changed))
         }
     }
 
     fun confirmFirstFollow() {
         val pubkey = _pendingFirstFollow.value ?: return
-        _pendingFirstFollow.value = null
-        _firstFollowCheckDone.value = false
-        followCheckJob?.cancel()
-        followCheckJob = null
+        dismissFirstFollow()
         val s = getSigner() ?: return
-        val currentList = contactRepo.getFollowList()
-        val newList = Nip02.addFollow(currentList, pubkey)
-        val tags = Nip02.buildFollowTags(newList)
-        scope.launch {
-            val event = s.signEvent(kind = 3, content = "", tags = tags)
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
-            contactRepo.updateFromEvent(event)
-        }
+        scope.launch { changeFollows(s) { Nip02.addFollow(it, pubkey) } }
     }
 
     fun dismissFirstFollow() {
@@ -167,30 +180,13 @@ class SocialActionManager(
         followCheckJob = null
     }
 
-    private suspend fun fetchMyFollowListFromRelays(): List<Nip02.FollowEntry>? {
-        val myPubkey = getUserPubkey() ?: return null
-        val subId = "check-fl-${myPubkey.take(8)}"
-        relayPool.sendToReadRelays(ClientMessage.req(subId, Filter(kinds = listOf(3), authors = listOf(myPubkey), limit = 1)))
-        val result = withTimeoutOrNull(5_000) {
-            contactRepo.followList.first { it.isNotEmpty() }
-        }
-        relayPool.closeOnAllRelays(subId)
-        return result
-    }
-
     fun followAll(pubkeys: Set<String>) {
         val s = getSigner() ?: return
-        var currentList = contactRepo.getFollowList()
-        for (pk in pubkeys) {
-            if (!contactRepo.isFollowing(pk)) {
-                currentList = Nip02.addFollow(currentList, pk)
-            }
-        }
-        val tags = Nip02.buildFollowTags(currentList)
         scope.launch {
-            val event = s.signEvent(kind = 3, content = "", tags = tags)
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
-            contactRepo.updateFromEvent(event)
+            changeFollows(s) { now ->
+                val followed = now.mapTo(HashSet()) { it.pubkey }
+                pubkeys.filter { it !in followed }.fold(now) { list, pk -> Nip02.addFollow(list, pk) }
+            }
         }
     }
 
@@ -217,21 +213,26 @@ class SocialActionManager(
         publishMuteList()
     }
 
+    /** The change already works on this phone. It's published once the published list is known. */
     private fun publishMuteList() {
         val s = getSigner() ?: return
-        scope.launch {
+        scope.launch { publishMuteList(s, automatic = false) }
+    }
+
+    /** Blocks and unblocks made while the published list wasn't known. */
+    suspend fun publishWaitingMutes() {
+        val s = getSigner() ?: return
+        if (muteRepo.hasUnpublished) publishMuteList(s, automatic = true)
+    }
+
+    private suspend fun publishMuteList(s: NostrSigner, automatic: Boolean) {
+        ownLists.edit(s, Nip51.KIND_MUTE_LIST, automatic = automatic) {
             // Threads and hashtags ride along: a list restored from relay
             // history may hold mutes this app can't create, and dropping them
             // on rebuild would undo the restore on the next edit.
-            val privateJson = Nip51.buildMuteListContent(
-                muteRepo.getBlockedPubkeys(),
-                muteRepo.getMutedWords(),
-                muteRepo.getMutedThreads(),
-                muteRepo.getMutedHashtags()
-            )
-            val encrypted = s.nip44Encrypt(privateJson, s.pubkeyHex)
-            val event = s.signEvent(kind = Nip51.KIND_MUTE_LIST, content = encrypted, tags = emptyList())
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
+            val list = muteRepo.current()
+            val privateJson = Nip51.buildMuteListContent(list.pubkeys, list.words, list.threads, list.hashtags)
+            Draft(tags = emptyList(), content = s.nip44Encrypt(privateJson, s.pubkeyHex)) { muteRepo.published(it, list) }
         }
     }
 
@@ -380,24 +381,38 @@ class SocialActionManager(
     }
 
     fun togglePin(eventId: String) {
-        if (pinRepo.isPinned(eventId)) {
-            pinRepo.unpinEvent(eventId)
-        } else {
-            pinRepo.pinEvent(eventId)
+        val s = getSigner() ?: return
+        val pin = !pinRepo.isPinned(eventId)
+        scope.launch {
+            ownLists.edit(s, Nip51.KIND_PIN_LIST) {
+                val now = pinRepo.getPinnedIds()
+                val ids = if (pin) now + eventId else now - eventId
+                if (ids == now) return@edit null
+                Draft(Nip51.buildPinListTags(ids, relayHints = eventRepo.getRelayHintsForEvents(ids)))
+            }
         }
-        publishPinList()
     }
 
-    private fun publishPinList() {
-        val s = getSigner() ?: return
-        val ids = pinRepo.getPinnedIds()
-        val hints = eventRepo.getRelayHintsForEvents(ids)
-        val tags = Nip51.buildPinListTags(ids, relayHints = hints)
-        scope.launch {
-            val event = s.signEvent(kind = Nip51.KIND_PIN_LIST, content = "", tags = tags)
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
+    /**
+     * Where to pay [pubkey]. Only from a profile whose signature was checked, so one that isn't
+     * here is asked for first: anyone could have written the address in an unchecked one.
+     */
+    private suspend fun lightningAddress(pubkey: String): Result<String> {
+        if (eventRepo.getProfileData(pubkey) == null) {
+            metadataFetcher.forceProfileFetch(pubkey)
+            withTimeoutOrNull(PROFILE_WAIT_MS) {
+                while (eventRepo.getProfileData(pubkey) == null) delay(50)
+            }
         }
+        val profile = eventRepo.getProfileData(pubkey) ?: return Result.failure(Exception(NO_PROFILE_FOR_ZAP))
+        val address = profile.lud16?.takeIf { it.isNotBlank() }
+            ?: return Result.failure(ZapRefusedException("This user has no lightning address"))
+        return Result.success(address)
     }
+
+    /** [lightningAddress], or null after telling the member why there is none. */
+    private suspend fun lightningAddressOrTell(pubkey: String): String? =
+        lightningAddress(pubkey).onFailure { _zapError.tryEmit(it.message.orEmpty()) }.getOrNull()
 
     fun deleteEvent(eventId: String, kind: Int) {
         val s = getSigner() ?: return
@@ -441,19 +456,17 @@ class SocialActionManager(
         @Suppress("NAME_SHADOWING")
         val isPrivate = isPrivate || eventRepo.isPrivate(event.id)
         val recipientPubkey = recipientOverride ?: event.pubkey
-        val profileData = eventRepo.getProfileData(recipientPubkey)
-        val lud16 = profileData?.lud16
-        if (lud16.isNullOrBlank()) {
-            _zapError.tryEmit("This user has no lightning address")
-            return
-        }
         // Reconnect wallet if credentials exist but not connected
         val wallet = getWalletProvider()
         if (wallet.hasConnection() && !wallet.isConnected.value) {
             wallet.connect()
         }
+        if (!beginZapOrTell(event.id)) return
         scope.launch {
-            runZap(event, amountMsats, message, isAnonymous, isPrivate, extraRelayHints, recipientPubkey, lud16, eventATag).fold(
+            zapping(event.id) {
+                val lud16 = lightningAddressOrTell(recipientPubkey) ?: return@zapping null
+                runZap(event, amountMsats, message, isAnonymous, isPrivate, extraRelayHints, recipientPubkey, lud16, eventATag)
+            }?.fold(
                 onSuccess = { recordZapSent(event, amountMsats, message, isAnonymous, isPrivate) },
                 onFailure = { e -> _zapError.tryEmit(e.message ?: "Zap failed") }
             )
@@ -467,12 +480,9 @@ class SocialActionManager(
      * out is recorded like any other.
      */
     suspend fun sendZapAndReport(event: NostrEvent, amountMsats: Long): Result<Unit> {
-        val profileData = eventRepo.getProfileData(event.pubkey)
-            ?: return Result.failure(Exception("Could not load recipient profile"))
-        val lud16 = profileData.lud16
-        if (lud16.isNullOrBlank()) {
-            return Result.failure(ZapRefusedException("This user has no lightning address"))
-        }
+        if (!beginZap(event.id)) return Result.failure(Exception(ZAP_ON_ITS_WAY))
+        // [zapping] ends what [beginZap] started. In two parts, since only the payment outlives the card.
+        val lud16 = zapping(event.id) { lightningAddress(event.pubkey) }.getOrElse { return Result.failure(it) }
         val wallet = getWalletProvider()
         // A race backstop: the card only offers this once a wallet is configured.
         if (!wallet.hasConnection()) {
@@ -483,9 +493,12 @@ class SocialActionManager(
         }
         // NIP-17 private reply targets stay private — see [sendZap].
         val isPrivate = eventRepo.isPrivate(event.id)
+        if (!beginZap(event.id)) return Result.failure(Exception(ZAP_ON_ITS_WAY))
         // On this scope, not the caller's: a zap in flight must outlive the card that asked for it.
         return scope.async {
-            runZap(event, amountMsats, message = "", isAnonymous = false, isPrivate = isPrivate, extraRelayHints = emptyList(), recipientPubkey = event.pubkey, lud16 = lud16, eventATag = null).fold(
+            zapping(event.id) {
+                runZap(event, amountMsats, message = "", isAnonymous = false, isPrivate = isPrivate, extraRelayHints = emptyList(), recipientPubkey = event.pubkey, lud16 = lud16, eventATag = null)
+            }.fold(
                 onSuccess = {
                     recordZapSent(event, amountMsats, message = "", isAnonymous = false, isPrivate = isPrivate)
                     Result.success(Unit)
@@ -503,7 +516,7 @@ class SocialActionManager(
     }
 
     /**
-     * One zap, receipt subscription through wallet payment. The subscriptions it
+     * One zap, receipt subscription through wallet payment, inside [zapping]. The subscriptions it
      * opens are closed when the zap fails; a payment that was sent but whose
      * answer was lost reports success so no caller asks for it twice.
      */
@@ -518,7 +531,6 @@ class SocialActionManager(
         lud16: String,
         eventATag: String?
     ): Result<Unit> {
-        _zapInProgress.value = _zapInProgress.value + event.id
         // Open receipt subscription BEFORE paying so we catch the 9735
         // even if the LNURL provider publishes it before NWC confirms
         val receiptSubId = if (eventATag != null) {
@@ -577,7 +589,6 @@ class SocialActionManager(
             extraRelayHints = extraRelayHints,
             eventCreatedAt = event.created_at
         )
-        _zapInProgress.value = _zapInProgress.value - event.id
         return result.fold(
             onSuccess = { Result.success(Unit) },
             onFailure = { e ->
@@ -602,26 +613,22 @@ class SocialActionManager(
         isAnonymous: Boolean = false,
         rumorId: String? = null
     ) {
-        val lud16 = eventRepo.getProfileData(pubkey)?.lud16
-        if (lud16.isNullOrBlank()) {
-            _zapError.tryEmit("This user has no lightning address")
-            return
-        }
         val wallet = getWalletProvider()
         if (wallet.hasConnection() && !wallet.isConnected.value) wallet.connect()
+        if (!beginZapOrTell(pubkey)) return
         scope.launch {
-            _zapInProgress.value = _zapInProgress.value + pubkey
-            val result = zapSender.sendZap(
-                recipientLud16 = lud16,
-                recipientPubkey = pubkey,
-                eventId = rumorId,
-                amountMsats = amountMsats,
-                message = message,
-                isAnonymous = isAnonymous,
-                isPrivate = false
-            )
-            _zapInProgress.value = _zapInProgress.value - pubkey
-            result.fold(
+            zapping(pubkey) {
+                val lud16 = lightningAddressOrTell(pubkey) ?: return@zapping null
+                zapSender.sendZap(
+                    recipientLud16 = lud16,
+                    recipientPubkey = pubkey,
+                    eventId = rumorId,
+                    amountMsats = amountMsats,
+                    message = message,
+                    isAnonymous = isAnonymous,
+                    isPrivate = false
+                )
+            }?.fold(
                 onSuccess = { _zapSuccess.tryEmit(pubkey) },
                 onFailure = { e ->
                     if (isPaymentInFlight(e)) {
@@ -681,31 +688,27 @@ class SocialActionManager(
         message: String = "",
         isAnonymous: Boolean = false
     ) {
-        val profileData = eventRepo.getProfileData(pollEvent.pubkey)
-        val lud16 = profileData?.lud16
-        if (lud16.isNullOrBlank()) {
-            _zapError.tryEmit("This user has no lightning address")
-            return
-        }
         val wallet = getWalletProvider()
         if (wallet.hasConnection() && !wallet.isConnected.value) {
             wallet.connect()
         }
+        if (!beginZapOrTell(pollEvent.id)) return
         scope.launch {
-            _zapInProgress.value = _zapInProgress.value + pollEvent.id
-            val receiptSubId = subscribeZapReceipt(pollEvent.id)
-            val pollOptionTag = listOf("poll_option", optionIndex.toString())
-            val result = zapSender.sendZap(
-                recipientLud16 = lud16,
-                recipientPubkey = pollEvent.pubkey,
-                eventId = pollEvent.id,
-                amountMsats = amountMsats,
-                message = message,
-                isAnonymous = isAnonymous,
-                extraTags = listOf(pollOptionTag)
-            )
-            _zapInProgress.value = _zapInProgress.value - pollEvent.id
-            result.fold(
+            var receiptSubId = ""
+            zapping(pollEvent.id) {
+                val lud16 = lightningAddressOrTell(pollEvent.pubkey) ?: return@zapping null
+                receiptSubId = subscribeZapReceipt(pollEvent.id)
+                val pollOptionTag = listOf("poll_option", optionIndex.toString())
+                zapSender.sendZap(
+                    recipientLud16 = lud16,
+                    recipientPubkey = pollEvent.pubkey,
+                    eventId = pollEvent.id,
+                    amountMsats = amountMsats,
+                    message = message,
+                    isAnonymous = isAnonymous,
+                    extraTags = listOf(pollOptionTag)
+                )
+            }?.fold(
                 onSuccess = {
                     _zapSuccess.tryEmit(pollEvent.id)
                 },
@@ -719,5 +722,13 @@ class SocialActionManager(
                 }
             )
         }
+    }
+
+    private companion object {
+        const val FOLLOWS = 3
+        const val PROFILE_WAIT_MS = 5_000L
+        const val ZAP_ON_ITS_WAY = "This zap is already on its way"
+        const val NO_PROFILE_FOR_ZAP =
+            "We couldn't load this person's Lightning address, so you can't zap them right now. Check your connection and try again."
     }
 }
