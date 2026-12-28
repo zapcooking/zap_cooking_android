@@ -236,7 +236,7 @@ class PlannerRepository(
     private fun isWanted(event: NostrEvent): Boolean =
         MealPlanEvents.weekIdFrom(event) != null && !isDeleted(event)
 
-    fun isDeleted(event: NostrEvent): Boolean = eventRepo.deletedEventsRepo?.isEventDeleted(event) == true
+    fun isDeleted(event: NostrEvent): Boolean = eventRepo.deletedEventsRepo?.isDeletedByAddress(event) == true
 
     /** Whether the cook has deleted this week since [version] was saved. */
     fun isDeleted(author: String, weekId: String, version: ListVersion): Boolean =

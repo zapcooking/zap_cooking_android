@@ -1142,6 +1142,8 @@
     <string name="error_search_hint">Search recipes, people, and notes</string>
     <string name="error_no_notifications">No notifications yet</string>
     <string name="error_no_messages">No messages yet</string>
+    <string name="signer_items_waiting">You may have private messages waiting. To open them, approve the request in your signer app. If nothing new shows up, it may be a private reply or reaction, which this version doesn\'t show when you use a signer app.</string>
+    <string name="signer_items_open">Open with signer app</string>
     <string name="error_send_message_hint">Send a message from someone\'s profile</string>
     <string name="loading_searching_profile">Searching for your profile…</string>
     <string name="loading_finding_friends">Finding your friends…</string>
@@ -1334,6 +1336,9 @@
     <string name="upload_video_format">Videos can be MP4 or MOV. Try another one.</string>
     <string name="error_poll_options">Poll needs at least 2 options</string>
     <string name="error_no_relays_connected">No relays connected — note was not published</string>
+    <string name="post_kept_not_sent">Your post wasn\'t published. We kept your text.</string>
+    <string name="post_kept_not_confirmed">We couldn\'t confirm that your post was published. We kept your text. Check your profile before posting it again.</string>
+    <string name="private_reply_kept_not_confirmed">We couldn\'t confirm that your private reply was sent. We kept your text. If you send it again, it may arrive twice.</string>
     <string name="error_draft_delete_failed">Couldn\'t clear draft</string>
 
     <!-- Wallet -->
@@ -1963,4 +1968,42 @@
     <string name="inbox_problem_relay_failed">We couldn\'t check the new inbox, so nothing was changed. Try again in a few minutes. If your signer app asks you to log in, approve it.</string>
     <string name="inbox_problem_not_signed">Your new inbox setting wasn\'t approved, so nothing was changed. Try again and approve it.</string>
     <string name="inbox_problem_not_saved">We couldn\'t confirm that your new inbox setting was saved. Try again.</string>
+
+    <!-- Changes to a group: what is being done, and why it did not go through -->
+    <string name="room_change_busy_edit">Saving changes…</string>
+    <string name="room_change_busy_role">Saving role…</string>
+    <string name="room_change_busy_remove">Removing…</string>
+    <string name="room_change_busy_invite">Creating invite code…</string>
+    <string name="room_change_busy_leave">Leaving group…</string>
+    <string name="room_change_busy_delete">Deleting group…</string>
+    <string name="room_change_busy_create">Creating group…</string>
+    <string name="room_change_edit_failed">Couldn\'t save the group\'s details</string>
+    <string name="room_change_role_failed">Couldn\'t change the role</string>
+    <string name="room_change_remove_failed">Couldn\'t remove %1$s</string>
+    <string name="room_change_invite_failed">Couldn\'t create an invite code</string>
+    <string name="room_change_leave_failed">Couldn\'t leave the group</string>
+    <string name="room_change_delete_failed">Couldn\'t delete the group</string>
+    <string name="room_change_create_failed">Couldn\'t create the group</string>
+    <string name="room_change_new_details_failed">Your group was created, but its details weren\'t saved</string>
+    <string name="room_change_new_details_unsure">Your group was created, but its details may not have been saved</string>
+    <string name="room_change_unsure">We\'re not sure that worked</string>
+    <string name="room_change_not_sent">We couldn\'t connect or sign in to the group\'s relay. Nothing was changed.</string>
+    <string name="room_change_new_details_not_sent">We couldn\'t connect or sign in to the group\'s relay to save them.</string>
+    <string name="room_change_not_signed">The request wasn\'t signed, so it wasn\'t sent. Nothing was changed.</string>
+    <string name="room_change_new_details_not_signed">The request wasn\'t signed, so the details weren\'t sent.</string>
+    <string name="room_change_refused">The group\'s relay said no. Its reason: “%1$s”</string>
+    <string name="room_change_refused_no_reason">The group\'s relay said no and didn\'t give a reason.</string>
+    <string name="room_change_not_made">We checked, and it didn\'t go through.</string>
+    <string name="room_change_edit_unsure">The group\'s relay didn\'t answer. The old details may still be in place.</string>
+    <string name="room_change_role_unsure">The group\'s relay didn\'t answer. The role may not have changed.</string>
+    <string name="room_change_remove_unsure">The group\'s relay didn\'t answer. We don\'t know if %1$s was removed.</string>
+    <string name="room_change_invite_unsure">The group\'s relay didn\'t answer, so we don\'t have a code to share.</string>
+    <string name="room_change_leave_unsure">The group\'s relay didn\'t answer. You may still be in the group, so we\'ve kept it on this phone.</string>
+    <string name="room_change_delete_unsure">The group\'s relay didn\'t answer. The group may still exist.</string>
+    <string name="room_change_join_unsure">The group\'s relay didn\'t answer. We don\'t know if you\'re in the group, so we haven\'t added it to this phone.</string>
+    <string name="room_change_create_unsure">The group\'s relay didn\'t answer. Your group may or may not have been created. The Try again button won\'t make a second one.</string>
+    <string name="room_change_new_details_no_answer">The group\'s relay didn\'t answer.</string>
+    <string name="room_change_leave_phone_only">You can also remove the group from this phone only. That won\'t take you out of the group.</string>
+    <string name="room_change_remove_from_phone">Remove from this phone</string>
+    <string name="room_change_try_again">Try again</string>
 </resources>

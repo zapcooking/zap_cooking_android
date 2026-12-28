@@ -14,6 +14,20 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
+/** The saved settings, or null when they were never known. */
+internal fun GroupMetaEntity.settings(): Nip29.GroupSettings? =
+    if (settingsKnown) Nip29.GroupSettings(isPrivate, isClosed, isRestricted, isHidden) else null
+
+internal fun GroupMetaEntity.withSettings(settings: Nip29.GroupSettings?): GroupMetaEntity =
+    if (settings == null) copy(settingsKnown = false)
+    else copy(
+        settingsKnown = true,
+        isPrivate = settings.isPrivate,
+        isClosed = settings.isClosed,
+        isRestricted = settings.isRestricted,
+        isHidden = settings.isHidden
+    )
+
 class GroupPersistence {
     private val metaBox: Box<GroupMetaEntity> = WispObjectBox.store.boxFor(GroupMetaEntity::class.java)
     private val msgBox: Box<GroupMessageEntity> = WispObjectBox.store.boxFor(GroupMessageEntity::class.java)
@@ -46,10 +60,7 @@ class GroupPersistence {
         val name: String?,
         val picture: String?,
         val about: String?,
-        val isPrivate: Boolean,
-        val isClosed: Boolean,
-        val isRestricted: Boolean,
-        val isHidden: Boolean,
+        val settings: Nip29.GroupSettings?,
         val admins: List<String>,
         val members: List<String>,
         val lastMessageAt: Long,
@@ -82,10 +93,7 @@ class GroupPersistence {
                     name = meta.name,
                     picture = meta.picture,
                     about = meta.about,
-                    isPrivate = meta.isPrivate,
-                    isClosed = meta.isClosed,
-                    isRestricted = meta.isRestricted,
-                    isHidden = meta.isHidden,
+                    settings = meta.settings(),
                     admins = admins,
                     members = members,
                     // Derive lastMessageAt from newest stored message; fall back to stored value
@@ -116,14 +124,10 @@ class GroupPersistence {
                     name = room.metadata?.name,
                     picture = room.metadata?.picture,
                     about = room.metadata?.about,
-                    isPrivate = room.metadata?.isPrivate ?: false,
-                    isClosed = room.metadata?.isClosed ?: false,
-                    isRestricted = room.metadata?.isRestricted ?: false,
-                    isHidden = room.metadata?.isHidden ?: false,
                     adminsJson = json.encodeToString(room.admins),
                     membersJson = json.encodeToString(room.members),
                     lastMessageAt = room.lastMessageAt
-                ))
+                ).withSettings(room.metadata?.settings))
             } catch (e: Exception) {
                 Log.w("GroupPersistence", "upsertRoomMeta failed: ${e.message}")
             }

@@ -1,6 +1,5 @@
 package cooking.zap.app.viewmodel
 
-import android.util.LruCache
 import cooking.zap.app.mealplan.MealPlanEvents
 import cooking.zap.app.mealplan.MealPlanGeneration
 import cooking.zap.app.mealplan.PlannerLogic
@@ -16,14 +15,16 @@ import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.SignerCancelledException
 import cooking.zap.app.relay.OutboxRouter
 import cooking.zap.app.relay.OwnRecordReader
+import cooking.zap.app.relay.OwnRecordRelays
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
+import cooking.zap.app.relay.relayListsFor
+import cooking.zap.app.repo.DeletedEventsRepository
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.mealplan.PlanCombine
 import cooking.zap.app.repo.ListVersion
 import cooking.zap.app.repo.PlannerRepository
 import cooking.zap.app.repo.PlannerRepository.NotSaved
-import cooking.zap.app.repo.RelayListRepository
 import cooking.zap.app.repo.UnsentGroceryStore
 import cooking.zap.app.repo.UnsentPlan
 import cooking.zap.app.repo.UnsentPlans
@@ -260,7 +261,7 @@ class PlannerLoadTest {
     }
 
     private fun connect() = runBlocking {
-        pool = RelayPool(null)
+        pool = RelayPool()
         val client = OkHttpClient.Builder().addInterceptor { c ->
             c.proceed(
                 c.request().newBuilder().url(server.url("/" + c.request().url.host))
@@ -275,22 +276,19 @@ class PlannerLoadTest {
 
     // ---- the app ------------------------------------------------------------
 
-    private fun router(): OutboxRouter {
-        val type = Class.forName("sun.misc.Unsafe")
-        val unsafe = type.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
-        val lists = type.getMethod("allocateInstance", Class::class.java)
-            .invoke(unsafe, RelayListRepository::class.java) as RelayListRepository
-        RelayListRepository::class.java.getDeclaredField("cache").apply { isAccessible = true }
-            .set(lists, LruCache<String, List<RelayConfig>>(1))
-        return OutboxRouter(pool, lists)
-    }
+    /** Whose relay lists the phone knows. */
+    private var relayListsKnown = relayListsFor()
+    private fun router() = OutboxRouter(pool, relayListsKnown)
 
     private lateinit var repo: PlannerRepository
     @Volatile private var storageFails = false
 
-    private fun planner(): PlannerViewModel {
+    /** Where the app's other screens put what they receive. */
+    private lateinit var events: EventRepository
+
+    private fun planner(deleted: DeletedEventsRepository = deletedEventsForTest()): PlannerViewModel {
         if (!::pool.isInitialized) connect()
-        repo = plannerRepository()
+        repo = plannerRepository(deleted)
         return PlannerViewModel().also { vm ->
             viewModels += vm
             bind(vm)
@@ -315,14 +313,14 @@ class PlannerLoadTest {
     }
 
     /** The app is closed and opened again. */
-    private suspend fun reopen(old: PlannerViewModel): PlannerViewModel {
+    private suspend fun reopen(old: PlannerViewModel, deleted: DeletedEventsRepository = deletedEventsForTest()): PlannerViewModel {
         delay(300) // what was just changed reaches the phone
         old.clear()
-        return planner()
+        return planner(deleted)
     }
 
-    private fun plannerRepository() = PlannerRepository(
-        pool, router(), EventRepository().also { it.deletedEventsRepo = deletedEventsForTest() },
+    private fun plannerRepository(deleted: DeletedEventsRepository = deletedEventsForTest()) = PlannerRepository(
+        pool, router(), EventRepository().also { it.deletedEventsRepo = deleted; events = it },
         readTimeouts = OwnRecordReader.Timeouts(connectMs = 1_000, silentMs = 1_500, slowGraceMs = 400, downGraceMs = 100),
         userPubkeyProvider = { signedIn.pubkeyHex },
         signerProvider = { signedIn },
@@ -492,6 +490,41 @@ class PlannerLoadTest {
         modes[urls[2]] = Mode.SILENT
         val vm = planner()
         assertTrue(open(vm) is PlannerWeekState.Empty)
+    }
+
+    /** That list could be anyone's, and its one relay says there is no plan. */
+    @Test
+    fun uncheckedRelayList_itsRelayCantSayTheWeekIsEmpty() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        relayListsKnown = relayListsFor(me.pubkeyHex, unchecked = "wss://bad.example.com")
+        val vm = planner()
+        setAll(Mode.SILENT)
+        open(vm)
+        assertCantTouch(vm)
+        assertEquals(emptyList<String>(), saved(url = "wss://bad.example.com"))
+    }
+
+    /** The same relay also sent a blocked list that shuts out the genuine ones. */
+    @Test
+    fun uncheckedRelayList_whileTheCooksRelaysAreBlocked_theWeekIsNotEmpty() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        relayListsKnown = relayListsFor(me.pubkeyHex, unchecked = "wss://bad.example.com")
+        connect()
+        pool.updateBlockedUrls(OwnRecordRelays.BUILT_IN)
+        val vm = planner()
+        open(vm)
+        assertCantTouch(vm)
+        assertEquals(emptyList<String>(), saved(url = "wss://bad.example.com"))
+    }
+
+    @Test
+    fun checkedRelayList_aNewCookCanStartAPlan() = runBlocking {
+        relayListsKnown = relayListsFor(me.pubkeyHex)
+        val vm = planner()
+        assertTrue(open(vm) is PlannerWeekState.Empty)
+        assertTrue(add(vm, "tue", "Soup"))
+        saveNow(vm)
+        assertEquals(listOf("Soup"), saved())
     }
 
     @Test
@@ -2186,5 +2219,24 @@ class PlannerLoadTest {
         assertTrue(vm.isDirty(week))
         goOnline()
         awaitSaved("Cod", "Soup", "Tacos", "Pizza")
+    }
+
+    // ---- the member's own deletions --------------------------------------
+
+    @Test
+    fun ownDeletionByAddress_staysAfterARestart_andALaterVersionComesBack() = runBlocking {
+        val storage = PhoneStorage()
+        val old = plan(1_760_000_000, me, "mon" to "Cod")
+        onPhone += old
+        save(old)
+        val first = planner(deletedEventsForTest(storage))
+        // No relay has the deletion: only the phone's own record says so.
+        events.addEvent(MealPlanEvents.createDeletionEvent(me, week, createdAt = 1_760_000_050))
+        assertTrue(open(first) is PlannerWeekState.Empty)
+        val vm = reopen(first, deletedEventsForTest(storage))
+        assertTrue("came back after a restart", open(vm) is PlannerWeekState.Empty)
+        save(plan(1_760_000_100, me, "mon" to "Cod", "tue" to "Soup"))
+        refresh(vm)
+        assertEquals(listOf("Cod", "Soup"), shown(vm))
     }
 }
