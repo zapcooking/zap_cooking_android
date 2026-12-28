@@ -5,8 +5,6 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.SavedStateHandle
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.Nip37
@@ -34,7 +32,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
@@ -65,7 +62,7 @@ class WaitingDraftsTest {
     }
     private val waiting = WaitingDrafts(app)
     private val relays = FakeRelays()
-    private val screens = mutableListOf<ViewModel>()
+    private val ownWork = OwnWork(this)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     @Volatile private var account: String? = ann.pubkeyHex
     private val sender = WaitingDraftSender(waiting, relays.pool, scope, Dispatchers.Default) { account }
@@ -79,11 +76,11 @@ class WaitingDraftsTest {
     }
 
     @After fun down() {
-        screens.forEach { it.viewModelScope.cancel() }
-        scope.cancel()
+        ownWork.of("scope", scope)
+        ownWork.cancel()
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private fun connect() {
@@ -99,7 +96,7 @@ class WaitingDraftsTest {
         init(ProfileRepository(app), ContactRepository(app), relays.pool, EventRepository())
         // As the app does once it's open: a draft is deleted when a relay has its post.
         showKeptPosts(ann, relays.pool, DeletedEventsRepository(app, ann.pubkeyHex))
-        screens += this
+        ownWork.of(this)
     }
 
     /** Writes an answer and leaves the composer. */
@@ -117,7 +114,7 @@ class WaitingDraftsTest {
 
     private fun drafts() = relays.published.map { it.second }.filter { it.kind == Nip37.KIND_DRAFT }
 
-    private fun list(signer: NostrSigner = ann, vm: DraftsViewModel = DraftsViewModel(app).also { screens += it }): DraftsViewModel {
+    private fun list(signer: NostrSigner = ann, vm: DraftsViewModel = DraftsViewModel(app).also { ownWork.of(it) }): DraftsViewModel {
         vm.loadDrafts(relays.pool, signer)
         return vm
     }
@@ -243,7 +240,7 @@ class WaitingDraftsTest {
             override fun write(author: String, text: String?) {}
         }
         val vm = ComposeViewModel(app, SavedStateHandle(), KeyRepository(app), BlossomRepository(app, ann.pubkeyHex), store) { id, _ -> "$id" }
-        screens += vm
+        ownWork.of(vm)
         vm.showKeptPosts(signer, relays.pool, DeletedEventsRepository(app, ann.pubkeyHex))
         vm.keptPosts.ready(ann.pubkeyHex)
         return vm
