@@ -25,6 +25,8 @@ internal class FakeSocketClient(
 
 internal class FakeSocket(private val request: Request, val listener: WebSocketListener) : WebSocket {
     val sent = CopyOnWriteArrayList<String>()
+    @Volatile var cancelled = false
+        private set
 
     /** What OkHttp does once the relay has answered the handshake. */
     fun open() = listener.onOpen(
@@ -35,7 +37,9 @@ internal class FakeSocket(private val request: Request, val listener: WebSocketL
     override fun send(text: String): Boolean = sent.add(text)
     override fun send(bytes: ByteString): Boolean = true
     override fun close(code: Int, reason: String?): Boolean = true
-    override fun cancel() = Unit
+    override fun cancel() {
+        cancelled = true
+    }
     override fun queueSize(): Long = 0
     override fun request(): Request = request
 }

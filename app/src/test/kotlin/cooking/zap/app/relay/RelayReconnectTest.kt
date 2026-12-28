@@ -14,6 +14,7 @@ import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -121,6 +122,58 @@ class RelayReconnectTest {
         assertTrue("waited $waited ms", waited in 2_990..9_000)
         client.sockets[1].open()
         assertTrue(relay.isConnected)
+    }
+
+    private fun impatientRelay(client: OkHttpClient, url: String = "wss://one.example") =
+        Relay(RelayConfig(url), client, scope, ReconnectWait(firstMs = 50), openWithinMs = 1_000).also { relays += it }
+
+    @Test
+    fun aConnectionThatIsNeverAnswered_isGivenUp_andTriedAgain() {
+        val client = FakeSocketClient()
+        val relay = impatientRelay(client)
+        val states = states(relay)
+        relay.connect()
+
+        assertTrue(waitUntil { client.sockets.size == 2 })
+        val (first, second) = client.sockets
+        assertTrue(waitUntil { first.cancelled })
+        // The answer comes after all, but too late.
+        first.open()
+        assertFalse(relay.isConnected)
+        second.open()
+
+        // And one that opened in time is left alone.
+        Thread.sleep(1_500)
+        assertTrue(relay.isConnected)
+        assertFalse(second.cancelled)
+        assertEquals(2, client.sockets.size)
+        assertEquals(listOf(false, true), states.toList())
+    }
+
+    @Test
+    fun aServerThatNeverAnswers_isAskedAgain() {
+        // The app's own client, so this also shows that nothing in it ends the wait.
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {}))
+        server.start()
+        val relay = impatientRelay(Relay.createClient(), "ws://${server.hostName}:${server.port}")
+
+        relay.connect()
+
+        assertTrue(waitUntil { relay.isConnected })
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun givingUp_leavesARelayAloneThatWasLetGo() {
+        val client = FakeSocketClient()
+        val relay = impatientRelay(client)
+        relay.connect()
+        assertTrue(waitUntil { client.sockets.size == 1 })
+        relay.disconnect()
+
+        Thread.sleep(1_500)
+        assertEquals(1, client.sockets.size)
     }
 
     @Test
