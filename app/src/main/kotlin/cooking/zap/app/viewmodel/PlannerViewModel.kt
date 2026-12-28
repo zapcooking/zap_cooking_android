@@ -12,6 +12,7 @@ import cooking.zap.app.mealplan.Schema
 import cooking.zap.app.mealplan.Week
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.repo.AskedAbout
 import cooking.zap.app.repo.ListVersion
 import cooking.zap.app.repo.PlannerRepository
 import cooking.zap.app.repo.PlannerRepository.Found
@@ -180,6 +181,8 @@ class PlannerViewModel : ViewModel() {
         var earlier: UnsentPlan? = null
         /** What the cook has to choose about. */
         var choice: Choice? = null
+        /** [choice] is from before the app closed, and hasn't been compared with relays since. */
+        var recheck = false
         /** The last save signed. Sent again as it is while the week stays the same, so the signer isn't asked again. */
         var signed: Signed? = null
         /** The next of [resendMs]. */
@@ -336,7 +339,9 @@ class PlannerViewModel : ViewModel() {
                 val loaded = _weeks.value
                     .filterValues { it !is PlannerWeekState.Loading && it !is PlannerWeekState.LoadFailed }.keys
                 val unsaved = if (force) emptySet() else weekIds.filterTo(HashSet(), ::hasUnsavedEdit)
-                PlannerLogic.fetchTargets(weekIds, loaded, unsaved, force)
+                // Unsaved weeks are checked when they're saved, but not while the cook has to choose.
+                val recheck = weekIds.filter { records[it]?.recheck == true }
+                (PlannerLogic.fetchTargets(weekIds, loaded, unsaved, force) + recheck).distinct()
                     .onEach { id -> if (id !in loaded) putWeek(id, PlannerWeekState.Loading) }
                     .also { ids ->
                         refreshing = ids.filterTo(HashSet()) { it in loaded }
@@ -398,12 +403,15 @@ class PlannerViewModel : ViewModel() {
                 return
             }
             _staleWeeks.value -= weekId
+            record.recheck = false
             if (record.saving) return
+            if (isStillAsked(weekId, record, version)) return
             // Only the phone has this one, and it's a save no relay confirmed. That doesn't make it saved.
             if (result is MealPlanFetchResult.Ok && !result.onRelay && record.sent.any { it.version == version }) return
             when {
                 !version.isNewerThan(record.shown) -> {
                     forgetNewer(weekId)
+                    remember()
                     addEarlier(weekId, record)
                 }
                 result is MealPlanFetchResult.Ok ->
@@ -487,6 +495,24 @@ class PlannerViewModel : ViewModel() {
         weekId in _refreshingWeeks.value || weekId in _newerVersions.value
 
     /**
+     * Whether what the cook is choosing about still stands, now that relays have [version].
+     * Only a newer one from somewhere else, or deleting the week, takes its place. An earlier save
+     * from here can turn up too, but holds none of it: that one is saved over once they've
+     * chosen. Call with [lock] held.
+     */
+    private fun isStillAsked(weekId: String, record: WeekRecord, version: ListVersion): Boolean {
+        val about = record.choice?.newer ?: return false
+        return stands(weekId, about, version, record.sent + record.earlier?.sent.orEmpty())
+    }
+
+    /** See [isStillAsked]. [sent] is what was sent from here. */
+    private fun stands(weekId: String, about: Found.Newer, version: ListVersion, sent: List<SentPlan>): Boolean {
+        val author = boundAccountKey ?: return false
+        if (!about.deleted && repo?.isDeleted(author, weekId, about.version) == true) return false
+        return !version.isNewerThan(about.version) || sent.any { it.version == version }
+    }
+
+    /**
      * Take in what relays have now. False when the cook's changes can't go on top of it, and so
      * can't be saved: [unsaved] or [newerVersions] says why. Call with [lock] held.
      */
@@ -497,32 +523,26 @@ class PlannerViewModel : ViewModel() {
                 return false
             }
             is Found.Locked -> {
+                if (isStillAsked(weekId, record, found.version)) return false
+                record.choice = null
                 hold(weekId, NewerVersion())
+                remember()
                 return false
             }
             Found.Same -> Unit
             is Found.Newer -> if (found.deleted || found.version.isNewerThan(record.shown)) {
                 val mine = PlannerLogic.planOf(_weeks.value[weekId]) ?: return false
-                // An earlier save from here turned up. It holds none of what the cook is choosing
-                // about, so the choice stands, and is saved over it.
-                if (record.choice?.aboutEarlier == false && record.sent.any { it.version == found.version }) return false
+                if (isStillAsked(weekId, record, found.version)) return false
                 if (found.readOnly) {
                     record.choice = null
                     hold(weekId, NewerVersion(other = found.plan))
+                    remember()
                     return false
                 }
-                val combined = PlanCombine.combine(
-                    // What an older app left here was deleted with the rest, whether or not a relay ever had it.
-                    base = record.unchecked?.takeIf { found.deleted } ?: record.base ?: Schema.createEmptyMealPlan(weekId),
-                    mine = mine,
-                    newer = found.plan,
-                    version = found.version,
-                    sent = record.sent,
-                    shownAsSaved = record.unchecked,
-                )
+                val combined = combine(weekId, record, mine, found)
                 if (combined.conflicts.isNotEmpty()) {
-                    record.choice = Choice(found, combined)
-                    hold(weekId, NewerVersion(combined.mine, combined.newer, combined.conflicts))
+                    ask(weekId, record, found, combined)
+                    remember()
                     return false
                 }
                 accept(weekId, record, found, combined.mine, combined.mineChanged)
@@ -532,13 +552,51 @@ class PlannerViewModel : ViewModel() {
         return addEarlier(weekId, record)
     }
 
+    private fun combine(weekId: String, record: WeekRecord, mine: Schema.MealPlan, found: Found.Newer) = PlanCombine.combine(
+        // What an older app left here was deleted with the rest, whether or not a relay ever had it.
+        base = record.unchecked?.takeIf { found.deleted } ?: record.base ?: Schema.createEmptyMealPlan(weekId),
+        mine = mine,
+        newer = found.plan,
+        version = found.version,
+        sent = record.sent,
+        shownAsSaved = record.unchecked,
+    )
+
+    /** Call with [lock] held. */
+    private fun ask(weekId: String, record: WeekRecord, found: Found.Newer, combined: PlanCombine.Combined) {
+        record.choice = Choice(found, combined)
+        hold(weekId, NewerVersion(combined.mine, combined.newer, combined.conflicts))
+    }
+
     /**
      * Put [WeekRecord.earlier] on top of the week on screen. False when the cook has to choose
      * first. Call with [lock] held.
      */
     private fun addEarlier(weekId: String, record: WeekRecord): Boolean {
-        val earlier = record.earlier ?: return true
+        var earlier = record.earlier ?: return true
         val later = PlannerLogic.planOf(_weeks.value[weekId]) ?: return false
+        // What the cook was choosing about when the app closed.
+        val about = earlier.askedAbout?.let(::found)
+        val stands = about != null && about.version != record.shown && stands(weekId, about, record.shown, earlier.sent)
+        if (earlier.onlyAsks && !stands) {
+            record.earlier = earlier.earlier
+            remember()
+            return addEarlier(weekId, record)
+        }
+        if (about != null && earlier.onlyAsks) {
+            // Back to what the week was then, so that everything changed since is the cook's.
+            record.edits++
+            record.shown = earlier.version
+            record.base = earlier.base
+            record.unchecked = earlier.unchecked
+            record.sent = (earlier.sent + record.sent).distinctBy { it.version }.takeLast(SENT_KEPT)
+            record.earlier = earlier.earlier
+            return takeNewest(weekId, record, about)
+        }
+        if (!stands) {
+            earlier = earlier.copy(askedAbout = null)
+            record.earlier = earlier
+        }
         // Unsaved until these are too, even if nothing else is.
         record.edits++
         // First on what relays had, since they may have some of it already. What the cook has
@@ -569,14 +627,17 @@ class PlannerViewModel : ViewModel() {
     }
 
     /**
-     * Its changes are in the week on screen now. Any it was itself waiting to be combined with
-     * are next. Call with [lock] held.
+     * Its changes are in the week on screen now. If the cook was choosing about something then,
+     * only that question is left of it. If not, any it was itself waiting to be combined with are
+     * next. Call with [lock] held.
      */
     private fun tookEarlier(record: WeekRecord) {
         val earlier = record.earlier ?: return
-        record.earlier = earlier.earlier
+        record.earlier = if (earlier.askedAbout != null) earlier.copy(onlyAsks = true) else earlier.earlier
         record.sent = (earlier.sent.filter { it.version.isNewerThan(record.shown) } + record.sent).takeLast(SENT_KEPT)
     }
+
+    private fun found(about: AskedAbout) = Found.Newer(about.plan, readOnly = false, about.version, about.deleted)
 
     /** Call with [lock] held. */
     private fun hold(weekId: String, newer: NewerVersion) {
@@ -646,6 +707,8 @@ class PlannerViewModel : ViewModel() {
             val record = records[weekId] ?: return
             val choice = record.choice ?: return
             record.refused = false
+            // The save checks relays.
+            record.recheck = false
             if (choice.aboutEarlier) tookEarlier(record)
             then(choice.newer, choice.both)
         }
@@ -999,7 +1062,11 @@ class PlannerViewModel : ViewModel() {
         if (!restored) return
         val weeks = records.filterValues { it.dirty }.mapNotNull { (id, record) ->
             PlannerLogic.planOf(_weeks.value[id])?.let {
-                UnsentPlan(id, it, record.base, record.shown, record.sent, record.unchecked, record.earlier)
+                val about = record.choice?.takeIf { choice -> !choice.aboutEarlier }?.newer
+                UnsentPlan(
+                    id, it, record.base, record.shown, record.sent, record.unchecked, record.earlier,
+                    about?.let { a -> AskedAbout(a.version, a.plan, a.deleted) },
+                )
             }
         }
         repo?.keepUnsent(author, UnsentPlans(weeks, unchecked))
@@ -1019,7 +1086,6 @@ class PlannerViewModel : ViewModel() {
             val unsent = r.readUnsent(author) ?: return
             synchronized(lock) {
                 if (startedIn != generation) return
-                restored = true
                 unchecked = unsent.unchecked
                 for (week in unsent.weeks) {
                     val changed = records[week.weekId]?.takeIf { it.dirty }
@@ -1029,7 +1095,7 @@ class PlannerViewModel : ViewModel() {
                         if (changed.choice == null) addEarlier(week.weekId, changed)
                         continue
                     }
-                    records[week.weekId] = WeekRecord().apply {
+                    val record = WeekRecord().apply {
                         edits = 1
                         shown = week.version
                         base = week.base
@@ -1037,8 +1103,20 @@ class PlannerViewModel : ViewModel() {
                         this.unchecked = week.unchecked
                         earlier = week.earlier
                     }
+                    records[week.weekId] = record
                     putWeek(week.weekId, PlannerLogic.afterMutation(week.mine))
+                    // The same question as before, whatever relays have now.
+                    val about = week.askedAbout?.let(::found)
+                    val combined = about?.let { combine(week.weekId, record, week.mine, it) }
+                    if (about != null && combined != null && combined.conflicts.isNotEmpty()) {
+                        ask(week.weekId, record, about, combined)
+                    } else {
+                        addEarlier(week.weekId, record)
+                    }
+                    record.recheck = record.choice != null
                 }
+                // Only now, or a part of them could replace all of them on the phone.
+                restored = true
                 remember()
             }
         }
