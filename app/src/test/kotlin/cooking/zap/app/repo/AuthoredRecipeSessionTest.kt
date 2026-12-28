@@ -40,7 +40,7 @@ class AuthoredRecipeSessionTest {
     private val bob = "b".repeat(64)
 
     private fun repo(): RecipeRepository {
-        val pool = RelayPool(null)
+        val pool = RelayPool()
         return RecipeRepository(
             relayPool = pool,
             eventRepo = EventRepository(),

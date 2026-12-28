@@ -57,6 +57,7 @@ import cooking.zap.app.R
 import cooking.zap.app.ui.util.GifToMp4Converter
 import cooking.zap.app.ui.util.MediaCompressor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -76,6 +77,13 @@ private val NOSTR_URI_REGEX = Regex("nostr:(npub1[a-z0-9]{58}|nprofile1[a-z0-9]+
 // Matches bare bech32 IDs not already preceded by "nostr:" or embedded in a URL
 private val BARE_BECH32_REGEX = Regex("(?<!nostr:)(?<![a-z0-9/.:#])((note1|nevent1|npub1|nprofile1|naddr1)[a-z0-9]{10,})")
 private val HASHTAG_REGEX = Regex("(?:^|(?<=\\s))#([\\p{L}\\p{M}0-9_]+)")
+
+/** What the member is told about a post that was kept. */
+internal fun keptPostText(post: cooking.zap.app.repo.KeptPost): Int = when {
+    post.state != cooking.zap.app.repo.KeptPost.State.NOT_CONFIRMED -> R.string.post_kept_not_sent
+    post.privateReply -> R.string.private_reply_kept_not_confirmed
+    else -> R.string.post_kept_not_confirmed
+}
 
 /** Tracks an inserted @mention as a range in the compose text, mapped to its pubkey. */
 data class Mention(val start: Int, val end: Int, val pubkey: String)
@@ -309,6 +317,10 @@ internal fun restoreSkipsPendingPublishDraft(dTag: String?, pendingPublishDraftI
 
 private fun restoreMentionsFromState(state: SavedStateHandle): List<Mention> {
     val raw = state.get<Array<String>>("draft_mentions") ?: return emptyList()
+    return parseMentions(raw.asList())
+}
+
+private fun parseMentions(raw: List<String>): List<Mention> {
     return raw.mapNotNull { entry ->
         val parts = entry.split(',', limit = 3)
         if (parts.size != 3) return@mapNotNull null
@@ -318,10 +330,32 @@ private fun restoreMentionsFromState(state: SavedStateHandle): List<Mention> {
     }
 }
 
-class ComposeViewModel(app: Application, private val savedStateHandle: SavedStateHandle) : AndroidViewModel(app) {
-    private val keyRepo = KeyRepository(app)
+class ComposeViewModel internal constructor(
+    app: Application,
+    private val savedStateHandle: SavedStateHandle,
+    private val keyRepo: KeyRepository,
+    val blossomRepo: BlossomRepository,
+    keptStore: cooking.zap.app.repo.UnsentGroceryStore,
+    confirmMs: Long = 10_000,
+    /** The app's texts. */
+    private val words: (Int, String?) -> String,
+) : AndroidViewModel(app) {
+    private fun words(id: Int): String = words(id, null)
+
+    constructor(app: Application, savedStateHandle: SavedStateHandle) : this(app, savedStateHandle, KeyRepository(app))
+
+    private constructor(app: Application, savedStateHandle: SavedStateHandle, keyRepo: KeyRepository) : this(
+        app, savedStateHandle, keyRepo, BlossomRepository(app, keyRepo.getPubkeyHex()),
+        cooking.zap.app.repo.EncryptedUnsentGroceryStore(app, "wisp_kept_posts"),
+        words = { id, detail -> if (detail == null) app.getString(id) else app.getString(id, detail) },
+    )
+
     private val interfacePrefs = InterfacePreferences(app)
-    val blossomRepo = BlossomRepository(app, keyRepo.getPubkeyHex())
+
+    /** Published posts that no relay is known to have yet. */
+    val keptPosts = cooking.zap.app.repo.KeptPosts(keptStore, viewModelScope, confirmMs).also {
+        it.onConfirmed = { owner, post, sentNow -> viewModelScope.launch { postConfirmed(owner, post, sentNow) } }
+    }
 
     // Local, instant last-draft cache so a fresh composer can restore immediately without a
     // relay round-trip (which is too slow/racy right after saving). Survives clear() and cold
@@ -458,7 +492,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     /** Called by ComposeScreen when the screen mounts with [replyTo]; auto-enables
      *  + locks the private toggle if [replyTo] is itself a private reply we received. */
     fun configureForReply(replyTo: NostrEvent?) {
-        val isReplyingToPrivate = replyTo != null && eventRepo?.isPrivate(replyTo.id) == true
+        // A restored post keeps its own setting.
+        val isReplyingToPrivate = replyTo != null && (keptPrivateLock || eventRepo?.isPrivate(replyTo.id) == true)
         _privateReplyLocked.value = isReplyingToPrivate
         if (isReplyingToPrivate) applyScheduleOptions(scheduleOptions().withPrivateReply(true))
     }
@@ -833,6 +868,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     private var mentionStartIndex: Int = -1
     private var countdownJob: Job? = null
     private var pendingPublish: (() -> Unit)? = null
+    private var pendingOwner: PublishOwner? = null
 
     /**
      * Editor-session token. Bumped by everything that starts a new editor session — [clear]
@@ -843,7 +879,18 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     private var composeSession = 0L
 
     /** Who a publish belongs to, captured when it's queued — never re-read at completion. */
-    private class PublishOwner(val draftId: String?, val session: Long)
+    private class PublishOwner(
+        val draftId: String?,
+        val session: Long,
+        val pubkey: String,
+        val keptId: String,
+        /** The editor held a kept post, which this try took the place of. */
+        val wasKept: Boolean,
+        val progress: cooking.zap.app.repo.PostProgress,
+    ) {
+        /** The post was turned down before anything was signed or sent, and the composer says why. */
+        var refused = false
+    }
 
     /**
      * Everything publishNote builds the event from besides the text, snapshotted when the post is
@@ -1038,7 +1085,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     val restoredDraft: StateFlow<Boolean> = _restoredDraft
 
     private fun syncRestoredDraft() {
-        _restoredDraft.value = restoredDraftId != null && currentDraftId == restoredDraftId
+        _restoredDraft.value = editorKeptId != null || restoredDraftId != null && currentDraftId == restoredDraftId
     }
 
     fun init(
@@ -1061,6 +1108,14 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         // Forward candidates from search repo
         viewModelScope.launch {
             mentionSearchRepo!!.candidates.collect { _mentionCandidates.value = it }
+        }
+        // From the start, so an answer that comes at once, or late, isn't missed.
+        viewModelScope.launch(Dispatchers.Default, CoroutineStart.UNDISPATCHED) {
+            relayPool.publishResults.collect { if (it.accepted) keptPosts.confirmed(it.eventId) }
+        }
+        // The member's profile shows the post: a relay has it, though its answer was lost.
+        viewModelScope.launch(Dispatchers.Default, CoroutineStart.UNDISPATCHED) {
+            relayPool.relayEvents.collect { keptPosts.confirmed(it.event.id) }
         }
     }
 
@@ -1378,7 +1433,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         // Media-only notes publish as bare URLs; an empty editor with no
         // attachments is still an error.
         if (prose.isBlank() && media.isEmpty() && !_galleryMode.value) {
-            _error.value = getApplication<Application>().getString(R.string.error_post_empty)
+            _error.value = words(R.string.error_post_empty)
             return
         }
         if (_galleryMode.value && _uploadedUrls.value.isEmpty()) {
@@ -1388,20 +1443,20 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
 
         val s = signer
         if (s == null) {
-            _error.value = getApplication<Application>().getString(R.string.error_not_logged_in)
+            _error.value = words(R.string.error_not_logged_in)
             return
         }
 
         if (_scheduleEnabled.value) {
             val ts = _scheduleTimestamp.value
             if (ts == null) {
-                _error.value = getApplication<Application>().getString(R.string.error_schedule_date_required)
+                _error.value = words(R.string.error_schedule_date_required)
                 return
             }
             // The lead-time check itself runs where the event is signed
             // (ZapCookingApi.signForSchedule), not here.
             if (privateReplyBlockedBySchedule(_privateReply.value, true, ts)) {
-                _error.value = getApplication<Application>().getString(R.string.schedule_error_private_reply)
+                _error.value = words(R.string.schedule_error_private_reply)
                 return
             }
         }
@@ -1413,7 +1468,14 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
 
         // Ownership is fixed NOW: the draft and editor session this post came from. The countdown
         // outlives the screen, so completion must not read currentDraftId/session afresh.
-        val owner = PublishOwner(draftId = currentDraftId, session = composeSession)
+        // From here until a relay has it, the text is also on the phone.
+        val kept = snapshotKept(replyTo, quoteTo)
+        val owner = PublishOwner(
+            draftId = currentDraftId, session = composeSession,
+            pubkey = s.pubkeyHex, keptId = kept.id, wasKept = editorKeptId != null,
+            progress = keptPosts.keep(s.pubkeyHex, kept, replaces = editorKeptId),
+        )
+        editorKeptId = null
         val inputs = snapshotPublishInputs()
         pendingPublishDraftId = owner.draftId
 
@@ -1443,18 +1505,22 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     ) {
         viewModelScope.launch {
             try {
+                owner.progress.kept()
                 val sentCount = publishNote(owner, inputs, content, signer, relayPool, replyTo, quoteTo, outboxRouter, powManager, powPrefs, resolvedEmojis)
-                publishSettled(published = sentCount != 0)
-                if (sentCount == 0) return@launch
+                if (sentCount == 0) {
+                    postNotPublished(owner)
+                    return@launch
+                }
+                publishSettled(published = true)
                 onNotePublished?.invoke()
                 // onSuccess navigates (the composer pops itself). Only the session that queued
                 // the post may do that — after a back-out the callback's screen is gone, and the
                 // pop would close whatever is on top now (or, on a root tab, empty the back stack).
                 if (owner.session == composeSession) onSuccess()
             } catch (e: Exception) {
-                _error.value = getApplication<Application>().getString(R.string.error_publish_failed, e.message ?: "Unknown error")
+                _error.value = words(R.string.error_publish_failed, e.message ?: "Unknown error")
                 _publishing.value = false
-                publishSettled(published = false)
+                postNotPublished(owner)
             }
         }
     }
@@ -1476,7 +1542,11 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         seconds: Int = 10
     ) {
         countdownJob?.cancel()
+        // A post still counting down is given up for this one.
+        pendingOwner?.progress?.notSent()
+        pendingOwner = owner
         pendingPublish = {
+            pendingOwner = null
             launchPublish(owner, inputs, content, signer, relayPool, replyTo, quoteTo, outboxRouter, onSuccess, onNotePublished, powManager, powPrefs, resolvedEmojis)
         }
         _countdownSeconds.value = seconds
@@ -1505,6 +1575,12 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         // Undo can be tapped after the composer that queued the post was disposed: every entry
         // point clears the editor, but a reopened composer still shows the countdown's Undo. If
         // the user backed out mid-countdown, their text lives only in the deferred save — keep it.
+        // A post that was kept before stays kept instead.
+        pendingOwner?.let {
+            if (it.wasKept) deferredDraftSave = null
+            handBack(it)
+        }
+        pendingOwner = null
         publishSettled(published = false)
     }
 
@@ -1582,8 +1658,9 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             // Backstop: a private reply is sent immediately by construction, so one that
             // still carries a schedule is refused outright, however that state was reached.
             if (privateReplyBlockedBySchedule(true, inputs.scheduleEnabled, inputs.scheduleTimestamp)) {
-                _error.value = getApplication<Application>().getString(R.string.schedule_error_private_reply)
+                _error.value = words(R.string.schedule_error_private_reply)
                 _publishing.value = false
+                owner.refused = true
                 return 0
             }
             for (hashtag in inputs.hashtags) tags.add(listOf("t", hashtag))
@@ -1616,6 +1693,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             if (urls.isEmpty()) {
                 _error.value = "Gallery post requires at least one uploaded image or video"
                 _publishing.value = false
+                owner.refused = true
                 return 0
             }
             // Detect if media is video or image based on URL extension
@@ -1655,8 +1733,9 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             val nonBlankOptions = inputs.pollOptions
                 .filter { it.isNotBlank() }
             if (nonBlankOptions.size < 2) {
-                _error.value = getApplication<Application>().getString(R.string.error_poll_options)
+                _error.value = words(R.string.error_poll_options)
                 _publishing.value = false
+                owner.refused = true
                 return 0
             }
             val pollRelays = relayPool.getWriteRelayUrls()
@@ -1719,14 +1798,16 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             val scheduledAt = inputs.scheduleTimestamp
             if (scheduledAt == null) {
                 // Never fall through to an immediate publish of a post the user meant to schedule.
-                _error.value = getApplication<Application>().getString(R.string.error_schedule_date_required)
+                _error.value = words(R.string.error_schedule_date_required)
                 _publishing.value = false
+                owner.refused = true
                 return 0
             }
             val failure = scheduleViaApi(signer, eventKind, finalContent, tags, scheduledAt)
             if (failure != null) {
-                _error.value = getApplication<Application>().getString(scheduleFailureMessageRes(failure))
+                _error.value = words(scheduleFailureMessageRes(failure))
                 _publishing.value = false
+                owner.refused = true
                 return 0
             }
             // Say what happened: scheduled, and for when. The composer closes on success,
@@ -1738,7 +1819,10 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                     app, app.getString(R.string.compose_post_scheduled, whenText), android.widget.Toast.LENGTH_LONG
                 ).show()
             }
-            completePublish(owner, relayPool, signer) {
+            // The scheduler has it, so there is no relay to wait for.
+            keptPosts.drop(owner.pubkey, owner.keptId)
+            owner.draftId?.let { deleteDraftById(it, relayPool, signer) }
+            releaseEditor(owner) {
                 applyScheduleOptions(scheduleOptions().scheduleOff())
             }
             return 1
@@ -1770,9 +1854,10 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                             eventRepo?.addReplyCount(rootId, "pow-pending")
                         }
                     }
-                }
+                },
+                progress = owner.progress,
             )
-            completePublish(owner, relayPool, signer)
+            releaseEditor(owner)
             return -1
         }
 
@@ -1792,9 +1877,11 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             send = send,
             reconnect = { relayPool.ensureWriteRelaysConnected() },
             trackPublish = relayPool::trackPublish,
+            progress = owner.progress,
+            queued = relayPool.followQueued(msg),
         )
         if (sentCount == 0) {
-            _error.value = getApplication<Application>().getString(R.string.error_no_relays_connected)
+            _error.value = words(R.string.error_no_relays_connected)
             _publishing.value = false
             return 0
         }
@@ -1808,7 +1895,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             }
             lastPublishedReplyId = event.id
         }
-        completePublish(owner, relayPool, signer)
+        releaseEditor(owner)
         return sentCount
     }
 
@@ -1854,7 +1941,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     ): Int {
         val dmRepoLocal = dmRepo
         if (dmRepoLocal == null) {
-            _error.value = getApplication<Application>().getString(R.string.error_publish_failed, "DM repo unavailable")
+            _error.value = words(R.string.error_publish_failed, "DM repo unavailable")
             _publishing.value = false
             return 0
         }
@@ -1871,21 +1958,22 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 replyTo = replyTo,
                 content = content,
                 baseTags = replyTags,
-                targetDifficulty = difficulty
+                targetDifficulty = difficulty,
+                progress = owner.progress,
             )
         } catch (e: Exception) {
-            _error.value = getApplication<Application>().getString(R.string.error_publish_failed, e.message ?: "wrap failed")
+            _error.value = words(R.string.error_publish_failed, e.message ?: "wrap failed")
             _publishing.value = false
             return 0
         }
 
         if (result.sentCount == 0) {
-            _error.value = getApplication<Application>().getString(R.string.error_no_relays_connected)
+            _error.value = words(R.string.error_no_relays_connected)
             _publishing.value = false
             return 0
         }
 
-        completePublish(owner, relayPool, signer) {
+        releaseEditor(owner) {
             _privateReply.value = false
         }
 
@@ -2028,6 +2116,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     /** Open [draft] from the Drafts list — a new editor session. */
     fun loadDraft(draft: Nip37.Draft) {
         composeSession++
+        editorKeptId = null
+        keptPrivateLock = false
         // Drafts are opened from the Drafts screen, not the OnlyFood feed —
         // drop any compose-context flag a previous composer session left.
         _foodTagSuggestions.value = false
@@ -2133,7 +2223,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         deletedEventsRepo: DeletedEventsRepository? = null
     ) {
         if (signer == null) return
-        if (restoringDraft || currentDraftId != null || _content.value.text.isNotBlank()) return
+        if (restoringDraft || currentDraftId != null || editorKeptId != null || _content.value.text.isNotBlank()) return
         restoringDraft = true
 
         // Fast path: restore the local last-draft cache instantly (covers the common
@@ -2142,7 +2232,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         val cachedIdForPending = lastDraftCache.getId(signer.pubkeyHex)
         // The cached draft is the one a pending publish is about to post: not restorable, but
         // keep the cache (Undo needs it) — fall through to the slow path, which skips it too.
-        if (!cached.isNullOrBlank() && !restoreSkipsPendingPublishDraft(cachedIdForPending, pendingPublishDraftId)) {
+        if (!cached.isNullOrBlank() && !onItsWay(signer.pubkeyHex, cachedIdForPending)) {
             val cachedId = cachedIdForPending
             val cachedDeletionTime = cachedId?.let {
                 deletedEventsRepo?.deletionTimeForAddress(Nip37.KIND_DRAFT, signer.pubkeyHex, it)
@@ -2222,7 +2312,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                         if (event.kind != Nip37.KIND_DRAFT) return@collect
                         if (event.pubkey != signer.pubkeyHex) return@collect
                         val dTag = event.tags.firstOrNull { it.size >= 2 && it[0] == "d" }?.get(1) ?: return@collect
-                        if (restoreSkipsPendingPublishDraft(dTag, pendingPublishDraftId)) return@collect
+                        if (onItsWay(signer.pubkeyHex, dTag)) return@collect
                         val ts = event.created_at
                         val newestSeen = newestPerCoord[dTag]
                         val regTime = deletedEventsRepo?.deletionTimeForAddress(
@@ -2278,7 +2368,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 // NonCancellable so the load still runs if the scope is winding down; guarded so
                 // it never clobbers text the user began typing during the fetch window.
                 withContext(NonCancellable + Dispatchers.Main) {
-                    if (chosen != null && currentDraftId == null && _content.value.text.isBlank()) {
+                    if (chosen != null && currentDraftId == null && editorKeptId == null && _content.value.text.isBlank()) {
                         // Defensive final re-check: a kind-5 for this coord may have landed in the
                         // registry (via EventRepository) during the fetch window. Cheap map lookup,
                         // no signer IPC.
@@ -2286,7 +2376,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                             deletedEventsRepo?.deletionTimeForAddress(Nip37.KIND_DRAFT, signer.pubkeyHex, it)
                         }
                         if ((regTime == null || chosenTs > regTime) &&
-                            !restoreSkipsPendingPublishDraft(chosenCoord, pendingPublishDraftId)
+                            !onItsWay(signer.pubkeyHex, chosenCoord)
                         ) {
                             applyLoadedDraft(chosen)
                             restoredDraftId = chosen.dTag
@@ -2311,6 +2401,11 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         // A media-only draft (empty caption) is worth saving too — the slots
         // carry the note now that URLs no longer live in the text.
         if ((text.isBlank() && media.isEmpty()) || signer == null) return
+        // A kept post stays on this phone: saving a draft would ask the signer again.
+        editorKeptId?.let { id ->
+            keptPosts.takeBack(signer.pubkeyHex, id) { snapshotKept(replyTo, quoteTo) }
+            return
+        }
         // Untouched since it was restored/saved — nothing to persist, and no "Draft saved".
         val fingerprint = draftFingerprint(text, media)
         if (!shouldSaveDraft(fingerprint, currentDraftId, lastPersistedContent)) return
@@ -2436,6 +2531,12 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         quoteTo: NostrEvent? = null
     ) {
         if (signer == null) return
+        editorKeptId?.let { id ->
+            editorKeptId = null
+            keptPosts.drop(signer.pubkeyHex, id)
+            deleteCurrentDraft(relayPool, signer)
+            return
+        }
         val isTopLevel = replyTo == null && quoteTo == null
         if (!shouldDiscardOnDispose(
                 isTopLevel = isTopLevel,
@@ -2457,6 +2558,16 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     fun discardRestoredDraft(relayPool: RelayPool, signer: NostrSigner?) {
         if (signer == null || !_restoredDraft.value) return
         deleteCurrentDraft(relayPool, signer)
+        editorKeptId?.let { id ->
+            keptPosts.drop(signer.pubkeyHex, id)
+            // Also its poll, schedule and other options.
+            val pow = powBeforeSchedule ?: _powEnabled.value
+            val foodTags = _foodTagSuggestions.value
+            clear()
+            initPowState(pow)
+            _foodTagSuggestions.value = foodTags
+            return
+        }
         _content.value = TextFieldValue()
         _mentions.value = emptyList()
         clearMentionState()
@@ -2471,32 +2582,18 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     }
 
     /**
-     * A publish succeeded. The published draft (the [owner]'s id, captured at queue time) is
-     * always tombstoned — it must die even if the user has moved on. The editor is reset only if
-     * it's still the session that queued the post; see [publishCompletionAction].
+     * A post left the composer. The editor is reset only if it's still the session that queued the
+     * post; see [publishCompletionAction]. Its text is still in [keptPosts], and the draft it was
+     * written from still exists, until a relay has the post: [postConfirmed].
      * [resetSessionExtras] clears path-specific editor state (schedule, private reply) on reset.
      */
-    private fun completePublish(
-        owner: PublishOwner,
-        relayPool: RelayPool,
-        signer: NostrSigner,
-        resetSessionExtras: () -> Unit = {}
-    ) {
-        owner.draftId?.let { deleteDraftById(it, relayPool, signer) }
+    private fun releaseEditor(owner: PublishOwner, resetSessionExtras: () -> Unit = {}) {
         when (publishCompletionAction(owner.session == composeSession, owner.draftId, currentDraftId)) {
             PublishCompletion.RESET_EDITOR -> {
                 currentDraftId = null
                 restoredDraftId = null
                 lastPersistedContent = null
-                _content.value = TextFieldValue()
-                _mentions.value = emptyList()
-                savedStateHandle.remove<String>("draft_content")
-                savedStateHandle.remove<Array<String>>("draft_mentions")
-                _uploadedUrls.value = emptyList()
-                _uploadedMediaMeta.clear()
-                _altTexts.value = emptyMap()
-                persistUploadsToState()
-                _error.value = null
+                clearEditorText()
                 resetSessionExtras()
             }
             PublishCompletion.DETACH_DRAFT -> {
@@ -2508,6 +2605,168 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         }
         // Not per-session: there is one publish in flight at a time, and it just finished.
         _publishing.value = false
+    }
+
+    /** The kept post the editor shows, restored or just not published. */
+    private var editorKeptId: String? = null
+        set(value) {
+            field = value
+            syncRestoredDraft()
+        }
+
+    /** The restored post answers a private reply. */
+    private var keptPrivateLock = false
+
+    /** Who is signed in, for the draft of a post that a relay turns out to have. */
+    private var draftSigner: NostrSigner? = null
+    private var draftRelays: RelayPool? = null
+
+    /** Tell the member what became of this account's posts. */
+    fun showKeptPosts(signer: NostrSigner?, relayPool: RelayPool, deletedEventsRepo: DeletedEventsRepository) {
+        draftSigner = signer
+        draftRelays = relayPool
+        attachDeletedEventsRepo(deletedEventsRepo)
+        keptPosts.show(signer?.pubkeyHex)
+    }
+
+    /** Not offered as a draft: its post is on its way, or is kept with newer text. */
+    private fun onItsWay(pubkey: String, draftId: String?): Boolean =
+        restoreSkipsPendingPublishDraft(draftId, pendingPublishDraftId) || keptPosts.holdsDraft(pubkey, draftId)
+
+    /** What the editor holds, to be kept until a relay has it. */
+    private fun snapshotKept(replyTo: NostrEvent?, quoteTo: NostrEvent?) = cooking.zap.app.repo.KeptPost(
+        text = _content.value.text,
+        mentions = _mentions.value.map { "${it.start},${it.end},${it.pubkey}" },
+        media = cooking.zap.app.ui.component.encodeMediaForCache(mediaSnapshot()),
+        replyTo = replyTo?.toJson(),
+        quoteTo = quoteTo?.toJson(),
+        replyRelayHint = restoredReplyRelayHint,
+        rootRelayHint = restoredRootRelayHint,
+        rootAuthor = restoredRootAuthorPubkey,
+        draftId = currentDraftId,
+        explicit = _explicit.value,
+        privateReply = _privateReply.value,
+        privateReplyLocked = _privateReplyLocked.value,
+        gallery = _galleryMode.value,
+        poll = _pollEnabled.value,
+        pollOptions = _pollOptions.value,
+        pollMultipleChoice = _pollType.value == Nip88.PollType.MULTIPLECHOICE,
+        zapPoll = _isZapPoll.value,
+        zapPollMinSats = _zapPollMinSats.value,
+        zapPollMaxSats = _zapPollMaxSats.value,
+        zapPollConsensus = _zapPollConsensus.value,
+        scheduled = _scheduleEnabled.value,
+        scheduledAt = _scheduleTimestamp.value,
+    )
+
+    /**
+     * Put a kept post back in a composer that was just opened, or the newer text of the draft that was
+     * opened in it. Returns it, for the event it answers or quotes. Null when there is none.
+     */
+    suspend fun restoreKept(signer: NostrSigner?, replyTo: NostrEvent?, quoteTo: NostrEvent?): cooking.zap.app.repo.KeptPost? {
+        if (signer == null) return null
+        keptPosts.ready(signer.pubkeyHex)
+        if (editorKeptId != null) return null
+        val draftId = currentDraftId
+        val post = if (draftId != null) {
+            if (currentDraftFingerprint() != lastPersistedContent) return null
+            keptPosts.ofDraft(signer.pubkeyHex, draftId)
+        } else {
+            if (_content.value.text.isNotBlank() || _uploadedUrls.value.isNotEmpty()) return null
+            keptPosts.forComposer(signer.pubkeyHex, replyTo?.id, quoteTo?.id)
+        } ?: return null
+
+        currentDraftId = post.draftId
+        restoredDraftId = null
+        restoredReplyRelayHint = post.replyRelayHint
+        restoredRootRelayHint = post.rootRelayHint
+        restoredRootAuthorPubkey = post.rootAuthor
+        _content.value = TextFieldValue(post.text, TextRange(post.text.length))
+        savedStateHandle["draft_content"] = post.text
+        _mentions.value = parseMentions(post.mentions)
+        saveMentionsToState()
+        detectHashtags(post.text)
+        applyRestoredMedia(cooking.zap.app.ui.component.decodeMediaFromCache(post.media))
+        _explicit.value = post.explicit
+        _galleryMode.value = post.gallery
+        _pollEnabled.value = post.poll
+        _pollOptions.value = post.pollOptions.ifEmpty { listOf("", "") }
+        _pollType.value = if (post.pollMultipleChoice) Nip88.PollType.MULTIPLECHOICE else Nip88.PollType.SINGLECHOICE
+        _isZapPoll.value = post.zapPoll
+        _zapPollMinSats.value = post.zapPollMinSats
+        _zapPollMaxSats.value = post.zapPollMaxSats
+        _zapPollConsensus.value = post.zapPollConsensus
+        keptPrivateLock = post.privateReplyLocked
+        _privateReplyLocked.value = post.privateReplyLocked
+        if (post.privateReply) applyScheduleOptions(scheduleOptions().withPrivateReply(true))
+        if (post.scheduled) {
+            val on = scheduleOptions().scheduleOn()
+            applyScheduleOptions(post.scheduledAt?.let(on::withTimestamp) ?: on)
+        }
+        lastPersistedContent = currentDraftFingerprint()
+        editorKeptId = post.id
+        return post
+    }
+
+    /** No relay was given the post. The member is told, unless the composer still shows it with the reason. */
+    private fun postNotPublished(owner: PublishOwner) {
+        pendingPublishDraftId = null
+        val leftComposer = deferredDraftSave != null
+        // It has the same text, but saving it would ask the signer again.
+        deferredDraftSave = null
+        if (owner.refused && owner.session == composeSession && !leftComposer) {
+            handBack(owner)
+            return
+        }
+        owner.progress.notSent()
+        if (owner.session == composeSession) editorKeptId = owner.keptId
+    }
+
+    /** The editor has the post again, and the member knows. */
+    private fun handBack(owner: PublishOwner) {
+        if (!owner.wasKept) {
+            keptPosts.drop(owner.pubkey, owner.keptId)
+            return
+        }
+        keptPosts.takeBack(owner.pubkey, owner.keptId)
+        if (owner.session == composeSession) editorKeptId = owner.keptId
+    }
+
+    /** A relay has [post], maybe much later. It isn't kept any more, and the draft it came from can go. */
+    private fun postConfirmed(owner: String, post: cooking.zap.app.repo.KeptPost, sentNow: Boolean) {
+        if (editorKeptId == post.id) {
+            editorKeptId = null
+            // The composer shows a post that is published. What the member changed in it stays.
+            if (currentDraftFingerprint() == lastPersistedContent) clearEditorText()
+            lastPersistedContent = null
+        }
+        val draftId = post.draftId ?: return
+        if (currentDraftId == draftId) {
+            currentDraftId = null
+            restoredDraftId = null
+            lastPersistedContent = null
+        }
+        val signer = draftSigner?.takeIf { it.pubkeyHex == owner }
+        val relays = draftRelays
+        if (sentNow && signer != null && relays != null) {
+            deleteDraftById(draftId, relays, signer)
+        } else {
+            // Don't ask the signer for something the member did a while ago.
+            lastDraftCache.clearIfId(owner, draftId)
+            if (signer != null) deletedEventsRepo?.markDeletedAddress(Nip37.KIND_DRAFT, owner, draftId)
+        }
+    }
+
+    private fun clearEditorText() {
+        _content.value = TextFieldValue()
+        _mentions.value = emptyList()
+        savedStateHandle.remove<String>("draft_content")
+        savedStateHandle.remove<Array<String>>("draft_mentions")
+        _uploadedUrls.value = emptyList()
+        _uploadedMediaMeta.clear()
+        _altTexts.value = emptyMap()
+        persistUploadsToState()
+        _error.value = null
     }
 
     /** Delete the draft the editor currently holds (the discard paths) and detach the editor
@@ -2577,6 +2836,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
 
     fun clear() {
         composeSession++
+        editorKeptId = null
+        keptPrivateLock = false
         currentDraftId = null
         restoredDraftId = null
         restoredReplyRelayHint = ""
