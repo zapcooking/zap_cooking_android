@@ -79,4 +79,17 @@ class RoutesRecipeTest {
             assertOneSafeSegment("article/30023/a/", link.toRoute(), dTag)
         }
     }
+
+    /** #189: the relay a link names goes along, unless it isn't a public relay address. */
+    @Test
+    fun articleLink_carriesTheFirstUsableRelay() {
+        fun route(vararg relays: String) =
+            NostrUriData.AddressRef(dTag = "a+b", relays = relays.toList(), author = "a", kind = 30023).toRoute()
+        assertEquals(
+            "article/30023/a/a%2Bb?relayHint=wss%3A%2F%2Frelay.example.com",
+            route("ws://192.168.0.1", "wss://relay.example.com"),
+        )
+        assertEquals("article/30023/a/a%2Bb", route("wss://localhost"))
+        assertEquals("article/30023/a/a%2Bb", route())
+    }
 }

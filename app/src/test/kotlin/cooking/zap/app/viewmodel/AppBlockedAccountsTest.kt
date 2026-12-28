@@ -27,6 +27,8 @@ import cooking.zap.app.repo.LiveStreamRepository
 import cooking.zap.app.repo.MetadataFetcher
 import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.OnlyFoodFilter
+import cooking.zap.app.repo.OwnLists
+import cooking.zap.app.repo.OwnRecord
 import cooking.zap.app.repo.ProfileRepository
 import cooking.zap.app.repo.RelayListRepository
 import cooking.zap.app.viewmodel.thread.ThreadItem
@@ -94,8 +96,8 @@ class AppBlockedAccountsTest {
     private var made = 0
     private fun ev(
         by: String, kind: Int = 1, content: String = "made-up food post",
-        tags: List<List<String>> = emptyList(), at: Long = now + made,
-    ) = NostrEvent((++made).toString(16).padStart(64, '0'), by, at, kind, tags, content, "0".repeat(128))
+        tags: List<List<String>> = emptyList(), at: Long = now + ++made,
+    ) = NostrEvent.createUnsigned(by, kind, content, tags, at).withSignature("0".repeat(128))
 
     private fun json(event: NostrEvent) = ClientMessage.event(event).removePrefix("[\"EVENT\",").removeSuffix("]")
     private fun repostOf(event: NostrEvent) = ev(cook, 6, json(event), listOf(listOf("e", event.id), listOf("p", event.pubkey)))
@@ -214,7 +216,7 @@ class AppBlockedAccountsTest {
     }
 
     @Test fun `nothing of theirs gets past the relay connection`() = runBlocking {
-        val ok = ev(cook, 0, """{"name":"a cook"}""")
+        val ok = Keys.generate().let { LocalSigner(it.privkey, it.pubkey).signEvent(0, """{"name":"a cook"}""", emptyList(), now) }
         MuteRepository.APP_BLOCKED_PUBKEYS.forEach { relays.events += "*" to ev(it, 0, """{"name":"made-up"}""") }
         MuteRepository.APP_BLOCKED_PUBKEYS.forEach { relays.events += "*" to ev(it) }
         relays.events += "*" to ok
@@ -524,6 +526,13 @@ class AppBlockedAccountsTest {
         set("relayPool", pool)
         set("scope", scope)
         set("getSigner", { me })
+        // Its published list is looked for on relays, which have none.
+        val record = OwnRecord(
+            savedAt = { mutes.date.savedAt }, isChecked = { mutes.date.isChecked && mutes.isCompared },
+            unchecked = { emptyList() }, use = { _, _ -> }, confirmNone = { mutes.confirmNone() },
+        )
+        set("ownLists", OwnLists(pool, relays.outboxRouter(me.pubkeyHex), { emptyList() }, { me.pubkeyHex }, mapOf(Nip51.KIND_MUTE_LIST to record),
+            mayBeAnothers = { false }, asideFile = { app.getSharedPreferences("aside", 0) }, oldRooms = null))
 
         mutes.blockUser(cook)
         actions.updateMutedWords() // publishes the whole list

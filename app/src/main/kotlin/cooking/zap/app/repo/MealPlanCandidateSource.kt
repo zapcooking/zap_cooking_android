@@ -75,7 +75,7 @@ class MealPlanCandidateSource(
                 ),
             )
         }
-        return found.copy(candidates = found.candidates.take(limit))
+        return found.take(limit)
     }
 
     /**
@@ -122,7 +122,8 @@ class MealPlanCandidateSource(
     /**
      * Saved lists currently in memory. With none there, asks
      * [RecipeBookmarkRepository.listsKnown] whether that's true, which never
-     * cancels an in-flight cookbook tab query. Login already paints them.
+     * cancels an in-flight cookbook tab query. Login already paints them, from the phone, so
+     * until a relay has answered too, the result can ask for them ([MealPlanCandidates.Discovery.askRelays]).
      *
      * Cache lookup is [RecipeRepository.findRecipeEventByCoordinate]: the
      * in-memory path already applies [RecipeFormats.forEvent] AND the deleted
@@ -130,11 +131,27 @@ class MealPlanCandidateSource(
      * We re-apply format + deleted + [HiddenRecipes] on every hit.
      */
     private suspend fun loadSaved(userPubkey: String): MealPlanCandidates.Discovery {
-        if (!bookmarkRepo.listsKnown(userPubkey.trim())) {
+        val author = userPubkey.trim()
+        if (!bookmarkRepo.listsKnown(author)) {
             return MealPlanCandidates.Discovery(emptyList(), incomplete = true)
         }
-        return MealPlanCandidates.resolveSaved(
-            lists = bookmarkRepo.lists.value,
+        val onlyFromPhone = !bookmarkRepo.haveListsAnswer(author)
+        val lists = bookmarkRepo.lists.value
+        val found = resolveSaved(lists)
+        if (!onlyFromPhone) return found
+        return found.copy(
+            askRelays = {
+                val answered = bookmarkRepo.listsAnswered(author)
+                val newest = bookmarkRepo.lists.value
+                val again = if (newest == lists) found else resolveSaved(newest)
+                again.copy(incomplete = again.incomplete || !answered)
+            },
+        )
+    }
+
+    private suspend fun resolveSaved(lists: List<RecipeBookmarkRepository.CookbookList>): MealPlanCandidates.Discovery =
+        MealPlanCandidates.resolveSaved(
+            lists = lists,
             cacheLookup = { kind, author, dTag ->
                 recipeRepo.findRecipeEventByCoordinate(kind, author, dTag)
             },
@@ -145,7 +162,6 @@ class MealPlanCandidateSource(
             timeoutMs = SAVED_TIMEOUT_MS,
             onDrop = { a -> Log.w(TAG, "Dropped unresolved saved coordinate $a") },
         )
-    }
 
     private suspend fun loadWindow(
         cache: () -> List<NostrEvent>,

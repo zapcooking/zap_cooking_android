@@ -34,6 +34,8 @@ class Relay(
     @Volatile private var wanted = false
     @Volatile var isConnected = false
         private set
+    /** Set by [close], and then for good. */
+    @Volatile private var closed = false
     var autoReconnect = true
     /** Set to false when app is backgrounded to suppress reconnect attempts. */
     @Volatile var reconnectEnabled = true
@@ -65,7 +67,7 @@ class Relay(
     private val pendingMessages = ConcurrentLinkedQueue<String>()
     private val maxPendingMessages = 50
 
-    private val _messages = MutableSharedFlow<RelayMessage>(extraBufferCapacity = 512)
+    private val _messages = MutableSharedFlow<RelayMessage>(extraBufferCapacity = 4096)
     val messages: SharedFlow<RelayMessage> = _messages
 
     private val _connectionState = MutableSharedFlow<Boolean>(replay = 1, extraBufferCapacity = 4)
@@ -85,6 +87,9 @@ class Relay(
     /** Optional hooks for byte-level tracking (set by RelayPool). */
     var onBytesReceived: ((url: String, size: Int) -> Unit)? = null
     var onBytesSent: ((url: String, size: Int) -> Unit)? = null
+    /** A message waits for a connection, and one that waited went out. */
+    var onQueued: ((message: String) -> Unit)? = null
+    var onQueuedSent: ((message: String) -> Unit)? = null
 
     fun connect() {
         // No lock here: connectLock is held while a socket is made, and callers can be on the main thread.
@@ -112,6 +117,7 @@ class Relay(
                 Log.w("Relay", "Invalid relay URL: ${config.url}")
                 return
             }
+            if (closed) return
             val socketId = System.nanoTime()
             Log.d("RLC", "[Relay] connect() creating ws#$socketId for ${config.url}")
             webSocket = client.newWebSocket(request, object : WebSocketListener() {
@@ -214,6 +220,7 @@ class Relay(
             pendingMessages.remove(oldest)
         }
         pendingMessages.add(message)
+        onQueued?.invoke(message)
     }
 
     private fun isEvent(message: String) = message.startsWith("[\"EVENT\"")
@@ -223,6 +230,11 @@ class Relay(
         if (!wanted || !autoReconnect || !reconnectEnabled) return
         reconnectWait.reset()
         connectExecutor.execute { connectBlocking() }
+    }
+
+    /** Don't send [message] any more if it still waits. After this it can't be going out right now either. */
+    fun withdraw(message: String) {
+        synchronized(sendLock) { while (pendingMessages.remove(message)) Unit }
     }
 
     fun clearPendingMessages() {
@@ -250,7 +262,7 @@ class Relay(
         var count = 0
         var msg = pendingMessages.poll()
         while (msg != null) {
-            ws.send(msg)
+            if (ws.send(msg)) onQueuedSent?.invoke(msg)
             count++
             msg = pendingMessages.poll()
         }
@@ -280,6 +292,15 @@ class Relay(
                 synchronized(sendLock) { ws.cancel() }
             }
         }
+    }
+
+    /**
+     * [forceDisconnect] for good. [connect] only queues, so one that was asked for just before would
+     * otherwise still open a connection, and nobody would hold it any more.
+     */
+    fun close() {
+        closed = true
+        forceDisconnect()
     }
 
     /** Immediate TCP teardown — no graceful close handshake. Use when replacing the

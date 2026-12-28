@@ -6,7 +6,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Finds the relays that hold the signed-in cook's own records, for [OwnRecordReader]:
- * [own] are the ones they save to, and [others] may hold a newer copy.
+ * [own] are the ones they save to, which count, and [others] may hold a newer copy.
  *
  * @param exclude relays these records never go to, such as pantry (#174).
  */
@@ -23,45 +23,56 @@ class OwnRecordRelays(
     private val relayListReader =
         OwnRecordReader(relayPool, readTimeouts.copy(silentMs = minOf(readTimeouts.silentMs, 4_000)))
 
-    /** Write relays found by [own]. Empty when the cook has no relay list. */
-    private val found = ConcurrentHashMap<String, List<String>>()
+    /** Cooks who surely have no relay list. */
+    private val withoutList = ConcurrentHashMap.newKeySet<String>()
 
     /**
-     * Every relay this cook's records are saved to: their relay list, where other apps and
-     * web publish, plus this app's write relays.
+     * Every relay this cook's records are saved to: the write relays on their relay list,
+     * where other apps and web publish, or the default relays when they have no list.
      *
-     * On a new phone the relay list may not have arrived yet, and the default relays alone
-     * would wrongly confirm there's nothing. So it's asked for first, once. The second value
-     * is false when that went unanswered.
+     * These decide whether "there is nothing" can be believed, so the list must come from a
+     * checked event: a false one could name a single relay that says so. When this phone has
+     * no checked list, it's asked for first. The second value is false when that stayed unclear.
+     *
+     * The pool's own write relays may come from an unchecked list, so they are asked, with
+     * [others], but don't count.
      */
     suspend fun own(subIdPrefix: String, author: String): Pair<List<String>, Boolean> {
-        val pool = relayPool.getWriteRelayUrls()
-        var listed = outboxRouter.knownWriteRelays(author) ?: found[author]
-        if (listed == null) {
-            val read = relayListReader.read(
-                subIdPrefix = "${subIdPrefix}relays-",
-                author = author,
-                filter = Filter(kinds = listOf(10002), authors = listOf(author), limit = 1),
-                counted = allowed(pool),
-                also = RelayConfig.DEFAULT_INDEXER_RELAYS,
-            )
-            listed = read.events.firstOrNull()
-                ?.let { Nip65.parseRelayList(it) }
-                ?.filter { it.write }?.map { it.url }
-                .orEmpty()
-            if (listed.isEmpty() && !read.complete) return allowed(pool) to false
-            found[author] = listed
-        }
-        return allowed(listed + pool) to true
+        val defaults = allowed(RelayConfig.DEFAULTS.filter { it.write }.map { it.url })
+        val listed = outboxRouter.knownWriteRelays(author)
+        if (listed != null) return allowed(listed).ifEmpty { defaults } to true
+        if (author in withoutList) return defaults to true
+        val read = readRelayList(subIdPrefix, author)
+        if (!read.complete) return defaults to false
+        val event = read.events.firstOrNull()
+        if (event == null) withoutList += author else outboxRouter.useRelayList(event)
+        val urls = event?.let { Nip65.parseRelayList(it) }.orEmpty().filter { it.write }.map { it.url }
+        return allowed(urls).ifEmpty { defaults } to true
     }
 
-    /** The default and the cook's read relays, leaving out ones that keep failing. */
+    /** The cook's relay list (kind 10002), asked where apps look for one. */
+    suspend fun readRelayList(subIdPrefix: String, author: String): OwnRecords = relayListReader.read(
+        subIdPrefix = "${subIdPrefix}relays-",
+        author = author,
+        // A few, so a bad copy doesn't take the place of the genuine one.
+        filter = Filter(kinds = listOf(10002), authors = listOf(author), limit = 5),
+        counted = BUILT_IN,
+        also = allowed(relayPool.getWriteRelayUrls()),
+    )
+
+    /** The default relays, the app's write relays and the cook's read relays, leaving out ones that keep failing. */
     fun others(): List<String> {
         val bad = relayPool.healthTracker?.getBadRelays().orEmpty()
-        val urls = RelayConfig.DEFAULTS.filter { it.read }.map { it.url } + userReadRelaysProvider()
+        val urls = RelayConfig.DEFAULTS.filter { it.read }.map { it.url } + relayPool.getWriteRelayUrls() + userReadRelaysProvider()
         return allowed(urls.map { it.trim().trimEnd('/') }.filter { it.isNotBlank() && it !in bad }).distinct()
     }
 
     private fun allowed(urls: List<String>) =
         urls.filterNot { RelayConfig.normalizeForCompare(it) in excluded }
+
+    companion object {
+        /** The relays this app knows by itself. No list a relay sends can change them. */
+        val BUILT_IN: List<String> =
+            (RelayConfig.DEFAULTS.map { it.url } + RelayConfig.DEFAULT_INDEXER_RELAYS).distinctBy(RelayConfig::normalizeForCompare)
+    }
 }
