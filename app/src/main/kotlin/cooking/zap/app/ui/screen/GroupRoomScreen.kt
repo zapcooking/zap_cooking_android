@@ -187,7 +187,8 @@ fun GroupRoomScreen(
     onUploadMedia: ((List<Uri>, onUrl: (String) -> Unit) -> Unit)? = null,
     uploadProgress: String? = null,
     onJoin: (() -> Unit)? = null,
-    onAlreadyMember: (() -> Unit)? = null,
+    joining: Boolean = false,
+    onAlreadyMember: (() -> Boolean)? = null,
     fetchGroupPreview: (suspend (String, String) -> GroupPreview?)? = null,
     myPubkey: String? = null,
     onZap: ((messageId: String, senderPubkey: String) -> Unit)? = null,
@@ -205,7 +206,9 @@ fun GroupRoomScreen(
     onEmojiUsed: ((String) -> Unit)? = null,
     // Admin moderation: remove & ban a user (kind 9001; the relay also records a ban so the user
     // can't rejoin even with an invite). Wired only for group admins.
-    onRemoveUser: ((pubkey: String) -> Unit)? = null
+    onRemoveUser: ((pubkey: String) -> Unit)? = null,
+    /** A member is being removed, and the relay hasn't answered yet. */
+    isRemoving: Boolean = false
 ) {
     val textFieldFocus = remember { FocusRequester() }
 
@@ -469,6 +472,7 @@ fun GroupRoomScreen(
                 groupId = viewModel.groupId,
                 fetchGroupPreview = fetchGroupPreview,
                 onJoin = onJoin,
+                joining = joining,
                 onAlreadyMember = onAlreadyMember,
                 myPubkey = myPubkey,
                 modifier = Modifier
@@ -588,6 +592,10 @@ fun GroupRoomScreen(
                         }
                     }
                     HorizontalDivider()
+                }
+
+                if (isRemoving) {
+                    cooking.zap.app.ui.component.RoomBusyRow(stringResource(R.string.room_change_busy_remove))
                 }
 
                 // Scroll to search result when navigating matches
@@ -946,7 +954,8 @@ private fun JoinRoomPrompt(
     groupId: String,
     fetchGroupPreview: (suspend (String, String) -> GroupPreview?)?,
     onJoin: () -> Unit,
-    onAlreadyMember: (() -> Unit)? = null,
+    joining: Boolean,
+    onAlreadyMember: (() -> Boolean)? = null,
     myPubkey: String? = null,
     modifier: Modifier = Modifier
 ) {
@@ -958,8 +967,8 @@ private fun JoinRoomPrompt(
             val result = fetchGroupPreview(relayUrl, groupId)
             // If the user's pubkey appears in the relay's members list they joined via another
             // client — silently register the group locally instead of showing the join prompt.
-            if (myPubkey != null && result?.members?.contains(myPubkey) == true) {
-                onAlreadyMember?.invoke()
+            // Not one they took off this phone: that shows the prompt.
+            if (myPubkey != null && result?.members?.contains(myPubkey) == true && onAlreadyMember?.invoke() == true) {
                 return@LaunchedEffect
             }
             preview = result
@@ -1008,8 +1017,8 @@ private fun JoinRoomPrompt(
                 )
             }
             Spacer(Modifier.height(8.dp))
-            Button(onClick = onJoin) {
-                Text(stringResource(R.string.title_join_chat_room))
+            Button(onClick = onJoin, enabled = !joining) {
+                Text(stringResource(if (joining) R.string.label_joining_room else R.string.title_join_chat_room))
             }
         }
     }

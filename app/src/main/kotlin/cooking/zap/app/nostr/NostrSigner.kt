@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -35,6 +36,8 @@ interface NostrSigner {
      */
     suspend fun signEventSilently(kind: Int, content: String, tags: List<List<String>> = emptyList(), createdAt: Long = System.currentTimeMillis() / 1000): NostrEvent? =
         signEvent(kind, content, tags, createdAt)
+    suspend fun nip44DecryptSilently(ciphertext: String, peerPubkeyHex: String): String? =
+        nip44Decrypt(ciphertext, peerPubkeyHex)
 }
 
 /** Post-failure policy for a background delete-sign. See [signerDeleteFailureAction]. */
@@ -136,6 +139,16 @@ class RemoteSigner(
         val unsigned = NostrEvent.createUnsigned(pubkeyHex, kind, content, tags, createdAt)
         return try {
             tryContentResolverSign(unsigned.toJson(), unsigned)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    override suspend fun nip44DecryptSilently(ciphertext: String, peerPubkeyHex: String): String? {
+        return try {
+            tryContentResolver("NIP44_DECRYPT", ciphertext, peerPubkeyHex)?.takeIf { it.isNotBlank() }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             null
         }

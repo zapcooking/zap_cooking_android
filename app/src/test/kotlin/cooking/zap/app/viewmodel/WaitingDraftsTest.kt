@@ -16,9 +16,13 @@ import cooking.zap.app.nostr.SignerRejectedException
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.repo.ContactRepository
+import cooking.zap.app.repo.BlossomRepository
+import cooking.zap.app.repo.DeletedEventsRepository
 import cooking.zap.app.repo.EventRepository
+import cooking.zap.app.repo.KeyRepository
 import cooking.zap.app.repo.PowPreferences
 import cooking.zap.app.repo.ProfileRepository
+import cooking.zap.app.repo.UnsentGroceryStore
 import cooking.zap.app.repo.WaitingDraftSender
 import cooking.zap.app.repo.WaitingDrafts
 import kotlinx.coroutines.CoroutineScope
@@ -42,6 +46,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Drafts saved, sent and deleted while no relay is connected (#478). */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -92,6 +97,8 @@ class WaitingDraftsTest {
 
     private fun composer() = ComposeViewModel(app, SavedStateHandle()).apply {
         init(ProfileRepository(app), ContactRepository(app), relays.pool, EventRepository())
+        // As the app does once it's open: a draft is deleted when a relay has its post.
+        showKeptPosts(ann, relays.pool, DeletedEventsRepository(app, ann.pubkeyHex))
         screens += this
     }
 
@@ -225,6 +232,35 @@ class WaitingDraftsTest {
         until("the delete") { drafts().any { it.content == "" } }
         until("nothing waits") { held().isEmpty() }
         list().also { runBlocking { delay(1_000) } }.shows()
+    }
+
+    @Test fun `once a relay turns out to have an earlier post, its draft stops waiting without a question to the signer`() = runBlocking {
+        waiting.keep(signed("a", "soup", 100))
+        waiting.keep(signed("b", "bread", 100))
+        val sent = ann.signEvent(1, "soup")
+        // Published before the app was closed, and no relay answered in time.
+        val store = object : UnsentGroceryStore {
+            override fun read(author: String): String? = if (author == ann.pubkeyHex)
+                """[{"id":"k","state":"SENT","eventId":"${sent.id}","text":"soup","draftId":"a"}]""" else null
+            override fun write(author: String, text: String?) {}
+        }
+        val vm = ComposeViewModel(app, SavedStateHandle(), KeyRepository(app), BlossomRepository(app, ann.pubkeyHex), store) { id, _ -> "$id" }
+        screens += vm
+        val asked = AtomicInteger()
+        val signer = object : NostrSigner by ann {
+            override suspend fun signEvent(kind: Int, content: String, tags: List<List<String>>, createdAt: Long): NostrEvent {
+                asked.incrementAndGet()
+                return ann.signEvent(kind, content, tags, createdAt)
+            }
+        }
+        vm.showKeptPosts(signer, relays.pool, DeletedEventsRepository(app, ann.pubkeyHex))
+        vm.keptPosts.ready(ann.pubkeyHex)
+        assertEquals(2, held().size)
+        vm.keptPosts.confirmed(sent.id)
+        until("no longer waiting") { held().size == 1 }
+        assertEquals("bread", text(held().single()))
+        delay(300)
+        assertEquals(0, asked.get())
     }
 
     @Test fun `a draft whose post fails after proof of work still waits`() {

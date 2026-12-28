@@ -21,6 +21,10 @@ class SubscriptionTracker {
         relaySubs.getOrPut(relayUrl) { ConcurrentHashMap.newKeySet() }.add(subId)
     }
 
+    fun untrack(relayUrl: String, subId: String) {
+        relaySubs[relayUrl]?.remove(subId)
+    }
+
     fun untrackAll(subId: String) {
         for (subs in relaySubs.values) {
             subs.remove(subId)

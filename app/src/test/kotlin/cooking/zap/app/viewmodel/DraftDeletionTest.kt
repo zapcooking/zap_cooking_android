@@ -15,6 +15,7 @@ import cooking.zap.app.nostr.SignerRejectedException
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.repo.ContactRepository
+import cooking.zap.app.repo.DeletedEventsRepository
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.PowPreferences
 import cooking.zap.app.repo.ProfileRepository
@@ -47,7 +48,7 @@ class DraftDeletionTest {
     private val files = HashMap<String, SharedPreferences>()
     private val dir: File = kotlin.io.path.createTempDirectory("draft-deletion").toFile()
     private val app = object : Application() {
-        override fun getSharedPreferences(name: String, mode: Int) = files.getOrPut(name) { FakeSharedPreferences() }
+        override fun getSharedPreferences(name: String, mode: Int) = synchronized(files) { files.getOrPut(name) { FakeSharedPreferences() } }
         override fun getApplicationContext(): Context = this
         override fun getFilesDir(): File = dir
     }
@@ -91,6 +92,8 @@ class DraftDeletionTest {
 
     private fun composer() = ComposeViewModel(app, SavedStateHandle()).apply {
         init(ProfileRepository(app), ContactRepository(app), relays.pool, events)
+        // As the app does once it's open: a draft is deleted when a relay has its post.
+        showKeptPosts(signer, relays.pool, DeletedEventsRepository(app, signer.pubkeyHex))
         screens += this
     }
 
