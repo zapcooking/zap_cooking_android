@@ -1,0 +1,170 @@
+package cooking.zap.app.relay
+
+import cooking.zap.app.nostr.ClientMessage
+import cooking.zap.app.nostr.Filter
+import cooking.zap.app.nostr.Nip29
+import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.nostr.NostrSigner
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicInteger
+
+/** What a relay said about a change to a room. */
+sealed interface RoomAnswer {
+    data object Accepted : RoomAnswer
+
+    /** It said no, and [reason] is why. */
+    data class Refused(val reason: String) : RoomAnswer
+
+    /** It didn't answer in time. It may have made the change: see [RoomChanges.record]. */
+    data object Unanswered : RoomAnswer
+
+    /** It never got the change: no connection, or no login. */
+    data object NotSent : RoomAnswer
+
+    /** It never got the change: the member or their signing app didn't sign it. */
+    data object NotSigned : RoomAnswer
+}
+
+/** The relay's own record of a room. No [event] means it told a logged-in member that it has none. */
+class RoomRecord(val event: NostrEvent?)
+
+/** Sends changes to a room, such as a new name or a removed member, and reads what the relay says. */
+class RoomChanges(
+    private val pool: RelayPool,
+    private val connectMs: Long = 10_000,
+    private val askMs: Long = 5_000,
+    /** The member may have to allow the login first, here or in their signing app. */
+    private val loginMs: Long = 30_000,
+    private val answerMs: Long = 10_000,
+    /** For a login the relay started by itself, see [send]. */
+    private val startedLoginMs: Long = 5_000,
+) {
+
+    /**
+     * Log in to the relay, send one change to [groupId], and wait for the answer.
+     *
+     * @param waitForLogin also give a login time that we didn't have to ask for. Some relays only say
+     * that a room is closed when a request to join comes before it, even with a good invite code.
+     */
+    suspend fun send(
+        relayUrl: String,
+        groupId: String,
+        signer: NostrSigner,
+        kind: Int,
+        tags: List<List<String>> = emptyList(),
+        waitForLogin: Boolean = false,
+    ): RoomAnswer {
+        pool.ensureGroupRelay(relayUrl)
+        if (!pool.awaitRelayConnected(relayUrl, connectMs)) return RoomAnswer.NotSent
+        if (!logIn(relayUrl, groupId, signer.pubkeyHex)) return RoomAnswer.NotSent
+        if (waitForLogin) pool.awaitLoginAnswer(relayUrl, startedLoginMs)
+        val event = try {
+            signer.signEvent(kind = kind, content = "", tags = listOf(listOf("h", groupId)) + tags)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return RoomAnswer.NotSigned
+        }
+        val answer = publish(relayUrl, event)
+        if (answer !is RoomAnswer.Refused || !wantsLogin(answer.reason)) return answer
+        // It doesn't know the login this connection had, or never asked for one. Once more, no more than that.
+        if (pool.isLoginAccepted(relayUrl)) pool.forgetLogin(relayUrl)
+        if (!logIn(relayUrl, groupId, signer.pubkeyHex, required = true)) return answer
+        return publish(relayUrl, event)
+    }
+
+    /**
+     * The relay's record of [kind] for a room, asked by [me]. Null when the relay doesn't say. A relay
+     * can keep a record from someone who isn't logged in, so "none" only counts with an accepted login.
+     */
+    suspend fun record(relayUrl: String, groupId: String, kind: Int, me: String): RoomRecord? {
+        pool.ensureGroupRelay(relayUrl)
+        if (!pool.awaitRelayConnected(relayUrl, connectMs)) return null
+        logIn(relayUrl, groupId, me)
+        val loggedIn = pool.isLoginAccepted(relayUrl)
+        val said = ask(relayUrl, listOf(Filter(kinds = listOf(kind), dTags = listOf(groupId)))) ?: return null
+        if (said.refused != null) return null
+        val newest = said.events
+            .filter { it.kind == kind && listOf("d", groupId) == it.tags.firstOrNull { t -> t.firstOrNull() == "d" }?.take(2) }
+            .filter { it.verifySignature() }
+            .maxByOrNull { it.created_at }
+        if (newest != null) return RoomRecord(newest)
+        // Still logged in: otherwise another connection answered.
+        return RoomRecord(null).takeIf { said.events.isEmpty() && loggedIn && pool.isLoginAccepted(relayUrl) }
+    }
+
+    /**
+     * True once the relay accepted a login on this connection, or doesn't ask for one.
+     *
+     * Our relay only starts a login when it's asked for something private, so this asks. A public
+     * room's messages aren't, one member's messages in every room are. Nothing is that old, so
+     * the answer is empty.
+     */
+    private suspend fun logIn(relayUrl: String, groupId: String, me: String, required: Boolean = false): Boolean {
+        if (pool.isLoginAccepted(relayUrl)) return true
+        val old = Filter(kinds = listOf(Nip29.KIND_CHAT_MESSAGE), until = 1, limit = 1)
+        val said = ask(relayUrl, listOf(old.copy(hTags = listOf(groupId)), old.copy(authors = listOf(me))))
+        if (pool.isLoginAccepted(relayUrl)) return true
+        if (!required && !wantsLogin(said?.refused.orEmpty())) return true
+        pool.askForLogin(relayUrl)
+        return pool.awaitLoginAnswer(relayUrl, loginMs) == true
+    }
+
+    private suspend fun publish(relayUrl: String, event: NostrEvent): RoomAnswer = coroutineScope {
+        val answer = CompletableDeferred<PublishResult>()
+        // Listening before it's sent, or a quick answer is lost.
+        val listening = launch(start = CoroutineStart.UNDISPATCHED) {
+            answer.complete(pool.publishResults.first { it.eventId == event.id && it.relayUrl == relayUrl })
+        }
+        val sent = pool.sendToRelayOrEphemeral(relayUrl, ClientMessage.event(event), skipBadCheck = true)
+        val result = if (sent) withTimeoutOrNull(answerMs) { answer.await() } else null
+        listening.cancel()
+        when {
+            !sent -> RoomAnswer.NotSent
+            result == null -> RoomAnswer.Unanswered
+            result.accepted -> RoomAnswer.Accepted
+            else -> RoomAnswer.Refused(result.message)
+        }
+    }
+
+    private class Said(val events: List<NostrEvent>, val refused: String? = null)
+
+    /** Ask one thing and wait until the relay finished or refused. Null when it does neither. */
+    private suspend fun ask(relayUrl: String, filters: List<Filter>): Said? {
+        val id = "grp-ask-${asked.incrementAndGet()}"
+        val answers = pool.watchSubscription(id)
+        try {
+            if (!pool.askRelay(relayUrl, id, filters, skipBadCheck = true)) return null
+            return withTimeoutOrNull(askMs) {
+                val events = ArrayList<NostrEvent>()
+                var said: Said? = null
+                while (said == null) {
+                    val answer = answers.receive()
+                    when {
+                        answer.relayUrl != relayUrl -> Unit
+                        answer.refused -> said = Said(events, answer.reason)
+                        answer.event != null -> events += answer.event
+                        else -> said = Said(events)
+                    }
+                }
+                said
+            }
+        } finally {
+            pool.unwatchSubscription(id)
+            pool.closeOnRelay(relayUrl, id)
+        }
+    }
+
+    companion object {
+        private val asked = AtomicInteger()
+
+        private fun wantsLogin(reason: String) =
+            reason.startsWith("auth-required", ignoreCase = true) || reason.contains("requires authentication", ignoreCase = true)
+    }
+}

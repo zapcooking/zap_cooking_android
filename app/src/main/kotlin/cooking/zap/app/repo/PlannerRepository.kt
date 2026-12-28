@@ -236,7 +236,11 @@ class PlannerRepository(
     private fun isWanted(event: NostrEvent): Boolean =
         MealPlanEvents.weekIdFrom(event) != null && !isDeleted(event)
 
-    fun isDeleted(event: NostrEvent): Boolean = eventRepo.deletedEventsRepo?.isEventDeleted(event) == true
+    fun isDeleted(event: NostrEvent): Boolean = eventRepo.deletedEventsRepo?.isDeletedByAddress(event) == true
+
+    /** Whether the cook has deleted this week since [version] was saved. */
+    fun isDeleted(author: String, weekId: String, version: ListVersion): Boolean =
+        version.at > 0 && deletedAt(author, weekId) >= version.at
 
     /** Saved copies, and ones from this session that may not be stored yet. */
     private fun onThisPhone(author: String): List<NostrEvent> =
@@ -333,6 +337,9 @@ class PlannerRepository(
     suspend fun sign(signer: NostrSigner, plan: Schema.MealPlan): NostrEvent =
         signing.withLock { MealPlanEvents.createPlanEvent(signer, plan) }
 
+    /** The cook tapped Retry. */
+    fun connectNow() = relayPool.connectNow()
+
     fun signerFor(author: String): NostrSigner? = signerProvider()?.takeIf { it.pubkeyHex == author }
 
     /** Sends a signed week to the cook's relays, except pantry. True once one of them says it took it. */
@@ -355,7 +362,8 @@ class PlannerRepository(
                 relayPool.publishResults.first { it.eventId == event.id && (it.accepted || ++refusals >= waitingFor) }.accepted
             } ?: false
         }
-        waitingFor = relayPool.sendToWriteRelaysExcluding(ClientMessage.event(event), WRITE_EXCLUDE)
+        // Never left waiting for a relay to connect: by then somebody may have saved a newer version there.
+        waitingFor = relayPool.sendToWriteRelaysExcluding(ClientMessage.event(event), WRITE_EXCLUDE, connectedOnly = true)
         if (waitingFor == 0) {
             taken.cancel()
             false

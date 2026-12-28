@@ -22,5 +22,7 @@ data class GroupMetaEntity(
     val isHidden: Boolean = false,
     val adminsJson: String = "[]",
     val membersJson: String = "[]",
-    val lastMessageAt: Long = 0L
+    val lastMessageAt: Long = 0L,
+    /** False when the four settings above were never read from the relay, as in rows an earlier version saved. */
+    val settingsKnown: Boolean = false
 )
