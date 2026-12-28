@@ -391,11 +391,10 @@ class GroceryRepository(
         eventRepo.deletedEventsRepo?.markDeletedAddress(KIND, author, GroceryEvents.dTagFor(id), at)
     }
 
-    private fun isList(event: NostrEvent): Boolean =
-        GroceryEvents.listIdFrom(event) != null && eventRepo.deletedEventsRepo?.isDeleted(event.id) != true
+    private fun isList(event: NostrEvent): Boolean = GroceryEvents.listIdFrom(event) != null
 
     private fun isWanted(event: NostrEvent): Boolean =
-        GroceryEvents.listIdFrom(event) != null && eventRepo.deletedEventsRepo?.isEventDeleted(event) != true
+        isList(event) && eventRepo.deletedEventsRepo?.isDeletedByAddress(event) != true
 
     // ---- changes waiting on the phone ----------------------------------------
 
@@ -574,8 +573,9 @@ class GroceryRepository(
                 val slow = launch {
                     delay(slowLoadMs)
                     ifCurrent(load) {
-                        _isLoading.value = false
+                        // First what it says, so nobody sees it finished with the old answer.
                         show { copy(initialized = true, loadFailed = true) }
+                        _isLoading.value = false
                     }
                 }
                 val complete = try {
@@ -588,8 +588,8 @@ class GroceryRepository(
                 }
                 slow.cancel()
                 ifCurrent(load) {
-                    _isLoading.value = false
                     show { copy(initialized = true, loadFailed = !complete) }
+                    _isLoading.value = false
                 }
             }
             loadJob = started

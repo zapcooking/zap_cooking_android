@@ -40,10 +40,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import cooking.zap.app.R
-import cooking.zap.app.relay.RelayPool
+import cooking.zap.app.repo.EventRepository
+import cooking.zap.app.repo.OwnLists
 import cooking.zap.app.ui.component.NsecPasteGuard
 import cooking.zap.app.viewmodel.ProfileViewModel
 import kotlinx.coroutines.delay
@@ -53,7 +61,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun ProfileEditScreen(
     viewModel: ProfileViewModel,
-    relayPool: RelayPool,
+    eventRepo: EventRepository,
     onBack: () -> Unit,
     signer: cooking.zap.app.nostr.NostrSigner? = null
 ) {
@@ -212,13 +220,13 @@ fun ProfileEditScreen(
             Spacer(Modifier.height(16.dp))
 
             error?.let {
-                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                Text(withSupportLink(it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(8.dp))
             }
 
             Button(
                 onClick = {
-                    if (viewModel.publishProfile(relayPool, signer = signer)) onBack()
+                    viewModel.publishProfile(eventRepo, signer = signer, onSaved = onBack)
                 },
                 enabled = !publishing,
                 modifier = Modifier.fillMaxWidth()
@@ -227,4 +235,15 @@ fun ProfileEditScreen(
             }
         }
     }
+}
+
+/** [text], with our support address in it opening an email. */
+internal fun withSupportLink(text: String): AnnotatedString = buildAnnotatedString {
+    val address = OwnLists.SUPPORT_EMAIL
+    append(text.substringBefore(address))
+    if (address !in text) return@buildAnnotatedString
+    withLink(LinkAnnotation.Url("mailto:$address", TextLinkStyles(SpanStyle(textDecoration = TextDecoration.Underline)))) {
+        append(address)
+    }
+    append(text.substringAfter(address))
 }

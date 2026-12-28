@@ -31,19 +31,35 @@ class RelayListRepository(context: Context) {
     private val dmRelayCache = LruCache<String, List<String>>(5000)
     private val dmTimestamps = LruCache<String, Long>(5000)
 
+    // Lists saved from an event whose signature was checked, as "rl_<pubkey>" or "dm_<pubkey>".
+    // Those of earlier versions weren't: any checked list replaces them.
+    private val checked = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** The member's own lists. An unchecked one isn't replaced by an older one, see [CheckedDate.accepts]. */
+    var isOwn: (String) -> Boolean = { false }
+
     init {
         loadFromPrefs()
         loadDmRelaysFromPrefs()
     }
 
-    fun updateFromEvent(event: NostrEvent) {
+    private fun accepts(key: String, event: NostrEvent, existing: Long?, certain: Boolean): Boolean = when {
+        existing == null -> true
+        key in checked -> event.created_at > existing
+        certain || !isOwn(event.pubkey) -> true
+        else -> event.created_at >= existing
+    }
+
+    /** @param event checked by the caller. @param certain it's surely the newest one. */
+    @Synchronized
+    fun updateFromEvent(event: NostrEvent, certain: Boolean = false) {
         if (event.kind != 10002) return
-        val existing = timestamps.get(event.pubkey)
-        if (existing != null && event.created_at <= existing) return
+        if (!accepts("rl_${event.pubkey}", event, timestamps.get(event.pubkey), certain)) return
 
         val relays = Nip65.parseRelayList(event)
         if (relays.isEmpty()) return
 
+        checked += "rl_${event.pubkey}"
         cache.put(event.pubkey, relays)
         timestamps.put(event.pubkey, event.created_at)
         saveToPrefs(event.pubkey, relays, event.created_at)
@@ -61,20 +77,28 @@ class RelayListRepository(context: Context) {
 
     fun hasRelayList(pubkey: String): Boolean = cache.get(pubkey) != null
 
+    /** The relay list of [pubkey] came from a checked event. */
+    fun isChecked(pubkey: String): Boolean = "rl_$pubkey" in checked
+
+    /** The inbox list of [pubkey] came from a checked event. */
+    fun isDmListChecked(pubkey: String): Boolean = "dm_$pubkey" in checked
+
     /** created_at of the kind 10002 the cached list came from, or null when none is cached. */
     fun getUpdatedAt(pubkey: String): Long? = timestamps.get(pubkey)
 
     /** created_at of the kind 10050 the cached DM relays came from, or null when none are cached. */
     fun getDmUpdatedAt(pubkey: String): Long? = dmTimestamps.get(pubkey)
 
-    fun updateDmRelaysFromEvent(event: NostrEvent) {
+    /** @param event checked by the caller. @param certain it's surely the newest one. */
+    @Synchronized
+    fun updateDmRelaysFromEvent(event: NostrEvent, certain: Boolean = false) {
         if (event.kind != Nip51.KIND_DM_RELAYS) return
-        val existing = dmTimestamps.get(event.pubkey)
-        if (existing != null && event.created_at <= existing) return
+        if (!accepts("dm_${event.pubkey}", event, dmTimestamps.get(event.pubkey), certain)) return
 
         val relays = Nip51.parseRelaySet(event)
         if (relays.isEmpty()) return
 
+        checked += "dm_${event.pubkey}"
         dmRelayCache.put(event.pubkey, relays)
         dmTimestamps.put(event.pubkey, event.created_at)
         saveDmRelaysToPrefs(event.pubkey, relays, event.created_at)
@@ -104,6 +128,7 @@ class RelayListRepository(context: Context) {
         timestamps.evictAll()
         dmRelayCache.evictAll()
         dmTimestamps.evictAll()
+        checked.clear()
         prefs.edit().clear().apply()
     }
 
@@ -112,6 +137,7 @@ class RelayListRepository(context: Context) {
         prefs.edit()
             .putString("rl_$pubkey", json.encodeToString(serializable))
             .putLong("rl_ts_$pubkey", timestamp)
+            .putBoolean("ok_rl_$pubkey", true)
             .apply()
     }
 
@@ -129,6 +155,7 @@ class RelayListRepository(context: Context) {
                 val relays = serializable.map { RelayConfig(it.url, it.read, it.write) }
                 cache.put(pubkey, relays)
                 timestamps.put(pubkey, ts)
+                if (prefs.getBoolean("ok_rl_$pubkey", false)) checked += "rl_$pubkey"
             } catch (_: Exception) {}
         }
     }
@@ -137,6 +164,7 @@ class RelayListRepository(context: Context) {
         prefs.edit()
             .putString("dm_$pubkey", json.encodeToString(relays))
             .putLong("dm_ts_$pubkey", timestamp)
+            .putBoolean("ok_dm_$pubkey", true)
             .apply()
     }
 
@@ -153,6 +181,7 @@ class RelayListRepository(context: Context) {
                 val relays = json.decodeFromString<List<String>>(str)
                 dmRelayCache.put(pubkey, relays)
                 dmTimestamps.put(pubkey, ts)
+                if (prefs.getBoolean("ok_dm_$pubkey", false)) checked += "dm_$pubkey"
             } catch (_: Exception) {}
         }
     }

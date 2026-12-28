@@ -18,6 +18,12 @@ object Nip29 {
         val name: String?,
         val picture: String?,
         val about: String?,
+        /** Null until the relay's own record has been read: a name we already have says nothing about these. */
+        val settings: GroupSettings? = null
+    )
+
+    /** Who can find, read, join and write in a group, as the relay's record (kind 39000) has it. */
+    data class GroupSettings(
         val isPrivate: Boolean,
         val isClosed: Boolean,
         val isRestricted: Boolean = false,
@@ -69,7 +75,7 @@ object Nip29 {
         val isClosed = event.tags.any { it.isNotEmpty() && it[0] == "closed" }
         val isRestricted = event.tags.any { it.isNotEmpty() && it[0] == "restricted" }
         val isHidden = event.tags.any { it.isNotEmpty() && it[0] == "hidden" }
-        return GroupMetadata(groupId, name, picture, about, isPrivate, isClosed, isRestricted, isHidden)
+        return GroupMetadata(groupId, name, picture, about, GroupSettings(isPrivate, isClosed, isRestricted, isHidden))
     }
 
     fun buildChatMessage(

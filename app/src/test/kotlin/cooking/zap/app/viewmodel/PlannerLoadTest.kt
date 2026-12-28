@@ -1,12 +1,12 @@
 package cooking.zap.app.viewmodel
 
-import android.util.LruCache
 import cooking.zap.app.mealplan.MealPlanEvents
 import cooking.zap.app.mealplan.MealPlanGeneration
 import cooking.zap.app.mealplan.PlannerLogic
 import cooking.zap.app.mealplan.PlannerMutations
 import cooking.zap.app.mealplan.PlannerWeekState
 import cooking.zap.app.mealplan.Schema
+import cooking.zap.app.mealplan.Week
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.LocalSigner
@@ -15,14 +15,16 @@ import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.SignerCancelledException
 import cooking.zap.app.relay.OutboxRouter
 import cooking.zap.app.relay.OwnRecordReader
+import cooking.zap.app.relay.OwnRecordRelays
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
+import cooking.zap.app.relay.relayListsFor
+import cooking.zap.app.repo.DeletedEventsRepository
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.mealplan.PlanCombine
 import cooking.zap.app.repo.ListVersion
 import cooking.zap.app.repo.PlannerRepository
 import cooking.zap.app.repo.PlannerRepository.NotSaved
-import cooking.zap.app.repo.RelayListRepository
 import cooking.zap.app.repo.UnsentGroceryStore
 import cooking.zap.app.repo.UnsentPlan
 import cooking.zap.app.repo.UnsentPlans
@@ -42,6 +44,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.int
@@ -157,6 +160,10 @@ class PlannerLoadTest {
 
     /** The relay each event was sent to. */
     private val eventsOffered = java.util.concurrent.CopyOnWriteArrayList<String>()
+    /** The last event any of them was sent. */
+    @Volatile private var lastOffered: JsonObject? = null
+    /** What each relay was asked and sent, when, and how it was set to answer: shown when a test fails. */
+    private val heard = java.util.concurrent.ConcurrentLinkedQueue<String>()
 
     /** These say they didn't take an event, though some still store it. */
     private val refuseEvents: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -228,9 +235,11 @@ class PlannerLoadTest {
                 return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         val m = Json.parseToJsonElement(text).jsonArray
+                        heard += "${System.currentTimeMillis() % 100_000} $url ${modes[url]} ${text.take(60)}"
                         when (m[0].jsonPrimitive.content) {
                             "EVENT" -> {
                                 eventsOffered += url
+                                lastOffered = m[1].jsonObject
                                 val took = url !in refuseEvents
                                 if (took || url in storeAnyway) store(url, m[1].jsonObject)
                                 if (url !in quietAboutSaves) webSocket.send("""["OK",${m[1].jsonObject["id"]},$took,""]""")
@@ -268,7 +277,7 @@ class PlannerLoadTest {
     }
 
     private fun connect() = runBlocking {
-        pool = RelayPool(null)
+        pool = RelayPool()
         val client = OkHttpClient.Builder().addInterceptor { c ->
             c.proceed(
                 c.request().newBuilder().url(server.url("/" + c.request().url.host))
@@ -283,22 +292,19 @@ class PlannerLoadTest {
 
     // ---- the app ------------------------------------------------------------
 
-    private fun router(): OutboxRouter {
-        val type = Class.forName("sun.misc.Unsafe")
-        val unsafe = type.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
-        val lists = type.getMethod("allocateInstance", Class::class.java)
-            .invoke(unsafe, RelayListRepository::class.java) as RelayListRepository
-        RelayListRepository::class.java.getDeclaredField("cache").apply { isAccessible = true }
-            .set(lists, LruCache<String, List<RelayConfig>>(1))
-        return OutboxRouter(pool, lists)
-    }
+    /** Whose relay lists the phone knows. */
+    private var relayListsKnown = relayListsFor()
+    private fun router() = OutboxRouter(pool, relayListsKnown)
 
     private lateinit var repo: PlannerRepository
     @Volatile private var storageFails = false
 
-    private fun planner(): PlannerViewModel {
+    /** Where the app's other screens put what they receive. */
+    private lateinit var events: EventRepository
+
+    private fun planner(deleted: DeletedEventsRepository = deletedEventsForTest()): PlannerViewModel {
         if (!::pool.isInitialized) connect()
-        repo = plannerRepository()
+        repo = plannerRepository(deleted)
         return PlannerViewModel().also { vm ->
             viewModels += vm
             bind(vm)
@@ -323,14 +329,14 @@ class PlannerLoadTest {
     }
 
     /** The app is closed and opened again. */
-    private suspend fun reopen(old: PlannerViewModel): PlannerViewModel {
+    private suspend fun reopen(old: PlannerViewModel, deleted: DeletedEventsRepository = deletedEventsForTest()): PlannerViewModel {
         delay(300) // what was just changed reaches the phone
         old.clear()
-        return planner()
+        return planner(deleted)
     }
 
-    private fun plannerRepository() = PlannerRepository(
-        pool, router(), EventRepository().also { it.deletedEventsRepo = deletedEventsForTest() },
+    private fun plannerRepository(deleted: DeletedEventsRepository = deletedEventsForTest()) = PlannerRepository(
+        pool, router(), EventRepository().also { it.deletedEventsRepo = deleted; events = it },
         readTimeouts = OwnRecordReader.Timeouts(connectMs = 1_000, silentMs = 1_500, slowGraceMs = 400, downGraceMs = 100),
         userPubkeyProvider = { signedIn.pubkeyHex },
         signerProvider = { signedIn },
@@ -500,6 +506,41 @@ class PlannerLoadTest {
         modes[urls[2]] = Mode.SILENT
         val vm = planner()
         assertTrue(open(vm) is PlannerWeekState.Empty)
+    }
+
+    /** That list could be anyone's, and its one relay says there is no plan. */
+    @Test
+    fun uncheckedRelayList_itsRelayCantSayTheWeekIsEmpty() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        relayListsKnown = relayListsFor(me.pubkeyHex, unchecked = "wss://bad.example.com")
+        val vm = planner()
+        setAll(Mode.SILENT)
+        open(vm)
+        assertCantTouch(vm)
+        assertEquals(emptyList<String>(), saved(url = "wss://bad.example.com"))
+    }
+
+    /** The same relay also sent a blocked list that shuts out the genuine ones. */
+    @Test
+    fun uncheckedRelayList_whileTheCooksRelaysAreBlocked_theWeekIsNotEmpty() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        relayListsKnown = relayListsFor(me.pubkeyHex, unchecked = "wss://bad.example.com")
+        connect()
+        pool.updateBlockedUrls(OwnRecordRelays.BUILT_IN)
+        val vm = planner()
+        open(vm)
+        assertCantTouch(vm)
+        assertEquals(emptyList<String>(), saved(url = "wss://bad.example.com"))
+    }
+
+    @Test
+    fun checkedRelayList_aNewCookCanStartAPlan() = runBlocking {
+        relayListsKnown = relayListsFor(me.pubkeyHex)
+        val vm = planner()
+        assertTrue(open(vm) is PlannerWeekState.Empty)
+        assertTrue(add(vm, "tue", "Soup"))
+        saveNow(vm)
+        assertEquals(listOf("Soup"), saved())
     }
 
     @Test
@@ -788,12 +829,19 @@ class PlannerLoadTest {
 
     private suspend fun awaitSaved(vararg meals: String, signer: TestSigner = me) {
         withTimeoutOrNull(15_000) { while (saved(signer) != meals.toList()) delay(50) }
-        assertEquals("on relays", meals.toList(), saved(signer))
+        val found = saved(signer)
+        assertEquals(if (found == meals.toList()) "" else "on relays: ${state(viewModels.last())}", meals.toList(), found)
     }
+
+    /** Everything that can hold up a save. */
+    private fun state(vm: PlannerViewModel) = "why=${vm.unsaved.value[week]} saving=${week in vm.savingWeeks.value} " +
+        "refreshing=${week in vm.refreshingWeeks.value} asks=${week in vm.newerVersions.value} approvals=${me.approvals.get()} " +
+        "unlocks=${me.asked.size} offered=$eventsOffered connected=${urls.filter(pool::isRelayConnected)} " +
+        "dirty=${vm.isDirty(week)} now=${System.currentTimeMillis() % 100_000}\n" + heard.toList().takeLast(60).joinToString("\n")
 
     private suspend fun awaitClean(vm: PlannerViewModel) {
         withTimeoutOrNull(10_000) { while (vm.isDirty(week) || week in vm.savingWeeks.value) delay(20) }
-        assertFalse("still unsaved", vm.isDirty(week))
+        assertFalse(if (vm.isDirty(week)) "still unsaved: ${state(vm)}" else "", vm.isDirty(week))
         assertEquals(null, vm.unsaved.value[week])
     }
 
@@ -811,6 +859,7 @@ class PlannerLoadTest {
     }
 
     private val mondayDinner = listOf(PlanCombine.Spot("mon", "dinner"))
+    private val tuesdayDinner = listOf(PlanCombine.Spot("tue", "dinner"))
 
     /**
      * "Cod" became "Soup" here, with "Salad" on Tuesday, but none of it was saved. A refresh
@@ -1475,7 +1524,7 @@ class PlannerLoadTest {
     }
 
     @Test
-    fun anUnconfirmedSaveWasEditedElsewhere_thatEditIsKept() = runBlocking {
+    fun anUnconfirmedSaveWasEditedElsewhere_thatEditIsKept_andTheSameMealIsAskedAbout() = runBlocking {
         save(plan(1_760_000_000, me, "mon" to "Cod"))
         val vm = planner()
         open(vm)
@@ -1485,12 +1534,341 @@ class PlannerLoadTest {
         assertTrue(add(vm, "tue", "Soup"))
         saveNow(vm)
         awaitWhy(vm, NotSaved.UNCONFIRMED)
-        assertTrue(add(vm, "tue", "Stew")) // what's there is this phone's own older version of it
+        assertTrue(add(vm, "tue", "Stew"))
         refuseEvents.clear()
         save(plan(later(), me, "mon" to "Cod", "tue" to "Soup", "thu" to "Pizza"))
         saveNow(vm)
-        assertEquals(listOf("Cod", "Stew", "Pizza"), saved())
+        // Perhaps made from this phone's save, or perhaps somebody else wanted Soup too.
+        assertEquals(tuesdayDinner, awaitNewer(vm).conflicts)
+        vm.keepMine(week)
+        awaitSaved("Cod", "Stew", "Pizza")
+        awaitClean(vm)
+    }
+
+    /** "Cod" is on relays, and a save with "Soup" on Tuesday wasn't confirmed by any. Nothing is sent by itself. */
+    private suspend fun soupUnconfirmed(vararg meals: Pair<String, String> = arrayOf("mon" to "Cod")): PlannerViewModel {
+        save(plan(1_760_000_000, me, *meals))
+        val vm = planner()
+        open(vm)
+        vm.resendMs = emptyList()
+        afterTheFirstResend()
+        refuseEvents += urls
+        assertTrue(add(vm, "tue", "Soup"))
+        saveNow(vm)
+        awaitWhy(vm, NotSaved.UNCONFIRMED)
+        return vm
+    }
+
+    @Test
+    fun clearedAfterAnUnconfirmedSave_andTheSameMealAddedElsewhere_isNotRemovedWithoutAsking() = runBlocking {
+        for (mine in listOf(true, false)) {
+            stored.clear(); phone.clear(); refuseEvents.clear()
+            val vm = soupUnconfirmed()
+            assertTrue(vm.clearSlot(week, "tue", "dinner"))
+            refuseEvents.clear()
+            save(plan(later(), me, "mon" to "Cod", "tue" to "Soup"))
+            saveNow(vm)
+            val found = awaitNewer(vm)
+            assertEquals(tuesdayDinner, found.conflicts)
+            assertEquals(listOf("Cod"), dinners(found.mine))
+            assertEquals(listOf("Cod", "Soup"), dinners(found.other))
+            assertEquals(listOf("Cod", "Soup"), saved())
+            if (mine) vm.keepMine(week) else vm.useOther(week)
+            if (mine) awaitSaved("Cod") else awaitSaved("Cod", "Soup")
+            awaitClean(vm)
+            vm.clear()
+        }
+    }
+
+    /** The other device's clock is behind this phone's, so its version can't have been made from the phone's save. */
+    @Test
+    fun clearedAfterAnUnconfirmedSave_andTheSameMealAddedElsewhereEarlier_staysWithoutAsking() = runBlocking {
+        val vm = soupUnconfirmed()
+        assertTrue(vm.clearSlot(week, "tue", "dinner"))
+        refuseEvents.clear()
+        save(plan(1_760_000_100, me, "mon" to "Cod", "tue" to "Soup"))
+        saveNow(vm)
+        awaitClean(vm)
+        assertEquals(listOf("Cod", "Soup"), shown(vm))
+        assertEquals(listOf("Cod", "Soup"), saved())
         assertTrue(vm.newerVersions.value.isEmpty())
+    }
+
+    @Test
+    fun changedElsewhereTwice_whileMySavesFail_theLastOfThoseIsKept() = runBlocking {
+        for (friday in listOf(null, "Ramen")) {
+            stored.clear(); phone.clear(); refuseEvents.clear()
+            val at = if (friday == null) emptyArray<Pair<String, String>>() else arrayOf("fri" to friday)
+            val vm = soupUnconfirmed("mon" to "Cod", *at)
+            save(plan(1_760_000_100, me, "mon" to "Cod", "fri" to "Pizza"))
+            saveNow(vm)
+            assertEquals(listOf("Cod", "Soup", "Pizza"), shown(vm))
+            awaitWhy(vm, NotSaved.UNCONFIRMED)
+            refuseEvents.clear()
+            save(plan(1_760_000_200, me, "mon" to "Cod", *at))
+            saveNow(vm)
+            awaitClean(vm)
+            assertEquals(listOfNotNull("Cod", "Soup", friday), shown(vm))
+            assertEquals(listOfNotNull("Cod", "Soup", friday), saved())
+            vm.clear()
+        }
+    }
+
+    /**
+     * "Cod" became "Soup" here, in a save no relay confirmed. Somewhere else it became "Pizza",
+     * with "Ramen" on Thursday, so the cook is asked. Also returns that save: it's the later of the two.
+     */
+    private suspend fun askedWithASaveOnItsWay(): Pair<PlannerViewModel, JsonObject> {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val vm = planner()
+        open(vm)
+        vm.resendMs = emptyList()
+        afterTheFirstResend()
+        refuseEvents += urls
+        assertTrue(add(vm, "mon", "Soup"))
+        saveNow(vm)
+        awaitWhy(vm, NotSaved.UNCONFIRMED)
+        val late = lastOffered!!
+        refuseEvents.clear()
+        save(plan(1_760_000_100, me, "mon" to "Pizza", "thu" to "Ramen"))
+        saveNow(vm)
+        assertEquals(mondayDinner, awaitNewer(vm).conflicts)
+        return vm to late
+    }
+
+    private fun assertAsksSoupOrPizza(found: PlannerViewModel.NewerVersion) {
+        assertEquals(mondayDinner, found.conflicts)
+        assertEquals(listOf("Soup", "Ramen"), dinners(found.mine))
+        assertEquals(listOf("Pizza", "Ramen"), dinners(found.other))
+    }
+
+    @Test
+    fun myUnconfirmedSaveTurnsUpBeforeTheCookChooses_theChoiceAndTheirOtherMealsAreKept() = runBlocking {
+        for (mine in listOf(true, false)) {
+            stored.clear(); phone.clear(); refuseEvents.clear()
+            val (vm, late) = askedWithASaveOnItsWay()
+            store(urls[0], late)
+            assertEquals(listOf("Soup"), saved())
+            refresh(vm)
+            assertEquals(listOf("Pizza", "Ramen"), dinners(awaitNewer(vm).other))
+            if (mine) vm.keepMine(week) else vm.useOther(week)
+            awaitSaved(if (mine) "Soup" else "Pizza", "Ramen")
+            awaitClean(vm)
+            assertEquals(listOf(if (mine) "Soup" else "Pizza", "Ramen"), shown(vm))
+            vm.clear()
+        }
+    }
+
+    @Test
+    fun appClosedDuringAChoice_andMyUnconfirmedSaveTurnsUp_stillAsks() = runBlocking {
+        for (mine in listOf(true, false)) {
+            stored.clear(); phone.clear(); refuseEvents.clear()
+            val (old, late) = askedWithASaveOnItsWay()
+            store(urls[0], late)
+            assertEquals(listOf("Soup"), saved())
+            val vm = reopen(old)
+            open(vm)
+            assertAsksSoupOrPizza(awaitNewer(vm))
+            refresh(vm)
+            assertAsksSoupOrPizza(awaitNewer(vm))
+            assertEquals("nothing is sent before the cook chooses", listOf("Soup"), saved())
+            if (mine) vm.keepMine(week) else vm.useOther(week)
+            awaitSaved(if (mine) "Soup" else "Pizza", "Ramen")
+            awaitClean(vm)
+            assertEquals(listOf(if (mine) "Soup" else "Pizza", "Ramen"), shown(vm))
+            vm.clear()
+        }
+    }
+
+    @Test
+    fun appClosedTwiceDuringAChoice_stillAsks() = runBlocking {
+        val (old, late) = askedWithASaveOnItsWay()
+        val vm = reopen(old)
+        open(vm)
+        assertAsksSoupOrPizza(awaitNewer(vm))
+        store(urls[0], late)
+        refresh(vm)
+        val again = reopen(vm)
+        open(again)
+        assertAsksSoupOrPizza(awaitNewer(again))
+        again.useOther(week)
+        awaitSaved("Pizza", "Ramen")
+        awaitClean(again)
+    }
+
+    @Test
+    fun onceTheCookHasChosen_aRestartDoesntAskAgain() = runBlocking {
+        for (mine in listOf(true, false)) {
+            stored.clear(); phone.clear(); refuseEvents.clear()
+            val (old, late) = askedWithASaveOnItsWay()
+            store(urls[0], late)
+            // The choice isn't saved before the app closes.
+            refuseEvents += urls
+            if (mine) old.keepMine(week) else old.useOther(week)
+            awaitWhy(old, NotSaved.UNCONFIRMED)
+            delay(300) // it has reached the phone
+            assertFalse("still on the phone", "askedAbout" in phone[me.pubkeyHex]!!)
+            val vm = reopen(old)
+            open(vm)
+            assertTrue(vm.newerVersions.value.isEmpty())
+            assertEquals(listOf(if (mine) "Soup" else "Pizza", "Ramen"), shown(vm))
+            refuseEvents.clear()
+            vm.retrySave(week)
+            awaitSaved(if (mine) "Soup" else "Pizza", "Ramen")
+            awaitClean(vm)
+            assertTrue(vm.newerVersions.value.isEmpty())
+            vm.clear()
+        }
+    }
+
+    @Test
+    fun appClosedDuringAChoice_andTheirVersionIsChangedAgain_asksAboutTheLatest() = runBlocking {
+        val (old, _) = askedWithASaveOnItsWay()
+        save(plan(later(), me, "mon" to "Stew", "fri" to "Pie"))
+        val vm = reopen(old)
+        open(vm)
+        withTimeoutOrNull(5_000) { vm.newerVersions.first { dinners(it[week]?.other) == listOf("Stew", "Pie") } }
+        val found = awaitNewer(vm)
+        assertEquals(mondayDinner, found.conflicts)
+        assertEquals(listOf("Soup", "Pie"), dinners(found.mine))
+        assertEquals(listOf("Stew", "Pie"), dinners(found.other))
+    }
+
+    @Test
+    fun appClosedDuringAChoice_andTheirVersionIsntFound_stillAsks() = runBlocking {
+        val (old, _) = askedWithASaveOnItsWay()
+        stored.clear()
+        val vm = reopen(old)
+        open(vm)
+        refresh(vm)
+        assertAsksSoupOrPizza(awaitNewer(vm))
+        assertEquals(emptyList<String>(), saved())
+    }
+
+    @Test
+    fun appClosedDuringAChoice_andThePhoneCouldNotBeRead_stillAsks() = runBlocking {
+        for (mine in listOf(true, false)) {
+            stored.clear(); phone.clear(); refuseEvents.clear()
+            val (old, late) = askedWithASaveOnItsWay()
+            delay(300) // it has reached the phone
+            store(urls[0], late)
+            phoneUnreadable = true
+            val vm = reopen(old)
+            open(vm)
+            assertEquals(listOf("Soup"), shown(vm))
+            assertTrue(add(vm, "wed", "Tacos"))
+            phoneUnreadable = false
+            refresh(vm)
+            fun assertAsks(found: PlannerViewModel.NewerVersion) {
+                assertEquals(mondayDinner, found.conflicts)
+                assertEquals(listOf("Soup", "Tacos", "Ramen"), dinners(found.mine))
+                assertEquals(listOf("Pizza", "Tacos", "Ramen"), dinners(found.other))
+            }
+            assertAsks(awaitNewer(vm))
+            val again = reopen(vm)
+            open(again)
+            assertAsks(awaitNewer(again))
+            if (mine) again.keepMine(week) else again.useOther(week)
+            awaitSaved(if (mine) "Soup" else "Pizza", "Tacos", "Ramen")
+            awaitClean(again)
+            again.clear()
+        }
+    }
+
+    /** Then the cook's version is what they started from, so it looks as if they had changed nothing. */
+    @Test
+    fun appClosedDuringAChoice_afterChangingAMealBack_andThePhoneCouldNotBeRead_stillAsks() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val old = planner()
+        open(old)
+        old.resendMs = emptyList()
+        afterTheFirstResend()
+        refuseEvents += urls
+        assertTrue(add(old, "mon", "Soup"))
+        saveNow(old)
+        awaitWhy(old, NotSaved.UNCONFIRMED)
+        assertTrue(add(old, "mon", "Cod"))
+        refuseEvents.clear()
+        save(plan(later(), me, "mon" to "Soup"))
+        saveNow(old)
+        assertEquals(mondayDinner, awaitNewer(old).conflicts)
+        delay(300) // it has reached the phone
+        phoneUnreadable = true
+        val vm = reopen(old)
+        open(vm)
+        assertEquals(listOf("Soup"), shown(vm))
+        assertTrue(add(vm, "wed", "Tacos"))
+        phoneUnreadable = false
+        refresh(vm)
+        val found = awaitNewer(vm)
+        assertEquals(mondayDinner, found.conflicts)
+        assertEquals(setOf(listOf("Soup", "Tacos"), listOf("Cod", "Tacos")), setOf(dinners(found.mine), dinners(found.other)))
+        if (dinners(found.mine).first() == "Cod") vm.keepMine(week) else vm.useOther(week)
+        awaitSaved("Cod", "Tacos")
+        awaitClean(vm)
+    }
+
+    @Test
+    fun choiceMadeOfflineAfterARestart_isSavedOnline_andTheWeekIsntLoadedAgainAfterThat() = runBlocking {
+        val (old, _) = askedWithASaveOnItsWay()
+        goOffline()
+        val vm = reopen(old)
+        open(vm)
+        assertAsksSoupOrPizza(awaitNewer(vm))
+        // The load is over, without an answer. Otherwise it could still get one below.
+        withTimeout(10_000) { vm.staleWeeks.first { week in it } }
+        vm.keepMine(week)
+        assertEquals(listOf("Pizza", "Ramen"), saved())
+        goOnline()
+        awaitSaved("Soup", "Ramen")
+        awaitClean(vm)
+        assertTrue(vm.newerVersions.value.isEmpty())
+        // Moving to the week after this one loads only what isn't loaded yet.
+        val late = java.util.concurrent.ConcurrentLinkedQueue<() -> Unit>()
+        lateAnswers = late
+        vm.goToWeek(Week.nextWeekId(week))
+        withTimeout(5_000) { while (late.isEmpty()) delay(20) }
+        assertFalse("can't be changed", week in vm.refreshingWeeks.value)
+        lateAnswers = null
+        late.forEach { it() }
+    }
+
+    @Test
+    fun whatTheCookWasAskedAbout_unreadable_asksAgainBeforeAnythingIsSent() = runBlocking {
+        val (old, _) = askedWithASaveOnItsWay()
+        delay(300) // it has reached the phone
+        old.clear()
+        val text = Json.parseToJsonElement(phone[me.pubkeyHex]!!).jsonObject
+        val kept = text["weeks"]!!.jsonArray.single().jsonObject
+        assertTrue("askedAbout" in kept)
+        phone[me.pubkeyHex] = JsonObject(text + ("weeks" to JsonArray(listOf(JsonObject(kept + ("askedAbout" to JsonPrimitive(5))))))).toString()
+        val vm = planner()
+        open(vm)
+        assertAsksSoupOrPizza(awaitNewer(vm))
+        assertEquals(listOf("Soup"), shown(vm))
+        assertEquals(listOf("Pizza", "Ramen"), saved())
+    }
+
+    /** By the time it's back, somebody may have saved a newer version there. */
+    @Test
+    fun relayThatWasAwayDuringASave_isNotSentItLater() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val vm = planner()
+        open(vm)
+        val away = urls[2]
+        modes[away] = Mode.DOWN
+        pool.reconnectAll()
+        withTimeout(10_000) { while (pool.isRelayConnected(away) || !urls.take(2).all(pool::isRelayConnected)) delay(20) }
+        afterTheFirstResend()
+        assertTrue(add(vm, "tue", "Soup"))
+        saveNow(vm)
+        awaitClean(vm)
+        assertEquals(listOf("Cod", "Soup"), saved())
+        modes[away] = Mode.ANSWERS
+        // It connects again by itself, keeping whatever was waiting for it.
+        withTimeout(15_000) { while (!pool.isRelayConnected(away)) delay(20) }
+        delay(500)
+        assertFalse("sent when it came back", away in eventsOffered)
     }
 
     @Test
@@ -1725,6 +2103,88 @@ class PlannerLoadTest {
     }
 
     @Test
+    fun choiceNotMadeYet_survivesThePhoneNotBeingReadAgain() = runBlocking {
+        for (keep in listOf(true, false)) {
+            stored.clear(); phone.clear(); refuseEvents.clear()
+            val old = changedWhileUnreadable("tue", "Stew")
+            phoneUnreadable = false
+            refresh(old)
+            assertEquals(tuesdayDinner, awaitNewer(old).conflicts)
+            delay(300) // it has reached the phone
+            phoneUnreadable = true
+            val vm = reopen(old)
+            open(vm)
+            assertEquals(listOf("Cod"), shown(vm))
+            assertTrue(add(vm, "wed", "Tacos"))
+            phoneUnreadable = false
+            refresh(vm)
+            fun assertAsks(found: PlannerViewModel.NewerVersion) {
+                assertEquals(tuesdayDinner, found.conflicts)
+                assertEquals(listOf("Cod", "Stew", "Tacos"), dinners(found.mine))
+                assertEquals(listOf("Cod", "Soup", "Tacos"), dinners(found.other))
+            }
+            assertAsks(awaitNewer(vm))
+            // The phone has all of it, too.
+            val again = reopen(vm)
+            open(again)
+            assertAsks(awaitNewer(again))
+            refuseEvents.clear()
+            if (keep) again.keepMine(week) else again.useOther(week)
+            awaitSaved("Cod", if (keep) "Stew" else "Soup", "Tacos")
+            awaitClean(again)
+            again.clear()
+        }
+    }
+
+    /**
+     * "Soup" on Tuesday reached relays without the phone hearing so, and [since], if any, was
+     * never sent. After a restart the phone can't read that back, and the cook clears the Soup.
+     */
+    private suspend fun clearedWhileUnreadable(since: String? = null): PlannerViewModel {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val old = planner()
+        open(old)
+        old.resendMs = emptyList()
+        afterTheFirstResend()
+        refuseEvents += urls
+        storeAnyway += urls
+        assertTrue(add(old, "tue", "Soup"))
+        saveNow(old)
+        awaitWhy(old, NotSaved.UNCONFIRMED)
+        storeAnyway.clear()
+        if (since != null) assertTrue(add(old, "tue", since))
+        delay(300) // it has reached the phone
+        phoneUnreadable = true
+        val vm = reopen(old)
+        open(vm)
+        assertEquals(listOf("Cod", "Soup"), shown(vm))
+        assertTrue(vm.clearSlot(week, "tue", "dinner"))
+        phoneUnreadable = false
+        refresh(vm)
+        return vm
+    }
+
+    @Test
+    fun clearedWhileThePhoneCouldNotBeRead_staysCleared() = runBlocking {
+        val vm = clearedWhileUnreadable()
+        refuseEvents.clear()
+        vm.retrySave(week)
+        awaitSaved("Cod")
+        awaitClean(vm)
+        assertEquals(listOf("Cod"), shown(vm))
+        assertTrue(vm.newerVersions.value.isEmpty())
+    }
+
+    @Test
+    fun clearedWhileThePhoneCouldNotBeRead_andChangedBeforeThat_asks() = runBlocking {
+        val vm = clearedWhileUnreadable(since = "Stew")
+        val found = awaitNewer(vm)
+        assertEquals(tuesdayDinner, found.conflicts)
+        assertEquals(listOf("Cod"), dinners(found.mine))
+        assertEquals(listOf("Cod", "Stew"), dinners(found.other))
+    }
+
+    @Test
     fun damagedChangesOnThePhone_areKeptAside_andNewOnesAreStored() = runBlocking {
         val damaged = """{"weeks":[{"id":"$week","mi"""
         phone[me.pubkeyHex] = damaged
@@ -1808,5 +2268,24 @@ class PlannerLoadTest {
         assertTrue(vm.isDirty(week))
         goOnline()
         awaitSaved("Cod", "Soup", "Tacos", "Pizza")
+    }
+
+    // ---- the member's own deletions --------------------------------------
+
+    @Test
+    fun ownDeletionByAddress_staysAfterARestart_andALaterVersionComesBack() = runBlocking {
+        val storage = PhoneStorage()
+        val old = plan(1_760_000_000, me, "mon" to "Cod")
+        onPhone += old
+        save(old)
+        val first = planner(deletedEventsForTest(storage))
+        // No relay has the deletion: only the phone's own record says so.
+        events.addEvent(MealPlanEvents.createDeletionEvent(me, week, createdAt = 1_760_000_050))
+        assertTrue(open(first) is PlannerWeekState.Empty)
+        val vm = reopen(first, deletedEventsForTest(storage))
+        assertTrue("came back after a restart", open(vm) is PlannerWeekState.Empty)
+        save(plan(1_760_000_100, me, "mon" to "Cod", "tue" to "Soup"))
+        refresh(vm)
+        assertEquals(listOf("Cod", "Soup"), shown(vm))
     }
 }
