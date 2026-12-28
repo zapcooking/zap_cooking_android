@@ -112,6 +112,8 @@ class Relay(
     private var challengeIsQuiet = false
     /** Something the app wants was refused for lack of a login, on this connection. */
     private var loginIsNeeded = false
+    /** How often [lastChallenge] was passed on without a [loginDone] yet. */
+    private var openLogins = 0
 
     /** Counts what the relay sent on the connection it has now. */
     private val heard = MutableStateFlow(0L)
@@ -194,12 +196,12 @@ class Relay(
                     if (this@Relay.webSocket === webSocket) heard.update { it + 1 }
                     val msg = RelayMessage.parse(text) ?: return
                     if (msg is RelayMessage.Auth) {
-                        if (this@Relay.webSocket === webSocket && hearChallenge(msg.challenge)) _authChallenges.tryEmit(msg.challenge)
+                        if (this@Relay.webSocket === webSocket && hearChallenge(msg.challenge)) passOn(msg.challenge)
                         return
                     }
                     if (isAboutQuestion(webSocket, msg)) return
                     if (msg is RelayMessage.Ok) unanswered?.answered(msg.eventId, msg.accepted, wantsLogin(msg.message))
-                    if (saysLoginNeeded(msg)) needLogin()?.let { _authChallenges.tryEmit(it) }
+                    if (saysLoginNeeded(msg)) needLogin()?.let(::passOn)
                     _messages.tryEmit(msg)
                 }
 
@@ -380,12 +382,25 @@ class Relay(
             challengeIsQuiet = false
             lastChallenge
         }
-        challenge?.let { _authChallenges.tryEmit(it) }
+        challenge?.let(::passOn)
     }
+
+    private fun passOn(challenge: String) = synchronized(challengeLock) {
+        if (_authChallenges.subscriptionCount.value > 0 && _authChallenges.tryEmit(challenge) && challenge == lastChallenge) openLogins++
+    }
+
+    /** Whoever was asked to log in for [challenge] did, or didn't want to. */
+    fun loginDone(challenge: String) = synchronized(challengeLock) {
+        if (challenge == lastChallenge && openLogins > 0) openLogins--
+    }
+
+    /** Somebody is being asked for a login on this connection right now. */
+    val isLoginOpen: Boolean get() = synchronized(challengeLock) { openLogins > 0 }
 
     /** A challenge is for one connection. A login for it is no use on the next one. */
     private fun forgetChallenge() = synchronized(challengeLock) {
         lastChallenge = null
+        openLogins = 0
         challengeIsQuiet = false
         loginIsNeeded = false
         openQuestions.clear()
@@ -394,6 +409,7 @@ class Relay(
     /** Whether somebody should log in for [challenge]. Not when it's a repeated one, or about our own question. */
     private fun hearChallenge(challenge: String): Boolean = synchronized(challengeLock) {
         if (challenge == lastChallenge && !challengeIsQuiet) return false
+        if (challenge != lastChallenge) openLogins = 0
         lastChallenge = challenge
         val now = System.nanoTime() / 1_000_000
         openQuestions.values.removeAll { it < now }

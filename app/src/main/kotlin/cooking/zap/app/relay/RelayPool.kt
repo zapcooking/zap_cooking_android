@@ -174,11 +174,13 @@ class RelayPool {
 
     /**
      * Log in to [url] with the challenge it sent on this connection, unless a login is waiting for
-     * its answer or was accepted. Nothing happens when it sent no challenge yet.
+     * its answer or was accepted. Nothing happens when it sent no challenge yet, or while somebody is
+     * being asked already: they would be asked again right after declining.
      */
     fun askForLogin(url: String) {
         val sent = sentLogins.value[url]
         if (sent != null && sent.accepted != false) return
+        if (sent == null && relayIndex[url]?.isLoginOpen == true) return
         // Not one that was sent just now.
         sentLogins.update { if (it[url] == sent) it - url else it }
         relayIndex[url]?.repeatChallenge()
@@ -796,45 +798,50 @@ class RelayPool {
     private fun collectAuthChallenges(relay: Relay, parentJob: Job) {
         scope.launch(parentJob) {
             relay.authChallenges.collect { challenge ->
-                val url = relay.config.url
-                val (answers, signer) = synchronized(loginAnswersLock) { loginAnswers to authSigner }
-                if (signer == null) return@collect
-                // The feed relay is never logged in to, whichever tier its URL
-                // landed in (a user can add it to their own relay list).
-                if (!FeedRelay.loginAllowed(url)) {
-                    Log.d("RelayPool", "AUTH challenge discarded — feed relay login is off")
-                    return@collect
-                }
-                val dmRelayUrls = dmRelays.map { it.config.url }.toSet()
-
-                // Tier 1: User's own relays — auto-sign silently (if auth enabled on config)
-                if (url in pinnedRelayUrls || url in dmRelayUrls) {
-                    if (!relay.config.auth) {
-                        Log.d("RelayPool", "AUTH challenge discarded — auth disabled for relay $url")
-                        return@collect
-                    }
-                    logIn(relay, challenge, signer)
-                    return@collect
-                }
-
-                // Tier 2: DM delivery relays and joined NIP-29 chat relays — prompt user
-                // (or auto-sign if they've already granted approval for this URL).
-                if (url in dmDeliveryTargets || url in groupRelayAuthTargets) {
-                    if (url in answers.allowed || url in autoApprovedAuthRelays) {
-                        logIn(relay, challenge, signer)
-                    } else {
-                        Log.d("RelayPool", "AUTH challenge from $url — prompting user")
-                        synchronized(loginAnswersLock) {
-                            if (answers === loginAnswers) _pendingAuthRequest.value = PendingAuthRequest(url, challenge, answers)
-                        }
-                    }
-                    return@collect
-                }
-
-                // Tier 3: Everything else — silently discard
-                Log.d("RelayPool", "AUTH challenge discarded from untrusted relay $url")
+                answerChallenge(relay, challenge)
+                relay.loginDone(challenge)
             }
         }
+    }
+
+    private suspend fun answerChallenge(relay: Relay, challenge: String) {
+        val url = relay.config.url
+        val (answers, signer) = synchronized(loginAnswersLock) { loginAnswers to authSigner }
+        if (signer == null) return
+        // The feed relay is never logged in to, whichever tier its URL
+        // landed in (a user can add it to their own relay list).
+        if (!FeedRelay.loginAllowed(url)) {
+            Log.d("RelayPool", "AUTH challenge discarded — feed relay login is off")
+            return
+        }
+        val dmRelayUrls = dmRelays.map { it.config.url }.toSet()
+
+        // Tier 1: User's own relays — auto-sign silently (if auth enabled on config)
+        if (url in pinnedRelayUrls || url in dmRelayUrls) {
+            if (!relay.config.auth) {
+                Log.d("RelayPool", "AUTH challenge discarded — auth disabled for relay $url")
+                return
+            }
+            logIn(relay, challenge, signer)
+            return
+        }
+
+        // Tier 2: DM delivery relays and joined NIP-29 chat relays — prompt user
+        // (or auto-sign if they've already granted approval for this URL).
+        if (url in dmDeliveryTargets || url in groupRelayAuthTargets) {
+            if (url in answers.allowed || url in autoApprovedAuthRelays) {
+                logIn(relay, challenge, signer)
+            } else {
+                Log.d("RelayPool", "AUTH challenge from $url — prompting user")
+                synchronized(loginAnswersLock) {
+                    if (answers === loginAnswers) _pendingAuthRequest.value = PendingAuthRequest(url, challenge, answers)
+                }
+            }
+            return
+        }
+
+        // Tier 3: Everything else — silently discard
+        Log.d("RelayPool", "AUTH challenge discarded from untrusted relay $url")
     }
 
     /**
