@@ -60,7 +60,7 @@ fun LoadingScreen(
     var timedOut by remember { mutableStateOf(false) }
 
     val pubkey = remember { viewModel.getUserPubkey() }
-    val cachedProfile = remember { pubkey?.let { viewModel.profileRepo.get(it) } }
+    val cachedProfile = remember { pubkey?.let { viewModel.profileRepo.getToShow(it) } }
 
     // Use locally cached avatar file if available (instant, no network/decode overhead),
     // otherwise fall back to the remote URL

@@ -127,9 +127,9 @@ fun RelayScreen(
                     val failureMsg = stringResource(R.string.error_broadcast_failed)
                     Button(
                         onClick = {
-                            val ok = viewModel.publishRelayList(relayPool, signer = signer)
-                            val msg = if (ok) successMsg else failureMsg
-                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            viewModel.publishRelayList(signer = signer) { ok ->
+                                Toast.makeText(context, if (ok) successMsg else failureMsg, Toast.LENGTH_SHORT).show()
+                            }
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
