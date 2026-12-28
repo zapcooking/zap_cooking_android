@@ -274,8 +274,8 @@ class KeepConnectionsTest {
     @Test fun `a return doesn't give a temporary connection more than its 15 seconds`() {
         relays.connectMs = 16_500
         app.onAppPause()
-        val post = post("never opens")
-        sendToInbox(post)
+        // An event would be tried again, see SendAgainTest.
+        pool.sendToRelayOrEphemeral(url(inbox), """["REQ","soups",{"kinds":[1]}]""")
         val start = System.currentTimeMillis()
         Thread.sleep(4_000)
         app.onAppResume(4_000)
@@ -284,7 +284,7 @@ class KeepConnectionsTest {
         val took = System.currentTimeMillis() - start
         assertTrue("took $took ms", took in 14_000..17_000)
         Thread.sleep(2_500)
-        assertFalse(arrived(post))
+        assertEquals(0, relays.requests.count { it.first == inbox })
     }
 
     @Test fun `one that was given up while the app was away is let go on return, though a request waits`() {
