@@ -1623,6 +1623,12 @@ class GroceryLoadTest {
         return Json.parseToJsonElement(me.readDirectly(e["content"]!!.jsonPrimitive.content, me.pubkeyHex)).jsonObject
     }
 
+    /** The first relay's list once it has [item]. A list counts as saved when any relay took it. */
+    private suspend fun savedPayloadWith(item: String): JsonObject = withTimeout(20_000) {
+        while (item !in savedPayload().toString()) delay(20)
+        savedPayload()
+    }
+
     private fun JsonObject.item(name: String) = this["items"]!!.jsonArray.map { it.jsonObject }
         .single { it["name"]!!.jsonPrimitive.content == name }
 
@@ -1910,8 +1916,9 @@ class GroceryLoadTest {
         add("Jam")
         repo.saveNow("a")
         assertFalse("it's saved", repo.isDirty("a"))
-        assertEquals("\"2 bags\"", savedPayload().item("Flour")["quantity"].toString())
-        assertEquals("the tick is still waiting", "false", savedPayload().item("Oats")["checked"].toString())
+        val meanwhile = savedPayloadWith("Jam")
+        assertEquals("\"2 bags\"", meanwhile.item("Flour")["quantity"].toString())
+        assertEquals("the tick is still waiting", "false", meanwhile.item("Oats")["checked"].toString())
         val saved = readableAgain()
         assertNewestWebFields(saved, amount = "2 bags")
         saved.item("Jam")
@@ -1941,7 +1948,7 @@ class GroceryLoadTest {
             add("Jam")
             repo.saveNow("a")
             assertFalse("it's saved", repo.isDirty("a"))
-            assertEquals("\"3 cups\"", savedPayload().item("Flour")["quantity"].toString())
+            assertEquals("\"3 cups\"", savedPayloadWith("Jam").item("Flour")["quantity"].toString())
             if (restart) reopen()
             val saved = readableAgain()
             assertNewestWebFields(saved, amount = "1 bag")
