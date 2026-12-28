@@ -96,17 +96,18 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
                 if (prev != null && event.created_at < prev) return@collect
 
                 try {
-                    // NIP-37 deletes a draft by publishing an empty replacement — the decrypted
-                    // content is then blank. Match iOS Wisp: show every non-empty draft and do not
-                    // cross-reference the kind-5 deletion registry, which hid drafts iOS still shows.
-                    val decrypted = signer.nip44Decrypt(event.content, signer.pubkeyHex)
-                    if (decrypted.isBlank()) {
+                    // NIP-37 deletes a draft by publishing a replacement with empty content. Our
+                    // iPhone app sends an encrypted note with no text or tags instead. Match iOS
+                    // Wisp: show every non-empty draft and do not cross-reference the kind-5
+                    // deletion registry, which hid drafts iOS still shows.
+                    val decrypted = if (event.content.isBlank()) "" else signer.nip44Decrypt(event.content, signer.pubkeyHex)
+                    val draft = if (decrypted.isBlank()) null else Nip37.parseDraft(event, decrypted) ?: return@collect
+                    if (draft == null || (draft.content.isBlank() && draft.tags.isEmpty())) {
                         // Empty replacement = deletion; a valid outcome, so advance the marker.
                         latestCreatedAt[dTag] = event.created_at
                         _drafts.value = _drafts.value.filter { it.dTag != dTag }
                         return@collect
                     }
-                    val draft = Nip37.parseDraft(event, decrypted) ?: return@collect
                     // Only advance the newest-seen marker once the event decrypts and parses
                     // cleanly, so a malformed/undecryptable newest copy can't poison the
                     // coordinate and permanently suppress older valid copies from other relays.
@@ -224,21 +225,7 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
             // use the replace-by-address semantics of NIP-37) still observe deletion. Skip it when
             // the kind-5 sign already failed terminally, so we don't re-launch the signer UI a
             // second time for the same user action.
-            val replacement = if (deleteEvent == null) null else {
-                val replacementTags = Nip37.buildDraftTags(dTag, 1)
-                DraftDeleteSigning.signOrNull(
-                    label = "draft delete (empty replacement)",
-                    normal = {
-                        val encrypted = signer.nip44Encrypt("", signer.pubkeyHex)
-                        signer.signEvent(kind = Nip37.KIND_DRAFT, content = encrypted, tags = replacementTags)
-                    },
-                    silent = {
-                        val encrypted = signer.nip44EncryptSilently("", signer.pubkeyHex)
-                        if (encrypted == null) null
-                        else signer.signEventSilently(kind = Nip37.KIND_DRAFT, content = encrypted, tags = replacementTags)
-                    }
-                )
-            }
+            val replacement = if (deleteEvent == null) null else DraftDeleteSigning.blankOrNull(signer, dTag)
             if (replacement != null) sendWithFallback(relayPool, ClientMessage.event(replacement))
 
             // One toast per delete action if either deletion event ultimately failed to sign.

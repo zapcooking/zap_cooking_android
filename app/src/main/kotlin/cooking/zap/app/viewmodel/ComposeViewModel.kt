@@ -2327,8 +2327,9 @@ class ComposeViewModel internal constructor(
                             return@collect
                         }
 
+                        // A deleted draft is an empty string, with nothing to decrypt.
                         val decrypted = try {
-                            signer.nip44Decrypt(event.content, signer.pubkeyHex)
+                            if (event.content.isBlank()) "" else signer.nip44Decrypt(event.content, signer.pubkeyHex)
                         } catch (_: Exception) {
                             // Decrypt failed — skip WITHOUT advancing the marker so a valid older
                             // copy from another relay can still win (parity with loadDrafts).
@@ -2786,7 +2787,11 @@ class ComposeViewModel internal constructor(
      * editor.
      */
     private fun deleteDraftById(dTag: String, relayPool: RelayPool, signer: NostrSigner) {
+        forgetDraftLocally(dTag, signer)
+        blankDraftOnRelays(dTag, relayPool, signer)
+    }
 
+    private fun forgetDraftLocally(dTag: String, signer: NostrSigner) {
         // Drop the local last-draft cache only when it points at the draft we're deleting — an
         // unrelated top-level draft cached under this account must survive publishing from a
         // reply/quote (or already-cleared) composer.
@@ -2798,26 +2803,16 @@ class ComposeViewModel internal constructor(
         // any relay copy. Permanent (Long.MAX_VALUE), same as DraftsViewModel.deleteDraft;
         // saveDraft mints a fresh id rather than reuse a tombstoned one.
         deletedEventsRepo?.markDeletedAddress(Nip37.KIND_DRAFT, signer.pubkeyHex, dTag)
+    }
 
+    private fun blankDraftOnRelays(dTag: String, relayPool: RelayPool, signer: NostrSigner) {
         val app = getApplication<Application>()
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
-            val tags = Nip37.buildDraftTags(dTag, 1)
             // Surface signer failures instead of swallowing them: a rejection retries once via the
             // silent path, a user-dismissed cancel gives up, and either way a final failure toasts
             // (the relay draft would otherwise survive silently). The cache clear above already
             // happened, so a failure here never blocks the required local discard.
-            val event = DraftDeleteSigning.signOrNull(
-                label = "draft delete (empty replacement)",
-                normal = {
-                    val encrypted = signer.nip44Encrypt("", signer.pubkeyHex)
-                    signer.signEvent(kind = Nip37.KIND_DRAFT, content = encrypted, tags = tags)
-                },
-                silent = {
-                    val encrypted = signer.nip44EncryptSilently("", signer.pubkeyHex)
-                    if (encrypted == null) null
-                    else signer.signEventSilently(kind = Nip37.KIND_DRAFT, content = encrypted, tags = tags)
-                }
-            )
+            val event = DraftDeleteSigning.blankOrNull(signer, dTag)
             if (event == null) {
                 DraftDeleteSigning.toastFailed(app)
                 return@launch
