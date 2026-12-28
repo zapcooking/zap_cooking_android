@@ -25,6 +25,15 @@ class ProfileRepository(context: Context) {
     private val cache = LruCache<String, ProfileData>(2000)
     private val timestamps = LruCache<String, Long>(2000)
 
+    /**
+     * Profiles saved by versions that didn't check signatures. They aren't used: a name can be
+     * false, and a zap would pay whoever wrote the Lightning address. The app asks for them again.
+     */
+    private val unchecked = java.util.concurrent.ConcurrentHashMap<String, ProfileData>()
+
+    /** The member's own profile. An unchecked one isn't replaced by an older one, see [CheckedDate.accepts]. */
+    var isOwn: (String) -> Boolean = { false }
+
     val avatarDir = File(context.filesDir, "avatars").also { it.mkdirs() }
 
     init {
@@ -46,17 +55,37 @@ class ProfileRepository(context: Context) {
         editor.putInt("schema_version", SCHEMA_VERSION).apply()
     }
 
-    fun updateFromEvent(event: NostrEvent): ProfileData? {
+    /** @param event checked by the caller. @param certain it's surely the newest one. */
+    @Synchronized
+    fun updateFromEvent(event: NostrEvent, certain: Boolean = false): ProfileData? {
         if (event.kind != 0) return null
         val existing = timestamps.get(event.pubkey)
-        if (existing != null && event.created_at <= existing) return cache.get(event.pubkey)
+        // Saved without the event itself, which the next version is built on.
+        val readAgain = certain && isOwn(event.pubkey) && signed(event.pubkey) == null
+        if (existing != null && event.created_at <= existing && !readAgain) return cache.get(event.pubkey)
+        val old = unchecked[event.pubkey] ?: loadUnchecked(event.pubkey)
+        if (old != null && !certain && isOwn(event.pubkey) && event.created_at < savedAt(event.pubkey)) return null
 
         val profile = ProfileData.fromEvent(event) ?: return null
+        if (old != null && isOwn(event.pubkey) && !prefs.contains("before_check_${event.pubkey}")) {
+            // Kept once. The app never uses it again.
+            prefs.edit().putString("before_check_${event.pubkey}", json.encodeToString(old)).apply()
+        }
+        unchecked.remove(event.pubkey)
         cache.put(event.pubkey, profile)
         timestamps.put(event.pubkey, event.created_at)
+        if (isOwn(event.pubkey)) prefs.edit().putString("signed_${event.pubkey}", json.encodeToString(event)).apply()
         saveToPrefs(event.pubkey, profile, event.created_at)
         return profile
     }
+
+    /** The member's own profile as they signed it, with the fields the app doesn't know. */
+    fun signed(pubkey: String): NostrEvent? = prefs.getString("signed_$pubkey", null)?.let {
+        try { json.decodeFromString<NostrEvent>(it) } catch (_: Exception) { null }
+    }
+
+    /** The saved profile is checked, and has all a new version needs. */
+    fun canEdit(pubkey: String): Boolean = has(pubkey) && (savedAt(pubkey) == 0L || signed(pubkey) != null)
 
     fun get(pubkey: String): ProfileData? {
         cache.get(pubkey)?.let { return it }
@@ -64,6 +93,37 @@ class ProfileRepository(context: Context) {
     }
 
     fun has(pubkey: String): Boolean = get(pubkey) != null
+
+    /**
+     * The member's own profile for showing on screen, also when it isn't checked yet. Then it
+     * has no Lightning address or offer, because those could be someone else's.
+     */
+    fun getToShow(pubkey: String): ProfileData? =
+        get(pubkey) ?: (unchecked[pubkey] ?: loadUnchecked(pubkey))?.copy(lud16 = null, clinkOffer = null)
+
+    /** A profile is saved here that wasn't checked. */
+    fun hasUnchecked(pubkey: String): Boolean = get(pubkey) == null && loadUnchecked(pubkey) != null
+
+    /** Date of the profile saved on this phone, checked or not. */
+    fun savedAt(pubkey: String): Long = prefs.getLong("p_ts_$pubkey", 0)
+
+    /** Relays confirmed that [pubkey] has no profile: use the saved one, without its Lightning address and offer. */
+    @Synchronized
+    fun confirmNone(pubkey: String) {
+        val saved = getToShow(pubkey)?.takeIf { get(pubkey) == null } ?: return
+        unchecked.remove(pubkey)
+        cache.put(pubkey, saved)
+        timestamps.put(pubkey, 0)
+        saveToPrefs(pubkey, saved, 0)
+    }
+
+    private fun isChecked(pubkey: String) = prefs.getBoolean("p_ok_$pubkey", false)
+
+    private fun loadUnchecked(pubkey: String): ProfileData? {
+        if (isChecked(pubkey)) return null
+        val str = prefs.getString("p_$pubkey", null) ?: return null
+        return try { json.decodeFromString<ProfileData>(str) } catch (_: Exception) { null }
+    }
 
     /** created_at of the kind 0 the cached profile came from, or null when none is cached. */
     fun getUpdatedAt(pubkey: String): Long? {
@@ -83,6 +143,7 @@ class ProfileRepository(context: Context) {
     }
 
     private fun loadOneFromPrefs(pubkey: String): ProfileData? {
+        if (!isChecked(pubkey)) return null
         val str = prefs.getString("p_$pubkey", null) ?: return null
         return try {
             val profile = json.decodeFromString<ProfileData>(str)
@@ -99,6 +160,7 @@ class ProfileRepository(context: Context) {
         prefs.edit()
             .putString("p_$pubkey", json.encodeToString(profile))
             .putLong("p_ts_$pubkey", timestamp)
+            .putBoolean("p_ok_$pubkey", true)
             .apply()
     }
 
@@ -136,7 +198,7 @@ class ProfileRepository(context: Context) {
     private fun loadFromPrefs() {
         val allKeys = prefs.all.keys
         val pubkeys = allKeys
-            .filter { it.startsWith("p_") && !it.startsWith("p_ts_") }
+            .filter { it.startsWith("p_") && !it.startsWith("p_ts_") && !it.startsWith("p_ok_") }
             .map { it.removePrefix("p_") }
 
         for (pubkey in pubkeys) {
@@ -144,6 +206,10 @@ class ProfileRepository(context: Context) {
                 val str = prefs.getString("p_$pubkey", null) ?: continue
                 val ts = prefs.getLong("p_ts_$pubkey", 0)
                 val profile = json.decodeFromString<ProfileData>(str)
+                if (!isChecked(pubkey)) {
+                    unchecked[pubkey] = profile
+                    continue
+                }
                 cache.put(pubkey, profile)
                 timestamps.put(pubkey, ts)
             } catch (_: Exception) {}

@@ -1,7 +1,6 @@
 package cooking.zap.app.lazarus
 
 import cooking.zap.app.nostr.Nip51
-import cooking.zap.app.nostr.Nip65
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.BookmarkRepository
@@ -69,7 +68,7 @@ class LazarusLocalStores(
      */
     fun applyRestored(event: NostrEvent, privateTags: List<List<String>>?) {
         when (event.kind) {
-            3 -> contactRepo.updateFromEvent(event)
+            3 -> contactRepo.updateFromEvent(event, certain = true)
             Nip51.KIND_MUTE_LIST -> {
                 // A restore of encrypted items is only offered once they're
                 // decrypted, so privateTags is missing only when there are none
@@ -78,31 +77,23 @@ class LazarusLocalStores(
                 }
             }
             Nip51.KIND_BOOKMARK_LIST -> {
-                // Same rule as the mute list: the copy keeps the restored
-                // private bookmarks, or the next bookmark toggle republishes
-                // the list without them
-                if (privateTags != null || getContentEncryption(event.content) == null) {
-                    bookmarkRepo.loadFromEvent(event, privateTags.orEmpty())
-                }
+                // The restored private bookmarks stay private in the copy, and
+                // the next bookmark toggle keeps them as they are
+                bookmarkRepo.loadFromEvent(event, privateTags?.let(Nip51::buildPrivateContent))
             }
-            0 -> eventRepo.cacheEvent(event)
+            0 -> eventRepo.useOwnProfile(event, certain = true)
             10002 -> {
-                relayListRepo.updateFromEvent(event)
+                relayListRepo.updateFromEvent(event, certain = true)
                 // The relay settings read the saved list; the pool picks it up on
                 // its next rebuild, as with any relay list the app receives
-                val relays = Nip65.parseRelayList(event)
-                if (relays.isNotEmpty()) keyRepo.saveRelays(relays)
+                keyRepo.saveRelayList(event, certain = true)
             }
             Nip51.KIND_DM_RELAYS -> {
-                relayListRepo.updateDmRelaysFromEvent(event)
-                val urls = Nip51.parseRelaySet(event)
-                keyRepo.saveDmRelays(urls)
-                relayPool.updateDmRelays(urls)
+                relayListRepo.updateDmRelaysFromEvent(event, certain = true)
+                if (keyRepo.saveRelayList(event, certain = true)) relayPool.updateDmRelays(keyRepo.getDmRelays())
             }
             Nip51.KIND_BLOCKED_RELAYS -> {
-                val urls = Nip51.parseRelaySet(event)
-                keyRepo.saveBlockedRelays(urls)
-                relayPool.updateBlockedUrls(urls)
+                if (keyRepo.saveRelayList(event, certain = true)) relayPool.updateBlockedUrls(keyRepo.getBlockedRelays())
             }
             // Kind 10044 has no local copy in this app.
         }

@@ -13,58 +13,71 @@ import kotlinx.serialization.encodeToString
 class ContactRepository(private val context: Context, pubkeyHex: String? = null) {
     private var prefs: SharedPreferences =
         context.getSharedPreferences(prefsName(pubkeyHex), Context.MODE_PRIVATE)
+    private var aside: SharedPreferences =
+        context.getSharedPreferences(SetAsideFile.name(pubkeyHex), Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true }
 
     private val _followList = MutableStateFlow<List<Nip02.FollowEntry>>(emptyList())
     val followList: StateFlow<List<Nip02.FollowEntry>> = _followList
 
     private var followSet = HashSet<String>()
-    private var lastUpdated: Long = 0
+
+    /** Whether the saved list came from a checked event, and its date. */
+    val date = CheckedDate({ prefs }, "follows_updated", listOf("follows")) { aside }
 
     init {
         loadFromPrefs()
     }
 
-    fun updateFromEvent(event: NostrEvent) {
+    /** @param event checked by the caller. @param certain see [CheckedDate.accepts]. */
+    @Synchronized
+    fun updateFromEvent(event: NostrEvent, certain: Boolean = false) {
         if (event.kind != 3) return
-        if (event.created_at <= lastUpdated) return
+        if (!date.accepts(event.created_at, certain)) return
         val entries = Nip02.parseFollowList(event)
         _followList.value = entries
         followSet = HashSet(entries.map { it.pubkey })
-        lastUpdated = event.created_at
-        saveToPrefs(entries)
+        saveToPrefs(entries, event.created_at)
+    }
+
+    /** Stop using a list saved before 1.10.2, and keep it apart. */
+    @Synchronized
+    fun setAside(): SetAside {
+        val hadSome = _followList.value.isNotEmpty()
+        if (!date.setAside()) return SetAside.FAILED
+        _followList.value = emptyList()
+        followSet = HashSet()
+        return if (hadSome) SetAside.KEPT else SetAside.EMPTY
     }
 
     fun isFollowing(pubkey: String): Boolean = followSet.contains(pubkey)
 
     /** created_at of the kind 3 this copy was built from; 0 when none. */
-    fun lastUpdatedAt(): Long = lastUpdated
+    fun lastUpdatedAt(): Long = date.savedAt ?: 0
 
     fun getFollowList(): List<Nip02.FollowEntry> = _followList.value
 
     fun clear() {
         _followList.value = emptyList()
         followSet = HashSet()
-        lastUpdated = 0
         prefs.edit().clear().apply()
     }
 
     fun reload(pubkeyHex: String?) {
         clear()
         prefs = context.getSharedPreferences(prefsName(pubkeyHex), Context.MODE_PRIVATE)
+        aside = context.getSharedPreferences(SetAsideFile.name(pubkeyHex), Context.MODE_PRIVATE)
         loadFromPrefs()
     }
 
-    private fun saveToPrefs(entries: List<Nip02.FollowEntry>) {
+    private fun saveToPrefs(entries: List<Nip02.FollowEntry>, createdAt: Long) {
         val serializable = entries.map { SerializableFollow(it.pubkey, it.relayHint, it.petname) }
-        prefs.edit()
+        date.save(prefs.edit(), createdAt)
             .putString("follows", json.encodeToString(serializable))
-            .putLong("follows_updated", lastUpdated)
             .apply()
     }
 
     private fun loadFromPrefs() {
-        lastUpdated = prefs.getLong("follows_updated", 0)
         val str = prefs.getString("follows", null) ?: return
         try {
             val serializable = json.decodeFromString<List<SerializableFollow>>(str)

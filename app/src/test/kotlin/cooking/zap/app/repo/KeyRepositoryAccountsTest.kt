@@ -26,6 +26,22 @@ class KeyRepositoryAccountsTest {
     private val signer = "b".repeat(64)
     private val watched = "c".repeat(64)
 
+    /** The other accounts, also one that was removed. What isn't an account's file doesn't count. */
+    @Test
+    fun `every account that was used here is known, also after it was removed`() {
+        val me = importKey().hex
+        val left = "d".repeat(64)
+        fun mayBeAnothers(files: List<String>?) =
+            KeyRepository(store, { files }) { name -> this.files.getOrPut(name) { FakeSharedPreferences() } }.mayBeAnothers(me)
+        val own = listOf("wisp_prefs_$me.xml", "group_rooms_$me.xml")
+        assertFalse(mayBeAnothers(own + listOf("wisp_prefs_anon.xml", "group_rooms_null.xml", "wisp_prefs.xml", "wisp_contacts_$left.xml.bak")))
+        assertTrue(mayBeAnothers(own + "wisp_prefs_$left.xml"))
+        assertTrue(mayBeAnothers(own + "group_rooms_$left.xml"))
+        assertTrue("it can't be told", mayBeAnothers(null))
+        addWatchOnly()
+        assertTrue("signed in", mayBeAnothers(own))
+    }
+
     private fun open() = KeyRepository(store) { name -> files.getOrPut(name) { FakeSharedPreferences() } }
 
     private fun reopen() {

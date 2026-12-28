@@ -141,7 +141,8 @@ class MainActivity : FragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        deepLinkUri.value = intent.data?.toString()
+        // Coming back through the app's icon has no link, and one that is still waiting must stay.
+        intent.data?.let { deepLinkUri.value = it.toString() }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
