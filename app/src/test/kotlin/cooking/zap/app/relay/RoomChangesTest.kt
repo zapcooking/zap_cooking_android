@@ -199,6 +199,27 @@ class RoomChangesTest {
         assertEquals(emptyList<Any>(), relays.published + relays.refused)
     }
 
+    @Test fun `nor when the login is accepted before the answer to our question is there`() = runBlocking {
+        asksForEverything()
+        relays.refusesAfterLogin = true
+        val signing = reconnectsWhileSigning(times = 1)
+        assertEquals(RoomAnswer.NotSent, changes.send(url, room, slowSigner(), 9001))
+        delay(500)
+        assertEquals(2, signing.get())
+        assertEquals(emptyList<Any>(), relays.published + relays.refused)
+    }
+
+    @Test fun `with no login left, the record is still read on the connection that is logged in`() = runBlocking {
+        val held = record(Nip29.KIND_GROUP_METADATA)
+        relays.events += host to held
+        val signing = reconnectsWhileSigning(times = 1)
+        val logins = RoomChanges.Logins()
+        relays.takes = { _, _ -> null }
+        assertEquals(RoomAnswer.Unanswered, changes.send(url, room, signer, 9001, logins = logins))
+        assertEquals(held.id, changes.record(url, room, Nip29.KIND_GROUP_METADATA, signer.pubkeyHex, logins)?.event?.id)
+        assertEquals(2, signing.get())
+    }
+
     @Test fun `asking for the relay's record asks for one login, whatever goes wrong`() = runBlocking {
         relays.keepsRooms -= host
         relays.wantsLogin += host

@@ -81,6 +81,9 @@ internal class FakeRelays : AutoCloseable {
     /** Hosts that want a login before a request, and repeat one challenge per connection, like our inbox. */
     val wantsLogin = CopyOnWriteArrayList<String>()
 
+    /** Hosts in [asksOnWrite] refuse a request only after the login it needed was accepted. */
+    @Volatile var refusesAfterLogin = false
+
     /** Runs between asking for a login and refusing the request that needs it. */
     @Volatile var beforeRefusal: () -> Unit = {}
 
@@ -124,6 +127,7 @@ internal class FakeRelays : AutoCloseable {
                 return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                     private val challenge = "challenge-${System.nanoTime()}"
                     private var loggedIn = false
+                    private var lateRefusal: String? = null
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         val m = Json.parseToJsonElement(text).jsonArray
@@ -151,6 +155,8 @@ internal class FakeRelays : AutoCloseable {
                                 logins += host to login
                                 loggedIn = good && loginAnswer == true
                                 (if (good) loginAnswer else false)?.let { webSocket.send("""["OK","${login.id}",$it,""]""") }
+                                lateRefusal?.let(webSocket::send)
+                                lateRefusal = null
                             } else if (good) loggedIn = true
                         }
                         if (m[0].jsonPrimitive.content == "CLOSE") closed += host to m[1].jsonPrimitive.content
@@ -162,7 +168,8 @@ internal class FakeRelays : AutoCloseable {
                         if (!loggedIn && (host in wantsLogin || host in keepsRooms && m.drop(2).any { isPrivate(it.jsonObject) })) {
                             webSocket.send("[\"AUTH\",\"$challenge\"]")
                             beforeRefusal()
-                            webSocket.send("[\"CLOSED\",${m[1]},\"auth-required: log in first\"]")
+                            val refusal = "[\"CLOSED\",${m[1]},\"auth-required: log in first\"]"
+                            if (refusesAfterLogin) lateRefusal = refusal else webSocket.send(refusal)
                             return
                         }
                         if (m.drop(2).any { f -> f.jsonObject["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == silentKind } == true }) return

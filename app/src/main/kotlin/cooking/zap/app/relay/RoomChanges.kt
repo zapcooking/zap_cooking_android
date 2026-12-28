@@ -52,6 +52,7 @@ class RoomChanges(
      *
      * @param waitForLogin also give a login time that we didn't have to ask for. Some relays only say
      * that a room is closed when a request to join comes before it, even with a good invite code.
+     * @param logins pass the same to [record] to find out how an unanswered change went.
      */
     suspend fun send(
         relayUrl: String,
@@ -60,10 +61,9 @@ class RoomChanges(
         kind: Int,
         tags: List<List<String>> = emptyList(),
         waitForLogin: Boolean = false,
+        logins: Logins = Logins(2),
     ): RoomAnswer {
         pool.ensureGroupRelay(relayUrl)
-        // One more than the first, so the member is asked for at most one extra approval.
-        val logins = Logins(2)
         val connection = logIn(relayUrl, groupId, signer.pubkeyHex, logins) ?: return RoomAnswer.NotSent
         if (waitForLogin) pool.awaitLoginAnswer(relayUrl, startedLoginMs)
         val event = try {
@@ -88,12 +88,15 @@ class RoomChanges(
     /**
      * The relay's record of [kind] for a room, asked by [me]. Null when the relay doesn't say. A relay
      * can keep a record from someone who isn't logged in, so "none" only counts with an accepted login.
-     * Asks the member for at most one login: when its connection is gone, the relay isn't asked.
+     * The relay isn't asked when that could start a login more than [logins] allows.
      */
-    suspend fun record(relayUrl: String, groupId: String, kind: Int, me: String): RoomRecord? {
+    suspend fun record(
+        relayUrl: String, groupId: String, kind: Int, me: String, logins: Logins = Logins(1),
+    ): RoomRecord? {
         pool.ensureGroupRelay(relayUrl)
         val before = connection(relayUrl) ?: return null
-        val connection = logIn(relayUrl, groupId, me, Logins(1)) ?: before
+        if (logins.left == 0 && !pool.isLoginAccepted(relayUrl)) return null
+        val connection = logIn(relayUrl, groupId, me, logins) ?: before
         if (pool.connectionTo(relayUrl) !== connection) return null
         val loggedIn = pool.isLoginAccepted(relayUrl)
         val said = ask(relayUrl, listOf(Filter(kinds = listOf(kind), dTags = listOf(groupId)))) ?: return null
@@ -139,8 +142,11 @@ class RoomChanges(
         open
     }
 
-    /** How many more times a login may be asked for. */
-    private class Logins(var left: Int)
+    /**
+     * How many more times a login may be asked for. A change and finding out how it went get two
+     * together, so the member is asked for at most one extra approval.
+     */
+    class Logins(internal var left: Int = 2)
 
     private suspend fun logInOnce(
         relayUrl: String, groupId: String, me: String, logins: Logins, connection: Any, required: Boolean,

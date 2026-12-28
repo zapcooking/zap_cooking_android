@@ -254,6 +254,25 @@ class RoomChangeTest {
         }
     }
 
+    @Test fun `when finding out would take a third login, nobody says it worked or didn't`() = eachCase { case ->
+        val signed = java.util.concurrent.atomic.AtomicInteger()
+        relays.pool.setAuthSigner { relay, challenge ->
+            // The first login is for a connection that is replaced meanwhile, and the second one is accepted.
+            if (signed.incrementAndGet() == 1) {
+                relays.pool.forceReconnectAll()
+                until("connection") { relays.pool.isRelayConnected(url) }
+            }
+            signer.signEvent(22242, "", listOf(listOf("relay", relay), listOf("challenge", challenge)))
+        }
+        relays.dropsAfter = { it.kind == case.kind }
+        case.ask(signer)
+        assertEquals(State.Unknown, settled()!!.state)
+        assertFalse(case.shown())
+        assertEquals(1, sent(case.kind).size)
+        Thread.sleep(300)
+        assertEquals(2, signed.get())
+    }
+
     @Test fun `when the record can't be read either, nobody says it worked or didn't`() = eachCase { case ->
         relays.takes = { _, _ -> relays.modes[host] = FakeRelays.Mode.SILENT; null }
         case.ask(signer)
