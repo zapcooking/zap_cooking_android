@@ -31,6 +31,8 @@ class Relay(
     private val connectLock = Any()
     @Volatile var isConnected = false
         private set
+    /** Set by [close], and then for good. */
+    @Volatile private var closed = false
     var autoReconnect = true
     /** Set to false when app is backgrounded to suppress reconnect attempts. */
     @Volatile var reconnectEnabled = true
@@ -133,6 +135,7 @@ class Relay(
                 Log.w("Relay", "Invalid relay URL: ${config.url}")
                 return
             }
+            if (closed) return
             val socketId = System.nanoTime()
             Log.d("RLC", "[Relay] connect() creating ws#$socketId for ${config.url}")
             webSocket = client.newWebSocket(request, object : WebSocketListener() {
@@ -288,6 +291,15 @@ class Relay(
                 synchronized(sendLock) { ws.cancel() }
             }
         }
+    }
+
+    /**
+     * [forceDisconnect] for good. [connect] only queues, so one that was asked for just before would
+     * otherwise still open a connection, and nobody would hold it any more.
+     */
+    fun close() {
+        closed = true
+        forceDisconnect()
     }
 
     /** Immediate TCP teardown — no graceful close handshake. Use when replacing the
