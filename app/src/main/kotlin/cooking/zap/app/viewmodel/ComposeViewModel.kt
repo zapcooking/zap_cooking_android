@@ -2753,7 +2753,7 @@ class ComposeViewModel internal constructor(
         } else {
             // Don't ask the signer for something the member did a while ago.
             lastDraftCache.clearIfId(owner, draftId)
-            waitingDrafts.remove(owner, draftId)
+            waitingDrafts.removeText(owner, draftId)
             if (signer != null) deletedEventsRepo?.markDeletedAddress(Nip37.KIND_DRAFT, owner, draftId)
         }
     }

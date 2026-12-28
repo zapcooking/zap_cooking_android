@@ -234,18 +234,25 @@ class WaitingDraftsTest {
         list().also { runBlocking { delay(1_000) } }.shows()
     }
 
-    @Test fun `once a relay turns out to have an earlier post, its draft stops waiting without a question to the signer`() = runBlocking {
-        waiting.keep(signed("a", "soup", 100))
-        waiting.keep(signed("b", "bread", 100))
-        val sent = ann.signEvent(1, "soup")
-        // Published before the app was closed, and no relay answered in time.
+    /** The composer after a restart, with [posts] published before it, by the draft each came from. No relay answered in time. */
+    private suspend fun composerWithSentPosts(signer: NostrSigner, posts: Map<String, NostrEvent>): ComposeViewModel {
         val store = object : UnsentGroceryStore {
-            override fun read(author: String): String? = if (author == ann.pubkeyHex)
-                """[{"id":"k","state":"SENT","eventId":"${sent.id}","text":"soup","draftId":"a"}]""" else null
+            override fun read(author: String): String? = if (author == ann.pubkeyHex) posts.entries.joinToString(",", "[", "]") { (draft, sent) ->
+                """{"id":"k-$draft","state":"SENT","eventId":"${sent.id}","text":"${sent.content}","draftId":"$draft"}"""
+            } else null
             override fun write(author: String, text: String?) {}
         }
         val vm = ComposeViewModel(app, SavedStateHandle(), KeyRepository(app), BlossomRepository(app, ann.pubkeyHex), store) { id, _ -> "$id" }
         screens += vm
+        vm.showKeptPosts(signer, relays.pool, DeletedEventsRepository(app, ann.pubkeyHex))
+        vm.keptPosts.ready(ann.pubkeyHex)
+        return vm
+    }
+
+    @Test fun `once a relay turns out to have an earlier post, its draft stops waiting without a question to the signer`() = runBlocking {
+        waiting.keep(signed("a", "soup", 100))
+        waiting.keep(signed("b", "bread", 100))
+        val sent = ann.signEvent(1, "soup")
         val asked = AtomicInteger()
         val signer = object : NostrSigner by ann {
             override suspend fun signEvent(kind: Int, content: String, tags: List<List<String>>, createdAt: Long): NostrEvent {
@@ -253,14 +260,31 @@ class WaitingDraftsTest {
                 return ann.signEvent(kind, content, tags, createdAt)
             }
         }
-        vm.showKeptPosts(signer, relays.pool, DeletedEventsRepository(app, ann.pubkeyHex))
-        vm.keptPosts.ready(ann.pubkeyHex)
+        val vm = composerWithSentPosts(signer, mapOf("a" to sent))
         assertEquals(2, held().size)
         vm.keptPosts.confirmed(sent.id)
         until("no longer waiting") { held().size == 1 }
         assertEquals("bread", text(held().single()))
         delay(300)
         assertEquals(0, asked.get())
+    }
+
+    /** The member deleted the draft offline before the app found its post on a relay. A relay may still have the text. */
+    @Test fun `a delete that waits still goes out when its post turns out to be on a relay`() = runBlocking {
+        waiting.keep(signed("a", "soup", 100))
+        waiting.keep(ann.signEvent(Nip37.KIND_DRAFT, "", Nip37.buildDraftTags("a", 1), 200))
+        waiting.keep(signed("b", "bread", 100))
+        val soup = ann.signEvent(1, "soup")
+        val bread = ann.signEvent(1, "bread")
+        val vm = composerWithSentPosts(ann, mapOf("a" to soup, "b" to bread))
+        assertEquals(2, held().size)
+        vm.keptPosts.confirmed(soup.id)
+        vm.keptPosts.confirmed(bread.id)
+        until("only the delete waits") { held().map { it.content } == listOf("") }
+        connect()
+        until("the delete") { drafts().any { it.content == "" } }
+        until("nothing waits") { held().isEmpty() }
+        assertTrue("the text isn't sent", drafts().all { it.content == "" })
     }
 
     @Test fun `a draft whose post fails after proof of work still waits`() {

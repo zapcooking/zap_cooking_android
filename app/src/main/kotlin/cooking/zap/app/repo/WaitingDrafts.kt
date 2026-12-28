@@ -47,6 +47,12 @@ class WaitingDrafts internal constructor(private val prefs: SharedPreferences) {
         prefs.edit().remove(key(author, dTag)).apply()
     }
 
+    /** The draft became a post: its text needn't wait. A delete still has to reach the relays, which may have the text. */
+    fun removeText(author: String, dTag: String): Unit = synchronized(lock) {
+        val key = key(author, dTag)
+        if (read(key)?.content != "") prefs.edit().remove(key).apply()
+    }
+
     /** A relay has [event]: neither it nor an older version of that draft needs to wait. */
     fun relayHas(event: NostrEvent): Unit = synchronized(lock) {
         val key = key(event.pubkey, dTag(event) ?: return)
