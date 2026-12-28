@@ -551,8 +551,9 @@ class GroceryRepository(
                 val slow = launch {
                     delay(slowLoadMs)
                     ifCurrent(load) {
-                        _isLoading.value = false
+                        // First what it says, so nobody sees it finished with the old answer.
                         show { copy(initialized = true, loadFailed = true) }
+                        _isLoading.value = false
                     }
                 }
                 val complete = try {
@@ -565,8 +566,8 @@ class GroceryRepository(
                 }
                 slow.cancel()
                 ifCurrent(load) {
-                    _isLoading.value = false
                     show { copy(initialized = true, loadFailed = !complete) }
+                    _isLoading.value = false
                 }
             }
             loadJob = started
