@@ -24,10 +24,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -42,6 +40,7 @@ import org.junit.Test
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class CouldNotLoadTest {
+    private val ownWork = OwnWork(this)
     private val keys = Keys.generate()
     private val me = keys.pubkey.toHex()
     private val cook = "cd".repeat(32)
@@ -77,9 +76,11 @@ class CouldNotLoadTest {
     @After
     fun down() {
         cheffy.cancelInFlight()
-        scope.cancel()
+        ownWork.of(cheffy)
+        ownWork.of("scope", scope)
+        ownWork.cancel()
         relays.close()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private fun event(kind: Int, author: String, content: String, vararg tags: List<String>) =
@@ -215,7 +216,7 @@ class CouldNotLoadTest {
                 listOf("d", NourishParser.dTag(cook, "pasta")),
             )
         }
-        val vm = RecipeDetailViewModel()
+        val vm = ownWork.of(RecipeDetailViewModel())
         vm.load(cook, "pasta", recipes, NourishRepository(relays.pool), hasSigningKey = canSign)
         withTimeout(60_000) { vm.nourishUi.first { it != NourishUi.Loading } }
     }
