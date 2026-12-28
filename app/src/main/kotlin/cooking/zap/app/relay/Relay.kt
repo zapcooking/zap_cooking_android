@@ -1,13 +1,17 @@
 package cooking.zap.app.relay
 
 import android.util.Log
+import cooking.zap.app.nostr.ClientMessage
+import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.RelayMessage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
@@ -19,6 +23,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 data class RelayFailure(val relayUrl: String, val httpCode: Int?, val message: String)
 
@@ -45,6 +50,13 @@ class Relay(
     companion object {
         /** How long a connection gets to open. The client itself never stops waiting for a relay's first answer. */
         private const val OPEN_WITHIN_MS = 15_000L
+
+        /** Names a question of [replaceUnlessAnswering]. */
+        private const val STILL_THERE = "still-there-"
+        private val questions = AtomicLong()
+        /** How long a login a relay wants may be about our question: while it's open, and just after its answer. */
+        private const val QUESTION_OPEN_MS = 10_000L
+        private const val QUESTION_ANSWERED_MS = 1_000L
 
         /** Shared scheduler for non-blocking reconnect delays (avoids blocking OkHttp dispatcher threads). */
         private val reconnectScheduler = Executors.newSingleThreadScheduledExecutor { r ->
@@ -88,6 +100,27 @@ class Relay(
     @Volatile var lastChallenge: String? = null
         private set
 
+    /** Held to decide whether a challenge is passed on. */
+    private val challengeLock = Any()
+    /** Our questions, and until when a new challenge may be about them. */
+    private val openQuestions = HashMap<String, Long>()
+    /** [lastChallenge] came with our own question, so nobody was asked to log in for it. */
+    private var challengeIsQuiet = false
+    /** Something the app wants was refused for lack of a login, on this connection. */
+    private var loginIsNeeded = false
+
+    /** Counts what the relay sent on the connection it has now. */
+    private val heard = MutableStateFlow(0L)
+
+    /** The connection that is open, to tell whether it's still the same one later. */
+    val connection: Any? get() = webSocket.takeIf { isConnected }
+
+    /** The last connection failed, was given up or was lost, and nothing new was sent or asked for since. */
+    @Volatile private var givenUp = false
+
+    /** Not connected, not connecting, and no message waits for a connection that wasn't tried yet. */
+    val isIdle: Boolean get() = webSocket == null && (givenUp || pendingMessages.isEmpty())
+
     /** Optional hooks for byte-level tracking (set by RelayPool). */
     var onBytesReceived: ((url: String, size: Int) -> Unit)? = null
     var onBytesSent: ((url: String, size: Int) -> Unit)? = null
@@ -98,6 +131,7 @@ class Relay(
     fun connect() {
         // No lock here: connectLock is held while a socket is made, and callers can be on the main thread.
         wanted = true
+        givenUp = false
         connectExecutor.execute { connectBlocking() }
     }
 
@@ -144,15 +178,15 @@ class Relay(
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     onBytesReceived?.invoke(config.url, text.length)
+                    if (this@Relay.webSocket === webSocket) heard.update { it + 1 }
                     val msg = RelayMessage.parse(text) ?: return
                     if (msg is RelayMessage.Auth) {
-                        if (lastChallenge != msg.challenge) {
-                            lastChallenge = msg.challenge
-                            _authChallenges.tryEmit(msg.challenge)
-                        }
-                    } else {
-                        _messages.tryEmit(msg)
+                        if (this@Relay.webSocket === webSocket && hearChallenge(msg.challenge)) _authChallenges.tryEmit(msg.challenge)
+                        return
                     }
+                    if (isAboutQuestion(webSocket, msg)) return
+                    if (saysLoginNeeded(msg)) needLogin()?.let { _authChallenges.tryEmit(it) }
+                    _messages.tryEmit(msg)
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -172,6 +206,7 @@ class Relay(
                 }
             })
             webSocket = ws
+            givenUp = false
             // Not on the scheduler's own thread: this can wait for a lock, and every relay shares that thread.
             reconnectScheduler.schedule(
                 { connectExecutor.execute { giveUpUnlessOpen(ws) } }, openWithinMs, TimeUnit.MILLISECONDS,
@@ -194,9 +229,11 @@ class Relay(
         synchronized(connectLock) {
             if (webSocket !== ws) return
             synchronized(sendLock) {
+                givenUp = true
                 isConnected = false
                 webSocket = null
             }
+            forgetChallenge()
         }
         _connectionState.tryEmit(false)
         // Suppress error emissions during force reconnect, which would flood the console.
@@ -239,6 +276,7 @@ class Relay(
             pendingMessages.remove(oldest)
         }
         pendingMessages.add(message)
+        givenUp = false
         onQueued?.invoke(message)
     }
 
@@ -271,9 +309,95 @@ class Relay(
     /**
      * Ask for a login again on this connection. A relay repeats one challenge for as long as
      * it's connected, and a repeated one is ignored, so a declined login would stay declined.
+     *
+     * @param alsoQuiet also when the relay only asked because of our own question.
      */
-    fun repeatChallenge() {
-        if (isConnected) lastChallenge?.let { _authChallenges.tryEmit(it) }
+    fun repeatChallenge(alsoQuiet: Boolean = true) {
+        if (!isConnected) return
+        val challenge = synchronized(challengeLock) {
+            if (challengeIsQuiet && !alsoQuiet) return
+            challengeIsQuiet = false
+            lastChallenge
+        }
+        challenge?.let { _authChallenges.tryEmit(it) }
+    }
+
+    /** A challenge is for one connection. A login for it is no use on the next one. */
+    private fun forgetChallenge() = synchronized(challengeLock) {
+        lastChallenge = null
+        challengeIsQuiet = false
+        loginIsNeeded = false
+        openQuestions.clear()
+    }
+
+    /** Whether somebody should log in for [challenge]. Not when it's a repeated one, or about our own question. */
+    private fun hearChallenge(challenge: String): Boolean = synchronized(challengeLock) {
+        if (challenge == lastChallenge && !challengeIsQuiet) return false
+        lastChallenge = challenge
+        val now = System.nanoTime() / 1_000_000
+        openQuestions.values.removeAll { it < now }
+        challengeIsQuiet = openQuestions.isNotEmpty() && !loginIsNeeded
+        !challengeIsQuiet
+    }
+
+    /** The app does need a login. Returns the challenge nobody was asked about yet. */
+    private fun needLogin(): String? = synchronized(challengeLock) {
+        loginIsNeeded = true
+        if (!challengeIsQuiet) return null
+        challengeIsQuiet = false
+        lastChallenge
+    }
+
+    private fun saysLoginNeeded(msg: RelayMessage) = when (msg) {
+        is RelayMessage.Closed -> msg.message.startsWith("auth-required", ignoreCase = true)
+        is RelayMessage.Ok -> !msg.accepted && msg.message.startsWith("auth-required", ignoreCase = true)
+        else -> false
+    }
+
+    /** Answers to our own question stay here: they say nothing to the rest of the app. */
+    private fun isAboutQuestion(ws: WebSocket, msg: RelayMessage): Boolean {
+        val id = when (msg) {
+            is RelayMessage.EventMsg -> msg.subscriptionId
+            is RelayMessage.Eose -> msg.subscriptionId
+            is RelayMessage.Closed -> msg.subscriptionId
+            else -> return false
+        }
+        if (!id.startsWith(STILL_THERE)) return false
+        if (msg !is RelayMessage.EventMsg) synchronized(challengeLock) {
+            openQuestions.computeIfPresent(id) { _, _ -> System.nanoTime() / 1_000_000 + QUESTION_ANSWERED_MS }
+        }
+        if (msg is RelayMessage.Eose) sendOn(ws, ClientMessage.close(id))
+        return true
+    }
+
+    /** Sends [message] on [ws] or not at all: it's never queued for another connection. */
+    private fun sendOn(ws: WebSocket, message: String): Boolean =
+        synchronized(sendLock) { webSocket === ws && isConnected && ws.send(message) }
+
+    /**
+     * Keep this connection if the relay still answers on it, and connect again if it stays silent
+     * for [timeoutMs]. Anything it sends counts, also that it wants a login. A connection can be
+     * long gone while [isConnected] still says true.
+     *
+     * [question] never leads to a login. It should be one with an empty answer.
+     *
+     * @param onReplaced called when the old connection is closed, before the new one is asked for.
+     */
+    suspend fun replaceUnlessAnswering(question: Filter, timeoutMs: Long, onReplaced: () -> Unit) {
+        val ws = webSocket.takeIf { isConnected } ?: return
+        val before = heard.value
+        val id = STILL_THERE + questions.incrementAndGet()
+        synchronized(challengeLock) { openQuestions[id] = System.nanoTime() / 1_000_000 + QUESTION_OPEN_MS }
+        sendOn(ws, ClientMessage.req(id, question))
+        if (withTimeoutOrNull(timeoutMs) { heard.first { it != before } } != null) return
+        synchronized(connectLock) {
+            // Lost or replaced meanwhile, or the app is in the background: the next return asks again.
+            if (webSocket !== ws || heard.value != before || !reconnectEnabled) return
+            Log.d("RLC", "[Relay] ${config.url} said nothing for ${timeoutMs}ms, connecting again")
+            disconnect()
+            onReplaced()
+            connect()
+        }
     }
 
     /** Call with [sendLock] held. */
@@ -300,6 +424,7 @@ class Relay(
                 isConnected = false
                 webSocket = null
             }
+            forgetChallenge()
             pendingReconnect?.cancel(false)
             pendingReconnect = null
             pendingReconnectJob?.cancel()
@@ -333,6 +458,7 @@ class Relay(
                 isConnected = false
                 webSocket = null
             }
+            forgetChallenge()
             pendingReconnect?.cancel(false)
             pendingReconnect = null
             pendingReconnectJob?.cancel()

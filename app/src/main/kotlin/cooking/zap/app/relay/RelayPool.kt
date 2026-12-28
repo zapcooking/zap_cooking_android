@@ -7,6 +7,7 @@ import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.repo.DiagnosticLogger
 import cooking.zap.app.repo.MuteRepository
+import cooking.zap.app.nostr.Nip29
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.RelayMessage
 import cooking.zap.app.nostr.RelayMessage.Auth
@@ -121,7 +122,7 @@ class RelayPool {
 
     /** A relay asks for a login once on a connection. One that asked before we could answer is heard again. */
     private fun repeatOpenChallenges() =
-        relayIndex.values.forEach { if (sentLogins.value[it.config.url] == null) it.repeatChallenge() }
+        relayIndex.values.forEach { if (sentLogins.value[it.config.url] == null) it.repeatChallenge(alsoQuiet = false) }
 
     /** @param askedWith whose question this is, see [approveAuth]. */
     data class PendingAuthRequest(val relayUrl: String, val challenge: String, internal val askedWith: Any)
@@ -198,6 +199,8 @@ class RelayPool {
             // Looked up only now, or a login that finishes in between would be sent twice.
             val before = sentLogins.value[url]
             if (before?.challenge == challenge && before.accepted != false) return
+            // One that waited its turn can be for a connection that is gone. Don't ask the member for that.
+            if (relayIndex[url] !== relay || relay.lastChallenge != challenge) return
             val authEvent = signer(url, challenge)
             // Signing can take as long as the member does. The connection may be another one by now.
             if (relayIndex[url] !== relay || relay.lastChallenge != challenge) return
@@ -237,6 +240,8 @@ class RelayPool {
             // onAppResume handles reconnection.
             setReconnectEnabled(value)
         }
+    /** The member is in another app, such as their signing app. */
+    @Volatile var inBackground = false
     /** True while reconnectAll/forceReconnectAll is in progress — guards health tracker
      *  from recording disconnect churn as real failures. */
     @Volatile var isReconnecting = false
@@ -1324,6 +1329,49 @@ class RelayPool {
             message.contains("unknown message", ignoreCase = true)
     }
 
+    /**
+     * After a short pause, as when the member approved something in a signing app. Connections stay
+     * open, with their logins and requests, and with what was sent on them just now. Each relay is
+     * asked a small question, and only one that says nothing for [answerMs] is connected to again.
+     * One that isn't connected is tried now. Call with [appIsActive] set to true.
+     *
+     * A temporary connection stays too while it's open, connecting, or has a message that wasn't
+     * tried yet. One that was given up is let go, as are all of them when signing out.
+     */
+    fun keepWorkingConnections(answerMs: Long = 5_000) {
+        // Failures in the background shouldn't stop a relay from being tried.
+        relayCooldowns.clear()
+        for ((url, relay) in ephemeralRelays) {
+            if (!relay.isIdle) continue
+            ephemeralRelays.remove(url)
+            relay.disconnect()
+            relayIndex.remove(url)
+            ephemeralLastUsed.remove(url)
+            cancelRelayJobs(url)
+            activeSubscriptions.remove(url)
+            subscriptionTracker.untrackRelay(url)
+        }
+        for (relay in relays + dmRelays + groupRelays.values + ephemeralRelays.values) {
+            val url = relay.config.url
+            relay.resetBackoff()
+            if (!relay.isConnected) {
+                relay.connect()
+                continue
+            }
+            healthTracker?.onRelayConnected(url)
+            // Nothing is that old, so the answer is empty. Anyone may read what a room is.
+            val kind = if (groupRelays.containsKey(url)) Nip29.KIND_GROUP_METADATA else 1
+            scope.launch {
+                relay.replaceUnlessAnswering(Filter(kinds = listOf(kind), until = 1, limit = 1), answerMs) {
+                    forgetLogin(url)
+                    subscriptionTracker.untrackRelay(url)
+                }
+                updateConnectedCount()
+            }
+        }
+        updateConnectedCount()
+    }
+
     fun reconnectAll(): Int {
         Log.d("RLC", "[Pool] reconnectAll() START — persistent=${relays.size} dm=${dmRelays.size} ephemeral=${ephemeralRelays.size} activeSubs=${activeSubscriptions.size}")
         reconnectGeneration++
@@ -1562,6 +1610,9 @@ class RelayPool {
     }
 
     fun isRelayConnected(url: String): Boolean = relayIndex[url]?.isConnected == true
+
+    /** The open connection to [url], to tell whether it's still the same one later. */
+    fun connectionTo(url: String): Any? = relayIndex[url]?.connection
 
     /**
      * Ensure the ephemeral read relay at [url] exists and its socket is open,

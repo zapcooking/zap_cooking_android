@@ -23,6 +23,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 
 /**
  * The app's real [RelayPool], with every connection sent to a server in this test.
@@ -191,7 +192,7 @@ internal class FakeRelays : AutoCloseable {
         }
         server.start()
         pool = RelayPool()
-        val client = OkHttpClient.Builder().addInterceptor { chain ->
+        val client = OkHttpClient.Builder().readTimeout(0, TimeUnit.MILLISECONDS).addInterceptor { chain ->
             chain.proceed(
                 chain.request().newBuilder().url(server.url("/" + chain.request().url.host))
                     .removeHeader("Sec-WebSocket-Extensions").build(),

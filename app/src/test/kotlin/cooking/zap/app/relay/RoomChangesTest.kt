@@ -113,6 +113,59 @@ class RoomChangesTest {
         assertEquals(1, signing.get())
     }
 
+    /** The app comes back from the signing app after a long pause, just before each of the first [times] logins is signed. */
+    private fun reconnectsWhileSigning(times: Int): java.util.concurrent.atomic.AtomicInteger {
+        val signing = java.util.concurrent.atomic.AtomicInteger()
+        pool.setAuthSigner { relay, challenge ->
+            if (signing.incrementAndGet() <= times) {
+                pool.forceReconnectAll()
+                until("connection") { pool.isRelayConnected(url) }
+            }
+            signer.signEvent(22242, "", listOf(listOf("relay", relay), listOf("challenge", challenge)))
+        }
+        return signing
+    }
+
+    @Test fun `when the connection is replaced during the login, it's asked once more on the new one`() = runBlocking {
+        val signing = reconnectsWhileSigning(times = 1)
+        assertEquals(RoomAnswer.Accepted, remove())
+        assertEquals(2, signing.get())
+        assertEquals("the login for the old connection isn't sent on the new one", 1, relays.logins.size)
+    }
+
+    @Test fun `and no more than once, whatever goes wrong`() = runBlocking {
+        val signing = reconnectsWhileSigning(times = 5)
+        assertEquals(RoomAnswer.NotSent, remove())
+        assertEquals(2, signing.get())
+        assertEquals(emptyList<Any>(), relays.published + relays.refused)
+    }
+
+    @Test fun `a login that waited its turn isn't signed once its connection is gone`() = runBlocking {
+        val signed = java.util.concurrent.CopyOnWriteArrayList<String>()
+        pool.setAuthSigner { relay, challenge ->
+            signed += challenge
+            if (signed.size == 1) {
+                pool.askForLoginAgain(url) // the same one again, which waits for this one
+                pool.forceReconnectAll()
+                until("connection") { pool.isRelayConnected(url) }
+            }
+            signer.signEvent(22242, "", listOf(listOf("relay", relay), listOf("challenge", challenge)))
+        }
+        assertEquals(RoomAnswer.Accepted, remove())
+        assertEquals("one for each connection", 2, signed.size)
+        assertEquals(2, signed.distinct().size)
+    }
+
+    @Test fun `time in the signing app doesn't count for the login`() = runBlocking {
+        pool.inBackground = true
+        pool.setAuthSigner { relay, challenge ->
+            delay(2_500)
+            pool.inBackground = false
+            signer.signEvent(22242, "", listOf(listOf("relay", relay), listOf("challenge", challenge)))
+        }
+        assertEquals(RoomAnswer.Accepted, remove())
+    }
+
     @Test fun `nothing is sent when the relay turns the login down`() = runBlocking {
         relays.loginAnswer = false
         assertTrue(remove() is RoomAnswer.NotSent)
