@@ -10,6 +10,7 @@ import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.relay.SubscriptionManager
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -409,7 +410,8 @@ class RecipeRepository(
         val isWanted = { event: NostrEvent ->
             event.pubkey == author && RecipeFormats.forEvent(event) != null && eventHasDTag(event, dTag)
         }
-        val collector = scope.launch(processingContext) {
+        // Listening before any relay is asked: relayEvents keeps nothing for a late listener.
+        val collector = scope.launch(processingContext, CoroutineStart.UNDISPATCHED) {
             relayPool.relayEvents.collect { relayEvent ->
                 if (relayEvent.subscriptionId != subId) return@collect
                 val event = relayEvent.event
@@ -489,7 +491,8 @@ class RecipeRepository(
             event.kind == kind && event.pubkey == normalizedAuthor &&
                 eventHasDTag(event, normalizedDTag) && RecipeFormats.forEvent(event) != null
         }
-        val collector = scope.launch(processingContext) {
+        // Listening before any relay is asked: relayEvents keeps nothing for a late listener.
+        val collector = scope.launch(processingContext, CoroutineStart.UNDISPATCHED) {
             relayPool.relayEvents.collect { relayEvent ->
                 if (relayEvent.subscriptionId != subId) return@collect
                 val event = relayEvent.event
