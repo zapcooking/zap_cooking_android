@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.LocalSigner
+import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.OutboxRouter
@@ -88,6 +89,26 @@ internal class PhoneStorage {
     /** As a version that checked signatures, but didn't keep the signed list itself, would have saved them. */
     fun asBeforeSignedLists() {
         for (file in files.values) file.values.keys.removeAll { it.startsWith("signed_") }
+    }
+}
+
+/**
+ * What the app sent in the case that's running. An event goes to several relays, and a test goes on
+ * when the first one has it, so copies can still arrive after the next case has started. Only those
+ * are left out. An event of an account that no case used still counts.
+ */
+internal class SentLists(private val relays: FakeRelays) {
+    private val accounts = HashSet<String>()
+    private val ids = HashSet<String>()
+
+    fun of(kind: Int): List<NostrEvent> = relays.published.map { it.second }
+        .filter { it.kind == kind && it.id !in ids && it.pubkey !in accounts }.distinctBy { it.id }
+
+    /** The case before is over, and so are its [phones]. Their accounts aren't used again. */
+    fun nextCase(phones: List<OwnListsPhone>) {
+        accounts += phones.map { it.pubkey }
+        ids += relays.published.map { it.second.id }
+        relays.published.clear()
     }
 }
 
