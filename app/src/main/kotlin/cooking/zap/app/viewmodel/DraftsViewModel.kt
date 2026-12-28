@@ -14,6 +14,7 @@ import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.DeletedEventsRepository
+import cooking.zap.app.repo.KeyRepository
 import cooking.zap.app.repo.LastDraftCache
 import cooking.zap.app.repo.WaitingDrafts
 import kotlinx.coroutines.CancellationException
@@ -33,7 +34,7 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
     // Shared with ComposeViewModel's "continue where you left off" fast path: deleting a draft
     // here must also drop the local cache, or the composer silently restores the deleted text.
     private val lastDraftCache = LastDraftCache(app)
-    private val waitingDrafts = WaitingDrafts(app)
+    private val waitingDrafts = WaitingDrafts(app, KeyRepository(app))
 
     private val _drafts = MutableStateFlow<List<Nip37.Draft>>(emptyList())
     val drafts: StateFlow<List<Nip37.Draft>> = _drafts

@@ -361,7 +361,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Drafts kept on the phone, sent again when a relay connects. */
     private val draftSender = cooking.zap.app.repo.WaitingDraftSender(
-        waiting = cooking.zap.app.repo.WaitingDrafts(app),
+        waiting = cooking.zap.app.repo.WaitingDrafts(app, keyRepo),
         relayPool = relayPool,
         scope = viewModelScope,
         context = processingDispatcher,
