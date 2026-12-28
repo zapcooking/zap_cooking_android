@@ -34,7 +34,8 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
     // Shared with ComposeViewModel's "continue where you left off" fast path: deleting a draft
     // here must also drop the local cache, or the composer silently restores the deleted text.
     private val lastDraftCache = LastDraftCache(app)
-    private val waitingDrafts = WaitingDrafts(app, KeyRepository(app))
+    private val keyRepo = KeyRepository(app)
+    private val waitingDrafts = WaitingDrafts(app, keyRepo)
 
     private val _drafts = MutableStateFlow<List<Nip37.Draft>>(emptyList())
     val drafts: StateFlow<List<Nip37.Draft>> = _drafts
@@ -246,7 +247,7 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
                 normal = { signer.signEvent(kind = 5, content = "", tags = deletionTags) },
                 silent = { signer.signEventSilently(kind = 5, content = "", tags = deletionTags) }
             )
-            if (deleteEvent != null) sendWithFallback(relayPool, ClientMessage.event(deleteEvent))
+            if (deleteEvent != null) sendWithFallback(relayPool, signer.pubkeyHex, ClientMessage.event(deleteEvent))
 
             // Also publish an empty-content replacement so clients that don't honor NIP-09 (or that
             // use the replace-by-address semantics of NIP-37) still observe deletion. Skip it when
@@ -267,13 +268,17 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
      * Mirror ComposeViewModel.saveDraft's relay fallback: a draft may have been persisted via
      * sendToAllRelays (no reachable write relays), so its deletion must be able to reach those
      * same relays or the "deleted" draft reappears. Write relays → reconnect+retry → all relays.
+     * Only while [author]'s account is open. The empty copy waits for it on the phone.
      */
-    private suspend fun sendWithFallback(relayPool: RelayPool, message: String) {
+    private suspend fun sendWithFallback(relayPool: RelayPool, author: String, message: String) {
+        fun isOpen() = keyRepo.getPubkeyHex() == author
+        if (!isOpen()) return
         var sent = relayPool.sendToWriteRelays(message)
         if (sent == 0 && relayPool.ensureWriteRelaysConnected(2_000) > 0) {
+            if (!isOpen()) return
             sent = relayPool.sendToWriteRelays(message)
         }
-        if (sent == 0) relayPool.sendToAllRelays(message)
+        if (sent == 0 && isOpen()) relayPool.sendToAllRelays(message)
     }
 
     fun addDraftLocally(draft: Nip37.Draft) {

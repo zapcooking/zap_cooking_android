@@ -417,6 +417,55 @@ class WaitingDraftsTest {
         assertEquals(emptyList<NostrEvent>(), drafts())
     }
 
+    /**
+     * A draft is deleted from the list, and another account is opened when the signer is asked for
+     * [heldKind], or with [afterSigning] just after it signed. The delete reaches only the relays of
+     * the draft's own account, once that is open again.
+     */
+    private fun deleteStaysWithItsAccount(heldKind: Int, afterSigning: Boolean) {
+        val asked = CompletableDeferred<Unit>()
+        val approve = CompletableDeferred<Unit>()
+        val done = CompletableDeferred<Unit>()
+        val signer = object : NostrSigner by ann {
+            override suspend fun signEvent(kind: Int, content: String, tags: List<List<String>>, createdAt: Long): NostrEvent {
+                if (kind != heldKind) return ann.signEvent(kind, content, tags, createdAt)
+                asked.complete(Unit)
+                approve.await()
+                return ann.signEvent(kind, content, tags, createdAt).also { done.complete(Unit) }
+            }
+        }
+        runBlocking { waiting.keep(signed("a", "soup", 100)) }
+        list().also { it.shows("soup") }.deleteDraft("a", relays.pool, signer)
+        runBlocking {
+            assertNotNull("asked to sign", withTimeoutOrNull(20_000) { asked.await() })
+            if (afterSigning) {
+                approve.complete(Unit)
+                assertNotNull("signed", withTimeoutOrNull(20_000) { done.await() })
+                // It now waits up to 2 seconds for a relay.
+                delay(300)
+            }
+        }
+        open(bob, "relay.primal.net")
+        approve.complete(Unit)
+        until("the delete waits") { held().singleOrNull()?.content == "" }
+        runBlocking { delay(4_000) }
+        assertEquals(emptyList<Pair<String, NostrEvent>>(), relays.published.toList())
+        assertEquals("", held().single().content)
+        open(ann, host)
+        sender.resume()
+        until("her own relay's yes") { held().isEmpty() }
+        assertEquals(setOf(host), relays.published.map { it.first }.toSet())
+        assertTrue("the text isn't sent", drafts().isNotEmpty() && drafts().all { it.content == "" })
+    }
+
+    @Test fun `a draft's delete stays with its own account, asked to sign the request`() = deleteStaysWithItsAccount(5, afterSigning = false)
+
+    @Test fun `a draft's delete stays with its own account, waiting for a relay with the request`() = deleteStaysWithItsAccount(5, afterSigning = true)
+
+    @Test fun `a draft's delete stays with its own account, asked to sign the empty copy`() = deleteStaysWithItsAccount(Nip37.KIND_DRAFT, afterSigning = false)
+
+    @Test fun `a draft's delete stays with its own account, waiting for a relay with the empty copy`() = deleteStaysWithItsAccount(Nip37.KIND_DRAFT, afterSigning = true)
+
     private fun saysSaved(signer: NostrSigner): Boolean = runBlocking {
         val vm = composer()
         val said = async(Dispatchers.Default) { withTimeoutOrNull(4_000) { vm.draftSaved.first() } }
