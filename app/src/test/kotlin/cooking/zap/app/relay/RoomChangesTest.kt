@@ -350,6 +350,22 @@ class RoomChangesTest {
         assertEquals(2, signing.get())
     }
 
+    @Test fun `a login request that is never answered ends the change in time, and so does the next try`() = runBlocking {
+        val signing = java.util.concurrent.atomic.AtomicInteger()
+        pool.setAuthSigner { _, _ ->
+            signing.incrementAndGet()
+            kotlinx.coroutines.awaitCancellation()
+        }
+        for (attempt in 1..2) {
+            val start = System.currentTimeMillis()
+            assertEquals(RoomAnswer.NotSent, remove())
+            val took = System.currentTimeMillis() - start
+            assertTrue("took $took ms", took < 3_000)
+        }
+        assertEquals("the same request is still open", 1, signing.get())
+        assertEquals(emptyList<Any>(), relays.published + relays.refused)
+    }
+
     /** The first login is for a connection that is replaced meanwhile, and the second one is accepted. */
     private suspend fun losesTheAnswerAfterTwoLogins() {
         val signing = reconnectsWhileSigning(times = 1)
