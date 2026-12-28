@@ -503,6 +503,9 @@ class PlannerViewModel : ViewModel() {
             Found.Same -> Unit
             is Found.Newer -> if (found.deleted || found.version.isNewerThan(record.shown)) {
                 val mine = PlannerLogic.planOf(_weeks.value[weekId]) ?: return false
+                // An earlier save from here turned up. It holds none of what the cook is choosing
+                // about, so the choice stands, and is saved over it.
+                if (record.choice?.aboutEarlier == false && record.sent.any { it.version == found.version }) return false
                 if (found.readOnly) {
                     record.choice = null
                     hold(weekId, NewerVersion(other = found.plan))
@@ -513,7 +516,9 @@ class PlannerViewModel : ViewModel() {
                     base = record.unchecked?.takeIf { found.deleted } ?: record.base ?: Schema.createEmptyMealPlan(weekId),
                     mine = mine,
                     newer = found.plan,
-                    sent = record.sent.map { it.plan },
+                    version = found.version,
+                    sent = record.sent,
+                    shownAsSaved = record.unchecked,
                 )
                 if (combined.conflicts.isNotEmpty()) {
                     record.choice = Choice(found, combined)
@@ -536,30 +541,40 @@ class PlannerViewModel : ViewModel() {
         val later = PlannerLogic.planOf(_weeks.value[weekId]) ?: return false
         // Unsaved until these are too, even if nothing else is.
         record.edits++
-        val combined = PlanCombine.combine(
+        // First on what relays had, since they may have some of it already. What the cook has
+        // changed since is the difference between that and the screen.
+        val onRelays = record.base ?: Schema.createEmptyMealPlan(weekId)
+        val left = PlanCombine.combine(
             base = earlier.base ?: Schema.createEmptyMealPlan(weekId),
             mine = earlier.mine,
-            newer = later,
-            sent = earlier.sent.map { it.plan },
+            newer = onRelays,
+            version = record.shown,
+            sent = earlier.sent,
+            shownAsSaved = earlier.unchecked,
         )
+        val combined = PlanCombine.combine(base = onRelays, mine = left.mine, newer = later, ask = left.conflicts.toSet())
         if (combined.conflicts.isNotEmpty()) {
             // What's on screen is what the cook sees as theirs.
             val both = PlanCombine.Combined(combined.newer, combined.mine, combined.conflicts, mineChanged = true, newerChanged = true)
-            val base = Found.Newer(record.base ?: Schema.createEmptyMealPlan(weekId), readOnly = false, record.shown)
+            val base = Found.Newer(onRelays, readOnly = false, record.shown)
             record.choice = Choice(base, both, aboutEarlier = true)
             hold(weekId, NewerVersion(both.mine, both.newer, both.conflicts))
+            remember()
             return false
         }
         tookEarlier(record)
         putWeek(weekId, PlannerWeekState.Loaded(combined.mine, readOnly = false))
         remember()
-        return true
+        return addEarlier(weekId, record)
     }
 
-    /** Its changes are in the week on screen now. Call with [lock] held. */
+    /**
+     * Its changes are in the week on screen now. Any it was itself waiting to be combined with
+     * are next. Call with [lock] held.
+     */
     private fun tookEarlier(record: WeekRecord) {
         val earlier = record.earlier ?: return
-        record.earlier = null
+        record.earlier = earlier.earlier
         record.sent = (earlier.sent.filter { it.version.isNewerThan(record.shown) } + record.sent).takeLast(SENT_KEPT)
     }
 
@@ -579,10 +594,12 @@ class PlannerViewModel : ViewModel() {
         record.sent = record.sent.filter { it.version.isNewerThan(found.version) }
         record.unchecked = null
         forgetNewer(weekId)
-        if (!changed) settled(weekId, record)
+        // An unconfirmed save dated later than this would win if it's on a relay, so save over it.
+        val done = !changed && record.sent.isEmpty()
+        if (done) settled(weekId, record)
         putWeek(
             weekId,
-            if (found.deleted && !changed) PlannerWeekState.Empty(plan) else PlannerWeekState.Loaded(plan, found.readOnly),
+            if (found.deleted && done) PlannerWeekState.Empty(plan) else PlannerWeekState.Loaded(plan, found.readOnly),
         )
         remember()
     }
