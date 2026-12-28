@@ -157,9 +157,16 @@ class RoomChanges(
         val listening = launch(start = CoroutineStart.UNDISPATCHED) {
             answer.complete(pool.publishResults.first { it.eventId == event.id && it.relayUrl == relayUrl })
         }
-        val sent = pool.sendToRelayOrEphemeral(relayUrl, ClientMessage.event(event), skipBadCheck = true)
-        val result = if (sent) withTimeoutOrNull(answerMs) { answer.await() } else null
-        listening.cancel()
+        val message = ClientMessage.event(event)
+        var sent = false
+        val result = try {
+            sent = pool.sendToRelayOrEphemeral(relayUrl, message, skipBadCheck = true)
+            if (sent) withTimeoutOrNull(answerMs) { answer.await() } else null
+        } finally {
+            listening.cancel()
+            // From here the member may hear it wasn't made, or change it back. It can't be made after that.
+            pool.dontSendAgain(relayUrl, message)
+        }
         when {
             !sent -> RoomAnswer.NotSent
             result == null -> RoomAnswer.Unanswered
@@ -201,8 +208,5 @@ class RoomChanges(
         private const val LOOK_MS = 250L
         /** The longest a login waits for a member who is in another app. */
         private const val MAX_AWAY_MS = 5 * 60_000L
-
-        private fun wantsLogin(reason: String) =
-            reason.startsWith("auth-required", ignoreCase = true) || reason.contains("requires authentication", ignoreCase = true)
     }
 }

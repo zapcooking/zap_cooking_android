@@ -31,7 +31,10 @@ import okhttp3.OkHttpClient
 import java.util.concurrent.CopyOnWriteArrayList
 
 data class RelayEvent(val event: NostrEvent, val relayUrl: String, val subscriptionId: String)
-data class PublishResult(val relayUrl: String, val eventId: String, val accepted: Boolean, val message: String)
+/** @param sentAgain refused only because a lost connection's login is gone: it's sent again after the new one. */
+data class PublishResult(
+    val relayUrl: String, val eventId: String, val accepted: Boolean, val message: String, val sentAgain: Boolean = false,
+)
 data class BroadcastState(val accepted: Int, val sent: Int)
 
 /** An event that may wait for relays to connect. */
@@ -436,6 +439,7 @@ class RelayPool {
 
     fun updateBlockedUrls(urls: List<String>) {
         blockedUrls = urls.toSet()
+        relayIndex.forEach { (url, relay) -> if (url in blockedUrls) relay.forgetEvents() }
         // Disconnect any currently-connected relays that are now blocked
         relays.filter { it.config.url in blockedUrls }.forEach {
             it.disconnect(); relays.remove(it); relayIndex.remove(it.config.url)
@@ -459,6 +463,12 @@ class RelayPool {
         val filtered = configs.filter {
             it.url !in blockedUrls && it.url !in badRelays && RelayConfig.isValidUrl(it.url)
         }.take(MAX_PERSISTENT)
+
+        // One that's now only for reading isn't given anything any more.
+        for (relay in relays) {
+            val now = filtered.filter { it.url == relay.config.url }
+            if (relay.config.write && now.isNotEmpty() && now.none { it.write }) relay.forgetEvents()
+        }
 
         // Disconnect removed relays
         val currentUrls = filtered.map { it.url }.toSet()
@@ -572,12 +582,25 @@ class RelayPool {
     private fun wireByteTracking(relay: Relay) {
         relay.onQueued = { queuedEvents[it]?.relays?.add(relay) }
         relay.onQueuedSent = { queuedEvents[it]?.out = true }
+        relay.unanswered = UnansweredEvents()
+        relay.onEvent = ::dropReplacedBy
         relay.onBytesReceived = { url, size ->
             if (appIsActive) healthTracker?.onBytesReceived(url, size)
         }
         relay.onBytesSent = { url, size ->
             if (appIsActive) healthTracker?.onBytesSent(url, size)
         }
+    }
+
+    @Volatile private var lastEvent: String? = null
+
+    /** An event the member deleted or replaced isn't sent again, whichever relay it was for. */
+    private fun dropReplacedBy(message: String) {
+        // The same one goes to many relays, one after the other.
+        if (message === lastEvent) return
+        lastEvent = message
+        val newer = SentEvent.of(message) ?: return
+        relayIndex.values.forEach { it.forgetOlder(newer) }
     }
 
     private fun setReconnectEnabled(enabled: Boolean) {
@@ -665,11 +688,13 @@ class RelayPool {
                             if (login?.eventId != msg.eventId) logins
                             else logins + (relay.config.url to login.copy(accepted = msg.accepted))
                         }
+                        if (msg.accepted && sentLogins.value[relay.config.url]?.eventId == msg.eventId) relay.sendAfterLogin()
                         _publishResults.tryEmit(PublishResult(
                             relayUrl = relay.config.url,
                             eventId = msg.eventId,
                             accepted = msg.accepted,
-                            message = msg.message
+                            message = msg.message,
+                            sentAgain = !msg.accepted && relay.unanswered?.waitsForLogin(msg.eventId) == true
                         ))
                         if (!msg.accepted) {
                             addConsoleEntry(ConsoleLogEntry(
@@ -885,12 +910,19 @@ class RelayPool {
 
         override fun withdraw(): Boolean {
             relays.forEach { it.withdraw(message) }
-            return !out
+            if (out) return false
+            relayIndex.values.forEach { it.forget(message) }
+            return true
         }
 
         override fun done() {
             queuedEvents.remove(message, this)
         }
+    }
+
+    /** Stop sending [message] to [url], also after a lost connection: whoever sent it no longer waits for an answer. */
+    fun dontSendAgain(url: String, message: String) {
+        relayIndex[url]?.forget(message)
     }
 
     /** Follow [message], which is about to be sent: a relay without a connection keeps it for later. */
@@ -1191,9 +1223,10 @@ class RelayPool {
         if (!ephemeralRelays.containsKey(url) && ephemeralRelays.size >= MAX_EPHEMERAL) {
             // Don't evict a pinned URL (e.g. pantry mid-authed-read) — recycling
             // it would drop the auth and restart the read.
+            // One that holds an event goes last.
             val lruEntry = ephemeralLastUsed.entries
                 .filter { it.key !in protectedEphemeralUrls }
-                .minByOrNull { it.value }
+                .minWithOrNull(compareBy({ ephemeralRelays[it.key]?.holdsEvents == true }, { it.value }))
             if (lruEntry != null) {
                 val evictUrl = lruEntry.key
                 Log.d("RLC", "[Pool] ephemeral cap reached — evicting LRU ephemeral $evictUrl")
@@ -1271,7 +1304,11 @@ class RelayPool {
                 // Only apply cooldowns to ephemeral relays.
                 // Persistent/DM relays just use the wait in Relay.reconnect(), from 3s up,
                 // with no additional cooldown — avoids cascading delays on app resume.
-                if (isEphemeral) {
+                val refused = failure.httpCode != null && failure.httpCode in 400..499
+                if (isEphemeral && !refused && relay.holdsEvents) {
+                    // It tries again by itself, for as long as the event may be sent.
+                    Log.d("RelayPool", "Failure on ephemeral ${relay.config.url} (http=${failure.httpCode}), will retry for an event")
+                } else if (isEphemeral) {
                     val cooldownMs = cooldownForFailure(failure.httpCode)
                     val until = System.currentTimeMillis() + cooldownMs
                     relay.cooldownUntil = until
@@ -1280,6 +1317,8 @@ class RelayPool {
                     ephemeralLastUsed.remove(relay.config.url)
                     relayIndex.remove(relay.config.url)
                     forgetLogin(relay.config.url)
+                    // It may have planned another try for an event, and nobody holds it any more.
+                    relay.close()
                     Log.d("RelayPool", "Cooldown ${cooldownMs / 1000}s for ephemeral ${relay.config.url} (http=${failure.httpCode})")
                 } else {
                     Log.d("RelayPool", "Failure on persistent relay ${relay.config.url} (http=${failure.httpCode}), will retry")
@@ -1336,7 +1375,8 @@ class RelayPool {
      * One that isn't connected is tried now. Call with [appIsActive] set to true.
      *
      * A temporary connection stays too while it's open, connecting, or has a message that wasn't
-     * tried yet. One that was given up is let go, as are all of them when signing out.
+     * tried yet. One that was given up is let go unless it still holds an event, and signing out
+     * ends all of them.
      */
     fun keepWorkingConnections(answerMs: Long = 5_000) {
         // Failures in the background shouldn't stop a relay from being tried.
@@ -1370,6 +1410,30 @@ class RelayPool {
             }
         }
         updateConnectedCount()
+    }
+
+    /**
+     * Temporary relays are let go, and made again when somebody needs them. Even one that says it's
+     * connected may not be. One that still holds an event is connected to again for that.
+     */
+    private fun replaceTemporary() {
+        for ((url, relay) in ephemeralRelays) {
+            relay.reconnectEnabled = false  // Suppress onFailure errors from disconnect()
+            relay.disconnect()
+            activeSubscriptions.remove(url)
+            subscriptionTracker.untrackRelay(url)
+            if (relay.holdsEvents) {
+                forgetLogin(url)
+                relay.resetBackoff()
+                relay.connect()
+                relay.reconnectEnabled = true
+            } else {
+                ephemeralRelays.remove(url)
+                ephemeralLastUsed.remove(url)
+                relayIndex.remove(url)
+                cancelRelayJobs(url)
+            }
+        }
     }
 
     fun reconnectAll(): Int {
@@ -1410,18 +1474,7 @@ class RelayPool {
             relay.connect()
             relay.reconnectEnabled = true
         }
-        // Evict ALL ephemeral relays — they'll be recreated on demand.
-        // Even "connected" ephemerals may be stale and have autoReconnect=false.
-        for ((url, relay) in ephemeralRelays) {
-            relay.reconnectEnabled = false  // Suppress onFailure errors from disconnect()
-            relay.disconnect()
-            relayIndex.remove(url)
-            cancelRelayJobs(url)
-            activeSubscriptions.remove(url)
-            subscriptionTracker.untrackRelay(url)
-        }
-        ephemeralRelays.clear()
-        ephemeralLastUsed.clear()
+        replaceTemporary()
         isReconnecting = false
         val total = relays.size + dmRelays.size
         Log.d("RLC", "[Pool] reconnectAll() END — reconnected $total relays, activeSubs remaining=${activeSubscriptions.size}")
@@ -1475,15 +1528,7 @@ class RelayPool {
             relay.connect()
             relay.reconnectEnabled = true
         }
-        // Evict all ephemeral relays — they'll be recreated on demand
-        for ((url, relay) in ephemeralRelays) {
-            relay.reconnectEnabled = false  // Suppress onFailure errors from disconnect()
-            relay.disconnect()
-            relayIndex.remove(url)
-            cancelRelayJobs(url)
-        }
-        ephemeralRelays.clear()
-        ephemeralLastUsed.clear()
+        replaceTemporary()
         isReconnecting = false
         Log.d("RLC", "[Pool] forceReconnectAll() END — all subs/trackers cleared")
         if (DiagnosticLogger.isEnabled) {

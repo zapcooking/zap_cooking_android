@@ -229,6 +229,23 @@ class RoomChangesTest {
         assertEquals(1, relays.published.size)
     }
 
+    @Test fun `nobody waits for it any more, so it isn't sent again later`() = runBlocking {
+        relays.takes = { _, _ -> null }
+        assertEquals(RoomAnswer.Unanswered, remove())
+        pool.reconnectAll()
+        until("connection") { relays.connections.size == 2 && pool.isRelayConnected(url) }
+        delay(500)
+        assertEquals(emptyList<Any>(), relays.refused.toList())
+        assertEquals(1, relays.published.size)
+    }
+
+    @Test fun `a connection lost while waiting only delays the answer`() = runBlocking {
+        relays.takes = { _, _ -> true }
+        relays.dropsAfter = { relays.published.size == 1 }
+        assertEquals(RoomAnswer.Accepted, RoomChanges(pool).send(url, room, signer, 9001))
+        assertEquals("the same one", 1, relays.published.map { it.second.id }.distinct().size)
+    }
+
     @Test fun `a relay that can't be reached never got it`() = runBlocking {
         relays.modes[host] = Mode.DOWN
         assertTrue(RoomChanges(pool, connectMs = 500).send(url, room, signer, 9001) is RoomAnswer.NotSent)

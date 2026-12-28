@@ -171,7 +171,7 @@ class KeepConnectionsTest {
         away()
         until("connection") { pool.isRelayConnected(url(own[0])) }
         val before = connections(own[0])
-        relays.dropsAfter = { true }
+        relays.dropsAfter = { relays.published.size == 1 }
         pool.sendToRelay(url(own[0]), ClientMessage.event(post("drops")))
         until("new connection") { connections(own[0]) == before + 1 && pool.isRelayConnected(url(own[0])) }
         assertEquals("no second refresh within seconds", 1, refreshes.size)
@@ -287,15 +287,34 @@ class KeepConnectionsTest {
         assertFalse(arrived(post))
     }
 
-    @Test fun `one that was given up while the app was away is let go on return, though its message waits`() {
-        val post = post("given up")
-        failsWhileAway(post)
+    @Test fun `one that was given up while the app was away is let go on return, though a request waits`() {
+        relays.modes[inbox] = Mode.DOWN
+        relays.connectMs = 300
+        pool.sendToRelayOrEphemeral(url(inbox), """["REQ","soups",{"kinds":[1]}]""")
+        app.onAppPause()
+        Thread.sleep(800)
+        assertEquals(1, pool.getEphemeralCount())
         relays.modes.remove(inbox)
         app.onAppResume(1_000)
         assertEquals(0, pool.getEphemeralCount())
         Thread.sleep(500)
         assertEquals(0, connections(inbox))
-        assertFalse(arrived(post))
+    }
+
+    @Test fun `with an event waiting it's tried again on return, after a short and a long pause`() {
+        for (pausedMs in listOf(1_000L, 31_000L)) {
+            val post = post("given up, $pausedMs")
+            failsWhileAway(post)
+            relays.modes.remove(inbox)
+            app.onAppResume(pausedMs)
+            until("event") { arrived(post) }
+            assertEquals(1, connections(inbox))
+            assertEquals(1, relays.published.count { it.second.id == post.id })
+            pool.disconnectRelay(url(inbox))
+            relays.connections.remove(inbox)
+            // The next long return isn't held back as a repeat of this one.
+            Thread.sleep(5_100)
+        }
     }
 
     @Test fun `a message sent after that is tried once on return`() {
@@ -345,10 +364,14 @@ class KeepConnectionsTest {
         assertEquals("the silent relay isn't connected to again", 1, connections(own[0]))
     }
 
-    @Test fun `signing out right after a return also ends the refresh that was planned`() {
+    @Test fun `signing out right after a return also ends the refresh that was planned`() = refreshEnds(1_000)
+
+    @Test fun `also after a long pause`() = refreshEnds(31_000)
+
+    private fun refreshEnds(pausedMs: Long) {
         app.onAppPause()
         pool.disconnectAll()
-        app.onAppResume(1_000)
+        app.onAppResume(pausedMs)
         app.stop()
         Thread.sleep(5_500)
         assertEquals(emptyList<Boolean>(), refreshes.toList())

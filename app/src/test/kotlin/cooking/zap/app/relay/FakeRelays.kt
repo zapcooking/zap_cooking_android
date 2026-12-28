@@ -41,6 +41,8 @@ internal class FakeRelays : AutoCloseable {
     val asked = CopyOnWriteArrayList<Pair<String, String>>()
     /** Host to subscription, for every request the app closed. */
     val closed = CopyOnWriteArrayList<Pair<String, String>>()
+    /** What a host that is DOWN says. */
+    @Volatile var downCode = 503
     /** How long every relay takes to connect. */
     @Volatile var connectMs = 0L
     /** Host to event. `*` is held by every relay. */
@@ -114,7 +116,7 @@ internal class FakeRelays : AutoCloseable {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val host = request.path!!.trim('/')
                 Thread.sleep(connectMs)
-                if (mode(host) == Mode.DOWN) return MockResponse().setResponseCode(503)
+                if (mode(host) == Mode.DOWN) return MockResponse().setResponseCode(downCode)
                 connections += host
                 return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                     private val challenge = "challenge-${System.nanoTime()}"

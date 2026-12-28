@@ -1117,7 +1117,7 @@ class GroceryRepository(
         // Listening before it's sent, or a quick answer is missed.
         val taken = async(start = CoroutineStart.UNDISPATCHED) {
             withTimeoutOrNull(confirmMs) {
-                relayPool.publishResults.first { it.eventId == event.id && (it.accepted || ++refusals >= waitingFor) }.accepted
+                relayPool.publishResults.first { it.eventId == event.id && (it.accepted || !it.sentAgain && ++refusals >= waitingFor) }.accepted
             } ?: false
         }
         waitingFor = relayPool.sendToWriteRelaysExcluding(ClientMessage.event(event), WRITE_EXCLUDE, connectedOnly)
