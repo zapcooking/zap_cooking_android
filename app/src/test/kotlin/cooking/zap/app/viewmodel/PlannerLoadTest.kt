@@ -162,6 +162,8 @@ class PlannerLoadTest {
     private val eventsOffered = java.util.concurrent.CopyOnWriteArrayList<String>()
     /** The last event any of them was sent. */
     @Volatile private var lastOffered: JsonObject? = null
+    /** What each relay was asked and sent, when, and how it was set to answer: shown when a test fails. */
+    private val heard = java.util.concurrent.ConcurrentLinkedQueue<String>()
 
     /** These say they didn't take an event, though some still store it. */
     private val refuseEvents: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -220,6 +222,7 @@ class PlannerLoadTest {
                 return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         val m = Json.parseToJsonElement(text).jsonArray
+                        heard += "${System.currentTimeMillis() % 100_000} $url ${modes[url]} ${text.take(60)}"
                         when (m[0].jsonPrimitive.content) {
                             "EVENT" -> {
                                 eventsOffered += url
@@ -813,12 +816,19 @@ class PlannerLoadTest {
 
     private suspend fun awaitSaved(vararg meals: String, signer: TestSigner = me) {
         withTimeoutOrNull(15_000) { while (saved(signer) != meals.toList()) delay(50) }
-        assertEquals("on relays", meals.toList(), saved(signer))
+        val found = saved(signer)
+        assertEquals(if (found == meals.toList()) "" else "on relays: ${state(viewModels.last())}", meals.toList(), found)
     }
+
+    /** Everything that can hold up a save. */
+    private fun state(vm: PlannerViewModel) = "why=${vm.unsaved.value[week]} saving=${week in vm.savingWeeks.value} " +
+        "refreshing=${week in vm.refreshingWeeks.value} asks=${week in vm.newerVersions.value} approvals=${me.approvals.get()} " +
+        "unlocks=${me.asked.size} offered=$eventsOffered connected=${urls.filter(pool::isRelayConnected)} " +
+        "dirty=${vm.isDirty(week)} now=${System.currentTimeMillis() % 100_000}\n" + heard.toList().takeLast(60).joinToString("\n")
 
     private suspend fun awaitClean(vm: PlannerViewModel) {
         withTimeoutOrNull(10_000) { while (vm.isDirty(week) || week in vm.savingWeeks.value) delay(20) }
-        assertFalse("still unsaved", vm.isDirty(week))
+        assertFalse(if (vm.isDirty(week)) "still unsaved: ${state(vm)}" else "", vm.isDirty(week))
         assertEquals(null, vm.unsaved.value[week])
     }
 
