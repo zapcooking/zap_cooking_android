@@ -226,6 +226,8 @@ fun ComposeScreen(
     quoteTo: NostrEvent? = null,
     onBack: () -> Unit,
     onSaveDraft: () -> Unit = {},
+    /** The restored text was discarded. */
+    onDiscardRestored: () -> Unit = {},
     outboxRouter: cooking.zap.app.relay.OutboxRouter? = null,
     eventRepo: EventRepository? = null,
     profileRepo: ProfileRepository? = null,
@@ -747,7 +749,11 @@ fun ComposeScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.weight(1f)
                             )
-                            TextButton(onClick = { viewModel.discardRestoredDraft(relayPool, signer) }) {
+                            TextButton(onClick = {
+                                viewModel.discardRestoredDraft(relayPool, signer)
+                                viewModel.configureForReply(replyTo)
+                                onDiscardRestored()
+                            }) {
                                 Text(stringResource(R.string.compose_restored_draft_discard))
                             }
                         }
@@ -1476,7 +1482,7 @@ fun ComposeScreen(
                                 )
                         ) {
                             Column(modifier = Modifier.padding(12.dp)) {
-                                val userProfile = userPubkey?.let { profileRepo?.get(it) }
+                                val userProfile = userPubkey?.let { profileRepo?.getToShow(it) }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)

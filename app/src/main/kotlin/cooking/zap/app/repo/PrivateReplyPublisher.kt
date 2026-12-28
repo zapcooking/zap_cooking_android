@@ -30,7 +30,8 @@ object PrivateReplyPublisher {
         content: String,
         baseTags: List<List<String>>,
         targetDifficulty: Int = 0,
-        onPowProgress: ((Long) -> Unit)? = null
+        onPowProgress: ((Long) -> Unit)? = null,
+        progress: PostProgress? = null,
     ): Result {
         val userPubkey = signer.pubkeyHex
 
@@ -91,11 +92,17 @@ object PrivateReplyPublisher {
 
         val recipientMsg = ClientMessage.event(recipientWrap)
         var sentCount = 0
+        progress?.sending(recipientWrap)
+        val queued = relayPool.followQueued(recipientMsg)
         for (url in recipientRelays) {
             if (relayPool.sendToRelayOrEphemeral(url, recipientMsg, skipBadCheck = true)) sentCount++
         }
 
+        // It must not go out later once the member heard that it wasn't sent.
+        if (sentCount == 0 && !queued.withdraw()) sentCount = 1
+        queued.done()
         if (sentCount == 0) return Result(0, null)
+        progress?.sent()
 
         val selfMsg = ClientMessage.event(selfWrap)
         if (relayPool.hasDmRelays()) relayPool.sendToDmRelays(selfMsg)

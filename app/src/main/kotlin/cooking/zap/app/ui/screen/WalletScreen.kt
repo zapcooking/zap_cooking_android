@@ -499,6 +499,7 @@ isSyncing = viewModel.isSyncing.collectAsState().value,
                             invoice = page.invoice,
                             amountSats = page.amountSats,
                             description = page.description,
+                            amountNote = page.amountNote,
                             feeState = feeState,
                             networkName = when (walletMode) {
                                 WalletMode.SPARK -> "Spark"
@@ -713,7 +714,7 @@ isSyncing = viewModel.isSyncing.collectAsState().value,
                             amountSats = page.amountSats,
                             feeQuote = page.feeQuote,
                             isLoading = sending,
-                            onConfirm = { viewModel.sendOnchain(page.prepareData) },
+                            onConfirm = { viewModel.sendOnchain(page.address, page.amountSats) },
                             onBack = { viewModel.navigateBack() },
                             modifier = Modifier.padding(padding)
                         )
@@ -2007,6 +2008,7 @@ private fun SendConfirmContent(
     invoice: String,
     amountSats: Long?,
     description: String?,
+    amountNote: String?,
     feeState: FeeState,
     networkName: String,
     onPay: () -> Unit,
@@ -2136,6 +2138,17 @@ private fun SendConfirmContent(
                 description,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        if (amountNote != null) {
+            Spacer(Modifier.height(16.dp))
+            Text(
+                amountNote,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -6167,7 +6180,7 @@ private fun OnchainSendAmountContent(
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = accent,
-                modifier = Modifier.clickable(onClick = onUseAll)
+                modifier = Modifier.clickable(enabled = !isLoading, onClick = onUseAll)
             )
         }
         Spacer(Modifier.height(8.dp))
@@ -6181,6 +6194,8 @@ private fun OnchainSendAmountContent(
             BasicTextField(
                 value = amount,
                 onValueChange = { input -> onAmountChange(input.filter { it.isDigit() }) },
+                // The amount stays as it was asked for while its fee loads.
+                enabled = !isLoading,
                 textStyle = amountStyle,
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(

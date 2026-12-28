@@ -10,6 +10,7 @@ import cooking.zap.app.nostr.toHex
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.FakeRelays.Mode
 import cooking.zap.app.relay.OwnRecordReader
+import cooking.zap.app.relay.OwnRecordRelays
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.repo.InboxMover.Need
 import cooking.zap.app.repo.InboxMover.Notice
@@ -49,6 +50,9 @@ class InboxMoverTest {
     private var local = emptyList<String>()
     /** The newest list the phone has seen. */
     private var seen: SeenList? = null
+    /** [local] came from a list whose signature was checked. An earlier version saved it without. */
+    private var checked = true
+    private var emptied = false
     private val saved = ArrayList<NostrEvent>()
     private val mover = mover(knownRelaysOf = me.pubkeyHex)
 
@@ -57,12 +61,14 @@ class InboxMoverTest {
         userReadRelaysProvider = { emptyList() },
         getUserPubkey = { signedIn },
         localRelays = { local },
-        listSeen = { seen },
-        onSaved = { saved += it; local = Nip51.parseRelaySet(it); seen = SeenList(local, it.created_at) },
+        listSeen = { seen.takeIf { checked } },
+        onSaved = { saved += it; local = Nip51.parseRelaySet(it); seen = SeenList(local, it.created_at); checked = true },
         onDeclined = { local = it },
         readTimeouts = OwnRecordReader.Timeouts(connectMs = 500, silentMs = 500, slowGraceMs = 200, downGraceMs = 100),
         confirmMs = 700,
         retryMs = emptyList(),
+        isChecked = { checked },
+        wasEmptied = { emptied },
     )
 
     init {
@@ -291,6 +297,91 @@ class InboxMoverTest {
         mover.check(me)
         assertEquals(emptyList<Any>(), lists())
         assertEquals(Notice.Offer(others = true), mover.notice.value)
+    }
+
+    // ---- lists an earlier version saved without checking them ------------------
+
+    @Test fun `an unchecked list never keeps the published one from being moved`() = runBlocking {
+        checked = false
+        for (at in listOf(1_600_000_000L, 1_900_000_000L)) {
+            relays.events.clear()
+            relays.published.clear()
+            saved.clear()
+            checked = false
+            has(relay(closed), at = 1_700_000_000)
+            local = listOf(other)
+            seen = SeenList(local, at)
+            mover.check(me)
+            assertEquals(listOf(relay(ours)), saved.single().tags)
+        }
+    }
+
+    @Test fun `an unchecked list with only the closed inbox is replaced, but not signed`() = runBlocking {
+        checked = false
+        local = listOf(closed)
+        seen = SeenList(local, System.currentTimeMillis() / 1000 + 5_000)
+        mover.check(me)
+        assertEquals(listOf(relay(ours)), saved.single().tags)
+        assertTrue("dated now, not after the unchecked one", saved.single().created_at < System.currentTimeMillis() / 1000 + 1_000)
+    }
+
+    @Test fun `other inboxes in an unchecked list stay in use, and aren't signed or offered`() = runBlocking {
+        checked = false
+        local = listOf(closed, other)
+        seen = SeenList(local, 1_700_000_100)
+        mover.check(me)
+        assertEquals(Notice.Hidden, mover.notice.value)
+        mover.moveNow(me)
+        assertEquals(Notice.Offer(others = false, Problem.LIST_UNKNOWN), mover.notice.value)
+        assertEquals(emptyList<Any>(), lists())
+        assertEquals(listOf(closed, other), local)
+    }
+
+    @Test fun `a list emptied in an earlier version isn't filled again`() = runBlocking {
+        checked = false
+        emptied = true
+        repeat(2) { mover.check(me) }
+        assertEquals(emptyList<Any>(), lists())
+    }
+
+    @Test fun `a checked list isn't read again at the next start`() = runBlocking {
+        local = listOf(other)
+        mover.check(me)
+        assertEquals(0, relays.asks(Nip51.KIND_DM_RELAYS))
+        checked = false
+        mover.check(me)
+        assertTrue(relays.asks(Nip51.KIND_DM_RELAYS) > 0)
+    }
+
+    // ---- which relays are theirs ------------------------------------------------
+
+    /** The general relay list decides who can say "there is none". */
+    @Test fun `nothing is signed while the general list can't be read, however that fails`() = runBlocking {
+        for (mode in listOf(Mode.SILENT, Mode.REFUSES, Mode.DOWN)) {
+            for (url in OwnRecordRelays.BUILT_IN) relays.modes[url.removePrefix("wss://")] = mode
+            mover(knownRelaysOf = null).check(me)
+            assertEquals("$mode", emptyList<Any>(), lists())
+        }
+    }
+
+    @Test fun `a new member without a general list gets an inbox`() = runBlocking {
+        mover(knownRelaysOf = null).check(me)
+        assertEquals(listOf(relay(ours)), saved.single().tags)
+    }
+
+    @Test fun `a list on a relay that doesn't count still wins`() = runBlocking {
+        val theirs = has(relay(other), on = "purplepag.es")
+        mover.check(me)
+        assertEquals(listOf(theirs), saved)
+        assertEquals(emptyList<Any>(), lists())
+    }
+
+    @Test fun `a list dated far ahead is never followed by one dated after it`() = runBlocking {
+        has(relay(closed), at = Long.MAX_VALUE)
+        local = listOf(closed)
+        mover.moveNow(me)
+        assertEquals(Notice.Offer(others = false, Problem.LIST_UNKNOWN), mover.notice.value)
+        assertEquals(emptyList<Any>(), lists())
     }
 
     // ---- asking first -------------------------------------------------------

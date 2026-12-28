@@ -39,7 +39,8 @@ import kotlinx.coroutines.withTimeoutOrNull
  *
  * Other people's apps send messages wherever this list says, so a wrong edit loses messages
  * without anyone noticing. Nothing is replaced unless enough of the cook's relays answered to
- * be sure it's the newest list, and our relay has just taken a message and given it back.
+ * be sure it's the newest list, and our relay has just taken a message and given it back. A
+ * saved list that wasn't checked decides nothing and is never signed.
  */
 class InboxMover(
     private val relayPool: RelayPool,
@@ -48,7 +49,10 @@ class InboxMover(
     private val getUserPubkey: () -> String?,
     /** The inbox relays this app is using now. They may never have been published. */
     private val localRelays: () -> List<String>,
-    /** The newest published list this phone has seen from someone, also while another account was in use. */
+    /**
+     * The newest published list this phone has seen from someone, also while another account was
+     * in use. Only one from a checked event.
+     */
     private val listSeen: (String) -> SeenList?,
     /** Start using a list that public relays have. */
     private val onSaved: (NostrEvent) -> Unit,
@@ -57,6 +61,16 @@ class InboxMover(
     readTimeouts: OwnRecordReader.Timeouts = OwnRecordReader.Timeouts(),
     private val confirmMs: Long = 8_000,
     private val retryMs: List<Long> = listOf(30_000, 120_000, 600_000),
+    /** [localRelays] came from a checked event, or relays confirmed there is none. */
+    private val isChecked: () -> Boolean = { true },
+    /**
+     * [localRelays] came from a checked event. An earlier version could save a list the cook
+     * never signed, and relays having none doesn't make it theirs. Only this kind is offered
+     * or signed.
+     */
+    private val isFromEvent: () -> Boolean = isChecked,
+    /** The cook emptied the list, or an earlier version saved it empty. */
+    private val wasEmptied: () -> Boolean = { false },
 ) {
     data class SeenList(val relays: List<String>, val createdAt: Long)
 
@@ -114,7 +128,7 @@ class InboxMover(
     private suspend fun checkOnce(signer: NostrSigner): Boolean {
         val local = localRelays()
         // The usual case. Newer lists reach the app through the startup requests.
-        if (local.isNotEmpty() && local.none(::isClosing)) return true
+        if (local.isNotEmpty() && local.none(::isClosing) && isChecked()) return true
         val author = signer.pubkeyHex
         val read = readList(author) ?: return false
         return when (needOf(read.tags, published = read.event != null)) {
@@ -202,25 +216,34 @@ class InboxMover(
     private suspend fun readList(author: String): Read? {
         val (own, known) = ownRelays.own("inbox-", author)
         if (!known) return null
+        // Also where this app publishes, which may not be on the cook's relay list yet.
+        val publishTo = own + relayPool.getWriteRelayUrls().filterNot {
+            RelayConfig.normalizeForCompare(it) == RelayConfig.normalizeForCompare(RelayConfig.MEMBERS_RELAY)
+        }
         val result = reader.read(
             subIdPrefix = "inbox-list-",
             author = author,
-            filter = Filter(kinds = listOf(Nip51.KIND_DM_RELAYS), authors = listOf(author), limit = 1),
-            counted = own.filterNot { isClosing(it) || isOurs(it) },
-            // Our apps publish the list to the inbox itself too.
-            also = ownRelays.others() + LOOKUP_RELAYS + RelayConfig.INBOX_RELAY,
+            filter = Filter(kinds = listOf(Nip51.KIND_DM_RELAYS), authors = listOf(author), limit = 5),
+            counted = counted(own),
+            also = ownRelays.others() + WHERE_LISTED,
         )
         if (!result.complete) return null
         val found = result.events.firstOrNull()
         val seen = listSeen(author)
-        if (found != null) return if (found.created_at >= (seen?.createdAt ?: 0L)) Read(found, found.tags, own) else null
+        if (found != null) return if (found.created_at >= (seen?.createdAt ?: 0L)) Read(found, found.tags, publishTo) else null
         val local = localRelays()
         // They emptied the list later, which [listSeen] doesn't keep.
-        if (seen != null && local.isEmpty()) return null
+        if (local.isEmpty() && (seen != null || wasEmptied())) return null
+        if (!isFromEvent() && seen == null) {
+            // Nobody published these, and the cook may never have entered them. Other inboxes stay
+            // in use here, but aren't signed or offered. If only the closed one is there, or
+            // nothing, the cook gets our inbox, with nothing taken from the saved list.
+            return if (local.all(::isClosing)) Read(null, emptyList(), publishTo) else null
+        }
         // Both, or an inbox could be dropped: another account can have brought in a newer list,
         // and one added in settings is only here until it's published.
-        val inboxes = (seen?.relays.orEmpty() + local).distinctBy(RelayConfig::normalizeForCompare)
-        return Read(null, Nip51.buildRelaySetTags(inboxes), own)
+        val inboxes = (seen?.relays.orEmpty() + local.takeIf { isFromEvent() }.orEmpty()).distinctBy(RelayConfig::normalizeForCompare)
+        return Read(null, Nip51.buildRelaySetTags(inboxes), publishTo)
     }
 
     /**
@@ -235,13 +258,16 @@ class InboxMover(
         declined: () -> Unit = {},
     ): Problem? {
         val replacedAt = maxOf(read.event?.created_at ?: 0L, listSeen(signer.pubkeyHex)?.createdAt ?: 0L)
+        val now = System.currentTimeMillis() / 1000
+        // No wrong clock explains such a date, and a list dated after it would stay the newest for good.
+        if (replacedAt > now + MAX_AHEAD_SECONDS) return Problem.LIST_UNKNOWN
         val event = try {
             signer.signEvent(
                 kind = Nip51.KIND_DM_RELAYS,
                 content = read.event?.content.orEmpty(),
                 tags = tags,
                 // Newer than the one it replaces, even if that one is dated ahead.
-                createdAt = maxOf(System.currentTimeMillis() / 1000, replacedAt + 1),
+                createdAt = maxOf(now, replacedAt + 1),
             )
         } catch (e: CancellationException) {
             throw e
@@ -305,6 +331,12 @@ class InboxMover(
 
         /** Where other people's apps look the list up. The website saves it on purplepag.es too. */
         private val LOOKUP_RELAYS = RelayConfig.DEFAULT_INDEXER_RELAYS + "wss://purplepag.es"
+
+        /** Where the list may be, besides the cook's own relays. Our apps publish it to the inbox itself too. */
+        val WHERE_LISTED = LOOKUP_RELAYS + RelayConfig.INBOX_RELAY
+
+        /** The relays whose "there is none" counts: an inbox relay may not keep the list. */
+        fun counted(own: List<String>) = own.filterNot { isClosing(it) || isOurs(it) }
 
         private fun isRelay(tag: List<String>) = tag.size >= 2 && (tag[0] == "relay" || tag[0] == "r")
 
