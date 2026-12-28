@@ -67,11 +67,12 @@ class BitesViewModel : ViewModel() {
     private val page = MutableStateFlow(0)
     private val recipes = HashMap<String, Nip71.Coordinate>()
 
-    /** The clip on screen, or the last one that was. */
+    /** The clip on screen, or while Bites is away, the one that was. Null on the page after the last one. */
     private val watching = MutableStateFlow<String?>(null)
     private val creators = MutableStateFlow<Set<String>>(emptySet())
     private var account: String? = null
     private var here = false
+    private var visits = 0
     private var leftAt = 0L
 
     private val _ui = MutableStateFlow(BitesUi())
@@ -88,26 +89,33 @@ class BitesViewModel : ViewModel() {
     /**
      * The tab is on screen. Coming back within an hour keeps the list and the clip; after that,
      * or for another account, Bites starts over.
+     *
+     * @return the number of this visit, for [leave].
      */
-    fun visit(from: Sources) {
+    fun visit(from: Sources): Int {
+        val visit = ++visits
         val who = from.account()
         val same = sources != null && who == account
-        if (here && same) return
+        if (here && same) return visit
         val away = if (here || sources == null) 0 else from.clock() - leftAt
         here = true
         viewModelScope.launch { from.refreshHidden() }
         if (same && away < FreshCooks.HOUR_MS) {
             askAgain()
-            return
+            return visit
         }
         sources = from
         account = who
         load(retry = false)
+        return visit
     }
 
-    /** The tab isn't on screen anymore, whatever is in front of it. */
-    fun leave() {
-        if (!here) return
+    /**
+     * The tab isn't on screen anymore, whatever is in front of it. Only the newest visit can end:
+     * a screen that is still fading out may say so after the next one has come.
+     */
+    fun leave(visit: Int) {
+        if (!here || visit != visits) return
         here = false
         leftAt = sources?.clock?.invoke() ?: 0L
     }

@@ -7,6 +7,7 @@ import cooking.zap.app.bites.FreshCooks
 import cooking.zap.app.bites.HiddenBites
 import cooking.zap.app.fresh.FreshReaderRules
 import cooking.zap.app.nostr.NostrEvent
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancelAndJoin
@@ -188,9 +189,17 @@ class BitesViewModelTest {
     @Volatile private var inFresh: Set<String>? = emptySet()
     @Volatile private var account: String? = me
     @Volatile private var clock = 1_000_000_000L
+    /** Holds the Fresh relay's answer back until it's completed. */
+    @Volatile private var gate: CompletableDeferred<Unit>? = null
     private val asked = java.util.Collections.synchronizedList(ArrayList<List<String>>())
     private val cooks = FreshCooks(
-        FakeSharedPreferences(), { asked.add(it); inFresh ?: throw java.io.IOException("busy") }, { clock },
+        FakeSharedPreferences(),
+        {
+            asked.add(it)
+            gate?.await()
+            inFresh ?: throw java.io.IOException("busy")
+        },
+        { clock },
     )
     private val tab = sources.let {
         BitesViewModel.Sources(
@@ -242,7 +251,10 @@ class BitesViewModelTest {
         assertEquals(listOf(clip(1).id), until { it.failed }.ids)
         val loads = retries.size
         inFresh = setOf(ana, ben)
+        val held = CompletableDeferred<Unit>().also { gate = it }
         onMain { vm.tryAgain() }
+        assertEquals("the message goes at once", listOf(clip(1).id), until { it.checking && !it.failed }.ids)
+        held.complete(Unit)
         assertEquals(listOf(clip(1).id, clip(2).id), until { it.bites.size == 2 && it.ended }.ids)
         assertEquals(loads, retries.size)
     }
@@ -279,12 +291,13 @@ class BitesViewModelTest {
         inFresh = setOf(ana, ben)
         val clips = listOf(clip(1), clip(2, by = ben), clip(3, by = ben))
         relay = holds(clips, size = 10)
-        onMain { vm.visit(tab) }
+        var visit = 0
+        onMain { visit = vm.visit(tab) }
         val keys = until { it.ended && it.bites.size == 3 }.bites.map { it.key }
         onMain { vm.showing(1, keys[1]) }
         inFresh = setOf(ana)
         clock += hour
-        onMain { vm.leave(); vm.visit(tab) }
+        onMain { vm.leave(visit); vm.visit(tab) }
         assertEquals(keys.take(2), until { it.bites.size == 2 }.bites.map { it.key })
         onMain { vm.showing(0, keys[0]) }
         assertEquals(keys.take(1), until { it.bites.size == 1 }.bites.map { it.key })
@@ -293,23 +306,78 @@ class BitesViewModelTest {
     @Test fun `coming back within an hour keeps the clip, and later or as someone else starts over`() = runBlocking {
         inFresh = setOf(ana)
         relay = holds((1..3).map { clip(it) }, size = 10)
-        onMain { vm.visit(tab) }
+        var visit = 0
+        onMain { visit = vm.visit(tab) }
         val keys = until { it.ended && it.bites.size == 3 }.bites.map { it.key }
-        onMain { vm.showing(2, keys[2]); vm.leave() }
+        onMain { vm.showing(2, keys[2]); vm.leave(visit) }
         clock += hour - 1
         onMain { vm.visit(tab); assertEquals(2, vm.lastPage()) }
         assertEquals(1, retries.size)
         // An hour on screen isn't an hour away.
         clock += 2 * hour
-        onMain { vm.visit(tab) }
+        onMain { visit = vm.visit(tab) }
         assertEquals(1, retries.size)
-        onMain { vm.leave() }
+        onMain { vm.leave(visit) }
         clock += hour
         onMain { vm.visit(tab); assertNull(vm.lastPage()) }
         assertEquals(2, retries.size)
         account = ben
         onMain { vm.visit(tab) }
         assertEquals(3, retries.size)
+    }
+
+    @Test fun `a screen that is still fading out doesn't end the next visit`() = runBlocking {
+        inFresh = setOf(ana)
+        relay = holds(listOf(clip(1)))
+        var old = 0
+        var visit = 0
+        onMain {
+            old = vm.visit(tab)
+            vm.leave(old)
+            visit = vm.visit(tab)
+            vm.leave(old)
+        }
+        until { it.ended }
+        clock += 50 * 60 * 1000
+        onMain { vm.leave(visit) }
+        clock += 15 * 60 * 1000
+        onMain { vm.visit(tab) }
+        assertEquals("away for 15 minutes, not 65", 1, retries.size)
+    }
+
+    @Test fun `while creators are being asked about, it doesn't read on or say it's the end`() = runBlocking {
+        inFresh = setOf(ana)
+        val held = CompletableDeferred<Unit>().also { gate = it }
+        val pages = java.util.concurrent.atomic.AtomicInteger()
+        val clips = holds((1..30).map { clip(it, by = ben) } + clip(31))
+        relay = BiteRelays { url, filters, timeout ->
+            pages.incrementAndGet()
+            clips.ask(url, filters, timeout)
+        }
+        onMain { vm.visit(tab) }
+        until { it.checking }
+        delay(300)
+        assertTrue("${pages.get()} of 11 pages", pages.get() in 1..4)
+        assertFalse(vm.ui.value.ended)
+        held.complete(Unit)
+        assertEquals(listOf(clip(31).id), until { it.ended }.ids)
+    }
+
+    @Test fun `starting over, an old yes doesn't show a clip before the new answer`() = runBlocking {
+        inFresh = setOf(ana)
+        relay = holds(listOf(clip(1)))
+        onMain { vm.visit(tab) }
+        until { it.ended && it.bites.size == 1 }
+        val held = CompletableDeferred<Unit>().also { gate = it }
+        inFresh = emptySet()
+        clock += hour
+        asked.clear()
+        onMain { vm.load() }
+        withTimeout(10_000) { while (asked.isEmpty()) delay(10) }
+        delay(100)
+        assertTrue(vm.ui.value.bites.isEmpty())
+        held.complete(Unit)
+        assertTrue(until { it.ended }.bites.isEmpty())
     }
 
     @Test fun `muted creators aren't asked about`() = runBlocking {

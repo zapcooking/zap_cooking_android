@@ -17,6 +17,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.TimeUnit
 
 /** The app's real question to the Fresh relay, against a made-up one. */
 class FreshCooksTest {
@@ -34,7 +35,8 @@ class FreshCooksTest {
     private fun answer(vararg inFresh: String) =
         server.enqueue(MockResponse().setBody("""{"trusted":[${inFresh.joinToString { "\"$it\"" }}],"later":1}"""))
     private fun fail(code: Int) = server.enqueue(MockResponse().setResponseCode(code).setBody("""{"error":"no"}"""))
-    private fun asked(): List<String> = Json.parseToJsonElement(server.takeRequest().body.readUtf8())
+    private fun next() = checkNotNull(server.takeRequest(5, TimeUnit.SECONDS)) { "nothing was asked" }
+    private fun asked(): List<String> = Json.parseToJsonElement(next().body.readUtf8())
         .jsonObject.getValue("pubkeys").jsonArray.map { it.jsonPrimitive.content }
 
     @Test fun `only a clear answer counts, and the relay isn't told who asks`() = runBlocking {
@@ -42,7 +44,7 @@ class FreshCooksTest {
         val cooks = open()
         cooks.check(listOf(ana, ben, ana))
         assertEquals(mapOf(ana to Answer.YES, ben to Answer.NO), cooks.answers.value)
-        val request = server.takeRequest()
+        val request = next()
         assertEquals("POST /trust", "${request.method} ${request.path}")
         assertNull(request.getHeader("Authorization"))
         assertEquals("""{"pubkeys":["$ana","$ben"]}""", request.body.readUtf8())

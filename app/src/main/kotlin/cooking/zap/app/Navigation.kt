@@ -4899,13 +4899,14 @@ fun WispNavHost(
             if (asTab) {
                 val bitesAccount = feedViewModel.getUserPubkey()
                 val visit = { bitesViewModel.visit(BitesWiring.sources(context, feedViewModel)) }
+                val newest = remember { intArrayOf(0) }
                 // In composition too, so clips from hours ago or another account are never drawn.
-                remember(bitesAccount) { visit() }
+                remember(bitesAccount) { visit().also { newest[0] = it } }
                 LifecycleResumeEffect(bitesAccount) {
-                    visit()
-                    onPauseOrDispose { bitesViewModel.leave() }
+                    val resumed = visit().also { newest[0] = it }
+                    onPauseOrDispose { bitesViewModel.leave(resumed) }
                 }
-                DisposableEffect(Unit) { onDispose { bitesViewModel.leave() } }
+                DisposableEffect(Unit) { onDispose { bitesViewModel.leave(newest[0]) } }
             } else {
                 LaunchedEffect(Unit) {
                     bitesViewModel.open(cooking.zap.app.bites.BitesWiring.sources(context, feedViewModel))
