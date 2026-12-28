@@ -584,7 +584,11 @@ class NoteReviewViewModel @JvmOverloads constructor(
         _state.update { it.copy(phase = NoteReview.Phase.POSTING, postError = "") }
         postJob?.cancel()
         postJob = viewModelScope.launch {
-            applyPublishOutcome(publisher.publish(content, parent, signer, clientTagEnabled))
+            val outcome = publisher.publish(content, parent, signer, clientTagEnabled)
+            // A signer's refusal can arrive after the sheet closed. It must not show up
+            // in the next sheet.
+            ensureActive()
+            applyPublishOutcome(outcome)
         }
     }
 
