@@ -14,9 +14,17 @@ import kotlinx.serialization.json.Json
 class ListRepository(private val context: Context, pubkeyHex: String? = null) {
     private var prefs: SharedPreferences =
         context.getSharedPreferences(prefsName(pubkeyHex), Context.MODE_PRIVATE)
+    private var aside: SharedPreferences =
+        context.getSharedPreferences(SetAsideFile.name(pubkeyHex), Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true }
 
+    /** Which saved lists came from a checked event. */
+    private val checked = CheckedSets({ prefs }, "follow_sets_checked", listOf("follow_sets", "signed_follow_sets")) { aside }
+
     private val followSets = mutableMapOf<String, FollowSet>()
+
+    /** The member's own lists as they signed them, by name. */
+    private val signedLists = HashMap<String, SignedList>()
 
     private val _ownLists = MutableStateFlow<List<FollowSet>>(emptyList())
     val ownLists: StateFlow<List<FollowSet>> = _ownLists
@@ -35,11 +43,21 @@ class ListRepository(private val context: Context, pubkeyHex: String? = null) {
         refreshOwnLists()
     }
 
-    fun updateFromEvent(event: NostrEvent, decryptedContent: String? = null) {
+    /**
+     * @param event checked by the caller. @param certain see [CheckedDate.accepts].
+     * @param complete false when its private part couldn't be read, so it's read again before a change.
+     */
+    @Synchronized
+    fun updateFromEvent(event: NostrEvent, decryptedContent: String? = null, certain: Boolean = false, complete: Boolean = true) {
         val followSet = Nip51.parseFollowSet(event, decryptedContent) ?: return
         val key = "${event.pubkey}:${followSet.dTag}"
         val existing = followSets[key]
-        if (existing != null && existing.createdAt >= followSet.createdAt) return
+        val isOwn = event.pubkey == ownerPubkey
+        if (isOwn) {
+            if (!checked.accepts(followSet.dTag, existing?.createdAt, followSet.createdAt, certain)) return
+            if (complete) checked.mark(followSet.dTag, followSet.createdAt) else checked.unmark(followSet.dTag)
+            signedLists[followSet.dTag] = SignedList.of(event, decryptedContent)
+        } else if (existing != null && existing.createdAt >= followSet.createdAt) return
         followSets[key] = followSet
         refreshOwnLists()
         // Update selected list if it matches
@@ -64,6 +82,7 @@ class ListRepository(private val context: Context, pubkeyHex: String? = null) {
     /** Remove a list from local state (after sending deletion event to relays). */
     fun removeList(pubkey: String, dTag: String) {
         followSets.remove("$pubkey:$dTag")
+        if (pubkey == ownerPubkey) signedLists.remove(dTag)
         val sel = _selectedList.value
         if (sel != null && sel.pubkey == pubkey && sel.dTag == dTag) {
             _selectedList.value = null
@@ -77,6 +96,7 @@ class ListRepository(private val context: Context, pubkeyHex: String? = null) {
 
     fun clear() {
         followSets.clear()
+        signedLists.clear()
         _ownLists.value = emptyList()
         _selectedList.value = null
         ownerPubkey = null
@@ -85,7 +105,37 @@ class ListRepository(private val context: Context, pubkeyHex: String? = null) {
     fun reload(pubkeyHex: String?) {
         clear()
         prefs = context.getSharedPreferences(prefsName(pubkeyHex), Context.MODE_PRIVATE)
+        aside = context.getSharedPreferences(SetAsideFile.name(pubkeyHex), Context.MODE_PRIVATE)
         loadFromPrefs()
+    }
+
+    /**
+     * The list as they signed it, or null when there is none, or when an earlier version saved it:
+     * that didn't say what was private, so it's read again before a change.
+     */
+    @Synchronized
+    fun signed(pubkey: String, dTag: String): SignedList? = if ("$pubkey:$dTag" in followSets) signedLists[dTag] else null
+
+    /** Names of the lists of [pubkey] saved by a version that didn't check them, or didn't keep private entries apart. */
+    @Synchronized
+    fun unchecked(pubkey: String): List<String> =
+        followSets.values.filter { it.pubkey == pubkey && !checked.isChecked(it.dTag, it.createdAt) }.map { it.dTag }
+
+    /**
+     * Relays confirmed there is no such list: what's saved stays, with no date. When it isn't known
+     * which entries were private, all of them are from now on, and the title.
+     */
+    @Synchronized
+    fun confirmNone(pubkey: String, dTag: String) {
+        val key = "$pubkey:$dTag"
+        val list = followSets[key] ?: return
+        followSets[key] = list.copy(createdAt = 0, isPrivate = list.isPrivate || dTag !in signedLists)
+        signedLists.getOrPut(dTag) {
+            val title = list.name.takeIf { it != dTag }?.let { listOf("title", it) }
+            SignedList(listOf(listOf("d", dTag)), "", listOfNotNull(title) + list.members.map { m -> listOf("p", m) })
+        }
+        checked.mark(dTag, 0)
+        refreshOwnLists()
     }
 
     private fun refreshOwnLists() {
@@ -99,16 +149,24 @@ class ListRepository(private val context: Context, pubkeyHex: String? = null) {
         val serializable = lists.map {
             SerializableFollowSet(it.pubkey, it.dTag, it.name, it.members.toList(), it.createdAt, it.isPrivate)
         }
-        prefs.edit().putString("follow_sets", json.encodeToString(serializable)).apply()
+        checked.save(prefs.edit(), lists.associate { it.dTag to it.createdAt })
+            .putString("follow_sets", json.encodeToString(serializable))
+            .putString("signed_follow_sets", json.encodeToString(signedLists.toMap())).apply()
     }
 
     private fun loadFromPrefs() {
+        checked.load()
+        try {
+            prefs.getString("signed_follow_sets", null)?.let { signedLists += json.decodeFromString<Map<String, SignedList>>(it) }
+        } catch (_: Exception) {}
         val str = prefs.getString("follow_sets", null) ?: return
         try {
             val serializable = json.decodeFromString<List<SerializableFollowSet>>(str)
             for (s in serializable) {
                 val fs = FollowSet(s.pubkey, s.dTag, s.name, s.members.toSet(), s.createdAt, s.isPrivate)
                 followSets["${s.pubkey}:${s.dTag}"] = fs
+                // Its private entries weren't kept apart, so it's read again before a change.
+                if (s.dTag !in signedLists) checked.unmark(s.dTag)
             }
         } catch (_: Exception) {}
     }

@@ -132,7 +132,7 @@ class InvoiceAmountTest {
     }
 
     private fun zapSender(server: OkHttpClient) =
-        ZapSender(keys, { wallet }, RelayPool(null), relayLists, server, InterfacePreferences(app))
+        ZapSender(keys, { wallet }, RelayPool(), relayLists, server, InterfacePreferences(app))
 
     @Test fun `a zap pays the exact invoice once`() = runBlocking {
         for (sats in listOf(1L, 21L, 1_000L, 1_000_000L)) {
@@ -273,6 +273,28 @@ class InvoiceAmountTest {
             assertRefused(name, runCatching { payOffer(offer(NofferPricing.FIXED), null, invoice) })
             assertRefused(name, runCatching { offerConfirmPage(offer(NofferPricing.FIXED), null, invoice, null) })
         }
+    }
+
+    @Test fun `for a variable offer the typed amount is only a guide`() {
+        val variable = offer(NofferPricing.VARIABLE, price = null)
+        val page = offerConfirmPage(variable, 100, MadeUpInvoice.make("1200n"), null)
+        assertEquals(120L, page.amountSats)
+        assertEquals("You entered 100 sats, but the invoice is for 120 sats.", page.amountNote)
+        assertNull(offerConfirmPage(variable, 21, exact, null).amountNote)
+
+        for ((name, invoice) in MadeUpInvoice.otherAmounts) {
+            val note = offerConfirmPage(variable, 21, invoice, null).amountNote
+            val sats = formatMsatsAsSats(Bolt11.decode(invoice)!!.amountMsats!!)
+            assertEquals(name, "You entered 21 sats, but the invoice is for $sats sats.", note)
+        }
+        for ((name, invoice) in MadeUpInvoice.unreadable) {
+            assertRefused(name, runCatching { offerConfirmPage(variable, 21, invoice, null) })
+        }
+        // Where the member chooses the amount, the invoice still has to match it.
+        for ((name, invoice) in MadeUpInvoice.refused) {
+            assertRefused(name, runCatching { offerConfirmPage(offer(NofferPricing.SPONTANEOUS), 21, invoice, null) })
+        }
+        assertNull(offerConfirmPage(offer(NofferPricing.FIXED), null, exact, null).amountNote)
     }
 
     @Test fun `the member sees the invoice's own amount`() {

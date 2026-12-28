@@ -5,7 +5,6 @@ import android.content.SharedPreferences
 import cooking.zap.app.nostr.Nip51
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.RelaySet
-import cooking.zap.app.relay.RelayConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.Serializable
@@ -15,7 +14,12 @@ import kotlinx.serialization.json.Json
 class RelaySetRepository(private val context: Context, pubkeyHex: String? = null) {
     private var prefs: SharedPreferences =
         context.getSharedPreferences(prefsName(pubkeyHex), Context.MODE_PRIVATE)
+    private var aside: SharedPreferences =
+        context.getSharedPreferences(SetAsideFile.name(pubkeyHex), Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true }
+
+    /** Which saved lists came from a checked event. */
+    private val checked = CheckedSets({ prefs }, "relay_sets_checked", listOf("relay_sets")) { aside }
 
     private val relaySets = mutableMapOf<String, RelaySet>()
 
@@ -26,7 +30,9 @@ class RelaySetRepository(private val context: Context, pubkeyHex: String? = null
     val favoriteRelays: StateFlow<List<String>> = _favoriteRelays
 
     private var ownerPubkey: String? = null
-    private var favoriteRelaysTimestamp: Long = 0
+
+    /** Whether the saved favorites came from a checked event, and their date. */
+    val favoritesDate = CheckedDate({ prefs }, "favorite_relays_updated", listOf("favorite_relays")) { aside }
 
     init {
         loadFromPrefs()
@@ -37,21 +43,29 @@ class RelaySetRepository(private val context: Context, pubkeyHex: String? = null
         refreshOwnSets()
     }
 
-    fun updateRelaySetFromEvent(event: NostrEvent) {
+    /** @param event checked by the caller. @param certain see [CheckedDate.accepts]. */
+    @Synchronized
+    fun updateRelaySetFromEvent(event: NostrEvent, certain: Boolean = false) {
         val set = Nip51.parseRelaySetNamed(event) ?: return
         val key = "${event.pubkey}:${set.dTag}"
         val existing = relaySets[key]
-        if (existing != null && existing.createdAt >= set.createdAt) return
+        val isOwn = event.pubkey == ownerPubkey
+        if (isOwn) {
+            if (!checked.accepts(set.dTag, existing?.createdAt, set.createdAt, certain)) return
+            checked.mark(set.dTag, set.createdAt)
+        } else if (existing != null && existing.createdAt >= set.createdAt) return
         relaySets[key] = set
         refreshOwnSets()
     }
 
-    fun updateFavoriteRelaysFromEvent(event: NostrEvent) {
-        if (event.created_at <= favoriteRelaysTimestamp) return
-        favoriteRelaysTimestamp = event.created_at
+    /** @param event checked by the caller. @param certain see [CheckedDate.accepts]. */
+    @Synchronized
+    fun updateFavoriteRelaysFromEvent(event: NostrEvent, certain: Boolean = false) {
+        if (!favoritesDate.accepts(event.created_at, certain)) return
         val urls = Nip51.parseRelaySet(event)
         _favoriteRelays.value = urls
-        saveFavoritesToPrefs(urls)
+        favoritesDate.save(prefs.edit(), event.created_at)
+            .putString("favorite_relays", json.encodeToString(urls)).apply()
     }
 
     fun getSet(pubkey: String, dTag: String): RelaySet? {
@@ -60,58 +74,25 @@ class RelaySetRepository(private val context: Context, pubkeyHex: String? = null
 
     fun isFavorite(url: String): Boolean = url in _favoriteRelays.value
 
-    fun addFavorite(url: String): List<String> {
-        val current = _favoriteRelays.value.toMutableList()
-        val normalized = url.trim().trimEnd('/')
-        if (normalized !in current) current.add(normalized)
-        _favoriteRelays.value = current
-        saveFavoritesToPrefs(current)
-        return current
+    /** For an account that can't sign. Its changes stay on this phone. */
+    fun keepFavoritesHere(urls: List<String>) {
+        _favoriteRelays.value = urls
+        favoritesDate.note(prefs.edit()).putString("favorite_relays", json.encodeToString(urls)).apply()
     }
 
-    fun removeFavorite(url: String): List<String> {
-        val current = _favoriteRelays.value.toMutableList()
-        current.remove(url.trim().trimEnd('/'))
-        _favoriteRelays.value = current
-        saveFavoritesToPrefs(current)
-        return current
+    /** Stop using favorites saved before 1.10.2, and keep them apart. */
+    @Synchronized
+    fun setFavoritesAside(): SetAside {
+        val hadSome = _favoriteRelays.value.isNotEmpty()
+        if (!favoritesDate.setAside()) return SetAside.FAILED
+        _favoriteRelays.value = emptyList()
+        return if (hadSome) SetAside.KEPT else SetAside.EMPTY
     }
 
-    fun addRelayToSet(url: String, dTag: String): RelaySet? {
-        val owner = ownerPubkey ?: return null
-        val key = "$owner:$dTag"
-        val existing = relaySets[key] ?: return null
-        val normalized = url.trim().trimEnd('/')
-        if (normalized in existing.relays) return existing
-        val updated = existing.copy(relays = existing.relays + normalized)
-        relaySets[key] = updated
+    /** For an account that can't sign. Its changes stay on this phone. */
+    fun keepSetHere(set: RelaySet) {
+        relaySets["${set.pubkey}:${set.dTag}"] = set
         refreshOwnSets()
-        return updated
-    }
-
-    fun removeRelayFromSet(url: String, dTag: String): RelaySet? {
-        val owner = ownerPubkey ?: return null
-        val key = "$owner:$dTag"
-        val existing = relaySets[key] ?: return null
-        val updated = existing.copy(relays = existing.relays - url.trim().trimEnd('/'))
-        relaySets[key] = updated
-        refreshOwnSets()
-        return updated
-    }
-
-    fun createRelaySet(name: String, relays: Set<String>, dTag: String? = null): RelaySet? {
-        val owner = ownerPubkey ?: return null
-        val tag = dTag ?: name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
-        val set = RelaySet(
-            pubkey = owner,
-            dTag = tag,
-            name = name,
-            relays = relays.map { it.trim().trimEnd('/') }.filter { RelayConfig.isValidUrl(it) }.toSet(),
-            createdAt = System.currentTimeMillis() / 1000
-        )
-        relaySets["$owner:$tag"] = set
-        refreshOwnSets()
-        return set
     }
 
     fun removeRelaySet(dTag: String) {
@@ -125,13 +106,27 @@ class RelaySetRepository(private val context: Context, pubkeyHex: String? = null
         _ownRelaySets.value = emptyList()
         _favoriteRelays.value = emptyList()
         ownerPubkey = null
-        favoriteRelaysTimestamp = 0
     }
 
     fun reload(pubkeyHex: String?) {
         clear()
         prefs = context.getSharedPreferences(prefsName(pubkeyHex), Context.MODE_PRIVATE)
+        aside = context.getSharedPreferences(SetAsideFile.name(pubkeyHex), Context.MODE_PRIVATE)
         loadFromPrefs()
+    }
+
+    /** Names of the lists of [pubkey] saved by a version that didn't check them. */
+    @Synchronized
+    fun unchecked(pubkey: String): List<String> =
+        relaySets.values.filter { it.pubkey == pubkey && !checked.isChecked(it.dTag, it.createdAt) }.map { it.dTag }
+
+    /** Relays confirmed there is no such list: what's saved stays, with no date. */
+    @Synchronized
+    fun confirmNone(pubkey: String, dTag: String) {
+        val key = "$pubkey:$dTag"
+        relaySets[key] = relaySets[key]?.copy(createdAt = 0) ?: return
+        checked.mark(dTag, 0)
+        refreshOwnSets()
     }
 
     private fun refreshOwnSets() {
@@ -145,14 +140,12 @@ class RelaySetRepository(private val context: Context, pubkeyHex: String? = null
         val serializable = sets.map {
             SerializableRelaySet(it.pubkey, it.dTag, it.name, it.relays.toList(), it.createdAt)
         }
-        prefs.edit().putString("relay_sets", json.encodeToString(serializable)).apply()
-    }
-
-    private fun saveFavoritesToPrefs(urls: List<String>) {
-        prefs.edit().putString("favorite_relays", json.encodeToString(urls)).apply()
+        checked.save(prefs.edit(), sets.associate { it.dTag to it.createdAt })
+            .putString("relay_sets", json.encodeToString(serializable)).apply()
     }
 
     private fun loadFromPrefs() {
+        checked.load()
         val setsStr = prefs.getString("relay_sets", null)
         if (setsStr != null) {
             try {

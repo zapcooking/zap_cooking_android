@@ -12,30 +12,37 @@ import cooking.zap.app.nostr.Nip30
 import cooking.zap.app.nostr.Nip51
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.SimpleGroupEntry
-import cooking.zap.app.relay.PublishResult
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
+import cooking.zap.app.relay.RoomAnswer
+import cooking.zap.app.relay.RoomChanges
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.GroupMessage
 import cooking.zap.app.repo.GroupPreview
 import cooking.zap.app.repo.GroupRepository
+import cooking.zap.app.repo.OwnLists
 import cooking.zap.app.repo.GroupRoom
 import cooking.zap.app.repo.NotificationRepository
+import cooking.zap.app.repo.canManageRoom
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 class GroupListViewModel(app: Application) : AndroidViewModel(app) {
 
     private var groupRepo: GroupRepository? = null
+    private var ownLists: OwnLists? = null
     private var relayPool: RelayPool? = null
     private var eventRepo: EventRepository? = null
     private var notifRepo: NotificationRepository? = null
@@ -43,6 +50,14 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Groups that currently have an open relay connection and active subscriptions. */
     private val subscribedGroups = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Relays a change was sent to, with how many still wait for an answer, and those to close after that. */
+    private val relaysInUse = HashMap<String, Int>()
+    private val relaysToClose = HashSet<String>()
+    private val relayLock = Any()
+
+    /** "relay|group" of rooms created in this session, see [canManage]. */
+    private val createdGroups = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     /** Newest-wins guard for the replaceable group state (39000/39001/39002). Keyed by
      *  "relay|group|kind" → created_at of the last applied event, so a delayed/older replay
@@ -67,26 +82,38 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
     val discoveryLoading: StateFlow<Boolean> = _discoveryLoading
     private var discoverGen = 0
 
-    /** One-shot join-rejection signal — the UI listens and surfaces a dialog. */
-    data class JoinError(val relayUrl: String, val groupId: String, val message: String)
-    private val _joinErrors = MutableSharedFlow<JoinError>(extraBufferCapacity = 8)
-    val joinErrors: SharedFlow<JoinError> = _joinErrors
+    private val _roomChanges = MutableStateFlow<List<RoomChange>>(emptyList())
+    /** Changes under way, and those that didn't go through, until a page has shown them: see [dismissChange]. */
+    val roomChanges: StateFlow<List<RoomChange>> = _roomChanges
 
-    /** One-shot admin-action error signal — UI can toast. Covers silent failures of 9007/9009/9002
-     *  etc. that previously got lost because the publish was fire-and-forget. */
-    data class AdminError(val relayUrl: String, val action: String, val message: String)
-    private val _adminErrors = MutableSharedFlow<AdminError>(extraBufferCapacity = 8)
-    val adminErrors: SharedFlow<AdminError> = _adminErrors
+    private val _inviteCodes = MutableStateFlow<Map<String, String>>(emptyMap())
+    /** "relay|group" to the newest invite code the relay has accepted. */
+    val inviteCodes: StateFlow<Map<String, String>> = _inviteCodes
+
+    /** Changes for the account that is logged in. Ended when it changes, together with what they'd do here. */
+    private val changing by lazy {
+        CoroutineScope(viewModelScope.coroutineContext + SupervisorJob(viewModelScope.coroutineContext[Job]) + Dispatchers.Default)
+    }
+    private val changeLock = Any()
+    internal var roomChangesOn: (RelayPool) -> RoomChanges = { RoomChanges(it) }
 
     val groups: StateFlow<List<GroupRoom>>
         get() = groupRepo?.joinedGroups ?: MutableStateFlow(emptyList())
 
     /** Clears all refs so init() can run again after an account switch. */
     fun reset() {
+        synchronized(changeLock) {
+            changing.coroutineContext.cancelChildren()
+            _roomChanges.value = emptyList()
+            _inviteCodes.value = emptyMap()
+        }
         subscribedGroups.clear()
+        synchronized(relayLock) { relaysToClose.clear() }
         replaceableStateAt.clear()
+        createdGroups.clear()
         previewCache.clear()
         groupRepo = null
+        ownLists = null
         relayPool = null
         eventRepo = null
         notifRepo = null
@@ -100,8 +127,9 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
         get() = groupRepo?.notifiedGroups ?: MutableStateFlow(emptySet())
 
     fun init(repository: GroupRepository, pool: RelayPool, evRepo: EventRepository? = null,
-             nRepo: NotificationRepository? = null, pubkey: String? = null) {
+             nRepo: NotificationRepository? = null, pubkey: String? = null, ownLists: OwnLists? = null) {
         if (groupRepo != null) return
+        this.ownLists = ownLists
         groupRepo = repository
         relayPool = pool
         eventRepo = evRepo
@@ -132,6 +160,10 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    /** Whether [pubkey] gets the admin's buttons in [room], see [canManageRoom]. */
+    fun canManage(room: GroupRoom?, pubkey: String?): Boolean =
+        canManageRoom(room, pubkey, room != null && "${room.relayUrl}|${room.groupId}" in createdGroups)
 
     /** Whether this group currently has an active session subscription (e.g. an open room beneath
      *  the detail screen). Lets a caller avoid tearing down a subscription another screen owns. */
@@ -207,7 +239,12 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun refreshGroupReplaceableState(relayUrl: String, groupId: String) {
         val pool = relayPool ?: return
+        synchronized(relayLock) { relaysToClose.remove(relayUrl) }
         pool.ensureGroupRelay(relayUrl)
+        askForState(pool, relayUrl, groupId)
+    }
+
+    private fun askForState(pool: RelayPool, relayUrl: String, groupId: String) {
         pool.sendToRelayOrEphemeral(relayUrl, ClientMessage.req(
             subscriptionId = subId("meta", groupId),
             filter = Filter(kinds = listOf(Nip29.KIND_GROUP_METADATA), dTags = listOf(groupId))
@@ -265,11 +302,7 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
         listOf("msg", "meta", "admins", "members", "react", "zap").forEach { type ->
             pool.sendToRelayOrEphemeral(relayUrl, ClientMessage.close(subId(type, groupId)), skipBadCheck = true)
         }
-        // Disconnect relay only if no other open rooms share it
-        val otherRoomsOnRelay = subscribedGroups.any { it.startsWith("$relayUrl|") }
-        if (!otherRoomsOnRelay) {
-            pool.removeGroupRelay(relayUrl)
-        }
+        closeRelay(pool, relayUrl)
     }
 
     private fun collectRelayEvents() {
@@ -373,183 +406,158 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Silently register a group the user already belongs to on the relay (joined via another
      * client). Adds the room locally and subscribes — no kind-9021 join request is sent.
+     *
+     * @return false for a room they took off this phone. That one waits until they tap Join, which
+     * an account without a [signer] can't, so there opening its page is enough.
      */
-    fun silentJoin(relayUrl: String, groupId: String, signer: NostrSigner? = null) {
-        val repo = groupRepo ?: return
+    fun silentJoin(relayUrl: String, groupId: String, signer: NostrSigner? = null): Boolean {
+        val repo = groupRepo ?: return false
         val normalizedUrl = relayUrl.lowercase().trimEnd('/')
+        if (signer != null && repo.isOffPhone(normalizedUrl, groupId)) return false
         repo.addGroup(normalizedUrl, groupId)
         applyCachedPreview(normalizedUrl, groupId)
         subscribeToGroup(normalizedUrl, groupId)
         publishGroupList(signer)
+        return true
     }
 
+    /** Ask to be let in. The room is added once the relay said yes, or its own record has us as a member. */
     fun joinGroup(relayUrl: String, groupId: String, signer: NostrSigner?, inviteCode: String? = null) {
-        val repo = groupRepo ?: return
-        val pool = relayPool ?: return
+        val s = signer ?: return // We can't say who is asking.
         val normalizedUrl = relayUrl.lowercase().trimEnd('/')
-
-        // Without a signer we can't prove identity — nothing to do.
-        val s = signer ?: return
-
-        // Bring up the relay connection up front so the OK response lands on a live socket.
-        pool.ensureGroupRelay(normalizedUrl)
-
-        viewModelScope.launch(Dispatchers.Default) {
-            attemptJoin(repo, pool, normalizedUrl, groupId, s, inviteCode, attempt = 1)
-        }
+        change(
+            normalizedUrl, groupId, RoomChange.Action.JOIN, s, Nip29.KIND_JOIN_REQUEST,
+            listOfNotNull(inviteCode?.takeIf { it.isNotEmpty() }?.let { listOf("code", it) }),
+            wasMade = { it.hasMember(s.pubkeyHex) },
+            tryAgain = { joinGroup(normalizedUrl, groupId, s, inviteCode) },
+        ) { _, repo -> commitJoin(repo, normalizedUrl, groupId, s) }
     }
 
-    /** Sign + publish a kind-9021 once and react to the OK. When [attempt] is 1, a rejection
-     *  prefixed `auth-required:` will be retried once after NIP-42 AUTH completes — this fixes
-     *  the race where a local nsec signs + sends the join faster than the relay's AUTH challenge
-     *  round-trips, causing the relay to reject pre-auth. */
-    private suspend fun attemptJoin(
-        repo: GroupRepository,
-        pool: RelayPool,
-        normalizedUrl: String,
+    /**
+     * Send one change to a room. [done] runs only once the relay said yes, or its own record shows that
+     * the change was made ([wasMade], null when that can't be told). Until then [roomChanges] has it as
+     * under way, and the same change can't be asked for twice.
+     *
+     * @param sureAfterNo whether [wasMade] can also show that the relay said no to something already so.
+     */
+    private fun change(
+        relayUrl: String,
         groupId: String,
-        s: NostrSigner,
-        inviteCode: String?,
-        attempt: Int
+        action: RoomChange.Action,
+        signer: NostrSigner?,
+        kind: Int,
+        tags: List<List<String>> = emptyList(),
+        target: String? = null,
+        waitMs: Long = 0,
+        sureAfterNo: Boolean = true,
+        wasMade: suspend (Records) -> Boolean?,
+        tryAgain: () -> Unit,
+        done: (RelayPool, GroupRepository) -> Unit,
     ) {
-        val event = try {
-            val tags = mutableListOf(listOf("h", groupId))
-            inviteCode?.takeIf { it.isNotEmpty() }?.let { tags.add(listOf("code", it)) }
-            s.signEvent(kind = Nip29.KIND_JOIN_REQUEST, content = "", tags = tags)
-        } catch (e: Exception) {
-            _joinErrors.tryEmit(JoinError(normalizedUrl, groupId,
-                "Couldn't sign join request: ${e.message ?: "unknown error"}"))
-            return
-        }
-
-        // Subscribe to publishResults AND authCompleted BEFORE sending so we can't miss either
-        // signal — authCompleted has no replay, and a LocalSigner can respond to an AUTH
-        // challenge before we'd have a chance to attach a collector.
-        val resultDeferred = CompletableDeferred<PublishResult>()
-        val authDeferred = CompletableDeferred<Unit>()
-        val collectResultJob = viewModelScope.launch(Dispatchers.Default) {
-            pool.publishResults
-                .filter { it.eventId == event.id && it.relayUrl == normalizedUrl }
-                .collect { resultDeferred.complete(it); return@collect }
-        }
-        val collectAuthJob = viewModelScope.launch(Dispatchers.Default) {
-            pool.authCompleted
-                .filter { it == normalizedUrl }
-                .collect { authDeferred.complete(Unit); return@collect }
-        }
-        // Cover the case where AUTH already happened before we subscribed.
-        if (pool.isAuthenticated(normalizedUrl)) authDeferred.complete(Unit)
-
-        // Most private NIP-29 relays silently ignore the `code` tag on an unauthenticated 9021
-        // and fall through to a generic "closed group" rejection. Wait for NIP-42 AUTH before
-        // sending — public relays that never challenge AUTH pay only the grace-window ceiling.
-        if (!authDeferred.isCompleted) {
-            withTimeoutOrNull(AUTH_PRE_SEND_WAIT_MS) { authDeferred.await() }
-        }
-
-        pool.sendToRelayOrEphemeral(normalizedUrl, ClientMessage.event(event), skipBadCheck = true)
-
-        val result = withTimeoutOrNull(10_000) { resultDeferred.await() }
-        collectResultJob.cancel()
-
-        when {
-            // No OK came back in 10s — some relays silently accept. Be optimistic and admit,
-            // then let subsequent REQs surface reality (no messages = they never got in).
-            result == null -> {
-                collectAuthJob.cancel()
-                commitJoin(repo, normalizedUrl, groupId, s)
-            }
-            // Accepted outright, or relay says we're already a member (per NIP-29 spec).
-            result.accepted || result.message.startsWith("duplicate:", ignoreCase = true) -> {
-                collectAuthJob.cancel()
-                commitJoin(repo, normalizedUrl, groupId, s)
-            }
-            attempt == 1 && result.message.startsWith("auth-required", ignoreCase = true) -> {
-                // Relay required NIP-42 AUTH before processing the 9021. Wait for AUTH to
-                // complete (the pool handles auto-sign or user approval) and retry once.
-                val authed = withTimeoutOrNull(15_000) { authDeferred.await() } != null
-                collectAuthJob.cancel()
-                if (authed) {
-                    attemptJoin(repo, pool, normalizedUrl, groupId, s, inviteCode, attempt = attempt + 1)
-                } else {
-                    _joinErrors.tryEmit(JoinError(normalizedUrl, groupId, result.message))
-                    if (groupRepo?.getJoinedGroupKeys()?.none { it.first == normalizedUrl } == true) {
-                        pool.removeGroupRelay(normalizedUrl)
+        val pool = relayPool ?: return
+        val repo = groupRepo ?: return
+        val change = RoomChange(relayUrl, groupId, action, target, tryAgain = tryAgain)
+        synchronized(changeLock) {
+            if (_roomChanges.value.any { it.isSame(change) && it.state == RoomChange.State.UnderWay }) return
+            _roomChanges.value = _roomChanges.value.filterNot { it.isSame(change) } + change
+            // Held from here on: the page may close before the change is on its way.
+            holdRelay(relayUrl)
+            changing.launch {
+                delay(waitMs)
+                val changes = roomChangesOn(pool)
+                val joining = action == RoomChange.Action.JOIN
+                val answer = if (signer == null) RoomAnswer.NotSigned
+                    else changes.send(relayUrl, groupId, signer, kind, tags, waitForLogin = joining)
+                val records = Records(changes, relayUrl, groupId, signer?.pubkeyHex.orEmpty())
+                val problem = when (answer) {
+                    RoomAnswer.Accepted -> null
+                    RoomAnswer.NotSent -> RoomChange.State.NotSent
+                    RoomAnswer.NotSigned -> RoomChange.State.NotSigned
+                    // It also says no to what is already so, such as leaving a room you left before.
+                    is RoomAnswer.Refused -> RoomChange.State.Refused(answer.reason).takeIf {
+                        // Its words for someone who is a member already (NIP-29).
+                        !(joining && answer.reason.startsWith("duplicate:", ignoreCase = true)) &&
+                            (!sureAfterNo || wasMade(records) != true)
+                    }
+                    RoomAnswer.Unanswered -> when (wasMade(records)) {
+                        true -> null
+                        false -> RoomChange.State.NotMade
+                        null -> RoomChange.State.Unknown
                     }
                 }
-            }
-            else -> {
-                // Rejection. Don't add the room locally — surface the relay's reason to the UI.
-                collectAuthJob.cancel()
-                _joinErrors.tryEmit(JoinError(normalizedUrl, groupId, result.message))
-                // Tear the relay connection back down if we're not using it for any other
-                // group — no reason to hold an open socket after a rejected join.
-                if (groupRepo?.getJoinedGroupKeys()?.none { it.first == normalizedUrl } == true) {
-                    pool.removeGroupRelay(normalizedUrl)
+                val job = currentCoroutineContext()[Job]
+                synchronized(changeLock) {
+                    // The account changed meanwhile: what's here now is another member's.
+                    if (job?.isActive == false) return@launch
+                    // Nor when the list here isn't that of the member who asked, see [GroupRepository.ifListOf].
+                    val isDone = problem == null && signer != null && repo.ifListOf(signer.pubkeyHex) { done(pool, repo) }
+                    _roomChanges.value = _roomChanges.value.filterNot { it.isSame(change) } +
+                        listOfNotNull(problem?.let { change.copy(state = it) })
+                    // Nothing else may need its connection. It closes once this change lets go of it.
+                    if (joining && !isDone && repo.getJoinedGroupKeys().none { it.first == relayUrl }) closeRelay(pool, relayUrl)
                 }
+            }.invokeOnCompletion { releaseRelay(pool, relayUrl) }
+        }
+    }
+
+    /** What the relay has on one room, asked by the member who is logged in. */
+    private class Records(
+        private val changes: RoomChanges, private val relayUrl: String, private val groupId: String, private val me: String,
+    ) {
+        /** Null when the relay doesn't say. */
+        suspend fun of(kind: Int) = changes.record(relayUrl, groupId, kind, me)
+
+        /** Null when the relay doesn't say, or has no list. */
+        suspend fun hasMember(who: String): Boolean? = of(Nip29.KIND_GROUP_MEMBERS)?.event?.let { who in Nip29.parseGroupMembers(it) }
+    }
+
+    /**
+     * Take a room off this phone after leaving it didn't go through. Nothing is sent: the relay
+     * may still count us as a member, and the room stays on the member's own list.
+     */
+    fun removeFromPhone(change: RoomChange) {
+        synchronized(changeLock) {
+            val now = _roomChanges.value.firstOrNull { it.isSame(change) } ?: return
+            if (now.action != RoomChange.Action.LEAVE || now.state == RoomChange.State.UnderWay) return
+            _roomChanges.value = _roomChanges.value.filterNot {
+                it.relayUrl == now.relayUrl && it.groupId == now.groupId && it.state != RoomChange.State.UnderWay
             }
+            takeOffPhone(now.relayUrl, now.groupId)
         }
     }
 
-    /** Wait for NIP-42 AUTH on [relayUrl] up to [AUTH_PRE_SEND_WAIT_MS] before a write. Many
-     *  relays (relay29 especially) quietly reject or misclassify events from unauthenticated
-     *  connections — waiting here turns those into the "happy path" for auth-required relays
-     *  and costs only the 5 s ceiling for public relays that never challenge AUTH. */
-    private suspend fun waitForRelayAuth(pool: RelayPool, relayUrl: String) {
-        if (pool.isAuthenticated(relayUrl)) return
-        val authDeferred = CompletableDeferred<Unit>()
-        val authJob = viewModelScope.launch(Dispatchers.Default) {
-            pool.authCompleted
-                .filter { it == relayUrl }
-                .collect { authDeferred.complete(Unit); return@collect }
-        }
-        // Guard against AUTH landing between the check above and the subscribe above.
-        if (pool.isAuthenticated(relayUrl)) authDeferred.complete(Unit)
-        withTimeoutOrNull(AUTH_PRE_SEND_WAIT_MS) { authDeferred.await() }
-        authJob.cancel()
+    private fun takeOffPhone(relayUrl: String, groupId: String) {
+        groupRepo?.setNotified(relayUrl, groupId, false) // Or its connection would stay open.
+        groupRepo?.takeOffPhone(relayUrl, groupId)
+        unsubscribeFromGroup(relayUrl, groupId)
     }
 
-    /** Sign+publish an admin event, waiting for NIP-42 AUTH first and then the relay's OK.
-     *  On rejection or timeout, surfaces an [AdminError] so the UI can tell the user the
-     *  action silently failed (e.g. rate-limit, "group doesn't exist") instead of leaving
-     *  the app in a state that assumes success. */
-    private suspend fun publishAdminEvent(
-        pool: RelayPool,
-        signer: NostrSigner,
-        relayUrl: String,
-        kind: Int,
-        content: String,
-        tags: List<List<String>>,
-        label: String,
-        okTimeoutMs: Long = 10_000
-    ): PublishResult? {
-        pool.ensureGroupRelay(relayUrl)
-        waitForRelayAuth(pool, relayUrl)
-
-        val event = try {
-            signer.signEvent(kind = kind, content = content, tags = tags)
-        } catch (e: Exception) {
-            _adminErrors.tryEmit(AdminError(relayUrl, label,
-                "Couldn't sign: ${e.message ?: "unknown error"}"))
-            return null
+    /** A page has shown how [change] went. */
+    fun dismissChange(change: RoomChange) {
+        synchronized(changeLock) {
+            _roomChanges.value = _roomChanges.value.filterNot { it.isSame(change) && it.state != RoomChange.State.UnderWay }
         }
+    }
 
-        val resultDeferred = CompletableDeferred<PublishResult>()
-        val collectJob = viewModelScope.launch(Dispatchers.Default) {
-            pool.publishResults
-                .filter { it.eventId == event.id && it.relayUrl == relayUrl }
-                .collect { resultDeferred.complete(it); return@collect }
+    private fun holdRelay(relayUrl: String) {
+        synchronized(relayLock) { relaysInUse[relayUrl] = (relaysInUse[relayUrl] ?: 0) + 1 }
+    }
+
+    private fun releaseRelay(pool: RelayPool, relayUrl: String) {
+        synchronized(relayLock) {
+            val left = (relaysInUse[relayUrl] ?: 1) - 1
+            if (left > 0) { relaysInUse[relayUrl] = left; return }
+            relaysInUse.remove(relayUrl)
+            if (relaysToClose.remove(relayUrl)) closeRelay(pool, relayUrl)
         }
+    }
 
-        pool.sendToRelayOrEphemeral(relayUrl, ClientMessage.event(event), skipBadCheck = true)
-
-        val result = withTimeoutOrNull(okTimeoutMs) { resultDeferred.await() }
-        collectJob.cancel()
-        when {
-            result == null -> _adminErrors.tryEmit(AdminError(relayUrl, label, "Relay did not confirm (timeout)"))
-            !result.accepted -> _adminErrors.tryEmit(AdminError(relayUrl, label, result.message))
+    /** Close the connection to a relay without open rooms, once nothing waits for its answer. */
+    private fun closeRelay(pool: RelayPool, relayUrl: String) {
+        synchronized(relayLock) {
+            if (subscribedGroups.any { it.startsWith("$relayUrl|") }) return
+            if (relayUrl in relaysInUse) relaysToClose.add(relayUrl) else pool.removeGroupRelay(relayUrl)
         }
-        return result
     }
 
     /** Shared post-accept path: add the group locally, subscribe, publish kind 10009. */
@@ -592,78 +600,61 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
         about: String = "",
         isPrivate: Boolean = false
     ) {
-        val repo = groupRepo ?: return
-        val pool = relayPool ?: return
         val s = signer ?: return
-        val relayUrl = relayUrl.lowercase().trimEnd('/')
-        val groupId = Nip29.generateGroupId()
-        // Rooms are never open: closed is always on, restricted/hidden track the private choice.
-        val isClosed = true
-        val isRestricted = isPrivate
-        val isHidden = isPrivate
-        // Store name locally so the room shows its name immediately, before the 39000 metadata
-        // event round-trips back from the relay.
-        repo.addGroup(relayUrl, groupId, localName = name.trim().ifEmpty { null })
-        // Optimistically record the chosen flags so the UI reflects the intended posture
-        // before the 39000 metadata event round-trips back from the relay.
-        repo.updateMetadata(relayUrl, groupId, Nip29.GroupMetadata(
-            groupId = groupId,
-            name = name.trim().ifEmpty { null },
-            picture = null,
-            about = about.trim().ifEmpty { null },
-            isPrivate = isPrivate,
-            isClosed = isClosed,
-            isRestricted = isRestricted,
-            isHidden = isHidden
-        ))
+        create(relayUrl.lowercase().trimEnd('/'), Nip29.generateGroupId(), name.trim(), about.trim(), isPrivate, s)
+    }
+
+    /** Trying again uses the same [groupId], so that it can't make a second room. */
+    private fun create(
+        relayUrl: String, groupId: String, name: String, about: String, isPrivate: Boolean, signer: NostrSigner,
+    ): Unit = change(
+        relayUrl, groupId, RoomChange.Action.CREATE, signer, Nip29.KIND_CREATE_GROUP,
+        wasMade = { it.of(Nip29.KIND_GROUP_METADATA)?.let { record -> record.event != null } },
+        tryAgain = { create(relayUrl, groupId, name, about, isPrivate, signer) },
+    ) { _, repo ->
+        createdGroups.add("$relayUrl|$groupId")
+        // Shown until the relay's own record arrives, which also says who can find, read and join it.
+        repo.addGroup(relayUrl, groupId, localName = name.ifEmpty { null })
+        repo.applyEdit(relayUrl, groupId, name, about, "")
         subscribeToGroup(relayUrl, groupId)
-        publishGroupList(s)
-        viewModelScope.launch(Dispatchers.Default) {
-            val createResult = publishAdminEvent(
-                pool = pool,
-                signer = s,
-                relayUrl = relayUrl,
-                kind = Nip29.KIND_CREATE_GROUP,
-                content = "",
-                tags = listOf(listOf("h", groupId)),
-                label = "createGroup/9007"
-            )
+        publishGroupList(signer)
+        // Only for local signers: a remote signer's second signing op would trip the bridge
+        // infinite-loop, so it falls back to the relay default. The pause gives the relay time to
+        // process 9007 and mark us as admin: it rejects edits from non-admins.
+        if (signer is LocalSigner) saveNewDetails(relayUrl, groupId, name, about, isPrivate, signer, waitMs = 1_500)
+    }
 
-            // If the relay rejected the create, rolling the local placeholder back avoids
-            // later 9009/9002 calls trying to address a group the relay doesn't know about.
-            // (publishAdminEvent already surfaced the relay's reason via adminErrors.)
-            if (createResult != null && !createResult.accepted) {
-                repo.removeGroup(relayUrl, groupId)
-                return@launch
-            }
+    /** The full posture of a new room, explicitly. Never "open": rooms are closed. */
+    private fun saveNewDetails(
+        relayUrl: String, groupId: String, name: String, about: String, isPrivate: Boolean, signer: NostrSigner, waitMs: Long = 0,
+    ): Unit = change(
+        relayUrl, groupId, RoomChange.Action.DETAILS_OF_NEW, signer, Nip29.KIND_EDIT_METADATA,
+        detailTags(name, about) + listOf(
+            listOf(if (isPrivate) "private" else "public"),
+            listOf("closed"),
+            listOf(if (isPrivate) "restricted" else "unrestricted"),
+            listOf(if (isPrivate) "hidden" else "visible"),
+        ),
+        waitMs = waitMs,
+        wasMade = { records ->
+            hasDetails(records, name, about)
+                ?.let { same -> same.settings?.isPrivate == isPrivate && same.matches }
+        },
+        tryAgain = { saveNewDetails(relayUrl, groupId, name, about, isPrivate, signer) },
+    ) { pool, _ -> askForState(pool, relayUrl, groupId) }
 
-            // Force the deterministic posture only for local signers — a remote signer's second
-            // signing op would trip the bridge infinite-loop, so it falls back to the relay default.
-            if (s !is LocalSigner) return@launch
+    private fun detailTags(name: String, about: String, picture: String = "") = listOf(
+        listOf("name", name.trim()), listOf("about", about.trim()), listOf("picture", picture.trim()),
+    ).filter { it[1].isNotEmpty() }
 
-            // Give the relay time to process 9007 and mark us as admin before 9002 —
-            // the relay rejects edit-metadata from non-admins, and back-to-back events
-            // can race against the admin grant.
-            kotlinx.coroutines.delay(1_500)
+    private class Details(val matches: Boolean, val settings: Nip29.GroupSettings?)
 
-            // Set the full posture explicitly. NEVER emit "open" — rooms are closed.
-            val editTags = mutableListOf(listOf("h", groupId))
-            if (name.isNotBlank()) editTags.add(listOf("name", name.trim()))
-            if (about.isNotBlank()) editTags.add(listOf("about", about.trim()))
-            editTags.add(listOf(if (isPrivate) "private" else "public"))
-            editTags.add(listOf("closed"))
-            editTags.add(listOf(if (isRestricted) "restricted" else "unrestricted"))
-            editTags.add(listOf(if (isHidden) "hidden" else "visible"))
-            publishAdminEvent(
-                pool = pool,
-                signer = s,
-                relayUrl = relayUrl,
-                kind = Nip29.KIND_EDIT_METADATA,
-                content = "",
-                tags = editTags,
-                label = "createGroup/9002"
-            )
-        }
+    /** Whether the relay's record has these details. Blank ones weren't sent. Null when it doesn't say. */
+    private suspend fun hasDetails(records: Records, name: String, about: String, picture: String = ""): Details? {
+        val now = records.of(Nip29.KIND_GROUP_METADATA)?.event
+            ?.let { Nip29.parseGroupMetadata(it) } ?: return null
+        val sent = listOf(name to now.name, about to now.about, picture to now.picture)
+        return Details(sent.all { (ours, theirs) -> ours.isBlank() || ours.trim() == theirs }, now.settings)
     }
 
     /** Admin action: update group name/about/picture on the relay (kind 9002). Single signing operation. */
@@ -675,72 +666,39 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
         picture: String = "",
         signer: NostrSigner?
     ) {
-        val pool = relayPool ?: return
-        val repo = groupRepo ?: return
-        val s = signer ?: return
-        viewModelScope.launch(Dispatchers.Default) {
-            val existing = repo.getRoom(relayUrl, groupId)
-            val existingMeta = existing?.metadata
-            val tags = mutableListOf(listOf("h", groupId))
-            if (name.isNotBlank()) tags.add(listOf("name", name.trim()))
-            if (about.isNotBlank()) tags.add(listOf("about", about.trim()))
-            if (picture.isNotBlank()) tags.add(listOf("picture", picture.trim()))
-            tags.add(listOf(if (existingMeta?.isPrivate == true) "private" else "public"))
-            // NEVER emit "open" — all rooms are closed/invite-join (mirror createGroup). Republishing
-            // a legacy non-closed room must not re-open it and re-enable auto-join.
-            tags.add(listOf("closed"))
-            tags.add(listOf(if (existingMeta?.isRestricted == true) "restricted" else "unrestricted"))
-            tags.add(listOf(if (existingMeta?.isHidden == true) "hidden" else "visible"))
-            publishAdminEvent(
-                pool = pool,
-                signer = s,
-                relayUrl = relayUrl,
-                kind = Nip29.KIND_EDIT_METADATA,
-                content = "",
-                tags = tags,
-                label = "updateMetadata/9002"
-            )
-            // Optimistically update local metadata regardless of OK — the repo state will
-            // resync when the 39000 replay arrives (or stay in its prior form if rejected).
-            repo.updateMetadata(relayUrl, groupId, Nip29.GroupMetadata(
-                groupId = groupId,
-                name = name.trim().ifEmpty { existingMeta?.name },
-                picture = picture.trim().ifEmpty { existingMeta?.picture },
-                about = about.trim().ifEmpty { existingMeta?.about },
-                isPrivate = existingMeta?.isPrivate ?: false,
-                isClosed = true,
-                isRestricted = existingMeta?.isRestricted ?: false,
-                isHidden = existingMeta?.isHidden ?: false
-            ))
-            if (name.isNotBlank()) {
+        // Only what the dialog edits. The relay leaves every setting an edit doesn't name as it is,
+        // and the phone may not know them.
+        change(
+            relayUrl, groupId, RoomChange.Action.EDIT, signer, Nip29.KIND_EDIT_METADATA,
+            detailTags(name, about, picture),
+            wasMade = { hasDetails(it, name, about, picture)?.matches },
+            tryAgain = { updateMetadataOnRelay(relayUrl, groupId, name, about, picture, signer) },
+        ) { pool, repo ->
+            repo.applyEdit(relayUrl, groupId, name, about, picture)
+            if (name.isNotBlank() && repo.getRoom(relayUrl, groupId) != null) {
                 repo.addGroup(relayUrl, groupId, localName = name.trim())
             }
+            askForState(pool, relayUrl, groupId)
         }
     }
 
-    /**
-     * Admin action: generate a new invite code and publish it via kind 9009. Returns the code
-     * immediately so the caller can display / copy it; the relay publish happens asynchronously.
-     */
-    fun createInvite(relayUrl: String, groupId: String, signer: NostrSigner?): String? {
-        val pool = relayPool ?: return null
-        val s = signer ?: return null
+    /** Admin action: make a new invite code (kind 9009). [inviteCodes] has it once the relay accepted it. */
+    fun createInvite(relayUrl: String, groupId: String, signer: NostrSigner?) {
         val code = Nip29.generateInviteCode()
-        viewModelScope.launch(Dispatchers.Default) {
-            publishAdminEvent(
-                pool = pool,
-                signer = s,
-                relayUrl = relayUrl,
-                kind = Nip29.KIND_CREATE_INVITE,
-                content = "",
-                tags = listOf(listOf("h", groupId), listOf("code", code)),
-                label = "createInvite/9009"
-            )
-        }
-        return code
+        change(
+            relayUrl, groupId, RoomChange.Action.INVITE, signer, Nip29.KIND_CREATE_INVITE,
+            listOf(listOf("code", code)),
+            wasMade = { null }, // The relay doesn't show its codes.
+            tryAgain = { createInvite(relayUrl, groupId, signer) },
+        ) { _, _ -> _inviteCodes.value += "$relayUrl|$groupId" to code }
     }
 
-    /** Admin action: assign one or more roles to a user (kind 9000). */
+    /** The page that showed the code is closed. A code may work only once, so it isn't offered again. */
+    fun forgetInviteCode(relayUrl: String, groupId: String) {
+        synchronized(changeLock) { _inviteCodes.value -= "$relayUrl|$groupId" }
+    }
+
+    /** Admin action: assign one or more roles to a user, or none to add them as a member (kind 9000). */
     fun putUser(
         relayUrl: String,
         groupId: String,
@@ -748,73 +706,76 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
         roles: List<String>,
         signer: NostrSigner?
     ) {
-        val pool = relayPool ?: return
-        val repo = groupRepo ?: return
-        val s = signer ?: return
         val cleanedRoles = roles.map { it.trim() }.filter { it.isNotEmpty() }
-        // Optimistic local promotion — if any role was assigned, reflect the user in the
-        // admins list immediately so the UI updates without waiting for a 39001 replay.
-        if (cleanedRoles.isNotEmpty()) {
+        change(
+            relayUrl, groupId, RoomChange.Action.ROLE, signer, Nip29.KIND_PUT_USER,
+            listOf(listOf("p", targetPubkey) + cleanedRoles),
+            target = targetPubkey,
+            wasMade = { hasRole(it, targetPubkey, cleanedRoles) },
+            tryAgain = { putUser(relayUrl, groupId, targetPubkey, roles, signer) },
+        ) { pool, repo ->
             repo.getRoom(relayUrl, groupId)?.let { room ->
-                if (targetPubkey !in room.admins) {
+                if (cleanedRoles.isNotEmpty() && targetPubkey !in room.admins) {
                     repo.updateAdmins(relayUrl, groupId, room.admins + targetPubkey)
                 }
+                if (room.members.isNotEmpty() && targetPubkey !in room.members) {
+                    repo.updateMembers(relayUrl, groupId, room.members + targetPubkey)
+                }
             }
-        }
-        viewModelScope.launch(Dispatchers.Default) {
-            val pTag = mutableListOf("p", targetPubkey).apply { addAll(cleanedRoles) }
-            publishAdminEvent(
-                pool = pool,
-                signer = s,
-                relayUrl = relayUrl,
-                kind = Nip29.KIND_PUT_USER,
-                content = "",
-                tags = listOf(listOf("h", groupId), pTag),
-                label = "putUser/9000"
-            )
+            askForState(pool, relayUrl, groupId)
         }
     }
 
-    /** Leave a group: send kind 9022, remove locally, clean up relay, publish updated list. */
+    private suspend fun hasRole(records: Records, who: String, roles: List<String>): Boolean? {
+        val admins = records.of(Nip29.KIND_GROUP_ADMINS)?.event ?: return null
+        val theirs = Nip29.parseGroupAdmins(admins).firstOrNull { it.pubkey == who }?.roles
+        return when {
+            roles.isEmpty() -> if (theirs != null) false else records.hasMember(who)
+            // Our relay keeps the first role only.
+            theirs != null && roles.first() in theirs -> true
+            // It lists admins and moderators. A role it doesn't list may still have been given.
+            theirs != null || roles.first() in LISTED_ROLES -> false
+            else -> null
+        }
+    }
+
+    /** Not on the relay's member list, or the relay has neither a list nor the group. Null when it doesn't say. */
+    private suspend fun hasLeft(records: Records, me: String): Boolean? {
+        val list = records.of(Nip29.KIND_GROUP_MEMBERS) ?: return null
+        if (list.event != null) return me !in Nip29.parseGroupMembers(list.event)
+        val group = records.of(Nip29.KIND_GROUP_METADATA) ?: return null
+        return if (group.event == null) true else null
+    }
+
+    /** Leave a group (kind 9022). It stays on the phone until the relay says we're out. */
     fun leaveGroup(relayUrl: String, groupId: String, signer: NostrSigner?) {
-        val pool = relayPool ?: return
-        signer?.let { s ->
-            viewModelScope.launch(Dispatchers.Default) {
-                publishAdminEvent(
-                    pool = pool,
-                    signer = s,
-                    relayUrl = relayUrl,
-                    kind = Nip29.KIND_LEAVE_REQUEST,
-                    content = "",
-                    tags = listOf(listOf("h", groupId)),
-                    label = "leaveGroup/9022"
-                )
-            }
-        }
-        groupRepo?.removeGroup(relayUrl, groupId)
-        unsubscribeFromGroup(relayUrl, groupId)
-        publishGroupList(signer)
+        // An account that can't sign has nothing to ask the relay.
+        if (signer == null) return takeOffPhone(relayUrl, groupId)
+        change(
+            relayUrl, groupId, RoomChange.Action.LEAVE, signer, Nip29.KIND_LEAVE_REQUEST,
+            wasMade = { hasLeft(it, signer.pubkeyHex) },
+            tryAgain = { leaveGroup(relayUrl, groupId, signer) },
+        ) { _, _ -> forgetRoom(relayUrl, groupId, signer) }
     }
 
-    /** Admin action: delete a group (kind 9008), remove locally, clean up relay, publish updated list. */
+    /** Admin action: delete a group (kind 9008). It stays on the phone until the relay says it's gone. */
     fun deleteGroup(relayUrl: String, groupId: String, signer: NostrSigner?) {
-        val pool = relayPool ?: return
-        signer?.let { s ->
-            viewModelScope.launch(Dispatchers.Default) {
-                publishAdminEvent(
-                    pool = pool,
-                    signer = s,
-                    relayUrl = relayUrl,
-                    kind = Nip29.KIND_DELETE_GROUP,
-                    content = "",
-                    tags = listOf(listOf("h", groupId)),
-                    label = "deleteGroup/9008"
-                )
-            }
-        }
+        change(
+            relayUrl, groupId, RoomChange.Action.DELETE, signer, Nip29.KIND_DELETE_GROUP,
+            sureAfterNo = false, // It said no, and a missing record doesn't make that a yes.
+            wasMade = { it.of(Nip29.KIND_GROUP_METADATA)?.let { record -> record.event == null } },
+            tryAgain = { deleteGroup(relayUrl, groupId, signer) },
+        ) { _, _ -> forgetRoom(relayUrl, groupId, signer) }
+    }
+
+    /** Remove a room we left or deleted from the phone and from the member's own list. */
+    private fun forgetRoom(relayUrl: String, groupId: String, signer: NostrSigner?) {
+        val wasOnList = groupRepo?.let { it.getRoom(relayUrl, groupId) != null || it.isOffPhone(relayUrl, groupId) } == true
+        // Or its connection would stay open, now and after every start.
+        groupRepo?.setNotified(relayUrl, groupId, false)
         groupRepo?.removeGroup(relayUrl, groupId)
         unsubscribeFromGroup(relayUrl, groupId)
-        publishGroupList(signer)
+        publishGroupList(signer, leftOne = wasOnList)
     }
 
     /** Admin action: remove a user from the group (kind 9001). */
@@ -824,23 +785,17 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
         targetPubkey: String,
         signer: NostrSigner?
     ) {
-        val pool = relayPool ?: return
-        val s = signer ?: return
-        // Optimistic local update — remove from members list immediately
-        val repo = groupRepo ?: return
-        repo.getRoom(relayUrl, groupId)?.let { room ->
-            repo.updateMembers(relayUrl, groupId, room.members.filter { it != targetPubkey })
-        }
-        viewModelScope.launch(Dispatchers.Default) {
-            publishAdminEvent(
-                pool = pool,
-                signer = s,
-                relayUrl = relayUrl,
-                kind = 9001,
-                content = "",
-                tags = listOf(listOf("h", groupId), listOf("p", targetPubkey)),
-                label = "removeUser/9001"
-            )
+        change(
+            relayUrl, groupId, RoomChange.Action.REMOVE, signer, kind = 9001,
+            tags = listOf(listOf("p", targetPubkey)),
+            target = targetPubkey,
+            wasMade = { it.hasMember(targetPubkey)?.not() },
+            tryAgain = { removeUser(relayUrl, groupId, targetPubkey, signer) },
+        ) { pool, repo ->
+            repo.getRoom(relayUrl, groupId)?.let { room ->
+                repo.updateMembers(relayUrl, groupId, room.members.filter { it != targetPubkey })
+            }
+            askForState(pool, relayUrl, groupId)
         }
     }
 
@@ -1013,16 +968,30 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Publish the user's current group list as a kind 10009 replaceable event.
-     * Builds entries from GroupRepository's joined groups.
+     * Builds entries from GroupRepository's joined groups. Only [signer]'s own list is sent, and an
+     * empty one only when they just left their last group ([leftOne]).
      */
-    private fun publishGroupList(signer: NostrSigner?) {
+    private fun publishGroupList(signer: NostrSigner?, leftOne: Boolean = false) {
         val s = signer ?: return
         val repo = groupRepo ?: return
         val pool = relayPool ?: return
-        val entries = repo.getJoinedGroupKeys().map { (relayUrl, groupId) ->
-            val room = repo.getRoom(relayUrl, groupId)
-            SimpleGroupEntry(groupId, relayUrl, room?.metadata?.name)
+        if (repo.hasOldRooms(s.pubkeyHex)) {
+            // Rooms saved before 1.10.2 are compared with the published list first. Until then
+            // nothing is sent; a later change, or one after the next start, sends the whole list.
+            val lists = ownLists ?: return
+            viewModelScope.launch(Dispatchers.Default) {
+                if (lists.compareRooms(s.pubkeyHex) && groupRepo === repo) publishGroupList(signer, leftOne)
+            }
+            return
         }
+        var entries = emptyList<SimpleGroupEntry>()
+        val isTheirs = repo.ifListOf(s.pubkeyHex) {
+            entries = repo.getJoinedGroupKeys().map { (relayUrl, groupId) ->
+                val room = repo.getRoom(relayUrl, groupId)
+                SimpleGroupEntry(groupId, relayUrl, room?.metadata?.name)
+            } + repo.roomsOffPhone().map { (relayUrl, groupId, name) -> SimpleGroupEntry(groupId, relayUrl, name) }
+        }
+        if (!isTheirs || (entries.isEmpty() && !leftOne)) return
         val tags = Nip51.buildSimpleGroupsTags(entries)
         viewModelScope.launch(Dispatchers.Default) {
             try {
@@ -1044,11 +1013,6 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private const val SUB_PREFIX = "grp-"
-        /** How long to wait for NIP-42 AUTH to complete before sending a 9021. Covers the
-         *  common case where the relay challenges AUTH on connect — without waiting, an
-         *  unauthenticated 9021 gets silently downgraded to a "closed group" rejection even
-         *  when the invite code is valid. 5 s is long enough for a TLS handshake + AUTH
-         *  round-trip but short enough that public (no-auth) relays don't feel stalled. */
-        private const val AUTH_PRE_SEND_WAIT_MS = 5_000L
+        private val LISTED_ROLES = setOf("admin", "moderator")
     }
 }

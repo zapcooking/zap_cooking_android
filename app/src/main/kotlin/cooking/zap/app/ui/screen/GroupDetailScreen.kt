@@ -51,6 +51,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -71,9 +72,14 @@ import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.GroupRoom
+import cooking.zap.app.ui.component.CloseWhenRoomIsGone
 import cooking.zap.app.ui.component.ProfilePicture
+import cooking.zap.app.ui.component.RoomBusyRow
+import cooking.zap.app.ui.component.RoomChangeProblem
 import cooking.zap.app.ui.theme.wispSwitchColors
 import cooking.zap.app.viewmodel.GroupListViewModel
+import cooking.zap.app.viewmodel.RoomChange
+import cooking.zap.app.viewmodel.underWay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -86,26 +92,28 @@ fun GroupDetailScreen(
     signer: NostrSigner?,
     relayPool: RelayPool,
     onBack: () -> Unit,
-    onLeave: () -> Unit = {},
-    onDelete: () -> Unit = {},
+    /** The room is gone from the phone, after leaving or deleting it. */
+    onGone: () -> Unit = {},
     onPickPicture: ((String) -> Unit) -> Unit = {},
     onReports: () -> Unit = {}
 ) {
     val groups by groupListViewModel.groups.collectAsState()
     val room = groups.firstOrNull { it.groupId == groupId && it.relayUrl == relayUrl }
 
-    val isAdmin = myPubkey != null && (
-        room?.admins?.contains(myPubkey) == true ||
-        // Also show admin controls if we are the creator and admins haven't loaded yet
-        (room?.admins.isNullOrEmpty() && room?.members.isNullOrEmpty())
-    )
+    val isAdmin = groupListViewModel.canManage(room, myPubkey)
 
     var showEditDialog by remember { mutableStateOf(false) }
     var showLeaveDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var removeTarget by remember { mutableStateOf<String?>(null) }
     var assignRoleTarget by remember { mutableStateOf<String?>(null) }
-    var latestInviteCode by remember { mutableStateOf<String?>(null) }
+    val changes by groupListViewModel.roomChanges.collectAsState()
+    fun busy(action: RoomChange.Action, target: String? = null) = changes.underWay(relayUrl, groupId, action, target)
+    val inviteCodes by groupListViewModel.inviteCodes.collectAsState()
+    val latestInviteCode = inviteCodes["$relayUrl|$groupId"]
+    DisposableEffect(relayUrl, groupId) {
+        onDispose { groupListViewModel.forgetInviteCode(relayUrl, groupId) }
+    }
 
     val clipboardManager = LocalClipboardManager.current
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -127,7 +135,10 @@ fun GroupDetailScreen(
                         IconButton(onClick = onReports) {
                             Icon(Icons.Outlined.Flag, contentDescription = stringResource(R.string.cd_reports))
                         }
-                        IconButton(onClick = { showEditDialog = true }) {
+                        IconButton(
+                            onClick = { showEditDialog = true },
+                            enabled = !busy(RoomChange.Action.EDIT) && !busy(RoomChange.Action.DETAILS_OF_NEW)
+                        ) {
                             Icon(Icons.Outlined.Edit, contentDescription = stringResource(R.string.cd_edit_group))
                         }
                     }
@@ -146,12 +157,16 @@ fun GroupDetailScreen(
             // Group header
             item {
                 GroupHeader(room = room)
+                if (busy(RoomChange.Action.EDIT) || busy(RoomChange.Action.DETAILS_OF_NEW)) {
+                    RoomBusyRow(stringResource(R.string.room_change_busy_edit))
+                }
             }
 
             // Access & visibility — show all 4 dimensions with icon + label + description,
             // so users always know the room's posture (public/private, open/closed, etc.).
-            val metadata = room?.metadata
-            if (metadata != null) {
+            // Left out until the relay's record has been read.
+            val settings = room?.metadata?.settings
+            if (settings != null) {
                 item {
                     HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
                     Text(
@@ -161,46 +176,46 @@ fun GroupDetailScreen(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
                     )
                     GroupFlagDetailRow(
-                        icon = if (metadata.isPrivate) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
+                        icon = if (settings.isPrivate) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
                         label = stringResource(
-                            if (metadata.isPrivate) R.string.group_flag_private_label
+                            if (settings.isPrivate) R.string.group_flag_private_label
                             else R.string.group_flag_public_label
                         ),
                         description = stringResource(
-                            if (metadata.isPrivate) R.string.group_flag_private_desc
+                            if (settings.isPrivate) R.string.group_flag_private_desc
                             else R.string.group_flag_public_desc
                         )
                     )
                     GroupFlagDetailRow(
-                        icon = if (metadata.isClosed) Icons.Outlined.PersonOff else Icons.Outlined.Groups,
+                        icon = if (settings.isClosed) Icons.Outlined.PersonOff else Icons.Outlined.Groups,
                         label = stringResource(
-                            if (metadata.isClosed) R.string.group_flag_closed_label
+                            if (settings.isClosed) R.string.group_flag_closed_label
                             else R.string.group_flag_open_label
                         ),
                         description = stringResource(
-                            if (metadata.isClosed) R.string.group_flag_closed_desc
+                            if (settings.isClosed) R.string.group_flag_closed_desc
                             else R.string.group_flag_open_desc
                         )
                     )
                     GroupFlagDetailRow(
-                        icon = if (metadata.isRestricted) Icons.Outlined.EditOff else Icons.Outlined.Edit,
+                        icon = if (settings.isRestricted) Icons.Outlined.EditOff else Icons.Outlined.Edit,
                         label = stringResource(
-                            if (metadata.isRestricted) R.string.group_flag_restricted_label
+                            if (settings.isRestricted) R.string.group_flag_restricted_label
                             else R.string.group_flag_unrestricted_label
                         ),
                         description = stringResource(
-                            if (metadata.isRestricted) R.string.group_flag_restricted_desc
+                            if (settings.isRestricted) R.string.group_flag_restricted_desc
                             else R.string.group_flag_unrestricted_desc
                         )
                     )
                     GroupFlagDetailRow(
-                        icon = if (metadata.isHidden) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                        icon = if (settings.isHidden) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
                         label = stringResource(
-                            if (metadata.isHidden) R.string.group_flag_hidden_label
+                            if (settings.isHidden) R.string.group_flag_hidden_label
                             else R.string.group_flag_visible_label
                         ),
                         description = stringResource(
-                            if (metadata.isHidden) R.string.group_flag_hidden_desc
+                            if (settings.isHidden) R.string.group_flag_hidden_desc
                             else R.string.group_flag_visible_desc
                         )
                     )
@@ -297,14 +312,13 @@ fun GroupDetailScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
                         )
-                        Row(
+                        if (busy(RoomChange.Action.INVITE)) {
+                            RoomBusyRow(stringResource(R.string.room_change_busy_invite))
+                        } else Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
-                                    val code = groupListViewModel.createInvite(relayUrl, groupId, signer)
-                                    if (code != null) latestInviteCode = code
-                                }
+                                .clickable { groupListViewModel.createInvite(relayUrl, groupId, signer) }
                                 .padding(horizontal = 16.dp, vertical = 12.dp)
                         ) {
                             Icon(
@@ -420,7 +434,9 @@ fun GroupDetailScreen(
 
             // Leave / Delete actions
             item {
-                Row(
+                if (busy(RoomChange.Action.LEAVE)) {
+                    RoomBusyRow(stringResource(R.string.room_change_busy_leave))
+                } else Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -442,7 +458,9 @@ fun GroupDetailScreen(
                 }
                 HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
                 if (isAdmin) {
-                    Row(
+                    if (busy(RoomChange.Action.DELETE)) {
+                        RoomBusyRow(stringResource(R.string.room_change_busy_delete))
+                    } else Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -486,6 +504,11 @@ fun GroupDetailScreen(
                         showRemove = isAdmin && pubkey != myPubkey && !admins.contains(pubkey),
                         showAssignRole = isAdmin && pubkey != myPubkey,
                         eventRepo = eventRepo,
+                        busyText = when {
+                            busy(RoomChange.Action.REMOVE, pubkey) -> stringResource(R.string.room_change_busy_remove)
+                            busy(RoomChange.Action.ROLE, pubkey) -> stringResource(R.string.room_change_busy_role)
+                            else -> null
+                        },
                         onRemove = { removeTarget = pubkey },
                         onAssignRole = { assignRoleTarget = pubkey }
                     )
@@ -505,6 +528,15 @@ fun GroupDetailScreen(
             item { Spacer(Modifier.height(32.dp)) }
         }
     }
+
+    CloseWhenRoomIsGone(isHere = room != null, onGone = onGone)
+
+    RoomChangeProblem(
+        groupListViewModel,
+        nameOf = { eventRepo.getProfileData(it)?.displayString ?: (it.take(10) + "…") },
+        relayUrl = relayUrl,
+        groupId = groupId
+    )
 
     if (showEditDialog) {
         EditGroupDialog(
@@ -527,7 +559,6 @@ fun GroupDetailScreen(
                 TextButton(onClick = {
                     showLeaveDialog = false
                     groupListViewModel.leaveGroup(relayUrl, groupId, signer)
-                    onLeave()
                 }) {
                     Text(stringResource(R.string.action_leave_group), color = MaterialTheme.colorScheme.error)
                 }
@@ -549,7 +580,6 @@ fun GroupDetailScreen(
                 TextButton(onClick = {
                     showDeleteDialog = false
                     groupListViewModel.deleteGroup(relayUrl, groupId, signer)
-                    onDelete()
                 }) {
                     Text(stringResource(R.string.action_delete_group), color = MaterialTheme.colorScheme.error)
                 }
@@ -653,8 +683,9 @@ private fun GroupHeader(room: GroupRoom?) {
         }
         // Header posture chip(s): show restrictive flags when set, otherwise a single
         // "Public" chip so a fully-open room still carries a clear badge.
-        if (metadata != null) {
-            val anyFlag = metadata.isPrivate || metadata.isClosed || metadata.isRestricted || metadata.isHidden
+        val settings = metadata?.settings
+        if (settings != null) {
+            val anyFlag = settings.isPrivate || settings.isClosed || settings.isRestricted || settings.isHidden
             Spacer(Modifier.height(10.dp))
             Row(
                 horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp),
@@ -664,19 +695,19 @@ private fun GroupHeader(room: GroupRoom?) {
                     GroupFlagChip(Icons.Outlined.LockOpen,
                         stringResource(R.string.group_flag_public_label))
                 } else {
-                    if (metadata.isPrivate) {
+                    if (settings.isPrivate) {
                         GroupFlagChip(Icons.Outlined.Lock,
                             stringResource(R.string.group_flag_private_label))
                     }
-                    if (metadata.isClosed) {
+                    if (settings.isClosed) {
                         GroupFlagChip(Icons.Outlined.PersonOff,
                             stringResource(R.string.group_flag_closed_label))
                     }
-                    if (metadata.isRestricted) {
+                    if (settings.isRestricted) {
                         GroupFlagChip(Icons.Outlined.EditOff,
                             stringResource(R.string.group_flag_restricted_label))
                     }
-                    if (metadata.isHidden) {
+                    if (settings.isHidden) {
                         GroupFlagChip(Icons.Outlined.VisibilityOff,
                             stringResource(R.string.group_flag_hidden_label))
                     }
@@ -749,6 +780,8 @@ private fun MemberRow(
     showRemove: Boolean,
     showAssignRole: Boolean,
     eventRepo: EventRepository,
+    /** What is being done to this member. Its buttons wait until that's over. */
+    busyText: String?,
     onRemove: () -> Unit,
     onAssignRole: () -> Unit
 ) {
@@ -769,6 +802,13 @@ private fun MemberRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            if (busyText != null) {
+                Text(
+                    busyText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
         if (isAdmin) {
             Icon(
@@ -779,7 +819,10 @@ private fun MemberRow(
             )
             Spacer(Modifier.width(4.dp))
         }
-        if (showAssignRole) {
+        if (busyText != null) {
+            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+        }
+        if (showAssignRole && busyText == null) {
             IconButton(onClick = onAssignRole) {
                 Icon(
                     Icons.Outlined.PersonAdd,
@@ -789,7 +832,7 @@ private fun MemberRow(
                 )
             }
         }
-        if (showRemove) {
+        if (showRemove && busyText == null) {
             IconButton(onClick = onRemove) {
                 Icon(
                     Icons.Outlined.PersonRemove,

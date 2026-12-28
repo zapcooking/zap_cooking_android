@@ -7,6 +7,7 @@ import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.relay.OutboxRouter
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.EventRepository
+import cooking.zap.app.repo.PostProgress
 import cooking.zap.app.repo.PowPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,13 +46,14 @@ class PowManager(
         kind: Int = 1,
         replyToPubkey: String? = null,
         inboxPubkeys: Collection<String> = replyToPubkey?.let { listOf(it) } ?: emptyList(),
-        onPublished: (() -> Unit)? = null
+        onPublished: (() -> Unit)? = null,
+        progress: PostProgress? = null,
     ) {
         miningJob?.cancel()
         val difficulty = powPrefs.getNoteDifficulty()
         val createdAt = System.currentTimeMillis() / 1000
 
-        miningJob = scope.launch {
+        val job = scope.launch {
             try {
                 _status.value = PowStatus.Mining(kind, 0, difficulty)
 
@@ -89,6 +91,8 @@ class PowManager(
                     },
                     reconnect = { relayPool.ensureWriteRelaysConnected() },
                     trackPublish = relayPool::trackPublish,
+                    progress = progress,
+                    queued = relayPool.followQueued(msg),
                 )
 
                 if (sentCount == 0) {
@@ -107,11 +111,15 @@ class PowManager(
                 _status.value = PowStatus.Idle
                 throw e
             } catch (e: Exception) {
+                progress?.notSent()
                 _status.value = PowStatus.Failed(e.message ?: "Mining failed")
                 delay(3000)
                 _status.value = PowStatus.Idle
             }
         }
+        // Also when it's cancelled, by the member or by another post, even before it began.
+        job.invokeOnCompletion { progress?.notSent() }
+        miningJob = job
     }
 
     fun cancel() {
