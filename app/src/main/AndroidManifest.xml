@@ -28,9 +28,11 @@
         android:supportsRtl="true"
         android:largeHeap="true"
         android:theme="@style/Theme.Wisp.Splash">
+        <!-- One copy of the app at a time: a link opens in the one that is already there. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
             android:supportsPictureInPicture="true"
             android:windowSoftInputMode="adjustResize">
