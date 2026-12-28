@@ -47,6 +47,10 @@ class RelayPool {
     @Volatile var reconnectGeneration: Long = 0
         private set
 
+    private val _reconnects = MutableStateFlow(0L)
+    /** Changes each time a reconnect has dropped the old requests, so one still wanted can be sent again. */
+    val reconnects: StateFlow<Long> = _reconnects
+
     private var client: OkHttpClient = Relay.createClient()
     private val relays = CopyOnWriteArrayList<Relay>()
     private val dmRelays = CopyOnWriteArrayList<Relay>()
@@ -1369,6 +1373,7 @@ class RelayPool {
             DiagnosticLogger.log("RECONNECT", "reconnectAll completed — $total relays, retainedSubs=$retainedSubs")
         }
         updateConnectedCount()
+        _reconnects.value = reconnectGeneration
         return total
     }
 
@@ -1428,6 +1433,7 @@ class RelayPool {
             DiagnosticLogger.log("RECONNECT", "forceReconnectAll completed — all subs cleared")
         }
         updateConnectedCount()
+        _reconnects.value = reconnectGeneration
     }
 
     /**
@@ -1465,6 +1471,16 @@ class RelayPool {
         for (relay in dmRelays) relay.send(msg)
         for (relay in groupRelays.values) relay.send(msg)
         for (relay in ephemeralRelays.values) relay.send(msg)
+    }
+
+    /** Like [closeOnAllRelays], but the relays in [keep] can still answer. */
+    fun closeExceptOn(subscriptionId: String, keep: Set<String>) {
+        val msg = ClientMessage.close(subscriptionId)
+        for ((url, subs) in activeSubscriptions) {
+            if (url in keep || subs.remove(subscriptionId) == null) continue
+            subscriptionTracker.untrack(url, subscriptionId)
+            relayIndex[url]?.send(msg)
+        }
     }
 
     fun cleanupEphemeralRelays() {

@@ -56,6 +56,9 @@ import kotlin.coroutines.CoroutineContext
  */
 private const val EOSE_GRACE_MS = 2_000L
 
+/** Once a single recipe came in, how long the other relays get to send a newer version of it. */
+private const val NEWER_VERSION_MS = 2_000L
+
 /** What the Recipes grid reads from [RecipeRepository]. Tests stand in for it. */
 interface RecipeFeedSource {
     val recipes: StateFlow<List<RecipeParser.Recipe>>
@@ -402,29 +405,30 @@ class RecipeRepository(
         }
         val subId = "recipe-one-${subCounter.getAndIncrement()}"
         val matches = mutableListOf<NostrEvent>()
+        // Must be a recipe in some active format AND address this coordinate.
+        val isWanted = { event: NostrEvent ->
+            event.pubkey == author && RecipeFormats.forEvent(event) != null && eventHasDTag(event, dTag)
+        }
         val collector = scope.launch(processingContext) {
             relayPool.relayEvents.collect { relayEvent ->
                 if (relayEvent.subscriptionId != subId) return@collect
                 val event = relayEvent.event
-                if (event.pubkey != author) return@collect
-                // Must be a recipe in some active format AND address this coordinate.
-                if (RecipeFormats.forEvent(event) == null) return@collect
-                if (event.tags.none { it.size >= 2 && it[0] == "d" && it[1] == dTag }) return@collect
+                if (!isWanted(event)) return@collect
                 eventRepo.cacheEvent(event)
                 matches.add(event)
             }
         }
         // One coordinate filter per active format (queries each format's kind).
         val filters = RecipeFormats.active.map { it.coordinateFilter(author, dTag) }
-        val req = ClientMessage.req(subId, filters)
-        var sent = 0
-        for (url in RelayConfig.ARTICLES_RELAYS) {
-            if (relayPool.sendToRelayOrEphemeral(url, req)) sent++
-        }
+        val answers = relayPool.watchSubscription(subId)
+        val asked = RelayConfig.ARTICLES_RELAYS.filter { relayPool.askRelay(it, subId, filters) }.toSet()
         try {
-            subManager.awaitEoseCount(subId, expectedCount = sent.coerceAtLeast(1), timeoutMs = 8_000)
+            subManager.awaitEachDone(answers, asked, timeoutMs = 8_000, settleMs = NEWER_VERSION_MS, wanted = isWanted)
+            // The collector runs on its own: let it keep an event that came just before the end.
+            delay(200)
         } finally {
             collector.cancel()
+            relayPool.unwatchSubscription(subId)
             subManager.closeSubscription(subId)
         }
         // Canonical-pick across formats (and across relay duplicates within one).
@@ -479,13 +483,15 @@ class RecipeRepository(
 
         val subId = "recipe-coordinate-${subCounter.getAndIncrement()}"
         val matches = mutableListOf<NostrEvent>()
+        val isWanted = { event: NostrEvent ->
+            event.kind == kind && event.pubkey == normalizedAuthor &&
+                eventHasDTag(event, normalizedDTag) && RecipeFormats.forEvent(event) != null
+        }
         val collector = scope.launch(processingContext) {
             relayPool.relayEvents.collect { relayEvent ->
                 if (relayEvent.subscriptionId != subId) return@collect
                 val event = relayEvent.event
-                if (event.kind != kind || event.pubkey != normalizedAuthor) return@collect
-                if (!eventHasDTag(event, normalizedDTag)) return@collect
-                if (RecipeFormats.forEvent(event) == null) return@collect
+                if (!isWanted(event)) return@collect
                 eventRepo.cacheEvent(event)
                 eventRepo.requestProfileIfMissing(event.pubkey)
                 matches.add(event)
@@ -500,17 +506,16 @@ class RecipeRepository(
         )
         val answer = subManager.watchAnswer(scope, subId)
         var answered = false
-        var sent = 0
-        for (url in readRelays()) {
-            if (relayPool.askRelay(url, subId, listOf(filter))) sent++
-        }
+        val answers = relayPool.watchSubscription(subId)
+        val asked = readRelays().filter { relayPool.askRelay(it, subId, listOf(filter)) }.toSet()
         try {
-            if (sent > 0) {
-                subManager.awaitEoseCount(subId, expectedCount = sent, timeoutMs = 8_000)
+            if (asked.isNotEmpty()) {
+                subManager.awaitEachDone(answers, asked, timeoutMs = 8_000, settleMs = NEWER_VERSION_MS, wanted = isWanted)
                 delay(EOSE_GRACE_MS)
             }
         } finally {
             collector.cancel()
+            relayPool.unwatchSubscription(subId)
             answered = answer.isCompleted
             answer.cancel()
             subManager.closeSubscription(subId)
