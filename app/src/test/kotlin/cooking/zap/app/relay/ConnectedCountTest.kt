@@ -27,7 +27,7 @@ class ConnectedCountTest {
 
     @Test
     fun aSlowCount_isNotWrittenOverANewerOne() {
-        val pool = RelayPool(null)
+        val pool = RelayPool()
         val pausing = PausesTheFirstCount()
         RelayPool::class.java.getDeclaredField("ephemeralRelays").apply { isAccessible = true }.set(pool, pausing)
         val relay = Relay(RelayConfig("wss://one.example", read = true, write = true), Relay.createClient())

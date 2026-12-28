@@ -16,6 +16,14 @@ import org.json.JSONObject
 class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = null) {
     private var prefs: SharedPreferences =
         context.getSharedPreferences(prefsName(pubkeyHex), Context.MODE_PRIVATE)
+    private var aside: SharedPreferences =
+        context.getSharedPreferences(SetAsideFile.name(pubkeyHex), Context.MODE_PRIVATE)
+
+    /** Whether the saved emoji list came from a checked event, and its date. */
+    val date = CheckedDate({ prefs }, "user_emoji_updated", listOf("user_emoji_list", "user_emoji_refs")) { aside }
+
+    /** Which of the member's own saved sets came from a checked event. */
+    private val checked = CheckedSets({ prefs }, "own_sets_checked", listOf("own_sets")) { aside }
 
     private val _userEmojiList = MutableStateFlow<UserEmojiList?>(null)
     val userEmojiList: StateFlow<UserEmojiList?> = _userEmojiList
@@ -62,11 +70,12 @@ class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = n
         loadFromPrefs()
     }
 
-    fun updateFromEvent(event: NostrEvent) {
+    /** @param event checked by the caller. @param certain see [CheckedDate.accepts]. */
+    @Synchronized
+    fun updateFromEvent(event: NostrEvent, certain: Boolean = false) {
         when (event.kind) {
             Nip30.KIND_USER_EMOJI_LIST -> {
-                val current = _userEmojiList.value
-                if (current != null && event.created_at <= current.createdAt) return
+                if (!date.accepts(event.created_at, certain)) return
                 val list = Nip30.parseUserEmojiList(event)
                 _userEmojiList.value = list
                 resolveEmojis()
@@ -76,7 +85,10 @@ class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = n
                 val set = Nip30.parseEmojiSet(event) ?: return
                 val key = "${set.pubkey}:${set.dTag}"
                 val existing = emojiSets[key]
-                if (existing != null && event.created_at <= existing.createdAt) return
+                if (set.pubkey == ownerPubkey) {
+                    if (!checked.accepts(set.dTag, existing?.createdAt, event.created_at, certain)) return
+                    checked.mark(set.dTag, event.created_at)
+                } else if (existing != null && event.created_at <= existing.createdAt) return
                 emojiSets[key] = set
                 if (set.pubkey == ownerPubkey) {
                     _ownSets.value = emojiSets.values.filter { it.pubkey == ownerPubkey }.sortedBy { it.title }
@@ -86,6 +98,33 @@ class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = n
                 saveReferencedSetsToPrefs()
             }
         }
+    }
+
+    /** Stop using a list saved before 1.10.2, and keep it apart. */
+    @Synchronized
+    fun setListAside(): SetAside {
+        val hadSome = _userEmojiList.value?.let { it.emojis.isNotEmpty() || it.setReferences.isNotEmpty() } == true
+        if (!date.setAside()) return SetAside.FAILED
+        _userEmojiList.value = null
+        resolveEmojis()
+        return if (hadSome) SetAside.KEPT else SetAside.EMPTY
+    }
+
+    fun getOwnSet(dTag: String): EmojiSet? = _ownSets.value.firstOrNull { it.dTag == dTag }
+
+    /** Names of the member's sets saved by a version that didn't check them. */
+    @Synchronized
+    fun uncheckedSets(): List<String> =
+        _ownSets.value.filter { !checked.isChecked(it.dTag, it.createdAt) }.map { it.dTag }
+
+    /** Relays confirmed there is no such set: what's saved stays, with no date. */
+    @Synchronized
+    fun confirmNoSet(dTag: String) {
+        val key = "$ownerPubkey:$dTag"
+        emojiSets[key] = emojiSets[key]?.copy(createdAt = 0) ?: return
+        checked.mark(dTag, 0)
+        _ownSets.value = _ownSets.value.map { if (it.dTag == dTag) it.copy(createdAt = 0) else it }
+        saveOwnSetsToPrefs()
     }
 
     fun resolveEmojis() {
@@ -180,6 +219,7 @@ class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = n
         clear()
         ownerPubkey = pubkeyHex
         prefs = context.getSharedPreferences(prefsName(pubkeyHex), Context.MODE_PRIVATE)
+        aside = context.getSharedPreferences(SetAsideFile.name(pubkeyHex), Context.MODE_PRIVATE)
         loadFromPrefs()
     }
 
@@ -195,10 +235,9 @@ class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = n
         val refsArr = JSONArray()
         for (ref in list.setReferences) refsArr.put(ref)
 
-        prefs.edit()
+        date.save(prefs.edit(), list.createdAt)
             .putString("user_emoji_list", emojisArr.toString())
             .putString("user_emoji_refs", refsArr.toString())
-            .putLong("user_emoji_updated", list.createdAt)
             .apply()
     }
 
@@ -221,7 +260,8 @@ class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = n
             obj.put("emojis", emojisArr)
             arr.put(obj)
         }
-        prefs.edit().putString("own_sets", arr.toString()).apply()
+        checked.save(prefs.edit(), sets.associate { it.dTag to it.createdAt })
+            .putString("own_sets", arr.toString()).apply()
     }
 
     private fun saveReferencedSetsToPrefs() {
@@ -336,6 +376,7 @@ class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = n
         }
 
         // Load own sets
+        checked.load()
         val setsJson = prefs.getString("own_sets", null)
         if (setsJson != null) {
             try {
