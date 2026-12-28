@@ -2,7 +2,6 @@ package cooking.zap.app.viewmodel
 
 import android.app.Application
 import android.content.SharedPreferences
-import androidx.lifecycle.viewModelScope
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.SubscriptionManager
@@ -15,12 +14,10 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -38,6 +35,7 @@ import java.io.File
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class LinkRelayTest {
+    private val ownWork = OwnWork(this)
     private val cook = "cd".repeat(32)
     private val linkHost = "link.example.com"
     private val linkRelay = "wss://$linkHost"
@@ -72,11 +70,12 @@ class LinkRelayTest {
 
     @After
     fun down() {
-        vm.viewModelScope.cancel()
-        scope.cancel()
+        ownWork.of(vm)
+        ownWork.of("scope", scope)
+        ownWork.cancel()
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private val article = NostrEvent.createUnsigned(

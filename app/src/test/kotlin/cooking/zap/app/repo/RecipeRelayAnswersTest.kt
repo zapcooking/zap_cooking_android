@@ -3,6 +3,7 @@ package cooking.zap.app.repo
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.SubscriptionManager
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -16,6 +17,9 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
+import kotlin.coroutines.CoroutineContext
 
 /**
  * Issue #474: looking up one recipe waits for every relay it asked, also when another relay
@@ -101,5 +105,34 @@ class RecipeRelayAnswersTest {
         relays.events += "nos.lol" to recipe
         relays.modes[slowHost] = FakeRelays.Mode.SILENT
         assertNotNull(lookUpInTime())
+    }
+
+    /** A busy phone: what a lookup starts in the background before it asks a relay begins 400 ms late. */
+    private inner class StartsLate : CoroutineDispatcher() {
+        private val first = AtomicBoolean(true)
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            if (first.getAndSet(false) && relays.requests.isEmpty()) {
+                thread(isDaemon = true) { Thread.sleep(400); block.run() }
+            } else {
+                Dispatchers.Default.dispatch(context, block)
+            }
+        }
+    }
+
+    /** The relays answer at once, so a lookup that asks before it listens misses the recipe. */
+    private fun foundOnABusyPhone(lookUp: suspend (RecipeRepository) -> Any?): Any? {
+        relays.events += "nos.lol" to recipe
+        val busy = RecipeRepository(relays.pool, EventRepository(), SubscriptionManager(relays.pool), scope, StartsLate())
+        return runBlocking { withTimeout(15_000) { lookUp(busy) } }
+    }
+
+    @Test
+    fun aLinksLookup_listensBeforeItAsks() {
+        assertNotNull(foundOnABusyPhone { it.requestRecipe(cook, "pasta") })
+    }
+
+    @Test
+    fun aSavedRecipesLookup_listensBeforeItAsks() {
+        assertNotNull(foundOnABusyPhone { it.requestRecipeEventByCoordinate(30023, cook, "pasta") })
     }
 }

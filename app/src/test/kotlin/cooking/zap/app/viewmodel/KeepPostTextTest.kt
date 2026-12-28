@@ -30,7 +30,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -54,6 +53,7 @@ import java.util.concurrent.Executors
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class KeepPostTextTest {
+    private val ownWork = OwnWork(this)
     @get:Rule val limit: Timeout = Timeout.seconds(180)
 
     private companion object {
@@ -109,10 +109,10 @@ class KeepPostTextTest {
 
     /** The app after a start. */
     private inner class App(confirmMs: Long) : AutoCloseable {
-        val phone = OwnListsPhone(relays, keys, storage, dir)
+        val phone = OwnListsPhone(relays, keys, storage, dir).also { ownWork.of("OwnListsPhone", it.scope) }
         val powPrefs = PowPreferences(phone.app).also { it.setNoteDifficulty(8) }
         val deleted = DeletedEventsRepository(phone.app, keys.pubkeyHex)
-        val vm = ComposeViewModel(phone.app, SavedStateHandle(), phone.keys, phone.blossom, store, confirmMs) { id, detail -> "$id $detail" }
+        val vm = ownWork.of(ComposeViewModel(phone.app, SavedStateHandle(), phone.keys, phone.blossom, store, confirmMs) { id, detail -> "$id $detail" })
         val pow = PowManager(powPrefs, relays.pool, phone.outbox, phone.events, vm.viewModelScope)
 
         init {
@@ -180,7 +180,7 @@ class KeepPostTextTest {
         apps.forEach { it.close() }
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
         main.close()
     }
 

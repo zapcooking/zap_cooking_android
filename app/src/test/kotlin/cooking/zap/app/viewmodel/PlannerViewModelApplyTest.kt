@@ -8,7 +8,6 @@ import cooking.zap.app.mealplan.Schema
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -25,6 +24,7 @@ import org.junit.Test
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlannerViewModelApplyTest {
+    private val ownWork = OwnWork(this)
 
     private val dispatcher = UnconfinedTestDispatcher()
     private val W29 = "2026-W29"
@@ -33,13 +33,13 @@ class PlannerViewModelApplyTest {
     @Before
     fun setUp() {
         Dispatchers.setMain(dispatcher)
-        vm = PlannerViewModel()
+        vm = ownWork.of(PlannerViewModel())
     }
 
     @After
     fun tearDown() {
         vm.clear()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     @Test

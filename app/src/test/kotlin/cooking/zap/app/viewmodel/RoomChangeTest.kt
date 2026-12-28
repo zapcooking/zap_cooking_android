@@ -17,7 +17,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -35,6 +34,7 @@ import org.junit.Test
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RoomChangeTest {
+    private val ownWork = OwnWork(this)
     private val files = HashMap<String, SharedPreferences>()
     private val app = object : Application() {
         override fun getSharedPreferences(name: String, mode: Int) = files.getOrPut(name) { FakeSharedPreferences() }
@@ -94,7 +94,7 @@ class RoomChangeTest {
             signer.signEvent(22242, "", listOf(listOf("relay", relay), listOf("challenge", challenge)))
         }
         repo = GroupRepository(app, me)
-        vm = GroupListViewModel(app)
+        vm = ownWork.of(GroupListViewModel(app))
         vm.roomChangesOn = { RoomChanges(it, askMs = 1_000, loginMs = 1_500, answerMs = 1_000) }
         for (id in listOf(room, "bread")) {
             names[id] = "Soup"
@@ -110,7 +110,7 @@ class RoomChangeTest {
         vm.reset()
         relays.pool.disconnectAll()
         relays.close()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private fun eachCase(cases: List<Case> = this.cases, test: (Case) -> Unit) {

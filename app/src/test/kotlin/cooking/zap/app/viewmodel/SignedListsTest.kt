@@ -21,7 +21,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -44,6 +43,7 @@ import org.junit.rules.Timeout
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class SignedListsTest {
+    private val ownWork = OwnWork(this)
     @get:Rule val limit: Timeout = Timeout.seconds(120)
 
     private val relays = FakeRelays()
@@ -65,12 +65,12 @@ class SignedListsTest {
         phones.forEach { it.close() }
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private fun signer() = Keys.generate().let { LocalSigner(it.privkey, it.pubkey) }
     private fun phone(me: LocalSigner = signer(), storage: PhoneStorage = PhoneStorage()) =
-        OwnListsPhone(relays, me, storage, dir).also { phones += it }
+        OwnListsPhone(relays, me, storage, dir).also { phones += it; ownWork.of("OwnListsPhone", it.scope) }
 
     /** Opened again after the update, from a version that didn't check signatures, or one that did. */
     private fun OwnListsPhone.updated(checked: Boolean): OwnListsPhone {
