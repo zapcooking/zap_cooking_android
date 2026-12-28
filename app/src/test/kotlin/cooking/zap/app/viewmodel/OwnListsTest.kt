@@ -100,7 +100,8 @@ class OwnListsTest {
 
     private fun have(event: NostrEvent, on: String = "*") = event.also { relays.events += on to it }
 
-    private fun sent(kind: Int) = relays.published.map { it.second }.filter { it.kind == kind }.distinctBy { it.id }
+    private val sentLists = SentLists(relays)
+    private fun sent(kind: Int) = sentLists.of(kind)
     private suspend fun awaitSent(kind: Int, count: Int = 1): NostrEvent = withTimeout(15_000) {
         while (sent(kind).size < count) delay(20)
         sent(kind).last()
@@ -143,7 +144,7 @@ class OwnListsTest {
             relays.all = Mode.ANSWERS
             relays.modes.clear()
             relays.events.clear()
-            relays.published.clear()
+            sentLists.nextCase(phones)
             relays.asked.clear()
             relays.pool.updateBlockedUrls(emptyList())
             relays.pool.updateRelays(RelayConfig.DEFAULTS)
@@ -391,7 +392,7 @@ class OwnListsTest {
     @Test fun `a false block list doesn't undo blocks, here or in the next signed one`() = runBlocking {
         for (content in listOf("", "junk")) {
             relays.events.clear()
-            relays.published.clear()
+            sentLists.nextCase(phones)
             val phone = phone()
             have(muteList(phone.me, 1, 2, at = now - 100))
             phone.ask(10000)
@@ -475,7 +476,7 @@ class OwnListsTest {
     @Test fun `a changed bio never signs a false Lightning address`() = runBlocking {
         for (update in listOf(false, true)) {
             relays.events.clear()
-            relays.published.clear()
+            sentLists.nextCase(phones)
             val first = phone()
             val real = first.me.signEvent(0, profile("old", "real@example.com"), emptyList(), now - 1_000)
             val false0 = forged(first.pubkey, 0, emptyList(), now - 100, profile("old", "other@example.com"))
@@ -763,7 +764,7 @@ class OwnListsTest {
         for ((kind, tag, name) in listOf(Triple(10000, "p", null), Triple(30000, "p", "friends"), Triple(30003, "e", "later"))) {
             for (savedBefore in listOf(true, false)) {
                 relays.events.clear()
-                relays.published.clear()
+                sentLists.nextCase(phones)
                 val phone = phone()
                 val which = "$kind, saved before: $savedBefore"
                 val open = listOfNotNull(name?.let { listOf("d", it) })

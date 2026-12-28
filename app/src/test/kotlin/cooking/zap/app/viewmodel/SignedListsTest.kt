@@ -84,11 +84,12 @@ class SignedListsTest {
         relays.all = Mode.ANSWERS
         relays.modes.clear()
         relays.events.clear()
-        relays.published.clear()
+        sentLists.nextCase(phones)
     }
 
     private fun have(event: NostrEvent) = event.also { relays.events += "*" to it }
-    private fun sent(kind: Int) = relays.published.map { it.second }.filter { it.kind == kind }.distinctBy { it.id }
+    private val sentLists = SentLists(relays)
+    private fun sent(kind: Int) = sentLists.of(kind)
     private suspend fun awaitSent(kind: Int, count: Int = 1): NostrEvent = withTimeout(15_000) {
         while (sent(kind).size < count) delay(20)
         sent(kind).last()
@@ -244,7 +245,7 @@ class SignedListsTest {
         val locked = signer().nip44Encrypt(text(listOf("e", id(2))), signer().pubkeyHex)
         for ((n, content) in listOf(locked, "some other form").withIndex()) {
             relays.events.clear()
-            relays.published.clear()
+            sentLists.nextCase(emptyList()) // the same account goes on
             // The second is newer than the change before it.
             have(phone.me.signEvent(10003, content, listOf(listOf("e", id(1)), listOf("x", "unknown")), now - 100 + n * 150))
             phone.ask(10003)
@@ -256,9 +257,9 @@ class SignedListsTest {
     }
 
     @Test fun `the older form of encryption is read too`() = runBlocking {
-        val keys = Keys.generate()
         for (sort in all) {
             fresh()
+            val keys = Keys.generate()
             val phone = phone(LocalSigner(keys.privkey, keys.pubkey))
             val content = Nip04.encrypt(text(sort.entry(2)), Nip04.computeSharedSecret(keys.privkey, keys.pubkey))
             have(phone.me.signEvent(sort.kind, content, sort.open(sort.entry(1)), now - 100))
