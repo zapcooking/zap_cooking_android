@@ -26,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -42,6 +43,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,17 +54,25 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import cooking.zap.app.R
 import cooking.zap.app.media.uploadErrorText
+import cooking.zap.app.nostr.RecipeParser
+import cooking.zap.app.repo.RecipeVersions
 import cooking.zap.app.ui.component.AltTextEditorSheet
+import cooking.zap.app.ui.component.recipeBody
 import cooking.zap.app.viewmodel.RecipeComposeViewModel
 import cooking.zap.app.viewmodel.RecipeComposeViewModel.ImageItem
 
@@ -80,6 +90,8 @@ fun RecipeComposeScreen(
     canSign: Boolean,
     onPickImages: (uris: List<android.net.Uri>) -> Unit,
     onPublish: () -> Unit,
+    /** The member's answer after an edit was stopped: publish it, or try the check again. */
+    onPublishAfterStop: () -> Unit,
     onPublished: (author: String, dTag: String) -> Unit,
     onBack: () -> Unit,
     /** Signing key for the alt editor's "Generate with AI" (null hides it). */
@@ -100,6 +112,9 @@ fun RecipeComposeScreen(
     val prefillNotice by viewModel.prefillNotice.collectAsState()
     val isEditing by viewModel.isEditing.collectAsState()
     val editUnavailable by viewModel.editUnavailable.collectAsState()
+    val editLoad by viewModel.editLoad.collectAsState()
+    val editUnchecked by viewModel.editUnchecked.collectAsState()
+    val newerVersion by viewModel.newerVersion.collectAsState()
     // Alt text (NIP-92 imeta) — per-image editor (alt-text handoff §3)
     val altTexts by viewModel.altTexts.collectAsState()
     val altGeneration by viewModel.altGeneration.collectAsState()
@@ -130,6 +145,23 @@ fun RecipeComposeScreen(
         androidx.compose.runtime.LaunchedEffect(published) {
             onPublished(published.author, published.dTag)
         }
+    }
+
+    (publishState as? RecipeComposeViewModel.PublishState.Stopped)?.let { stopped ->
+        EditStoppedDialog(
+            found = stopped.found,
+            onSeeNewer = viewModel::showNewerVersion,
+            onPublish = onPublishAfterStop,
+            onKeepEditing = viewModel::keepEditing,
+        )
+    }
+    newerVersion?.let { NewerVersionView(it, onBack = viewModel::closeNewerVersion) }
+    if (editLoad == RecipeComposeViewModel.EditLoad.DELETED) {
+        AlertDialog(
+            onDismissRequest = onBack,
+            text = { Text(stringResource(R.string.recipe_edit_was_deleted)) },
+            confirmButton = { TextButton(onClick = onBack) { Text(stringResource(R.string.btn_ok)) } },
+        )
     }
 
     val photoPicker = rememberLauncherForActivityResult(
@@ -169,26 +201,23 @@ fun RecipeComposeScreen(
             )
         },
     ) { padding ->
+        // No form until it's known which version to edit.
+        if (editLoad != RecipeComposeViewModel.EditLoad.NONE) {
+            if (editLoad == RecipeComposeViewModel.EditLoad.CHECKING) {
+                Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                }
+            }
+            return@Scaffold
+        }
         LazyColumn(
             Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             // Pre-fill notice (e.g. a lossy Cheffy parse — concern 2.3c).
-            prefillNotice?.let { notice ->
-                item("prefill_notice") {
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            notice,
-                            modifier = Modifier.padding(12.dp),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        )
-                    }
-                }
+            prefillNotice?.let { notice -> item("prefill_notice") { FormNotice(notice) } }
+            if (editUnchecked) {
+                item("edit_unchecked") { FormNotice(stringResource(R.string.recipe_edit_unchecked)) }
             }
             // 1. Title
             item("title") {
@@ -382,6 +411,96 @@ fun RecipeComposeScreen(
             }
 
             item("footer") { Box(Modifier.height(32.dp)) }
+        }
+        // What's being published was read when they tapped the button, and the check can take
+        // a while. Anything typed meanwhile would be lost.
+        if (publishing) {
+            val focus = LocalFocusManager.current
+            LaunchedEffect(Unit) { focus.clearFocus() }
+            Box(
+                Modifier.fillMaxSize().pointerInput(Unit) {
+                    awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } }
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun FormNotice(text: String) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(
+            text,
+            modifier = Modifier.padding(12.dp),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+        )
+    }
+}
+
+/** Why an edit wasn't published, and what the member can do. */
+@Composable
+private fun EditStoppedDialog(
+    found: RecipeVersions.Found,
+    onSeeNewer: () -> Unit,
+    onPublish: () -> Unit,
+    onKeepEditing: () -> Unit,
+) {
+    val newer = found is RecipeVersions.Found.Newer
+    val (title, body, publish) = when (found) {
+        is RecipeVersions.Found.Newer -> Triple(
+            R.string.recipe_edit_newer_title, R.string.recipe_edit_newer_body, R.string.recipe_edit_publish_instead,
+        )
+        is RecipeVersions.Found.Deleted -> Triple(
+            R.string.recipe_edit_deleted_title, R.string.recipe_edit_deleted_body, R.string.recipe_edit_publish_mine,
+        )
+        is RecipeVersions.Found.NotChecked, RecipeVersions.Found.Newest -> Triple(
+            R.string.recipe_edit_not_checked_title, R.string.recipe_edit_not_checked_body, R.string.recipe_edit_try_again,
+        )
+    }
+    AlertDialog(
+        onDismissRequest = onKeepEditing,
+        title = { Text(stringResource(title)) },
+        text = { Text(stringResource(body)) },
+        // One under the other: three don't fit side by side.
+        confirmButton = {
+            Column(horizontalAlignment = Alignment.End) {
+                if (newer) TextButton(onClick = onSeeNewer) { Text(stringResource(R.string.recipe_edit_see_newer)) }
+                TextButton(onClick = onPublish) { Text(stringResource(publish)) }
+                TextButton(onClick = onKeepEditing) { Text(stringResource(R.string.recipe_edit_keep_editing)) }
+            }
+        },
+    )
+}
+
+/** The newer version, to read only. It covers the editor, which keeps everything typed. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NewerVersionView(recipe: RecipeParser.Recipe, onBack: () -> Unit) {
+    var multiplier by remember { mutableStateOf(1.0) }
+    Dialog(onDismissRequest = onBack, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = { Text(recipe.title.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = stringResource(R.string.recipe_edit_keep_editing),
+                            )
+                        }
+                    },
+                )
+            },
+        ) { padding ->
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = padding) {
+                recipeBody(recipe = recipe, multiplier = multiplier, onMultiplierChange = { multiplier = it })
+            }
         }
     }
 }

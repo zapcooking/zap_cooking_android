@@ -20,6 +20,7 @@ import cooking.zap.app.repo.OwnLists.Draft
 import cooking.zap.app.repo.OwnLists.Result
 import cooking.zap.app.repo.RecipeBookmarkRepository
 import cooking.zap.app.repo.RecipePublisher
+import cooking.zap.app.repo.RecipeVersions
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -713,7 +714,7 @@ class OwnListsTest {
         (SousChefViewModel::class.java.getDeclaredField("_state").apply { isAccessible = true }.get(screen)
             as MutableStateFlow<SousChefViewModel.State>).value = SousChefViewModel.State.Preview(imported)
         val offline = OkHttpClient.Builder().addInterceptor { throw java.io.IOException("made up") }.build()
-        screen.saveToCookbook(RecipePublisher(pool, events, blossom, offline), recipes, me, clientTagEnabled = false)
+        screen.saveToCookbook(RecipePublisher(pool, events, blossom, RecipeVersions(pool, outbox, events, { emptyList() }), offline), recipes, me, clientTagEnabled = false)
         val end = withTimeout(60_000) {
             screen.publishState.first { it is SousChefViewModel.PublishState.Published || it is SousChefViewModel.PublishState.Error }
         }
