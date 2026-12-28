@@ -52,6 +52,8 @@ class RelayPool {
     private val dmRelays = CopyOnWriteArrayList<Relay>()
     /** Persistent connections for NIP-29 group chat relays — auto-reconnect enabled. */
     private val groupRelays = java.util.concurrent.ConcurrentHashMap<String, Relay>()
+    /** Held to look for a room's relay and add it, and to close one, so two callers don't each open a connection. */
+    private val groupRelaysLock = Any()
     private val ephemeralRelays = java.util.concurrent.ConcurrentHashMap<String, Relay>()
     private val ephemeralLastUsed = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val relayCooldowns = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -522,23 +524,25 @@ class RelayPool {
         // Chat relay AUTH challenges route through the tier-2 prompt flow so the user
         // can decide to reveal their pubkey for private/hidden group access.
         groupRelayAuthTargets.add(url)
-        if (groupRelays.containsKey(url)) return
-        // Remove any stale ephemeral relay for this URL — otherwise sendToRelayOrEphemeral
-        // will skip the group relay fast-path and send REQs on the disconnected ephemeral.
-        ephemeralRelays.remove(url)?.disconnect()
-        ephemeralLastUsed.remove(url)
-        val relay = Relay(RelayConfig(url, read = true, write = true), client, scope)
-        // autoReconnect defaults to true — subscriptions will be re-sent on reconnect
-        wireByteTracking(relay)
-        groupRelays[url] = relay
-        relayIndex[url] = relay
-        collectMessages(relay)
-        relay.connect()
-        updateConnectedCount()
+        synchronized(groupRelaysLock) {
+            if (groupRelays.containsKey(url)) return
+            // Remove any stale ephemeral relay for this URL — otherwise sendToRelayOrEphemeral
+            // will skip the group relay fast-path and send REQs on the disconnected ephemeral.
+            ephemeralRelays.remove(url)?.close()
+            ephemeralLastUsed.remove(url)
+            val relay = Relay(RelayConfig(url, read = true, write = true), client, scope)
+            // autoReconnect defaults to true — subscriptions will be re-sent on reconnect
+            wireByteTracking(relay)
+            groupRelays[url] = relay
+            relayIndex[url] = relay
+            collectMessages(relay)
+            relay.connect()
+            updateConnectedCount()
+        }
     }
 
-    fun removeGroupRelay(url: String) {
-        groupRelays.remove(url)?.disconnect()
+    fun removeGroupRelay(url: String) = synchronized(groupRelaysLock) {
+        groupRelays.remove(url)?.close()
         relayIndex.remove(url)
         cancelRelayJobs(url)
         activeSubscriptions.remove(url)
@@ -1614,14 +1618,14 @@ class RelayPool {
         copies.clear()
     }
 
-    fun disconnectAll() {
-        relays.forEach { it.forceDisconnect() }
+    fun disconnectAll() = synchronized(groupRelaysLock) {
+        relays.forEach { it.close() }
         relays.clear()
-        dmRelays.forEach { it.forceDisconnect() }
+        dmRelays.forEach { it.close() }
         dmRelays.clear()
-        groupRelays.values.forEach { it.forceDisconnect() }
+        groupRelays.values.forEach { it.close() }
         groupRelays.clear()
-        ephemeralRelays.values.forEach { it.forceDisconnect() }
+        ephemeralRelays.values.forEach { it.close() }
         ephemeralRelays.clear()
         ephemeralLastUsed.clear()
         relayCooldowns.clear()
