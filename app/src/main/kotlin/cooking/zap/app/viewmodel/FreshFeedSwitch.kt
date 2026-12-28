@@ -67,9 +67,10 @@ internal object FreshFeedSwitch {
 
     /**
      * Subscription ids whose events `EventRouter` puts into a feed list
-     * whatever the current generation is, plus the list feed's prefetches.
+     * whatever the current generation is, plus the list feed's prefetches. An older
+     * page of a relay-backed feed has a name of its own, and the switch stops it first.
      */
-    val FIXED_FEED_SUB_IDS = listOf("loadmore", "relay-loadmore", "feed-backfill", "list-prefetch", "list-prefetch-more")
+    val FIXED_FEED_SUB_IDS = listOf("loadmore", "feed-backfill", "list-prefetch", "list-prefetch-more")
 
     /**
      * Every pool subscription to close when Fresh becomes the selected feed,
