@@ -356,6 +356,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         userPubkeyProvider = { getUserPubkey() },
         signerProvider = { signer },
         unsentStore = cooking.zap.app.repo.EncryptedUnsentGroceryStore(app),
+        laterStore = cooking.zap.app.repo.PlainGroceryStore(app),
     ).also { it.start() }
 
     /**

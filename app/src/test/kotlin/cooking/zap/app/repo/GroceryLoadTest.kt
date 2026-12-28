@@ -299,6 +299,15 @@ class GroceryLoadTest {
         }
     }
 
+    /** The plain file can always be read. */
+    private val later = ConcurrentHashMap<String, String>()
+    private val laterStore = object : UnsentGroceryStore {
+        override fun read(author: String) = later[author]
+        override fun write(author: String, text: String?) {
+            if (text == null) later.remove(author) else later[author] = text
+        }
+    }
+
     /** The app is closed and opened again. */
     private suspend fun reopen(deleted: DeletedEventsRepository = deletedEventsForTest()) {
         settle()
@@ -318,6 +327,7 @@ class GroceryLoadTest {
             signerProvider = { signedIn },
             savedOnPhone = { author -> if (storageFails) error("storage") else onPhone.filter { it.pubkey == author } },
             unsentStore = unsent,
+            laterStore = laterStore,
             readTimeouts = OwnRecordReader.Timeouts(connectMs = 1_000, silentMs = 1_500, slowGraceMs = 400, downGraceMs = 100),
         )
         repo.confirmMs = 1_000
@@ -1833,6 +1843,151 @@ class GroceryLoadTest {
         saved.item("Jam")
         Unit
     }
+
+    /** The later change is on the relays before the phone can be read again. */
+    @Test
+    fun phoneCouldNotBeReadAtFirst_theLatestEditWasSavedMeanwhile_itStays() = runBlocking {
+        webSavedWhileUnreadable()
+        refuseEvents.clear()
+        editAmount("2 bags")
+        add("Jam")
+        repo.saveNow("a")
+        assertFalse("it's saved", repo.isDirty("a"))
+        assertEquals("\"2 bags\"", savedPayload().item("Flour")["quantity"].toString())
+        assertEquals("the tick is still waiting", "false", savedPayload().item("Oats")["checked"].toString())
+        val saved = readableAgain()
+        assertNewestWebFields(saved, amount = "2 bags")
+        saved.item("Jam")
+        Unit
+    }
+
+    /** As above, but the relays never said they took it: it's found on them. */
+    @Test
+    fun phoneCouldNotBeReadAtFirst_theLatestEditWasStoredUnconfirmed_itStays() = runBlocking {
+        webSavedWhileUnreadable()
+        storeAnyway += urls
+        editAmount("2 bags")
+        // An edit made while the phone can't be read also starts a save by itself, and either one can be
+        // first. Relays go on refusing, so it only counts as saved once a later save finds it on them.
+        repo.saveNow("a")
+        if (repo.isDirty("a")) repo.saveNow("a")
+        assertFalse("it was found", repo.isDirty("a"))
+        assertNewestWebFields(readableAgain(), amount = "2 bags")
+    }
+
+    /** What the later save didn't touch is still added from the phone, over what web has. */
+    @Test
+    fun phoneCouldNotBeReadAtFirst_somethingElseWasSavedMeanwhile_theWaitingEditIsAdded() = runBlocking {
+        for (restart in listOf(false, true)) {
+            webSavedWhileUnreadable()
+            refuseEvents.clear()
+            add("Jam")
+            repo.saveNow("a")
+            assertFalse("it's saved", repo.isDirty("a"))
+            assertEquals("\"3 cups\"", savedPayload().item("Flour")["quantity"].toString())
+            if (restart) reopen()
+            val saved = readableAgain()
+            assertNewestWebFields(saved, amount = "1 bag")
+            saved.item("Jam")
+            stored.clear(); phone.clear(); repo.reset()
+        }
+    }
+
+    /**
+     * Waiting on the phone: Flour is now 1 bag of rye flour, Oats are ticked and Eggs added. After
+     * a restart that can't be read, [change] is made and saved. Then the phone can be read again,
+     * after another restart if [restart]. Returns what relays have in the end.
+     */
+    private suspend fun changedAgain(restart: Boolean, change: () -> Unit): JsonObject {
+        save(webList(1_760_000_000, "w1", webItem("Flour", "2 cups"), webItem("Oats", "1 cup"), webItem("Rice", "1 bowl")))
+        open(); load()
+        refuseEvents += urls
+        repo.editItem("a", repo.lists.value.single().items.first().copy(name = "Rye flour", quantity = "1 bag"))
+        repo.setChecked("a", "Oats", true)
+        add("Eggs")
+        phoneUnreadable = true
+        reopen(); load()
+        assertEquals(listOf("Flour", "Oats", "Rice"), shown())
+        refuseEvents.clear()
+        change()
+        repo.saveNow("a")
+        assertFalse("it's saved", repo.isDirty("a"))
+        assertEquals("but not what's waiting", null, savedPayload()["items"]!!.jsonArray.firstOrNull { "Eggs" in it.toString() })
+        if (restart) {
+            reopen(); load()
+            repo.saveNow("a")
+            reopen()
+        }
+        phoneUnreadable = false
+        load()
+        withTimeout(20_000) {
+            while (repo.isDirty("a") || phone[me.pubkeyHex] != null || "Eggs" !in savedPayload().toString()) delay(50)
+        }
+        assertEquals("nothing is left to remember", null, later[me.pubkeyHex])
+        return savedPayload().also { assertEquals("true", it.item("Oats")["checked"].toString()) }
+    }
+
+    private fun JsonObject.flour() = this["items"]!!.jsonArray.map { it.jsonObject }
+        .singleOrNull { it["id"]!!.jsonPrimitive.content == "Flour" }
+        ?.let { f -> listOf("name", "quantity", "checked").map { f[it]!!.jsonPrimitive.content } }
+
+    private fun bothWays(expected: List<String>?, change: () -> Unit) = runBlocking {
+        for (restart in listOf(false, true)) {
+            assertEquals("restart: $restart", expected, changedAgain(restart, change).flour())
+            stored.clear(); phone.clear(); repo.reset()
+        }
+    }
+
+    @Test
+    fun changedAgainAndSaved_theAmountStays_andTheWaitingNameIsAdded() =
+        bothWays(listOf("Rye flour", "2 bags", "false")) { editAmount("2 bags") }
+
+    @Test
+    fun changedAgainAndSaved_theNameStays_andTheWaitingAmountIsAdded() =
+        bothWays(listOf("Spelt", "1 bag", "false")) {
+            repo.editItem("a", repo.lists.value.single().items.first().copy(name = "Spelt"))
+        }
+
+    @Test
+    fun changedAgainAndSaved_theTickStays() =
+        bothWays(listOf("Rye flour", "1 bag", "true")) { repo.setChecked("a", "Flour", true) }
+
+    @Test
+    fun changedAgainAndSaved_aRemovedItemStaysRemoved() = bothWays(null) { repo.removeItem("a", "Flour") }
+
+    @Test
+    fun anotherItemChangedAndSaved_theWaitingChangesAreAdded() =
+        bothWays(listOf("Rye flour", "1 bag", "false")) { repo.removeItem("a", "Rice") }
+
+    /** Not saved yet when the phone can be read again: the same. */
+    @Test
+    fun changedAgainAndNotSaved_ticksAndRemovalsStay() = runBlocking {
+        webSavedWhileUnreadable()
+        repo.setChecked("a", "Flour", true)
+        phoneUnreadable = false
+        load()
+        assertTrue(repo.lists.value.single().items.first { it.id == "Flour" }.run { checked && quantity == "1 bag" })
+        reopen(); load()
+        phoneUnreadable = true
+        reopen(); load()
+        repo.removeItem("a", "Flour")
+        phoneUnreadable = false
+        load()
+        assertEquals(listOf("Oats", "Salt"), shown())
+    }
+
+    @Test
+    fun whatIsKeptOutsideTheEncryptedStorage_namesNothing() = runBlocking {
+        webSavedWhileUnreadable()
+        refuseEvents.clear()
+        editAmount("2 bags")
+        repo.addFromRecipes("a", listOf("30023:abc:soup"), listOf(GroceryItem(id = "Jam", name = "Jam")))
+        repo.saveNow("a")
+        settle()
+        val text = later[me.pubkeyHex]!!
+        for (word in listOf("Flour", "Jam", "bag", "soup", "abc:")) assertFalse(text, word in text)
+    }
+
 
     @Test
     fun damagedChangesOnThePhone_areKeptAside_andNewOnesAreStored() = runBlocking {
