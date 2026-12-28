@@ -294,12 +294,12 @@ class BitesViewModelTest {
         var visit = 0
         onMain { visit = vm.visit(tab) }
         val keys = until { it.ended && it.bites.size == 3 }.bites.map { it.key }
-        onMain { vm.showing(1, keys[1]) }
+        onMain { vm.showing(1, keys) }
         inFresh = setOf(ana)
         clock += hour
         onMain { vm.leave(visit); vm.visit(tab) }
         assertEquals(keys.take(2), until { it.bites.size == 2 }.bites.map { it.key })
-        onMain { vm.showing(0, keys[0]) }
+        onMain { vm.showing(0, keys) }
         assertEquals(keys.take(1), until { it.bites.size == 1 }.bites.map { it.key })
     }
 
@@ -309,7 +309,7 @@ class BitesViewModelTest {
         var visit = 0
         onMain { visit = vm.visit(tab) }
         val keys = until { it.ended && it.bites.size == 3 }.bites.map { it.key }
-        onMain { vm.showing(2, keys[2]); vm.leave(visit) }
+        onMain { vm.showing(2, keys); vm.leave(visit) }
         clock += hour - 1
         onMain { vm.visit(tab); assertEquals(2, vm.lastPage()) }
         assertEquals(1, retries.size)
@@ -324,6 +324,32 @@ class BitesViewModelTest {
         account = ben
         onMain { vm.visit(tab) }
         assertEquals(3, retries.size)
+    }
+
+    @Test fun `coming back to the page after the last clip, or to what took a clip's place`() = runBlocking {
+        inFresh = setOf(ana, ben)
+        relay = holds(listOf(clip(1), clip(2), clip(3, by = ben)), size = 10)
+        var visit = 0
+        onMain { visit = vm.visit(tab) }
+        val keys = until { it.ended && it.bites.size == 3 }.bites.map { it.key }
+        onMain {
+            vm.showing(3, keys)
+            vm.leave(visit)
+        }
+        clock += hour - 1
+        onMain { visit = vm.visit(tab); assertEquals("you've seen them all", 3, vm.lastPage()) }
+
+        onMain { vm.showing(1, keys); vm.skip(keys[1]) }
+        until { it.bites.size == 2 }
+        onMain { assertEquals("the next clip", 1, vm.lastPage()) }
+
+        // The last clip leaves while the cook is away from the end page, and another one comes back.
+        onMain { vm.showing(2, listOf(keys[0], keys[1])); assertEquals("the first one not seen", 1, vm.lastPage()) }
+        onMain { vm.showing(2, listOf(keys[0], keys[2])) }
+        blocked = setOf(ben)
+        rulesChanged.emit(Unit)
+        until { it.bites.size == 1 }
+        onMain { assertEquals("still the end", 1, vm.lastPage()) }
     }
 
     @Test fun `a screen that is still fading out doesn't end the next visit`() = runBlocking {

@@ -69,6 +69,8 @@ class BitesViewModel : ViewModel() {
 
     /** The clip on screen, or while Bites is away, the one that was. Null on the page after the last one. */
     private val watching = MutableStateFlow<String?>(null)
+    /** The clips as they were on screen, and the page the cook was on. */
+    private var place: Pair<List<String>, Int>? = null
     private val creators = MutableStateFlow<Set<String>>(emptySet())
     private var account: String? = null
     private var here = false
@@ -120,8 +122,11 @@ class BitesViewModel : ViewModel() {
         leftAt = sources?.clock?.invoke() ?: 0L
     }
 
-    /** Where the clip that was on screen is now. Null when it's gone, or there was none. */
-    fun lastPage(): Int? = _ui.value.bites.indexOfFirst { it.key == watching.value }.takeIf { it >= 0 }
+    /**
+     * The page to come back to: the same clip, or the next one if it's gone. After the last clip,
+     * that page again, or the first clip that came since. Null when Bites started over.
+     */
+    fun lastPage(): Int? = place?.let { (keys, page) -> BitesList.pageAfter(keys, _ui.value.bites.map { it.key }, page) }
 
     /** After a failure. Clips that are already here stay. */
     fun tryAgain() {
@@ -143,6 +148,7 @@ class BitesViewModel : ViewModel() {
         reading?.cancel()
         skipped.value = emptySet()
         watching.value = null
+        place = null
         creators.value = emptySet()
         val cooks = from.cooks?.also { it.startOver() }
         _ui.value = BitesUi()
@@ -176,10 +182,11 @@ class BitesViewModel : ViewModel() {
         }
     }
 
-    /** The clip on screen, so the next ones are read in time. */
-    fun showing(index: Int, key: String? = null) {
+    /** The page on screen, so the next clips are read in time. [keys]: the clips as the screen has them. */
+    fun showing(index: Int, keys: List<String> = emptyList()) {
         page.value = index
-        watching.value = key
+        watching.value = keys.getOrNull(index)
+        place = keys to index
     }
 
     /** This clip doesn't play here, or is too long. It stays out until Bites starts over. */

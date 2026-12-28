@@ -139,7 +139,7 @@ fun BitesScreen(
     val profileVersion by eventRepo.profileVersion.collectAsState()
 
     val keys = ui.bites.map { it.key }
-    // Back on the tab: the clip that was on screen, also when others came or went meanwhile.
+    // Back on the tab: the page that was on screen, also when clips came or went meanwhile.
     val lastPage = remember { if (tab == null) null else viewModel.lastPage() }
     val pager = rememberPagerState(initialPage = lastPage ?: 0) { ui.bites.size + 1 }
     val page = pager.currentPage
@@ -160,7 +160,7 @@ fun BitesScreen(
         onDispose {}
     }
     val current = keys.getOrNull(page)
-    LaunchedEffect(page, current) { viewModel.showing(page, current) }
+    LaunchedEffect(page, current) { viewModel.showing(page, keys) }
     LaunchedEffect(online) { if (online && viewModel.ui.value.failed) viewModel.tryAgain() }
     if (tab != null) {
         val handled = remember { intArrayOf(tab.tapped) }
