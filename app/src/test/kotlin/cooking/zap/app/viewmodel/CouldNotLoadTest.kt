@@ -5,8 +5,10 @@ import cooking.zap.app.mealplan.MealPlanGeneration
 import cooking.zap.app.mealplan.Schema
 import cooking.zap.app.mealplan.SlotEligibility
 import cooking.zap.app.nostr.FakeNip98Signer
+import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NourishParser
+import cooking.zap.app.nostr.toHex
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.FakeRelays.Mode
 import cooking.zap.app.relay.RelayConfig
@@ -40,7 +42,8 @@ import org.junit.Test
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class CouldNotLoadTest {
-    private val me = "ab".repeat(32)
+    private val keys = Keys.generate()
+    private val me = keys.pubkey.toHex()
     private val cook = "cd".repeat(32)
     private val week = "2026-W29"
     private val pantry = RelayConfig.MEMBERS_RELAY.removePrefix("wss://")
@@ -87,9 +90,10 @@ class CouldNotLoadTest {
         listOf("d", dTag), listOf("title", "Pasta"), listOf("t", "zapcooking"), listOf("t", "dinner"),
     )
 
-    private fun savedList(vararg dTags: String) = event(
-        30001, me, "", listOf("d", RecipeBookmarkRepository.DEFAULT_LIST_DTAG),
-        *dTags.map { listOf("a", "30023:$cook:$it") }.toTypedArray(),
+    /** Really signed: a member's own list is checked before it's used. */
+    private fun savedList(vararg dTags: String) = NostrEvent.create(
+        keys.privkey, keys.pubkey, 30001, "",
+        listOf(listOf("d", RecipeBookmarkRepository.DEFAULT_LIST_DTAG)) + dTags.map { listOf("a", "30023:$cook:$it") },
     )
 
     /** Runs Plan with Cheffy for dinners, up to the point of sending. Returns the recipes it would send. */

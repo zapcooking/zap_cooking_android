@@ -11,18 +11,30 @@ import android.util.Log
  * when the app pauses (recorded normally) or when the relay disconnects mid-session
  * (counted as a failure). An `appIsActive` flag on RelayPool gates all tracking.
  *
- * Relays are marked bad only when they return a 5xx HTTP error — rate limiting
- * and mid-session disconnects are not penalised.
+ * A relay is marked bad only when it keeps answering with 5xx HTTP errors — rate
+ * limiting and mid-session disconnects are not penalised, and our own relays
+ * ([RelayConfig.isOwn]) are never marked.
  */
 class RelayHealthTracker(
     private val context: Context,
-    pubkeyHex: String?
+    pubkeyHex: String?,
+    private val now: () -> Long = System::currentTimeMillis
 ) {
     companion object {
         private const val TAG = "RelayHealthTracker"
         private const val MAX_SESSION_HISTORY = 10
         private const val MIN_SESSION_DURATION_MS = 30_000L
-        private const val BAD_RELAY_EXPIRY_MS = 24 * 60 * 60 * 1000L // 24 hours
+        internal const val BAD_RELAY_EXPIRY_MS = 60 * 60 * 1000L // 1 hour
+
+        /** This many server errors within [SERVER_ERROR_WINDOW_MS] mark a relay bad. */
+        internal const val SERVER_ERROR_LIMIT = 3
+        internal const val SERVER_ERROR_WINDOW_MS = 10 * 60 * 1000L
+
+        /**
+         * Errors closer together than this count once. [Relay] tries again every three seconds,
+         * so without it a restart of ten seconds would already be three errors.
+         */
+        internal const val SERVER_ERROR_SPACING_MS = 30_000L
 
         private fun prefsName(pubkeyHex: String?): String =
             if (pubkeyHex != null) "wisp_relay_health_$pubkeyHex" else "wisp_relay_health"
@@ -67,6 +79,11 @@ class RelayHealthTracker(
     private val _badRelays = mutableMapOf<String, Long>()
     /** URL → human-readable reason why the relay was marked bad. */
     private val _badRelayReasons = mutableMapOf<String, String>()
+    /** URL → times of the server errors that count, at most [SERVER_ERROR_WINDOW_MS] old. */
+    private val serverErrors = mutableMapOf<String, List<Long>>()
+
+    /** Whether a mark has run out since [takeEndedMark]. The pool doesn't have that relay back yet. */
+    @Volatile private var markEnded = false
 
     var onBadRelaysChanged: (() -> Unit)? = null
 
@@ -121,12 +138,19 @@ class RelayHealthTracker(
     }
 
     /**
-     * Mark a relay bad immediately due to a 5xx server error.
+     * Count a 5xx server error, which often only means that the relay is restarting. The relay
+     * is marked bad when they go on.
      */
     @Synchronized
     fun onServerError(url: String, httpCode: Int) {
-        if (url in _badRelays) return
-        _badRelays[url] = System.currentTimeMillis()
+        if (RelayConfig.isOwn(url) || isBad(url)) return
+        val at = now()
+        val counted = serverErrors[url].orEmpty().filter { at - it in 0..SERVER_ERROR_WINDOW_MS }
+        if (counted.isNotEmpty() && at - counted.last() < SERVER_ERROR_SPACING_MS) return
+        serverErrors[url] = counted + at
+        if (counted.size + 1 < SERVER_ERROR_LIMIT) return
+        serverErrors.remove(url)
+        _badRelays[url] = at
         _badRelayReasons[url] = "Server error HTTP $httpCode"
         onBadRelaysChanged?.invoke()
         saveToPrefs()
@@ -179,31 +203,47 @@ class RelayHealthTracker(
 
     // -- Query --
 
+    @Synchronized
     fun isBad(url: String): Boolean {
         val markedAt = _badRelays[url] ?: return false
-        if (System.currentTimeMillis() - markedAt > BAD_RELAY_EXPIRY_MS) {
+        if (now() - markedAt > BAD_RELAY_EXPIRY_MS) {
             _badRelays.remove(url)
             _badRelayReasons.remove(url)
             sessionHistory.remove(url)
+            markEnded = true
             Log.d(TAG, "Bad relay expired, giving second chance: $url")
             return false
         }
         return true
     }
 
+    @Synchronized
     fun getBadRelays(): Set<String> {
-        val now = System.currentTimeMillis()
+        val now = now()
         val expired = _badRelays.filter { now - it.value > BAD_RELAY_EXPIRY_MS }.keys
         for (url in expired) {
             _badRelays.remove(url)
             _badRelayReasons.remove(url)
             sessionHistory.remove(url)
+            markEnded = true
             Log.d(TAG, "Bad relay expired: $url")
         }
         return _badRelays.keys.toSet()
     }
 
+    /** True when a mark has run out and the pool wasn't rebuilt since. */
+    @Synchronized
+    fun hasEndedMark(): Boolean {
+        getBadRelays() // drops the marks that have run out
+        return markEnded
+    }
+
+    /** [hasEndedMark], for the caller that now rebuilds the pool. */
+    @Synchronized
+    fun takeEndedMark(): Boolean = hasEndedMark().also { markEnded = false }
+
     fun clearBadRelay(url: String) {
+        serverErrors.remove(url)
         if (_badRelays.remove(url) != null) {
             _badRelayReasons.remove(url)
             sessionHistory.remove(url)
@@ -264,15 +304,19 @@ class RelayHealthTracker(
 
     // -- Account management --
 
+    @Synchronized
     fun clear() {
         activeSessions.clear()
         sessionHistory.clear()
         lifetimeStats.clear()
         _badRelays.clear()
         _badRelayReasons.clear()
+        serverErrors.clear()
+        markEnded = false
         prefs.edit().clear().apply()
     }
 
+    @Synchronized
     fun reload(pubkeyHex: String?) {
         clear()
         prefs = context.getSharedPreferences(prefsName(pubkeyHex), Context.MODE_PRIVATE)
@@ -334,14 +378,17 @@ class RelayHealthTracker(
     private fun loadFromPrefs() {
         // Bad relays with timestamps (v2 format: "url\ttimestamp" per line)
         val badRelaysV2 = prefs.getString("bad_relays_v2", null)
-        val now = System.currentTimeMillis()
+        val now = now()
         if (!badRelaysV2.isNullOrBlank()) {
             for (line in badRelaysV2.split("\n")) {
                 val parts = line.split("\t", limit = 2)
                 if (parts.size == 2) {
                     val url = parts[0]
                     val ts = parts[1].toLongOrNull() ?: now
-                    if (now - ts <= BAD_RELAY_EXPIRY_MS) {
+                    if (RelayConfig.isOwn(url)) {
+                        // Marked by an earlier version, which didn't leave our own relays out.
+                        Log.d(TAG, "Ignoring saved mark for our own relay: $url")
+                    } else if (now - ts <= BAD_RELAY_EXPIRY_MS) {
                         _badRelays[url] = ts
                     } else {
                         Log.d(TAG, "Skipping expired bad relay on load: $url")
@@ -408,7 +455,7 @@ class RelayHealthTracker(
         }
 
         if (_badRelays.isNotEmpty()) {
-            Log.d(TAG, "Loaded ${_badRelays.size} bad relays (24h expiry), ${lifetimeStats.size} relay stats")
+            Log.d(TAG, "Loaded ${_badRelays.size} bad relays, ${lifetimeStats.size} relay stats")
         }
     }
 }

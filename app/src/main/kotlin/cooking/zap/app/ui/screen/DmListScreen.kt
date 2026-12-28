@@ -1,6 +1,7 @@
 package cooking.zap.app.ui.screen
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,6 +20,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChatBubble
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -80,6 +84,9 @@ fun DmListScreen(
     inboxNotice: InboxMover.Notice = InboxMover.Notice.Hidden,
     onMoveInbox: () -> Unit = {},
     onHideInboxNotice: () -> Unit = {},
+    waiting: WaitingItems = WaitingItems.NONE,
+    canOpenWaiting: Boolean = true,
+    onOpenWaiting: () -> Unit = {},
     onGroupRoom: (relayUrl: String, groupId: String) -> Unit = { _, _ -> }
 ) {
     val conversations by viewModel.conversationList.collectAsState()
@@ -139,8 +146,9 @@ fun DmListScreen(
                 .padding(padding)
         ) {
             when (selectedTab) {
-                0 -> DmListContent(conversations, eventRepo, onConversation) {
+                0 -> DmListContent(conversations, eventRepo, waiting, onConversation) {
                     InboxNotice(inboxNotice, onMoveInbox, onHideInboxNotice)
+                    if (waiting == WaitingItems.NEED_APPROVAL) WaitingItemsNotice(canOpenWaiting, onOpenWaiting)
                 }
                 else -> RoomsTab(
                     groupListViewModel = groupListViewModel,
@@ -157,14 +165,20 @@ fun DmListScreen(
 private fun DmListContent(
     conversations: List<DmConversation>,
     eventRepo: EventRepository,
+    waiting: WaitingItems,
     onConversation: (DmConversation) -> Unit,
     notice: @Composable () -> Unit
 ) {
     // The notice scrolls with the rest: with large text it can be taller than the screen. Its
     // item is never empty, or the list would stay at the first conversation when it appears.
     LazyColumn(modifier = Modifier.fillMaxSize()) {
-        item(key = "notice") { Box(Modifier.heightIn(min = 1.dp)) { notice() } }
-        if (conversations.isEmpty()) item(key = "empty") { NoConversations() }
+        item(key = "notice") { Column(Modifier.heightIn(min = 1.dp)) { notice() } }
+        if (waiting == WaitingItems.OPENING) {
+            item(key = "opening") {
+                Box(Modifier.fillMaxWidth().padding(16.dp), Alignment.Center) { CircularProgressIndicator(Modifier.size(24.dp)) }
+            }
+        }
+        if (conversations.isEmpty() && waiting == WaitingItems.NONE) item(key = "empty") { NoConversations() }
         items(items = conversations, key = { it.conversationKey }, contentType = { "conversation" }) { convo ->
             ConversationRow(
                 convo = convo,
@@ -172,6 +186,19 @@ private fun DmListContent(
                 onClick = { onConversation(convo) }
             )
             HorizontalDivider(color = MaterialTheme.colorScheme.outline, thickness = 0.5.dp)
+        }
+    }
+}
+
+/** Private items a signer app hasn't opened yet: messages, but also private replies and reactions. */
+enum class WaitingItems { NONE, OPENING, NEED_APPROVAL }
+
+@Composable
+private fun WaitingItemsNotice(enabled: Boolean, onOpen: () -> Unit) {
+    Card(Modifier.fillMaxWidth().padding(16.dp)) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(R.string.signer_items_waiting), style = MaterialTheme.typography.bodyMedium)
+            Button(onClick = onOpen, enabled = enabled) { Text(stringResource(R.string.signer_items_open)) }
         }
     }
 }
