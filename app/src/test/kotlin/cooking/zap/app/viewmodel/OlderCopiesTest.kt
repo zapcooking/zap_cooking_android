@@ -22,7 +22,6 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -43,6 +42,7 @@ import org.junit.rules.Timeout
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class OlderCopiesTest {
+    private val ownWork = OwnWork(this)
     @get:Rule val limit: Timeout = Timeout.seconds(180)
 
     private val relays = FakeRelays()
@@ -60,7 +60,7 @@ class OlderCopiesTest {
         phones.forEach { it.close() }
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private fun fresh() {
@@ -81,7 +81,7 @@ class OlderCopiesTest {
 
     private fun signer() = Keys.generate().let { LocalSigner(it.privkey, it.pubkey) }
     private fun phone(me: LocalSigner = signer(), storage: PhoneStorage = PhoneStorage()) =
-        OwnListsPhone(relays, me, storage, dir).also { phones += it }
+        OwnListsPhone(relays, me, storage, dir).also { phones += it; ownWork.of("OwnListsPhone", it.scope) }
     private fun OwnListsPhone.restarted(): OwnListsPhone = close().let { phone(me, storage) }
 
     private fun have(event: NostrEvent, on: String = "*") = event.also { relays.events += on to it }
@@ -617,7 +617,7 @@ class OlderCopiesTest {
     @Test fun `the room list waits until the rooms were compared`() = runBlocking {
         val phone = withRooms()
         haveRooms(phone, "pie")
-        val vm = GroupListViewModel(phone.app)
+        val vm = ownWork.of(GroupListViewModel(phone.app))
         vm.init(phone.groups, relays.pool, pubkey = phone.pubkey, ownLists = phone.own)
         relays.all = Mode.SILENT
         assertTrue(vm.silentJoin(host, "bread", phone.me))

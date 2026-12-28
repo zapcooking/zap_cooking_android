@@ -38,7 +38,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -77,6 +76,7 @@ import java.util.concurrent.ConcurrentHashMap
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlannerLoadTest {
+    private val ownWork = OwnWork(this)
     private val week = "2026-W29"
     private val dTag = "mealplan-$week"
 
@@ -273,7 +273,7 @@ class PlannerLoadTest {
         viewModels.forEach { it.clear() }
         if (::pool.isInitialized) pool.updateRelays(emptyList())
         server.shutdown()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private fun connect() = runBlocking {
@@ -305,7 +305,7 @@ class PlannerLoadTest {
     private fun planner(deleted: DeletedEventsRepository = deletedEventsForTest()): PlannerViewModel {
         if (!::pool.isInitialized) connect()
         repo = plannerRepository(deleted)
-        return PlannerViewModel().also { vm ->
+        return ownWork.of(PlannerViewModel()).also { vm ->
             viewModels += vm
             bind(vm)
         }

@@ -3,7 +3,6 @@ package cooking.zap.app.viewmodel
 import android.app.Application
 import android.content.SharedPreferences
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
 import cooking.zap.app.db.EventEntity
 import cooking.zap.app.db.toNostrEvent
 import cooking.zap.app.fresh.FreshFeedWiring
@@ -41,7 +40,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -61,6 +59,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class AppBlockedAccountsTest {
+    private val ownWork = OwnWork(this)
     private val spam = MuteRepository.APP_BLOCKED_PUBKEYS.first()
     private val cook = "c".repeat(64)
     private val now = System.currentTimeMillis() / 1000 - 1000
@@ -82,15 +81,14 @@ class AppBlockedAccountsTest {
     @Before fun up() = Dispatchers.setMain(Dispatchers.Unconfined)
 
     /** Closed after each test, so a screen's timers can't go off during a later one. */
-    private val screens = mutableListOf<ViewModel>()
-    private fun <T : ViewModel> opened(screen: T) = screen.also { screens += it }
+    private fun <T : ViewModel> opened(screen: T) = ownWork.of(screen)
 
     @After fun down() {
-        screens.forEach { it.viewModelScope.cancel() }
-        scope.cancel()
+        ownWork.of("scope", scope)
+        ownWork.cancel()
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private var made = 0

@@ -24,7 +24,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -36,6 +35,7 @@ import org.junit.Test
 /** Plan with Cheffy on saved recipes, through the real repositories and relay pool. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class CheffySavedRecipesTest {
+    private val ownWork = OwnWork(this)
     private val keys = Keys.generate()
     private val me = keys.pubkey.toHex()
     private val cook = "cd".repeat(32)
@@ -60,9 +60,10 @@ class CheffySavedRecipesTest {
 
     @After
     fun down() {
-        scope.cancel()
+        ownWork.of("scope", scope)
+        ownWork.cancel()
         relays.close()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private fun coord(dTag: String) = "30023:$cook:$dTag"
@@ -133,7 +134,7 @@ class CheffySavedRecipesTest {
 
     /** Plans dinners without pasta. Returns the recipes it would send, or else the message it shows. */
     private fun planWithoutPasta(): Pair<List<String>, String> = runBlocking {
-        val cheffy = CheffyPlanViewModel()
+        val cheffy = ownWork.of(CheffyPlanViewModel())
         cheffy.open("2026-W29", signedIn = true, readOnly = false)
         cheffy.setSource(RecipeSource.SAVED)
         cheffy.setExcludeText("pasta")

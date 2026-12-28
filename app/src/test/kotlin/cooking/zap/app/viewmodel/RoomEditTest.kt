@@ -14,7 +14,6 @@ import cooking.zap.app.repo.GroupRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -30,6 +29,7 @@ import org.junit.Test
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RoomEditTest {
+    private val ownWork = OwnWork(this)
     private val files = HashMap<String, SharedPreferences>()
     private val app = object : Application() {
         override fun getSharedPreferences(name: String, mode: Int) = files.getOrPut(name) { FakeSharedPreferences() }
@@ -47,13 +47,13 @@ class RoomEditTest {
         Dispatchers.setMain(UnconfinedTestDispatcher())
         relays = FakeRelays()
         relays.takes = { _, _ -> true }
-        vm = GroupListViewModel(app)
+        vm = ownWork.of(GroupListViewModel(app))
     }
 
     @After fun stop() {
         vm.reset()
         relays.close()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private fun repo() = GroupRepository(app, me)

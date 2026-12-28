@@ -133,7 +133,7 @@ internal class OwnListsPhone(
     val storage: PhoneStorage = PhoneStorage(),
     dir: File,
 ) : AutoCloseable {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val pool get() = relays.pool
     val app = object : Application() {
         override fun getSharedPreferences(name: String, mode: Int): SharedPreferences = storage.file(name)

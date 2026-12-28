@@ -3,7 +3,6 @@ package cooking.zap.app.viewmodel
 import android.app.Application
 import android.content.SharedPreferences
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
 import breez_sdk_spark.BitcoinAddressDetails
 import breez_sdk_spark.BreezSdk
 import breez_sdk_spark.GetInfoRequest
@@ -31,13 +30,10 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -56,6 +52,8 @@ import java.util.concurrent.Executors
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class WalletPreparedPaymentTest {
+    private val ownWork = OwnWork(this)
+    private val answers = Collections.synchronizedList(mutableListOf<CompletableDeferred<Boolean>>())
     private val main = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
     private val files = HashMap<String, SharedPreferences>()
     private val app = object : Application() {
@@ -144,14 +142,10 @@ class WalletPreparedPaymentTest {
     }
 
     @After fun down() {
-        // What a payment still does after its result has to end before the main thread is taken away.
-        // An answer the test never gave is not waited for.
-        runBlocking {
-            val job = vm.viewModelScope.coroutineContext.job
-            withTimeoutOrNull(1_000) { job.children.forEach { it.join() } }
-            job.cancel()
-        }
-        Dispatchers.resetMain()
+        ownWork.of(vm)
+        ownWork.cancel()
+        answers.forEach { it.complete(false) } // the ones a test never gave
+        ownWork.endThenResetMain()
         main.close()
     }
 
@@ -513,7 +507,7 @@ class WalletPreparedPaymentTest {
     /** Long enough for something that shouldn't happen to happen. */
     private suspend fun settle() = delay(150)
 
-    private fun hold(what: String) = CompletableDeferred<Boolean>().also { spark.held[what] = it }
+    private fun hold(what: String) = CompletableDeferred<Boolean>().also { spark.held[what] = it; answers += it }
 
     /** What the confirm page does when it opens. */
     private suspend fun open(invoice: String) = ui {

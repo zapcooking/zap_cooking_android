@@ -10,7 +10,6 @@ import cooking.zap.app.repo.GroupRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -27,6 +26,7 @@ import org.junit.Test
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RoomOffPhoneTest {
+    private val ownWork = OwnWork(this)
     private val host = "rooms.example.com"
     private val url = "wss://$host"
     private val relays = FakeRelays()
@@ -54,12 +54,12 @@ class RoomOffPhoneTest {
         phone.close()
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private fun start(storage: PhoneStorage) {
-        phone = OwnListsPhone(relays, signer, storage, dir)
-        vm = GroupListViewModel(phone.app)
+        phone = OwnListsPhone(relays, signer, storage, dir).also { ownWork.of("OwnListsPhone", it.scope) }
+        vm = ownWork.of(GroupListViewModel(phone.app))
         vm.roomChangesOn = { RoomChanges(it, connectMs = 300) }
         vm.init(phone.groups, relays.pool, pubkey = signer.pubkeyHex)
     }

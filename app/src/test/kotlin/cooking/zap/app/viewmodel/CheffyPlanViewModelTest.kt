@@ -11,7 +11,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -22,6 +21,7 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CheffyPlanViewModelTest {
+    private val ownWork = OwnWork(this)
 
     private val dispatcher = UnconfinedTestDispatcher()
     private val W29 = "2026-W29"
@@ -32,7 +32,7 @@ class CheffyPlanViewModelTest {
     @Before
     fun setUp() {
         Dispatchers.setMain(dispatcher)
-        vm = CheffyPlanViewModel()
+        vm = ownWork.of(CheffyPlanViewModel())
         signer = FakeNip98Signer(pk)
         vm.open(W29, signedIn = true, readOnly = false)
     }
@@ -40,7 +40,7 @@ class CheffyPlanViewModelTest {
     @After
     fun tearDown() {
         vm.cancelInFlight()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     @Test
@@ -202,7 +202,7 @@ class CheffyPlanViewModelTest {
             vm.state.value.coverageNote,
         )
 
-        val planner = PlannerViewModel()
+        val planner = ownWork.of(PlannerViewModel())
         planner.seedWeekForTest(W29, PlannerWeekState.Empty(Schema.createEmptyMealPlan(W29)))
         assertTrue(vm.apply(planner))
         assertEquals(1, planner.scheduledSaveCount)
@@ -214,7 +214,7 @@ class CheffyPlanViewModelTest {
         val meals = listOf(meal("mon", "dinner", "Salmon"), meal("tue", "dinner", "Pasta"))
         vm.applyResult(MealPlanResult.Ok(meals), mealSlots = listOf("dinner"), requested = 2)
 
-        val planner = PlannerViewModel()
+        val planner = ownWork.of(PlannerViewModel())
         // Unknown week → applyGeneratedPlan returns false.
         assertFalse(vm.apply(planner))
         assertEquals(0, planner.scheduledSaveCount)
