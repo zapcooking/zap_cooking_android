@@ -241,6 +241,27 @@ internal class FakeRelays : AutoCloseable {
 }
 
 /**
+ * A relay that drops the connection at the first event, asks for a login at the next one, and is
+ * like any other after that.
+ */
+internal class DropsThenWantsLogin {
+    private val events = ConcurrentHashMap<String, Int>()
+
+    /** Whether this was all the relay does with it. */
+    fun hears(webSocket: WebSocket, url: String, eventId: String): Boolean = when (events.merge(url, 1, Int::plus)) {
+        1 -> { webSocket.cancel(); true }
+        2 -> {
+            webSocket.send("""["AUTH","challenge of $url"]""")
+            webSocket.send("""["OK","$eventId",false,"auth-required: log in first"]""")
+        }
+        else -> false
+    }
+
+    /** How many events every one of [urls] was sent. */
+    fun heard(urls: List<String>) = urls.map { events[it] ?: 0 }
+}
+
+/**
  * The app's relay lists, on an empty phone that knows only [author]'s: the default relays.
  *
  * @param unchecked the relay on a list an earlier version saved for [author] without checking it.

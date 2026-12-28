@@ -184,10 +184,16 @@ class SendAgainTest {
     @Test fun `one that sent the connection away isn't tried again`() {
         relays.modes[inbox] = Mode.DOWN
         relays.downCode = 403
+        relays.connectMs = 500
         pool.sendToRelayOrEphemeral(url(inbox), ClientMessage.event(event("for a friend")), write = true)
+        val left = relay(inbox)
         until("end") { pool.getEphemeralCount() == 0 }
         relays.modes.remove(inbox)
-        Thread.sleep(4_000)
+        // The try it may have planned already. Here it doesn't wait until the relay may be tried again.
+        Thread.sleep(200)
+        left.cooldownUntil = 0
+        left.connect()
+        Thread.sleep(2_000)
         assertEquals(emptyList<String>(), arrivals(inbox))
         assertFalse("nor a connection nobody holds", inbox in relays.connections)
     }
