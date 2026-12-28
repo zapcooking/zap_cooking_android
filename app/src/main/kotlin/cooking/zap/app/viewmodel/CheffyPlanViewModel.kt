@@ -219,21 +219,11 @@ class CheffyPlanViewModel : ViewModel() {
             return
         }
 
-        enterWorking()
-        val discovered = try {
-            discover(s.source, pk)
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            applyResult(MealPlanResult.Failed(NETWORK_ERROR_FALLBACK), s.mealSlots, requested = 0)
-            return
-        }
-
         val maxMinutes = s.maxMinutesText.trim().toIntOrNull()?.takeIf { it > 0 }
         val servings = s.servingsText.trim().toIntOrNull()?.takeIf { it > 0 }
         val exclude = MealPlanGeneration.parseExcludeIngredientsInput(s.excludeText)
-        val filtered = MealPlanGeneration.filterRecipeCandidates(
-            discovered.candidates.map { it.recipe },
+        fun fitting(found: MealPlanCandidates.Discovery) = MealPlanGeneration.filterRecipeCandidates(
+            found.candidates.map { it.recipe },
             MealPlanGeneration.FilterCandidatesOptions(
                 maxMinutes = maxMinutes,
                 excludeIngredients = exclude,
@@ -241,6 +231,25 @@ class CheffyPlanViewModel : ViewModel() {
                 mealSlots = s.mealSlots,
             ),
         )
+
+        enterWorking()
+        val discovered: MealPlanCandidates.Discovery
+        val filtered: List<MealPlanGeneration.RecipeCandidate>
+        try {
+            val first = discover(s.source, pk)
+            val fits = fitting(first)
+            // Before saying none match, make sure relays don't have a newer saved list. An
+            // incomplete search doesn't say that, so it needs no second wait.
+            val ask = first.askRelays.takeIf { fits.isEmpty() && !first.incomplete }
+            discovered = ask?.invoke() ?: first
+            filtered = if (ask == null) fits else fitting(discovered)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            applyResult(MealPlanResult.Failed(NETWORK_ERROR_FALLBACK), s.mealSlots, requested = 0)
+            return
+        }
+
         runCatching {
             Log.i(
                 TAG,

@@ -431,6 +431,8 @@ class RecipeRepository(
             relayPool.unwatchSubscription(subId)
             subManager.closeSubscription(subId)
         }
+        // A slow relay may still answer now, so the collector must have stopped before this reads.
+        collector.join()
         // Canonical-pick across formats (and across relay duplicates within one).
         val winner = dedupeAcrossFormats(matches) { RecipeFormats.rankOf(it) }.firstOrNull()
         return winner?.let { RecipeFormats.forEvent(it)?.parse(it) }
@@ -508,10 +510,15 @@ class RecipeRepository(
         var answered = false
         val answers = relayPool.watchSubscription(subId)
         val asked = readRelays().filter { relayPool.askRelay(it, subId, listOf(filter)) }.toSet()
+        var found = false
         try {
             if (asked.isNotEmpty()) {
-                subManager.awaitEachDone(answers, asked, timeoutMs = 8_000, settleMs = NEWER_VERSION_MS, wanted = isWanted)
-                delay(EOSE_GRACE_MS)
+                subManager.awaitEachDone(answers, asked, timeoutMs = 8_000, settleMs = NEWER_VERSION_MS) { event ->
+                    isWanted(event).also { if (it) found = true }
+                }
+                // Once it came, the others have had their time to send a newer version. The collector
+                // runs on its own: let it keep an event that came just before the end.
+                delay(if (found) 200 else EOSE_GRACE_MS)
             }
         } finally {
             collector.cancel()
@@ -520,6 +527,8 @@ class RecipeRepository(
             answer.cancel()
             subManager.closeSubscription(subId)
         }
+        // A silent relay may still answer now, so the collector must have stopped before this reads.
+        collector.join()
 
         if (matches.isEmpty() && !answered) onNoAnswer()
         return dedupeNewestPerCoordinate(matches).firstOrNull()
