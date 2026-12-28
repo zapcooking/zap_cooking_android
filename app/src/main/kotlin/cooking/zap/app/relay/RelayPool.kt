@@ -184,6 +184,9 @@ class RelayPool {
         relayIndex[url]?.repeatChallenge()
     }
 
+    /** Whether the relay sent a challenge on this connection. It may not need a login for everything. */
+    fun hasAskedForLogin(url: String): Boolean = relayIndex[url]?.lastChallenge != null
+
     /** Whatever login was sent, it was for a connection that is gone, or the relay doesn't know it. */
     fun forgetLogin(url: String) {
         authenticatedRelays.remove(url)
@@ -920,10 +923,9 @@ class RelayPool {
         }
     }
 
-    /** Stop sending [message] to [url], also after a lost connection: whoever sent it no longer waits for an answer. */
-    fun dontSendAgain(url: String, message: String) {
-        relayIndex[url]?.forget(message)
-    }
+    /** Send [message] to [url] now or not at all, and never again. False when it wasn't sent. */
+    fun sendOnce(url: String, message: String): Boolean =
+        url !in blockedUrls && relayIndex[url]?.sendOnce(message) == true
 
     /** Follow [message], which is about to be sent: a relay without a connection keeps it for later. */
     fun followQueued(message: String): QueuedEvent = Queued(message).also { queuedEvents[message] = it }

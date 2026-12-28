@@ -166,7 +166,9 @@ class RoomChanges(
             logins.left--
             return false
         }
-        if (!required && !wantsLogin(said?.refused.orEmpty())) return true
+        // No answer in time, but a challenge: the relay can be waiting for the login before it answers.
+        val waitsForLogin = said == null && pool.hasAskedForLogin(relayUrl)
+        if (!required && !waitsForLogin && !wantsLogin(said?.refused.orEmpty())) return true
         logins.left--
         pool.askForLogin(relayUrl)
         return awaitLogin(relayUrl, connection)
@@ -190,16 +192,11 @@ class RoomChanges(
         val listening = launch(start = CoroutineStart.UNDISPATCHED) {
             answer.complete(pool.publishResults.first { it.eventId == event.id && it.relayUrl == relayUrl })
         }
-        val message = ClientMessage.event(event)
-        var sent = false
-        val result = try {
-            sent = pool.sendToRelayOrEphemeral(relayUrl, message, skipBadCheck = true)
-            if (sent) withTimeoutOrNull(answerMs) { answer.await() } else null
-        } finally {
-            listening.cancel()
-            // From here the member may hear it wasn't made, or change it back. It can't be made after that.
-            pool.dontSendAgain(relayUrl, message)
-        }
+        // Once. Sent again after a lost connection, it would come before the login, and a no to that
+        // says nothing about the first time. The relay's record does.
+        val sent = pool.sendOnce(relayUrl, ClientMessage.event(event))
+        val result = if (sent) withTimeoutOrNull(answerMs) { answer.await() } else null
+        listening.cancel()
         when {
             !sent -> RoomAnswer.NotSent
             result == null -> RoomAnswer.Unanswered

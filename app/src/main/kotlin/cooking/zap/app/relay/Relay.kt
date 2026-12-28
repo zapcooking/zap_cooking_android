@@ -283,6 +283,17 @@ class Relay(
         return sent
     }
 
+    /**
+     * Sends [message] if this relay is connected. It never waits for a connection and isn't sent again
+     * after a lost one: whoever sends it finds out in another way what came of it.
+     */
+    fun sendOnce(message: String): Boolean {
+        if (isEvent(message)) onEvent?.invoke(message)
+        val sent = synchronized(sendLock) { webSocket?.takeIf { isConnected }?.send(message) == true }
+        if (sent) onBytesSent?.invoke(config.url, message.length)
+        return sent
+    }
+
     /** Call with [sendLock] held. When the queue is full, an event takes the place of the oldest request or close. */
     private fun queue(message: String) {
         if (pendingMessages.size >= maxPendingMessages) {
