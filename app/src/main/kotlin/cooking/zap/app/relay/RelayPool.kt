@@ -924,6 +924,15 @@ class RelayPool {
         return final
     }
 
+    /** Someone tapped Try again: connect the saved relays that are down now, not after their wait. Doesn't wait for them. */
+    fun connectNow() {
+        for (relay in relays) {
+            if (relay.isConnected) continue
+            relay.resetBackoff()
+            relay.connect()
+        }
+    }
+
     /** Ensure all persistent relays are connected, reconnecting any that are down. */
     suspend fun ensureAllRelaysConnected(timeoutMs: Long = 5000): Int {
         val disconnected = relays.filter { !it.isConnected }
@@ -1255,7 +1264,7 @@ class RelayPool {
                     }
                 }
                 // Only apply cooldowns to ephemeral relays.
-                // Persistent/DM relays just use the default 3s retry in Relay.reconnect()
+                // Persistent/DM relays just use the wait in Relay.reconnect(), from 3s up,
                 // with no additional cooldown — avoids cascading delays on app resume.
                 if (isEphemeral) {
                     val cooldownMs = cooldownForFailure(failure.httpCode)
@@ -1268,7 +1277,7 @@ class RelayPool {
                     forgetLogin(relay.config.url)
                     Log.d("RelayPool", "Cooldown ${cooldownMs / 1000}s for ephemeral ${relay.config.url} (http=${failure.httpCode})")
                 } else {
-                    Log.d("RelayPool", "Failure on persistent relay ${relay.config.url} (http=${failure.httpCode}), will retry in 3s")
+                    Log.d("RelayPool", "Failure on persistent relay ${relay.config.url} (http=${failure.httpCode}), will retry")
                 }
             }
         }
@@ -1568,7 +1577,7 @@ class RelayPool {
             // A previously-used ephemeral that dropped (e.g. across a background)
             // has autoReconnect=false, so nothing re-establishes it on its own.
             // Kick a fresh connect; connect() no-ops if a handshake is already in
-            // flight and respects the Relay's own attempt-backoff cooldown.
+            // flight and respects the cooldown this pool set on the Relay.
             existing.connect()
             return existing.awaitConnected(timeoutMs)
         }
