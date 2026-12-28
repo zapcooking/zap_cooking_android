@@ -1,11 +1,13 @@
 package cooking.zap.app.viewmodel
 
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cooking.zap.app.bites.Bite
 import cooking.zap.app.bites.BiteRules
 import cooking.zap.app.bites.BitesFeed
 import cooking.zap.app.bites.BitesList
+import cooking.zap.app.bites.FreshCooks
 import cooking.zap.app.fresh.FreshReaderRules
 import cooking.zap.app.nostr.Nip71
 import cooking.zap.app.nostr.NostrEvent
@@ -17,6 +19,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -29,7 +32,15 @@ data class BitesUi(
     val answered: Boolean = false,
     /** Clips were found, also when they have all left the list since. */
     val found: Boolean = false,
-)
+    /** Some creators are still being asked about, so their clips may come. */
+    val checking: Boolean = false,
+    /** Clips are missing because we couldn't find out whether their creators are in Fresh. */
+    val lookupFailed: Boolean = false,
+    /** The cook's own clips are here, but others don't see them in the tab. Only after a clear no. */
+    val notInFresh: Boolean = false,
+) {
+    val failed: Boolean get() = ended && (!answered || lookupFailed)
+}
 
 /** The Bites screen: the feed, without what the cook muted or reported, or this phone couldn't play. */
 class BitesViewModel : ViewModel() {
@@ -42,6 +53,11 @@ class BitesViewModel : ViewModel() {
         /** What was reported on this phone. */
         val reported: StateFlow<Set<String>>,
         val hasRecipe: suspend (Nip71.Coordinate) -> Boolean,
+        /** Null: Bites is open to everyone. */
+        val cooks: FreshCooks? = null,
+        val account: () -> String? = { null },
+        /** Milliseconds, also counting while the phone sleeps. */
+        val clock: () -> Long = SystemClock::elapsedRealtime,
     )
 
     private var sources: Sources? = null
@@ -50,6 +66,13 @@ class BitesViewModel : ViewModel() {
     private val skipped = MutableStateFlow<Set<String>>(emptySet())
     private val page = MutableStateFlow(0)
     private val recipes = HashMap<String, Nip71.Coordinate>()
+
+    /** The clip on screen, or the last one that was. */
+    private val watching = MutableStateFlow<String?>(null)
+    private val creators = MutableStateFlow<Set<String>>(emptySet())
+    private var account: String? = null
+    private var here = false
+    private var leftAt = 0L
 
     private val _ui = MutableStateFlow(BitesUi())
     val ui: StateFlow<BitesUi> = _ui
@@ -62,38 +85,93 @@ class BitesViewModel : ViewModel() {
         load(retry = false)
     }
 
+    /**
+     * The tab is on screen. Coming back within an hour keeps the list and the clip; after that,
+     * or for another account, Bites starts over.
+     */
+    fun visit(from: Sources) {
+        val who = from.account()
+        val same = sources != null && who == account
+        if (here && same) return
+        val away = if (here || sources == null) 0 else from.clock() - leftAt
+        here = true
+        viewModelScope.launch { from.refreshHidden() }
+        if (same && away < FreshCooks.HOUR_MS) {
+            askAgain()
+            return
+        }
+        sources = from
+        account = who
+        load(retry = false)
+    }
+
+    /** The tab isn't on screen anymore, whatever is in front of it. */
+    fun leave() {
+        if (!here) return
+        here = false
+        leftAt = sources?.clock?.invoke() ?: 0L
+    }
+
+    /** Where the clip that was on screen is now. Null when it's gone, or there was none. */
+    fun lastPage(): Int? = _ui.value.bites.indexOfFirst { it.key == watching.value }.takeIf { it >= 0 }
+
+    /** After a failure. Clips that are already here stay. */
+    fun tryAgain() {
+        if (_ui.value.let { it.answered && it.bites.isNotEmpty() }) {
+            sources?.cooks?.forgetFailures()
+            askAgain()
+        } else load()
+    }
+
+    private fun askAgain() {
+        val cooks = sources?.cooks ?: return
+        viewModelScope.launch { cooks.check(creators.value) }
+    }
+
     /** Start over. [retry]: the cook asked for it, so relays that just failed are tried too. */
     fun load(retry: Boolean = true) {
         val from = sources ?: return
         feed?.stop()
         reading?.cancel()
         skipped.value = emptySet()
+        watching.value = null
+        creators.value = emptySet()
+        val cooks = from.cooks?.also { it.startOver() }
         _ui.value = BitesUi()
         val feed = from.feed(viewModelScope, retry).also { feed = it }
         reading = viewModelScope.launch {
             launch {
-                combine(feed.state, skipped, from.rulesChanged.onStart { emit(Unit) }, from.reported) { state, gone, _, reported ->
+                val limit = combine(cooks?.answers ?: flowOf(emptyMap<String, FreshCooks.Answer>()), watching, ::Pair)
+                combine(feed.state, skipped, from.rulesChanged.onStart { emit(Unit) }, from.reported, limit) { state, gone, _, reported, (answers, watched) ->
                     val rules = from.rules()
-                    BitesUi(
-                        bites = state.bites.filter {
-                            it.key !in gone && !BitesList.isMuted(it.event, rules) && !it.event.isIn(reported)
-                        },
+                    val kept = state.bites.filter {
+                        it.key !in gone && !BitesList.isMuted(it.event, rules) && !it.event.isIn(reported)
+                    }
+                    val by: Set<String> = if (cooks == null) emptySet() else kept.mapTo(HashSet()) { it.event.pubkey }
+                    val ui = BitesUi(
+                        bites = kept,
                         ended = state.done && !state.loading,
                         answered = state.answered,
                         found = state.bites.isNotEmpty(),
                     )
-                }.collect { _ui.value = it }
+                    (if (cooks == null) ui else ui.onlyFresh(by, answers, from.account(), watched, someHidden = kept.size < state.bites.size)) to by
+                }.collect { (ui, asked) ->
+                    _ui.value = ui
+                    creators.value = asked
+                }
             }
+            if (cooks != null) launch { creators.collect { cooks.check(it) } }
             while (true) {
-                combine(_ui, page) { ui, page -> !ui.ended && ui.bites.size - page < AHEAD }.first { it }
+                combine(_ui, page) { ui, page -> !ui.ended && !ui.checking && ui.bites.size - page < AHEAD }.first { it }
                 feed.more(AHEAD).join()
             }
         }
     }
 
     /** The clip on screen, so the next ones are read in time. */
-    fun showing(index: Int) {
+    fun showing(index: Int, key: String? = null) {
         page.value = index
+        watching.value = key
     }
 
     /** This clip doesn't play here, or is too long. It stays out until Bites starts over. */
@@ -113,4 +191,31 @@ class BitesViewModel : ViewModel() {
     private companion object {
         const val AHEAD = 5
     }
+}
+
+/**
+ * Only what the Bites tab shows: clips from cooks in Fresh, and the cook's own. The clip on
+ * screen stays until the cook moves on, also when its creator just left Fresh.
+ */
+private fun BitesUi.onlyFresh(
+    creators: Set<String>,
+    answers: Map<String, FreshCooks.Answer>,
+    account: String?,
+    watching: String?,
+    someHidden: Boolean,
+): BitesUi {
+    val others = creators.filter { it != account }
+    val shown = bites.filter {
+        it.event.pubkey == account || answers[it.event.pubkey] == FreshCooks.Answer.YES || it.key == watching
+    }
+    val checking = others.any { it !in answers }
+    return copy(
+        bites = shown,
+        ended = ended && !checking,
+        // Clips that aren't shown to anyone here don't count as Bites the cook has seen.
+        found = shown.isNotEmpty() || someHidden,
+        checking = checking,
+        lookupFailed = others.any { answers[it] == FreshCooks.Answer.FAILED },
+        notInFresh = account != null && answers[account] == FreshCooks.Answer.NO,
+    )
 }

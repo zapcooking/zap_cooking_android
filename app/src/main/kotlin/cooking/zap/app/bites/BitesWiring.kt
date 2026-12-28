@@ -1,6 +1,7 @@
 package cooking.zap.app.bites
 
 import android.content.Context
+import cooking.zap.app.FeatureFlags
 import cooking.zap.app.fresh.FreshFeedWiring
 import cooking.zap.app.nostr.Nip71
 import cooking.zap.app.nostr.Nip89
@@ -101,7 +102,8 @@ object BitesWiring {
     fun seenOn(app: FeedViewModel, clip: NostrEvent, hint: String? = null): List<String> =
         listOfNotNull(hint) + relaysInLink(clip.id) + app.eventRepo.getEventRelays(clip.id)
 
-    fun sources(context: Context, app: FeedViewModel): BitesViewModel.Sources {
+    /** @param freshOnly only clips from cooks in Fresh, and the cook's own. */
+    fun sources(context: Context, app: FeedViewModel, freshOnly: Boolean = FeatureFlags.BITES_TAB_ENABLED): BitesViewModel.Sources {
         val hidden = hiddenList(context, app)
         return BitesViewModel.Sources(
             feed = { scope, retry -> BitesFeed(scope, PoolBiteRelays(app.relayPool, retry), hidden.hidden, deleted = deleted) },
@@ -110,12 +112,22 @@ object BitesWiring {
             rulesChanged = FreshFeedWiring.rulesChanged(app.muteRepo),
             reported = app.reporter.reported.hidden,
             hasRecipe = { hasRecipe(app.recipeRepo, it) },
+            cooks = if (freshOnly) freshCooks(context) else null,
+            account = app::getUserPubkey,
         )
     }
 
     /** Found, tagged as a recipe, and not one we hide. */
     suspend fun hasRecipe(recipes: RecipeRepository, recipe: Nip71.Coordinate): Boolean =
         recipes.requestRecipe(recipe.pubkey, recipe.dTag) != null
+
+    private var cooks: FreshCooks? = null
+
+    @Synchronized
+    private fun freshCooks(context: Context) = cooks ?: FreshCooks(
+        context.applicationContext.getSharedPreferences("bites_fresh_cooks", Context.MODE_PRIVATE),
+        FreshLookup()::ask,
+    ).also { cooks = it }
 
     /** One for the app, so a list fetched while Bites is open reaches the feed on screen. */
     private var list: HiddenBitesList? = null

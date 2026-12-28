@@ -2114,6 +2114,12 @@
     <string name="bites_page_deleted">This Bite was deleted.</string>
     <string name="bites_page_deleted_by_creator">This Bite was deleted by its creator.</string>
     <!-- For screen readers, when a clip has no title. -->
+    <!-- Seen only by a creator whose clips aren't in the Bites tab for others. Never says why. -->
+    <string name="bites_not_in_fresh">Not in everyone\'s Bites yet</string>
+    <!-- One of these two, depending on whether the website shows only cooks in Fresh. -->
+    <string name="bites_not_in_fresh_link">The Bites tab shows clips from cooks in Fresh, and you aren\'t in Fresh yet. Anyone with the link can still watch this one.</string>
+    <string name="bites_not_in_fresh_website">The Bites tab in the app shows clips from cooks in Fresh, and you aren\'t in Fresh yet. People can still see this one in Bites on zap.cooking, or with the link.</string>
+    <string name="bites_ask_to_join">Ask to join Fresh</string>
     <string name="bites_video_by">Video by %1$s</string>
     <string name="bites_loading">Loading</string>
     <!-- Making a Bite. The same words as on the iPhone. -->

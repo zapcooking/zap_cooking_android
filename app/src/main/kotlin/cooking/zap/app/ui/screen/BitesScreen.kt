@@ -36,11 +36,14 @@ import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.IosShare
 import androidx.compose.material.icons.outlined.Restaurant
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -57,6 +60,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
@@ -72,6 +76,7 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
+import cooking.zap.app.FeatureFlags
 import cooking.zap.app.R
 import cooking.zap.app.bites.Bite
 import cooking.zap.app.bites.BiteRules
@@ -95,6 +100,18 @@ import cooking.zap.app.ui.component.shareBite
 import cooking.zap.app.viewmodel.BitesViewModel
 import kotlinx.coroutines.flow.map
 
+/** What's different when Bites is a tab: the cook's picture instead of the back arrow, and more ways to leave. */
+class BitesTab(
+    val picture: String?,
+    val onOpenDrawer: () -> Unit,
+    /** Something is in front of the clips, such as the side menu. */
+    val covered: Boolean,
+    /** Goes up each time the tab is tapped while it's on screen. */
+    val tapped: Int,
+    /** For a cook who isn't in Fresh. Null until asking to join exists: then there's no button. */
+    val onAskToJoin: (() -> Unit)?,
+)
+
 /** Short cooking clips, newest first, one to a screen. */
 @Composable
 fun BitesScreen(
@@ -109,6 +126,8 @@ fun BitesScreen(
     onDelete: ((Bite) -> Unit)?,
     /** Null for an account that can only read. */
     studio: BiteStudio? = null,
+    /** Set when Bites is a tab. */
+    tab: BitesTab? = null,
 ) {
     val context = LocalContext.current
     val ui by viewModel.ui.collectAsState()
@@ -116,11 +135,13 @@ fun BitesScreen(
     val muted by PipController.globalMuted.collectAsState()
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val making = studio?.isOpen == true
-    val onScreen = lifecycle.isAtLeast(Lifecycle.State.RESUMED) && !making
+    val onScreen = lifecycle.isAtLeast(Lifecycle.State.RESUMED) && !making && tab?.covered != true
     val profileVersion by eventRepo.profileVersion.collectAsState()
 
     val keys = ui.bites.map { it.key }
-    val pager = rememberPagerState { ui.bites.size + 1 }
+    // Back on the tab: the clip that was on screen, also when others came or went meanwhile.
+    val lastPage = remember { if (tab == null) null else viewModel.lastPage() }
+    val pager = rememberPagerState(initialPage = lastPage ?: 0) { ui.bites.size + 1 }
     val page = pager.currentPage
 
     // The pager stays on the clip in view when others come or go. When that clip itself
@@ -134,8 +155,22 @@ fun BitesScreen(
             pager.requestScrollToPage(BitesList.pageAfter(before, keys, page))
         }
     }
-    LaunchedEffect(page) { viewModel.showing(page) }
-    LaunchedEffect(online) { if (online && viewModel.ui.value.let { it.ended && !it.answered }) viewModel.load() }
+    DisposableEffect(Unit) {
+        if (lastPage != null && lastPage != pager.currentPage) pager.requestScrollToPage(lastPage)
+        onDispose {}
+    }
+    val current = keys.getOrNull(page)
+    LaunchedEffect(page, current) { viewModel.showing(page, current) }
+    LaunchedEffect(online) { if (online && viewModel.ui.value.failed) viewModel.tryAgain() }
+    if (tab != null) {
+        val handled = remember { intArrayOf(tab.tapped) }
+        LaunchedEffect(tab.tapped) {
+            if (tab.tapped == handled[0]) return@LaunchedEffect
+            handled[0] = tab.tapped
+            // Offline there's nothing new to look for, and the clips that are here would be gone.
+            if (pager.currentPage > 0) pager.scrollToPage(0) else if (online) viewModel.load()
+        }
+    }
     LightStatusBarIcons()
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -150,12 +185,12 @@ fun BitesScreen(
                 EndMessage(
                     text = when {
                         !ui.ended -> null
-                        !ui.answered -> R.string.bites_load_failed
+                        ui.failed -> R.string.bites_load_failed
                         ui.found -> R.string.bites_end
                         else -> R.string.bites_empty
                     },
                     spinner = online || ui.bites.isNotEmpty(),
-                    onRetry = { viewModel.load() }.takeIf { ui.ended && !ui.answered },
+                    onRetry = viewModel::tryAgain.takeIf { ui.failed },
                 )
             } else {
                 val profile = remember(profileVersion, bite.event.pubkey) { eventRepo.getProfileData(bite.event.pubkey) }
@@ -183,6 +218,8 @@ fun BitesScreen(
                     onRecipe = recipe?.let { { onRecipeClick(it) } },
                     onBlock = { onBlock(bite.event.pubkey) }.takeIf { bite.event.pubkey != userPubkey },
                     onDelete = onDelete?.takeIf { bite.event.pubkey == userPubkey }?.let { { it(bite) } },
+                    onlyInMine = tab != null && ui.notInFresh && bite.event.pubkey == userPubkey,
+                    onAskToJoin = tab?.onAskToJoin,
                 )
             }
         }
@@ -192,7 +229,12 @@ fun BitesScreen(
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                 .padding(12.dp),
         ) {
-            BiteButton(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.cd_back), onBack)
+            if (tab == null) BiteButton(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.cd_back), onBack)
+            else {
+                IconButton(onClick = tab.onOpenDrawer, modifier = Modifier.size(48.dp).background(Color.Black.copy(alpha = 0.6f), CircleShape)) {
+                    ProfilePicture(url = tab.picture, size = 40)
+                }
+            }
             Box(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                 if (!online) {
                     Text(
@@ -202,6 +244,13 @@ fun BitesScreen(
                         modifier = Modifier
                             .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(12.dp))
                             .padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                } else if (tab != null) {
+                    Text(
+                        text = stringResource(R.string.drawer_bites),
+                        style = MaterialTheme.typography.titleMedium.copy(shadow = Shadow(Color.Black, blurRadius = 8f)),
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
                     )
                 }
             }
@@ -243,6 +292,8 @@ private fun BiteCard(
     onRecipe: (() -> Unit)?,
     onBlock: (() -> Unit)?,
     onDelete: (() -> Unit)?,
+    onlyInMine: Boolean,
+    onAskToJoin: (() -> Unit)?,
 ) {
     val event = bite.event
     val video = remember(event.id) { BiteVideo.of(event) } ?: return
@@ -268,6 +319,7 @@ private fun BiteCard(
         ) {
             // A screen reader goes through all of the text, then all of the buttons.
             Column(Modifier.weight(1f).semantics { isTraversalGroup = true }) {
+                if (onlyInMine) NotInFreshLabel(onAskToJoin)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.heightIn(min = 48.dp).clickable(onClick = onProfile),
@@ -310,6 +362,39 @@ private fun BiteCard(
         }
     }
 }
+
+/** On the cook's own clip, when others don't see it in the Bites tab. Never says why. */
+@Composable
+private fun NotInFreshLabel(onAskToJoin: (() -> Unit)?) {
+    var open by remember { mutableStateOf(false) }
+    TextButton(
+        onClick = { open = true },
+        colors = ButtonDefaults.textButtonColors(containerColor = Color.Black.copy(alpha = 0.75f), contentColor = Color.White),
+        modifier = Modifier.heightIn(min = 48.dp),
+    ) {
+        Text(stringResource(R.string.bites_not_in_fresh))
+    }
+    if (!open) return
+    AlertDialog(
+        onDismissRequest = { open = false },
+        title = { Text(stringResource(R.string.bites_not_in_fresh)) },
+        text = { Text(stringResource(notInFreshText(FeatureFlags.BITES_LIMITED_ON_WEBSITE))) },
+        confirmButton = {
+            // "Ask to join Fresh" goes here. It has to exist before the tab is switched on.
+            if (onAskToJoin != null) {
+                Button(onClick = {
+                    open = false
+                    onAskToJoin()
+                }) { Text(stringResource(R.string.bites_ask_to_join)) }
+            }
+        },
+        dismissButton = { TextButton(onClick = { open = false }) { Text(stringResource(R.string.btn_ok)) } },
+    )
+}
+
+/** Where others can still see the clip depends on the website. */
+internal fun notInFreshText(limitedOnWebsite: Boolean): Int =
+    if (limitedOnWebsite) R.string.bites_not_in_fresh_link else R.string.bites_not_in_fresh_website
 
 @Composable
 private fun Caption(text: String, active: Boolean, lines: Int, openHeight: Dp) {

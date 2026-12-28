@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Clear
@@ -135,7 +136,9 @@ fun SearchScreen(
     onAddEmojiSet: ((String, String) -> Unit)? = null,
     onRemoveEmojiSet: ((String, String) -> Unit)? = null,
     isEmojiSetAdded: ((String, String) -> Boolean)? = null,
-    nip05Repo: cooking.zap.app.repo.Nip05Repository? = null
+    nip05Repo: cooking.zap.app.repo.Nip05Repository? = null,
+    /** Null while Search is a tab. */
+    onBack: (() -> Unit)? = null,
 ) {
     val query by viewModel.query.collectAsState()
     val filter by viewModel.filter.collectAsState()
@@ -198,43 +201,52 @@ fun SearchScreen(
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Segmented tab: Recipes | People | Notes — hashtag matches render as
-                    // suggestion chips above the results in every mode (iOS parity),
-                    // never as a separate search mode.
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(50))
-                            .padding(4.dp)
-                    ) {
-                        SearchTab(
-                            label = stringResource(R.string.tab_people),
-                            icon = Icons.Default.AccountCircle,
-                            selected = filter == SearchFilter.PEOPLE,
-                            onClick = { viewModel.selectFilter(SearchFilter.PEOPLE) },
-                            modifier = Modifier.weight(1f)
-                        )
-                        SearchTab(
-                            label = stringResource(R.string.tab_notes),
-                            icon = Icons.Default.Forum,
-                            selected = filter == SearchFilter.NOTES,
-                            onClick = { viewModel.selectFilter(SearchFilter.NOTES) },
-                            modifier = Modifier.weight(1f)
-                        )
-                        SearchTab(
-                            label = stringResource(R.string.tab_recipes),
-                            icon = Icons.Default.Restaurant,
-                            selected = filter == SearchFilter.RECIPES,
-                            onClick = { viewModel.selectFilter(SearchFilter.RECIPES) },
-                            modifier = Modifier.weight(1f)
-                        )
+                    val tabs: @Composable () -> Unit = {
+                        // Segmented tab: Recipes | People | Notes — hashtag matches render as
+                        // suggestion chips above the results in every mode (iOS parity),
+                        // never as a separate search mode.
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(50))
+                                .padding(4.dp)
+                        ) {
+                            SearchTab(
+                                label = stringResource(R.string.tab_people),
+                                icon = Icons.Default.AccountCircle,
+                                selected = filter == SearchFilter.PEOPLE,
+                                onClick = { viewModel.selectFilter(SearchFilter.PEOPLE) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            SearchTab(
+                                label = stringResource(R.string.tab_notes),
+                                icon = Icons.Default.Forum,
+                                selected = filter == SearchFilter.NOTES,
+                                onClick = { viewModel.selectFilter(SearchFilter.NOTES) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            SearchTab(
+                                label = stringResource(R.string.tab_recipes),
+                                icon = Icons.Default.Restaurant,
+                                selected = filter == SearchFilter.RECIPES,
+                                onClick = { viewModel.selectFilter(SearchFilter.RECIPES) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
+                    // Opened on top of another screen, the arrow and the field come first.
+                    if (onBack == null) tabs()
 
                     // Search bar + filter toggle
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth()
                     ) {
+                        if (onBack != null) {
+                            IconButton(onClick = onBack) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.cd_back))
+                            }
+                        }
                         TextField(
                             value = query,
                             onValueChange = { new -> if (!NsecPasteGuard.blockIfNsec(query, new)) viewModel.updateQuery(new) },
@@ -274,6 +286,7 @@ fun SearchScreen(
                             )
                         }
                     }
+                    if (onBack != null) tabs()
                 }
             }
         }
