@@ -93,8 +93,7 @@ class KeepPostTextTest {
         override suspend fun nip44Encrypt(plaintext: String, peerPubkeyHex: String): String {
             asked += -1
             refusal?.let { throw it }
-            // A draft is emptied with an empty text, which a key on the phone can't encrypt.
-            return inner.nip44Encrypt(plaintext.ifEmpty { " " }, peerPubkeyHex)
+            return inner.nip44Encrypt(plaintext, peerPubkeyHex)
         }
     }
 

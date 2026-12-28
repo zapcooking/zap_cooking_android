@@ -44,7 +44,7 @@ class DraftDeletionTest {
     private val files = HashMap<String, SharedPreferences>()
     private val dir: File = kotlin.io.path.createTempDirectory("draft-deletion").toFile()
     private val app = object : Application() {
-        override fun getSharedPreferences(name: String, mode: Int) = files.getOrPut(name) { FakeSharedPreferences() }
+        override fun getSharedPreferences(name: String, mode: Int) = synchronized(files) { files.getOrPut(name) { FakeSharedPreferences() } }
         override fun getApplicationContext(): Context = this
         override fun getFilesDir(): File = dir
     }
