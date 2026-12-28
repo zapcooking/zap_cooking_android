@@ -1,9 +1,11 @@
 package cooking.zap.app.relay
 
-import android.util.LruCache
+import android.content.ContextWrapper
+import android.content.SharedPreferences
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.repo.RelayListRepository
+import cooking.zap.app.viewmodel.FakeSharedPreferences
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -32,6 +34,12 @@ internal class FakeRelays : AutoCloseable {
     /** What every relay does, unless [modes] says otherwise for that host. */
     @Volatile var all = Mode.ANSWERS
     val modes = ConcurrentHashMap<String, Mode>()
+    /** How long a host waits before it answers a request. */
+    val lateMs = ConcurrentHashMap<String, Long>()
+    /** Host to request, for everything the app asked. */
+    val asked = CopyOnWriteArrayList<Pair<String, String>>()
+    /** Host to subscription, for every request the app closed. */
+    val closed = CopyOnWriteArrayList<Pair<String, String>>()
     /** How long every relay takes to connect. */
     @Volatile var connectMs = 0L
     /** Host to event. `*` is held by every relay. */
@@ -46,11 +54,11 @@ internal class FakeRelays : AutoCloseable {
     /** Answer like a real relay: newest first, and no more than a request's `since`, `until` and `limit` allow. */
     @Volatile var pages = false
 
+    /** Relays send events of anyone, whoever was asked for. */
+    @Volatile var ignoresAuthors = false
+
     /** Host to subscription, for every request that arrived. */
     val requests = CopyOnWriteArrayList<Pair<String, String>>()
-
-    /** Host to subscription, for every request the app closed. */
-    val closed = CopyOnWriteArrayList<Pair<String, String>>()
 
     /** What answers a request again, for each one that arrived. */
     private val again = CopyOnWriteArrayList<Pair<String, () -> Unit>>()
@@ -70,6 +78,33 @@ internal class FakeRelays : AutoCloseable {
     /** Hosts that want a login before a request, and repeat one challenge per connection, like our inbox. */
     val wantsLogin = CopyOnWriteArrayList<String>()
 
+    /**
+     * Hosts that keep rooms, like our Pantry. Anyone may read what a room is and who is in it, and the
+     * messages of [publicRooms]. Asking for anything else starts a login. A change without one is refused,
+     * and that doesn't start one.
+     */
+    val keepsRooms = CopyOnWriteArrayList<String>()
+    val publicRooms = CopyOnWriteArrayList<String>()
+
+    /** Hosts that only ask for a login when something is published. */
+    val asksOnWrite = CopyOnWriteArrayList<String>()
+
+    /** What a host in [keepsRooms] or [asksOnWrite] says to a good login. Null is no answer. */
+    @Volatile var loginAnswer: Boolean? = true
+
+    /** Every login that arrived, and everything refused for the lack of one. */
+    val logins = CopyOnWriteArrayList<Pair<String, NostrEvent>>()
+    val refused = CopyOnWriteArrayList<Pair<String, NostrEvent>>()
+
+    /** Why a host didn't take an event. */
+    @Volatile var reason = ""
+
+    /** Whether the connection drops once the event is in, before the app hears about it. */
+    @Volatile var dropsAfter: (NostrEvent) -> Boolean = { false }
+
+    /** How many connections a host was asked for. */
+    val connections = CopyOnWriteArrayList<String>()
+
     private val server = MockWebServer()
     val pool: RelayPool
 
@@ -79,6 +114,7 @@ internal class FakeRelays : AutoCloseable {
                 val host = request.path!!.trim('/')
                 Thread.sleep(connectMs)
                 if (mode(host) == Mode.DOWN) return MockResponse().setResponseCode(503)
+                connections += host
                 return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                     private val challenge = "challenge-${System.nanoTime()}"
                     private var loggedIn = false
@@ -87,21 +123,37 @@ internal class FakeRelays : AutoCloseable {
                         val m = Json.parseToJsonElement(text).jsonArray
                         if (m[0].jsonPrimitive.content == "EVENT") {
                             val event = NostrEvent.fromJson(m[1].toString())
-                            published += host to event
-                            takes(host, event)?.let {
-                                if (it) events += host to event
-                                webSocket.send("""["OK","${event.id}",$it,""]""")
+                            if (!loggedIn && (host in keepsRooms || host in asksOnWrite)) {
+                                refused += host to event
+                                val why = if (host in keepsRooms) "restricted: kind ${event.kind} requires authentication on this relay" else {
+                                    webSocket.send("[\"AUTH\",\"$challenge\"]")
+                                    "auth-required: log in first"
+                                }
+                                webSocket.send("""["OK","${event.id}",false,"$why"]""")
+                                return
                             }
+                            published += host to event
+                            val taken = takes(host, event)
+                            if (taken == true) events += host to event
+                            if (dropsAfter(event)) webSocket.cancel()
+                            else if (taken != null) webSocket.send("""["OK","${event.id}",$taken,"${if (taken) "" else reason}"]""")
                         }
                         if (m[0].jsonPrimitive.content == "AUTH") {
                             val login = NostrEvent.fromJson(m[1].toString())
-                            if (listOf("challenge", challenge) in login.tags) loggedIn = true
+                            val good = listOf("challenge", challenge) in login.tags
+                            if (host in keepsRooms || host in asksOnWrite) {
+                                logins += host to login
+                                loggedIn = good && loginAnswer == true
+                                (if (good) loginAnswer else false)?.let { webSocket.send("""["OK","${login.id}",$it,""]""") }
+                            } else if (good) loggedIn = true
                         }
                         if (m[0].jsonPrimitive.content == "CLOSE") closed += host to m[1].jsonPrimitive.content
                         if (m[0].jsonPrimitive.content != "REQ") return
+                        asked += host to text
+                        lateMs[host]?.let(Thread::sleep)
                         requests += host to m[1].jsonPrimitive.content
                         again += host to { answer(webSocket, m) }
-                        if (host in wantsLogin && !loggedIn) {
+                        if (!loggedIn && (host in wantsLogin || host in keepsRooms && m.drop(2).any { isPrivate(it.jsonObject) })) {
                             webSocket.send("[\"AUTH\",\"$challenge\"]")
                             webSocket.send("[\"CLOSED\",${m[1]},\"auth-required: log in first\"]")
                             return
@@ -138,7 +190,7 @@ internal class FakeRelays : AutoCloseable {
             }
         }
         server.start()
-        pool = RelayPool(null)
+        pool = RelayPool()
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             chain.proceed(
                 chain.request().newBuilder().url(server.url("/" + chain.request().url.host))
@@ -150,30 +202,59 @@ internal class FakeRelays : AutoCloseable {
 
     private fun mode(host: String) = modes[host] ?: all
 
+    private fun isPrivate(filter: JsonObject): Boolean {
+        val kinds = filter["kinds"]?.jsonArray?.map { it.jsonPrimitive.int }.orEmpty()
+        if (kinds.isNotEmpty() && kinds.all { it in 39000..39009 }) return false
+        val rooms = filter["#h"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
+        return rooms.isEmpty() || rooms.any { it !in publicRooms }
+    }
+
     private fun matches(event: NostrEvent, filter: JsonObject): Boolean {
         fun list(name: String) = filter[name]?.jsonArray?.map { it.jsonPrimitive.content }
         fun tag(name: String) = event.tags.filter { it[0] == name }.map { it[1] }
         return (filter["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == event.kind } ?: true) &&
-            (list("authors")?.contains(event.pubkey) ?: true) &&
+            (ignoresAuthors || list("authors")?.contains(event.pubkey) ?: true) &&
             (list("ids")?.contains(event.id) ?: true) &&
             (list("#p")?.any { it in tag("p") } ?: true) &&
             (list("#d")?.any { it in tag("d") } ?: true) &&
+            (list("#h")?.any { it in tag("h") } ?: true) &&
+            (list("#a")?.any { it in tag("a") } ?: true) &&
             (list("#t")?.any { it in tag("t") } ?: true)
     }
 
-    /** An outbox router that knows only [author]'s relay list, without the phone storage it's kept in. */
-    fun outboxRouter(author: String? = null): OutboxRouter {
-        val type = Class.forName("sun.misc.Unsafe")
-        val unsafe = type.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
-        val lists = type.getMethod("allocateInstance", Class::class.java)
-            .invoke(unsafe, RelayListRepository::class.java) as RelayListRepository
-        RelayListRepository::class.java.getDeclaredField("cache").apply { isAccessible = true }
-            .set(lists, LruCache<String, List<RelayConfig>>(1).apply { if (author != null) put(author, RelayConfig.DEFAULTS) })
-        return OutboxRouter(pool, lists)
+    /** An outbox router that knows only [author]'s relay list, checked: the default relays. */
+    fun outboxRouter(author: String? = null) = OutboxRouter(pool, relayListsFor(author))
+
+    /** How many requests asked for [kind], on [host] or anywhere. */
+    fun asks(kind: Int, host: String? = null) = asked.count { (on, text) ->
+        (host == null || on == host) && Json.parseToJsonElement(text).jsonArray.drop(2)
+            .any { f -> f.jsonObject["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == kind } == true }
     }
 
     override fun close() {
         pool.updateRelays(emptyList())
         runCatching { server.shutdown() }
     }
+}
+
+/**
+ * The app's relay lists, on an empty phone that knows only [author]'s: the default relays.
+ *
+ * @param unchecked the relay on a list an earlier version saved for [author] without checking it.
+ */
+internal fun relayListsFor(author: String? = null, unchecked: String? = null): RelayListRepository {
+    val files = HashMap<String, SharedPreferences>()
+    if (unchecked != null) {
+        files["wisp_relay_lists"] = FakeSharedPreferences().apply {
+            values["rl_$author"] = """[{"url":"$unchecked"}]"""
+            values["rl_ts_$author"] = 1_900_000_000L
+        }
+    }
+    val lists = RelayListRepository(object : ContextWrapper(null) {
+        override fun getSharedPreferences(name: String, mode: Int) = files.getOrPut(name) { FakeSharedPreferences() }
+    })
+    if (author != null && unchecked == null) {
+        lists.updateFromEvent(NostrEvent.createUnsigned(author, 10002, "", RelayConfig.DEFAULTS.map { listOf("r", it.url) }, 1))
+    }
+    return lists
 }

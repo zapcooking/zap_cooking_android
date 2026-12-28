@@ -296,7 +296,7 @@ fun FeedScreen(
     var showFeedTypeDropdown by remember { mutableStateOf(false) }
     var showSocialGraphDialog by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val userProfile = engagementVersions.profile.value.let { userPubkey?.let { pk -> viewModel.eventRepo.getProfileData(pk) } }
+    val userProfile = engagementVersions.profile.value.let { userPubkey?.let { pk -> viewModel.eventRepo.getProfileToShow(pk) } }
 
     val newNoteCount by viewModel.newNoteCount.collectAsState()
     val newNotesButtonHidden by viewModel.newNotesButtonHidden.collectAsState()

@@ -4,14 +4,12 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import cooking.zap.app.nostr.Blossom
-import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.LocalSigner
-import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
-import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.nostr.toHex
 import cooking.zap.app.repo.BlossomRepository
 import cooking.zap.app.repo.KeyRepository
+import cooking.zap.app.repo.OwnLists
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -19,6 +17,7 @@ import kotlinx.coroutines.launch
 class BlossomServersViewModel(app: Application) : AndroidViewModel(app) {
     private val keyRepo = KeyRepository(app)
     val blossomRepo = BlossomRepository(app, keyRepo.getPubkeyHex())
+    var ownLists: OwnLists? = null
 
     val servers: StateFlow<List<String>> = blossomRepo.servers
 
@@ -44,6 +43,24 @@ class BlossomServersViewModel(app: Application) : AndroidViewModel(app) {
         _newServerUrl.value = url
     }
 
+    /**
+     * Change the list once it's known to be the member's own newest one, like
+     * [RelayViewModel.change]. When that can't be checked now, nothing changes.
+     */
+    private fun change(change: (List<String>) -> List<String>?) {
+        val lists = ownLists
+        val pubkey = keyRepo.getPubkeyHex()
+        // An account that can't sign keeps its changes on this phone.
+        val check = lists != null && pubkey != null && !keyRepo.isReadOnly()
+        viewModelScope.launch {
+            if (check) {
+                if (!lists!!.learn(pubkey!!, Blossom.KIND_SERVER_LIST)) return@launch
+                blossomRepo.refreshFromPrefs()
+            }
+            change(servers.value)?.let { blossomRepo.saveBlossomServers(it) }
+        }
+    }
+
     fun addServer() {
         val raw = _newServerUrl.value.trim().trimEnd('/')
         if (raw.isBlank()) return
@@ -52,43 +69,45 @@ class BlossomServersViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val url = if (raw.startsWith("https://")) raw else "https://$raw"
-        val current = servers.value.toMutableList()
-        if (current.contains(url)) {
-            _error.value = "Server already added"
-            return
+        change { current ->
+            if (url in current) {
+                _error.value = "Server already added"
+                return@change null
+            }
+            if (_newServerUrl.value.trim().trimEnd('/') == raw) _newServerUrl.value = ""
+            _error.value = null
+            current + url
         }
-        current.add(url)
-        blossomRepo.saveBlossomServers(current)
-        _newServerUrl.value = ""
-        _error.value = null
     }
 
-    fun removeServer(url: String) {
-        val current = servers.value.toMutableList()
-        current.remove(url)
-        blossomRepo.saveBlossomServers(current)
-    }
+    fun removeServer(url: String) = change { it - url }
 
     fun moveServer(from: Int, to: Int) {
-        val current = servers.value.toMutableList()
-        if (from !in current.indices || to !in current.indices) return
-        val item = current.removeAt(from)
-        current.add(to, item)
-        blossomRepo.saveBlossomServers(current)
+        val item = servers.value.getOrNull(from) ?: return
+        if (to !in servers.value.indices) return
+        change { current ->
+            if (item !in current) null
+            else (current - item).toMutableList().apply { add(to.coerceAtMost(size), item) }
+        }
     }
 
-    fun publishServerList(relayPool: RelayPool, signer: NostrSigner? = null) {
+    fun publishServerList(signer: NostrSigner? = null) {
         val s = signer ?: keyRepo.getKeypair()?.let { LocalSigner(it.privkey, it.pubkey) } ?: return
-        val tags = Blossom.buildServerListTags(servers.value)
+        val lists = ownLists ?: return
         _published.value = false
         viewModelScope.launch {
-            try {
-                val event = s.signEvent(kind = Blossom.KIND_SERVER_LIST, content = "", tags = tags)
-                relayPool.sendToWriteRelays(ClientMessage.event(event))
-                _published.value = true
-                _error.value = null
-            } catch (e: Exception) {
-                _error.value = "Failed to sign event: ${e.message}"
+            val result = lists.edit(s, Blossom.KIND_SERVER_LIST) {
+                blossomRepo.refreshFromPrefs()
+                OwnLists.Draft(Blossom.buildServerListTags(servers.value))
+            }
+            blossomRepo.refreshFromPrefs()
+            when (result) {
+                OwnLists.Result.DONE -> {
+                    _published.value = true
+                    _error.value = null
+                }
+                OwnLists.Result.STOPPED -> _error.value = "Failed to sign event"
+                else -> Unit // OwnLists.messages says why
             }
         }
     }
