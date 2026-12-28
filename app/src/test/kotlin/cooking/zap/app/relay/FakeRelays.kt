@@ -79,6 +79,9 @@ internal class FakeRelays : AutoCloseable {
     /** Hosts that want a login before a request, and repeat one challenge per connection, like our inbox. */
     val wantsLogin = CopyOnWriteArrayList<String>()
 
+    /** Runs between asking for a login and refusing the request that needs it. */
+    @Volatile var beforeRefusal: () -> Unit = {}
+
     /**
      * Hosts that keep rooms, like our Pantry. Anyone may read what a room is and who is in it, and the
      * messages of [publicRooms]. Asking for anything else starts a login. A change without one is refused,
@@ -156,6 +159,7 @@ internal class FakeRelays : AutoCloseable {
                         again += host to { answer(webSocket, m) }
                         if (!loggedIn && (host in wantsLogin || host in keepsRooms && m.drop(2).any { isPrivate(it.jsonObject) })) {
                             webSocket.send("[\"AUTH\",\"$challenge\"]")
+                            beforeRefusal()
                             webSocket.send("[\"CLOSED\",${m[1]},\"auth-required: log in first\"]")
                             return
                         }

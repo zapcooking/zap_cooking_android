@@ -4,6 +4,7 @@ import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.Nip29
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.relay.FakeRelays.Mode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -138,6 +139,73 @@ class RoomChangesTest {
         assertEquals(RoomAnswer.NotSent, remove())
         assertEquals(2, signing.get())
         assertEquals(emptyList<Any>(), relays.published + relays.refused)
+    }
+
+    /** The first [times] connections are replaced after the relay asked for a login, before it refuses the question. */
+    private fun losesTheRefusal(times: Int) {
+        val refusals = java.util.concurrent.atomic.AtomicInteger()
+        relays.beforeRefusal = {
+            val refusal = refusals.incrementAndGet()
+            if (refusal <= times) until("new connection") { relays.connections.size > refusal }
+        }
+    }
+
+    @Test fun `also when the answer to our question is lost with the connection`() = runBlocking {
+        val signing = reconnectsWhileSigning(times = 1)
+        losesTheRefusal(times = 1)
+        assertEquals(RoomAnswer.Accepted, remove())
+        assertEquals(2, signing.get())
+        assertEquals("not sent without a login", emptyList<Any>(), relays.refused)
+    }
+
+    @Test fun `and no more than once when that happens every time`() = runBlocking {
+        val signing = reconnectsWhileSigning(times = 5)
+        losesTheRefusal(times = 5)
+        assertEquals(RoomAnswer.NotSent, remove())
+        assertEquals(2, signing.get())
+        assertEquals(emptyList<Any>(), relays.published + relays.refused)
+    }
+
+    /** Signs, but the connection is replaced meanwhile. */
+    private fun slowSigner() = object : NostrSigner by signer {
+        override suspend fun signEvent(kind: Int, content: String, tags: List<List<String>>, createdAt: Long): NostrEvent {
+            pool.forceReconnectAll()
+            until("connection") { pool.isRelayConnected(url) }
+            return signer.signEvent(kind, content, tags, createdAt)
+        }
+    }
+
+    /** Asks for a login before a request, and also when something is published. */
+    private fun asksForEverything() {
+        relays.keepsRooms -= host
+        relays.wantsLogin += host
+        relays.asksOnWrite += host
+    }
+
+    @Test fun `when the connection is replaced while the change is signed, the login comes first again`() = runBlocking {
+        asksForEverything()
+        val signing = reconnectsWhileSigning(times = 0)
+        assertEquals(RoomAnswer.Accepted, changes.send(url, room, slowSigner(), 9001))
+        assertEquals(2, signing.get())
+        assertEquals(emptyList<Any>(), relays.refused)
+    }
+
+    @Test fun `but not a third time`() = runBlocking {
+        asksForEverything()
+        val signing = reconnectsWhileSigning(times = 1)
+        assertEquals(RoomAnswer.NotSent, changes.send(url, room, slowSigner(), 9001))
+        delay(500)
+        assertEquals(2, signing.get())
+        assertEquals(emptyList<Any>(), relays.published + relays.refused)
+    }
+
+    @Test fun `asking for the relay's record asks for one login, whatever goes wrong`() = runBlocking {
+        relays.keepsRooms -= host
+        relays.wantsLogin += host
+        val signing = reconnectsWhileSigning(times = 5)
+        assertNull(changes.record(url, room, Nip29.KIND_GROUP_METADATA, signer.pubkeyHex))
+        delay(500)
+        assertEquals(1, signing.get())
     }
 
     @Test fun `a login that waited its turn isn't signed once its connection is gone`() = runBlocking {
