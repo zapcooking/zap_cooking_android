@@ -255,6 +255,8 @@ class RoomChangeTest {
     }
 
     @Test fun `when finding out would take a third login, nobody says it worked or didn't`() = eachCase { case ->
+        // The rooms' own requests need no login here, so every login below is for the change.
+        relays.publicRooms += listOf(room, "bread")
         val signed = java.util.concurrent.atomic.AtomicInteger()
         relays.pool.setAuthSigner { relay, challenge ->
             // The first login is for a connection that is replaced meanwhile, and the second one is accepted.
@@ -266,8 +268,8 @@ class RoomChangeTest {
         }
         relays.dropsAfter = { it.kind == case.kind }
         case.ask(signer)
+        // The room can show the relay's own record by now: its requests come back with the connection.
         assertEquals(State.Unknown, settled()!!.state)
-        assertFalse(case.shown())
         assertEquals(1, sent(case.kind).size)
         Thread.sleep(300)
         assertEquals(2, signed.get())
