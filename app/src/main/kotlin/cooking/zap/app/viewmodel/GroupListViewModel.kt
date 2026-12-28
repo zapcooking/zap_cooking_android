@@ -465,10 +465,11 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
             changing.launch {
                 delay(waitMs)
                 val changes = roomChangesOn(pool)
+                val logins = RoomChanges.Logins()
                 val joining = action == RoomChange.Action.JOIN
                 val answer = if (signer == null) RoomAnswer.NotSigned
-                    else changes.send(relayUrl, groupId, signer, kind, tags, waitForLogin = joining)
-                val records = Records(changes, relayUrl, groupId, signer?.pubkeyHex.orEmpty())
+                    else changes.send(relayUrl, groupId, signer, kind, tags, waitForLogin = joining, logins = logins)
+                val records = Records(changes, logins, relayUrl, groupId, signer?.pubkeyHex.orEmpty())
                 val problem = when (answer) {
                     RoomAnswer.Accepted -> null
                     RoomAnswer.NotSent -> RoomChange.State.NotSent
@@ -502,10 +503,11 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
 
     /** What the relay has on one room, asked by the member who is logged in. */
     private class Records(
-        private val changes: RoomChanges, private val relayUrl: String, private val groupId: String, private val me: String,
+        private val changes: RoomChanges, private val logins: RoomChanges.Logins,
+        private val relayUrl: String, private val groupId: String, private val me: String,
     ) {
         /** Null when the relay doesn't say. */
-        suspend fun of(kind: Int) = changes.record(relayUrl, groupId, kind, me)
+        suspend fun of(kind: Int) = changes.record(relayUrl, groupId, kind, me, logins)
 
         /** Null when the relay doesn't say, or has no list. */
         suspend fun hasMember(who: String): Boolean? = of(Nip29.KIND_GROUP_MEMBERS)?.event?.let { who in Nip29.parseGroupMembers(it) }
