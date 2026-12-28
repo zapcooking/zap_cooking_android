@@ -55,12 +55,14 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
@@ -483,11 +485,11 @@ private fun EndMessage(text: Int?, spinner: Boolean, onRetry: (() -> Unit)?) {
 @Composable
 private fun LightStatusBarIcons() {
     val view = LocalView.current
-    DisposableEffect(view) {
-        val window = view.context.findHostActivity()?.window ?: return@DisposableEffect onDispose {}
-        val bars = WindowCompat.getInsetsController(window, view)
-        val before = bars.isAppearanceLightStatusBars
-        bars.isAppearanceLightStatusBars = false
-        onDispose { bars.isAppearanceLightStatusBars = before }
-    }
+    val bars = remember(view) { view.context.findHostActivity()?.window?.let { WindowCompat.getInsetsController(it, view) } } ?: return
+    // Asked from the theme, not from the window: Android may rebuild the app while Bites is open,
+    // and then the window doesn't have the theme's icons yet.
+    val lightTheme by rememberUpdatedState(MaterialTheme.colorScheme.background.luminance() > 0.5f)
+    // An effect like the app's own, so it runs after that one, also when the theme changes here.
+    LaunchedEffect(bars, lightTheme) { bars.isAppearanceLightStatusBars = false }
+    DisposableEffect(bars) { onDispose { bars.isAppearanceLightStatusBars = lightTheme } }
 }

@@ -168,7 +168,10 @@ class BitesViewModel : ViewModel() {
                         answered = state.answered,
                         found = state.bites.isNotEmpty(),
                     )
-                    (if (cooks == null) ui else ui.onlyFresh(by, answers, from.account(), watched, someHidden = kept.size < state.bites.size)) to by
+                    (if (cooks == null) ui else ui.onlyFresh(
+                        by, answers, from.account(), watched,
+                        someHidden = kept.size < state.bites.size, starting = _ui.value.bites.isEmpty(),
+                    )) to by
                 }.collect { (ui, asked) ->
                     _ui.value = ui
                     creators.value = asked
@@ -211,6 +214,9 @@ class BitesViewModel : ViewModel() {
 /**
  * Only what the Bites tab shows: clips from cooks in Fresh, and the cook's own. The clip on
  * screen stays until the cook moves on, also when its creator just left Fresh.
+ *
+ * [starting]: nothing is on screen yet. The first clip shown is where the cook starts, so it waits
+ * until we know about everyone with a newer one.
  */
 private fun BitesUi.onlyFresh(
     creators: Set<String>,
@@ -218,9 +224,11 @@ private fun BitesUi.onlyFresh(
     account: String?,
     watching: String?,
     someHidden: Boolean,
+    starting: Boolean,
 ): BitesUi {
     val others = creators.filter { it != account }
-    val shown = bites.filter {
+    val known = if (starting) bites.takeWhile { it.event.pubkey == account || it.event.pubkey in answers } else bites
+    val shown = known.filter {
         it.event.pubkey == account || answers[it.event.pubkey] == FreshCooks.Answer.YES || it.key == watching
     }
     val checking = others.any { it !in answers }

@@ -389,6 +389,23 @@ class BitesViewModelTest {
         assertEquals(listOf(clip(31).id), until { it.ended }.ids)
     }
 
+    @Test fun `creators start at the newest clip, not at their own while others are being asked about`() = runBlocking {
+        inFresh = setOf(ana)
+        val held = CompletableDeferred<Unit>().also { gate = it }
+        relay = holds(listOf(clip(1), clip(2, by = me), clip(3, by = ben), clip(4, by = me)), size = 10)
+        onMain { vm.visit(tab) }
+        until { it.checking }
+        delay(100)
+        assertEquals("nothing to start at yet", emptyList<String>(), vm.ui.value.ids)
+        held.complete(Unit)
+        assertEquals(listOf(clip(1).id, clip(2).id, clip(4).id), until { it.bites.isNotEmpty() }.ids)
+
+        inFresh = null
+        clock += 25 * hour
+        onMain { vm.load() }
+        assertEquals("their own, once nobody can say", listOf(clip(2).id, clip(4).id), until { it.failed }.ids)
+    }
+
     @Test fun `starting over, an old yes doesn't show a clip before the new answer`() = runBlocking {
         inFresh = setOf(ana)
         relay = holds(listOf(clip(1)))
