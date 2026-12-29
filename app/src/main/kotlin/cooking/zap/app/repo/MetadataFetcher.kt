@@ -5,14 +5,17 @@ import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Nip19
 import cooking.zap.app.nostr.Nip22
 import cooking.zap.app.nostr.Nip71
+import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrUriData
 import cooking.zap.app.relay.OutboxRouter
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.relay.SubscriptionManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.CoroutineContext
 
 /**
@@ -62,6 +65,12 @@ class MetadataFetcher(
 
         /** diVine's own relay — holds its addressable videos (NIP-71 3423x). */
         private const val DIVINE_RELAY = "wss://relay.divine.video"
+
+        /**
+         * How long the relays a link names get to answer once another relay is done. Under the
+         * 8 seconds that screens and cards wait, so that a card's second try isn't turned away.
+         */
+        private const val HINT_WAIT_MS = 7_000L
     }
 
     // Batched quote fetching (unified queue for inline + on-demand)
@@ -283,7 +292,8 @@ class MetadataFetcher(
     }
 
     fun requestAddressableEvent(kind: Int, author: String, dTag: String, relayHints: List<String> = emptyList()) {
-        val coordKey = "$kind:$author:$dTag"
+        // A request that asked other relays, or that a reconnect dropped, doesn't stand in for this one.
+        val coordKey = "${relayPool.reconnectGeneration}:$kind:$author:$dTag:$relayHints"
         synchronized(pendingOnDemandQuotes) {
             if (coordKey in inFlightAddressables) return
             inFlightAddressables.add(coordKey)
@@ -299,24 +309,70 @@ class MetadataFetcher(
         }
         val filter = Filter(kinds = kinds, authors = listOf(author), dTags = listOf(dTag), limit = 1)
         val msg = ClientMessage.req(subId, filter)
+        val answers = relayPool.watchSubscription(subId)
+        val asked = System.nanoTime()
 
         val topRelays = quoteRelayProvider?.invoke() ?: emptyList()
         // Hints first: the naddr/q-tag relay is the one place the event is
         // known to live (the cross-client plan's fetch ladder starts there).
         val targetUrls = (relayHints + topRelays).distinct()
+        // The relays the link names that will get the request and haven't answered it.
+        val hinted = mutableSetOf<String>()
         if (targetUrls.isNotEmpty()) {
             for (url in targetUrls) {
-                relayPool.sendToRelayOrEphemeral(url, msg)
+                if (relayPool.askRelay(url, subId, listOf(filter)) && url in relayHints) hinted += url
             }
         } else {
             relayPool.sendToTopRelays(msg, maxRelays = 10)
         }
 
         scope.launch(processingContext) {
-            subManager.awaitEoseWithTimeout(subId)
-            subManager.closeSubscription(subId)
-            synchronized(pendingOnDemandQuotes) {
-                inFlightAddressables.remove(coordKey)
+            try {
+                awaitAddressable(answers, hinted, asked, onDone = { relayPool.closeExceptOn(subId, hinted) }) {
+                    it.kind in kinds && it.pubkey == author &&
+                        it.tags.any { tag -> tag.size >= 2 && tag[0] == "d" && tag[1] == dTag }
+                }
+            } finally {
+                relayPool.unwatchSubscription(subId)
+                subManager.closeSubscription(subId)
+                synchronized(pendingOnDemandQuotes) {
+                    inFlightAddressables.remove(coordKey)
+                }
+            }
+        }
+    }
+
+    /**
+     * Waits for an event [wanted] accepts, or for one relay to say it's done and every relay in
+     * [hinted] to answer: a link's relay is often still connecting when the others are done.
+     * [onDone] runs when the first one is done and only [hinted] is still waited for.
+     */
+    private suspend fun awaitAddressable(
+        answers: ReceiveChannel<RelayPool.RelayAnswer>,
+        hinted: MutableSet<String>,
+        askedNanos: Long,
+        onDone: () -> Unit,
+        wanted: (NostrEvent) -> Boolean,
+    ) {
+        withTimeoutOrNull(15_000) {
+            var done = false
+            while (!done || hinted.isNotEmpty()) {
+                val answer = if (done) {
+                    val left = HINT_WAIT_MS - (System.nanoTime() - askedNanos) / 1_000_000
+                    withTimeoutOrNull(left) { answers.receive() } ?: break
+                } else {
+                    answers.receive()
+                }
+                val event = answer.event
+                if (event != null) {
+                    if (wanted(event)) break
+                    continue
+                }
+                hinted -= answer.relayUrl
+                if (!done && !answer.refused) {
+                    done = true
+                    if (hinted.isNotEmpty()) onDone()
+                }
             }
         }
     }

@@ -10,6 +10,7 @@ import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.relay.SubscriptionManager
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -58,6 +59,9 @@ import kotlin.time.TimeSource
  * exhaustion.
  */
 private const val EOSE_GRACE_MS = 2_000L
+
+/** Once a single recipe came in, how long the other relays get to send a newer version of it. */
+private const val NEWER_VERSION_MS = 2_000L
 
 /** What the Recipes grid reads from [RecipeRepository]. Tests stand in for it. */
 interface RecipeFeedSource {
@@ -539,31 +543,35 @@ class RecipeRepository internal constructor(
         }
         val subId = "recipe-one-${subCounter.getAndIncrement()}"
         val matches = mutableListOf<NostrEvent>()
-        val collector = scope.launch(processingContext) {
+        // Must be a recipe in some active format AND address this coordinate.
+        val isWanted = { event: NostrEvent ->
+            event.pubkey == author && RecipeFormats.forEvent(event) != null && eventHasDTag(event, dTag)
+        }
+        // Listening before any relay is asked: relayEvents keeps nothing for a late listener.
+        val collector = scope.launch(processingContext, CoroutineStart.UNDISPATCHED) {
             relayPool.relayEvents.collect { relayEvent ->
                 if (relayEvent.subscriptionId != subId) return@collect
                 val event = relayEvent.event
-                if (event.pubkey != author) return@collect
-                // Must be a recipe in some active format AND address this coordinate.
-                if (RecipeFormats.forEvent(event) == null) return@collect
-                if (event.tags.none { it.size >= 2 && it[0] == "d" && it[1] == dTag }) return@collect
+                if (!isWanted(event)) return@collect
                 eventRepo.cacheEvent(event)
                 matches.add(event)
             }
         }
         // One coordinate filter per active format (queries each format's kind).
         val filters = RecipeFormats.active.map { it.coordinateFilter(author, dTag) }
-        val req = ClientMessage.req(subId, filters)
-        var sent = 0
-        for (url in RelayConfig.ARTICLES_RELAYS) {
-            if (relayPool.sendToRelayOrEphemeral(url, req)) sent++
-        }
+        val answers = relayPool.watchSubscription(subId)
+        val asked = RelayConfig.ARTICLES_RELAYS.filter { relayPool.askRelay(it, subId, filters) }.toSet()
         try {
-            subManager.awaitEoseCount(subId, expectedCount = sent.coerceAtLeast(1), timeoutMs = 8_000)
+            subManager.awaitEachDone(answers, asked, timeoutMs = 8_000, settleMs = NEWER_VERSION_MS, wanted = isWanted)
+            // The collector runs on its own: let it keep an event that came just before the end.
+            delay(200)
         } finally {
             collector.cancel()
+            relayPool.unwatchSubscription(subId)
             subManager.closeSubscription(subId)
         }
+        // A slow relay may still answer now, so the collector must have stopped before this reads.
+        collector.join()
         // Canonical-pick across formats (and across relay duplicates within one).
         val winner = dedupeAcrossFormats(matches) { RecipeFormats.rankOf(it) }.firstOrNull()
         return winner?.let { RecipeFormats.forEvent(it)?.parse(it) }
@@ -616,13 +624,16 @@ class RecipeRepository internal constructor(
 
         val subId = "recipe-coordinate-${subCounter.getAndIncrement()}"
         val matches = mutableListOf<NostrEvent>()
-        val collector = scope.launch(processingContext) {
+        val isWanted = { event: NostrEvent ->
+            event.kind == kind && event.pubkey == normalizedAuthor &&
+                eventHasDTag(event, normalizedDTag) && RecipeFormats.forEvent(event) != null
+        }
+        // Listening before any relay is asked: relayEvents keeps nothing for a late listener.
+        val collector = scope.launch(processingContext, CoroutineStart.UNDISPATCHED) {
             relayPool.relayEvents.collect { relayEvent ->
                 if (relayEvent.subscriptionId != subId) return@collect
                 val event = relayEvent.event
-                if (event.kind != kind || event.pubkey != normalizedAuthor) return@collect
-                if (!eventHasDTag(event, normalizedDTag)) return@collect
-                if (RecipeFormats.forEvent(event) == null) return@collect
+                if (!isWanted(event)) return@collect
                 eventRepo.cacheEvent(event)
                 eventRepo.requestProfileIfMissing(event.pubkey)
                 matches.add(event)
@@ -637,21 +648,27 @@ class RecipeRepository internal constructor(
         )
         val answer = subManager.watchAnswer(scope, subId)
         var answered = false
-        var sent = 0
-        for (url in readRelays()) {
-            if (relayPool.askRelay(url, subId, listOf(filter))) sent++
-        }
+        val answers = relayPool.watchSubscription(subId)
+        val asked = readRelays().filter { relayPool.askRelay(it, subId, listOf(filter)) }.toSet()
+        var found = false
         try {
-            if (sent > 0) {
-                subManager.awaitEoseCount(subId, expectedCount = sent, timeoutMs = 8_000)
-                delay(EOSE_GRACE_MS)
+            if (asked.isNotEmpty()) {
+                subManager.awaitEachDone(answers, asked, timeoutMs = 8_000, settleMs = NEWER_VERSION_MS) { event ->
+                    isWanted(event).also { if (it) found = true }
+                }
+                // Once it came, the others have had their time to send a newer version. The collector
+                // runs on its own: let it keep an event that came just before the end.
+                delay(if (found) 200 else EOSE_GRACE_MS)
             }
         } finally {
             collector.cancel()
+            relayPool.unwatchSubscription(subId)
             answered = answer.isCompleted
             answer.cancel()
             subManager.closeSubscription(subId)
         }
+        // A silent relay may still answer now, so the collector must have stopped before this reads.
+        collector.join()
 
         if (matches.isEmpty() && !answered) onNoAnswer()
         return dedupeNewestPerCoordinate(matches).firstOrNull()

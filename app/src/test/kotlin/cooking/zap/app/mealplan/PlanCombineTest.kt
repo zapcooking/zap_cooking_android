@@ -1,6 +1,7 @@
 package cooking.zap.app.mealplan
 
 import cooking.zap.app.mealplan.PlanCombine.Spot
+import cooking.zap.app.repo.AskedAbout
 import cooking.zap.app.repo.ListVersion
 import cooking.zap.app.repo.SentPlan
 import cooking.zap.app.repo.UnsentPlan
@@ -159,16 +160,66 @@ class PlanCombineTest {
 
     @Test
     fun myOwnUnconfirmedSave_isNotSomebodyElsesChange() {
-        val sent = listOf(plan("$cod,$soup"))
-        fun combine(mine: Schema.MealPlan) = PlanCombine.combine(plan(cod), mine, plan("$cod,$soup,$pizza"), sent)
+        val own = SentPlan(ListVersion(5, "a"), plan("$cod,$soup,$pizza"))
+        fun combine(mine: Schema.MealPlan) = PlanCombine.combine(plan("$cod,$pizza"), mine, own.plan, own.version, listOf(own))
         // Changed again since.
-        val changed = combine(plan("$cod," + dinner("tue", text("Stew"))))
+        val changed = combine(plan("$cod,$pizza," + dinner("tue", text("Stew"))))
         assertEquals(emptyList<Spot>(), changed.conflicts)
         assertEquals(text("Stew"), changed.mine.slot("tue", "dinner").toString())
         // Changed back since, which looks like no change at all.
-        val back = combine(plan(cod))
+        val back = combine(plan("$cod,$pizza"))
         assertEquals(null, back.mine.slot("tue", "dinner"))
+        assertEquals(text("Pizza"), back.mine.slot("thu", "dinner").toString())
         assertTrue(back.mineChanged)
+    }
+
+    private val soupSent = listOf(SentPlan(ListVersion(5, "a"), plan("$cod,$soup")))
+
+    /** Made from this phone's unconfirmed save, or the same meal added by somebody else: nothing says which. */
+    @Test
+    fun laterVersionWithAMealFromMyUnconfirmedSave_asks() {
+        for (mine in listOf(plan(cod), plan("$cod," + dinner("tue", text("Stew"))))) {
+            val c = PlanCombine.combine(plan(cod), mine, plan("$cod,$soup,$pizza"), ListVersion(6, "b"), soupSent)
+            assertEquals(listOf(Spot("tue", "dinner")), c.conflicts)
+            assertEquals(mine.slot("tue", "dinner"), c.mine.slot("tue", "dinner"))
+            assertSame(plan("$cod,$soup,$pizza"), c.newer)
+        }
+    }
+
+    @Test
+    fun earlierVersionWithAMealFromMyUnconfirmedSave_isSomebodyElses() {
+        for (version in listOf(ListVersion(4, "b"), ListVersion(5, "b"))) {
+            val c = PlanCombine.combine(plan(cod), plan(cod), plan("$cod,$soup"), version, soupSent)
+            assertEquals(emptyList<Spot>(), c.conflicts)
+            assertFalse(c.mineChanged)
+        }
+    }
+
+    @Test
+    fun deletedLater_whatICleared_isNotAskedAbout() {
+        val sent = listOf(SentPlan(ListVersion(5, "a"), plan()))
+        val c = PlanCombine.combine(plan(cod), plan(cod), plan(), ListVersion(6, ""), sent)
+        assertEquals(emptyList<Spot>(), c.conflicts)
+        assertSame(plan(), c.mine)
+    }
+
+    @Test
+    fun whatAnOlderAppShowedAsSaved_isNotSomebodyElsesChange() {
+        fun combine(mine: Schema.MealPlan) =
+            PlanCombine.combine(plan(), mine, plan("$cod,$pizza"), ListVersion(6, "b"), shownAsSaved = plan(cod))
+        for (mine in listOf(plan(), plan(dinner("mon", text("Pie"))))) {
+            val c = combine(mine)
+            assertEquals(emptyList<Spot>(), c.conflicts)
+            assertEquals(mine.slot("mon", "dinner"), c.mine.slot("mon", "dinner"))
+            assertEquals(text("Pizza"), c.mine.slot("thu", "dinner").toString())
+        }
+    }
+
+    @Test
+    fun spotsToAskAbout_areAskedAboutUnlessTheyAreTheSame() {
+        val ask = setOf(Spot("mon", "dinner"), Spot("tue", "dinner"))
+        val c = PlanCombine.combine(plan("$cod,$soup"), plan(soup), plan("$cod,$soup"), ask = ask)
+        assertEquals(listOf(Spot("mon", "dinner")), c.conflicts)
     }
 
     @Test
@@ -192,5 +243,41 @@ class PlanCombineTest {
             setOf("x"),
         )
         assertEquals(unsent, UnsentPlans.decode(unsent.encode()))
+    }
+
+    @Test
+    fun whatTheCookWasAskedAbout_comesBackFromThePhoneAsItWas() {
+        val asked = UnsentPlan(
+            "2026-W29", plan(soup), plan(cod), ListVersion(5, "a"), emptyList(),
+            askedAbout = AskedAbout(ListVersion(7, "c"), plan(pizza)),
+        )
+        val deleted = asked.copy(weekId = "2026-W30", earlier = asked.copy(onlyAsks = true), askedAbout = AskedAbout(ListVersion(8, ""), plan(), deleted = true))
+        val unsent = UnsentPlans(listOf(asked, deleted))
+        assertEquals(unsent, UnsentPlans.decode(unsent.encode()))
+    }
+
+    /** As the app wrote them before it kept what the cook was asked about. */
+    @Test
+    fun unsentChangesFromAnOlderApp_stillLoad() {
+        val old = """{"weeks":[{"id":"2026-W29","mine":${plan("$cod,$soup").json},"base":${plan(cod).json},"at":5,"versionId":"a",""" +
+            """"sent":[{"at":6,"versionId":"b","plan":${plan(soup).json}}],"unchecked":${plan(pizza).json},""" +
+            """"earlier":{"id":"2026-W29","mine":${plan(soup).json}}}],"unchecked":["x"]}"""
+        val week = UnsentPlan(
+            "2026-W29", plan("$cod,$soup"), plan(cod), ListVersion(5, "a"),
+            listOf(SentPlan(ListVersion(6, "b"), plan(soup))), plan(pizza),
+            earlier = UnsentPlan("2026-W29", plan(soup), null, ListVersion.NONE, emptyList()),
+        )
+        assertEquals(UnsentPlans(listOf(week), setOf("x")), UnsentPlans.decode(old))
+    }
+
+    @Test
+    fun whatTheCookWasAskedAbout_unreadable_leavesTheirChanges() {
+        val week = UnsentPlan("2026-W29", plan(soup), plan(cod), ListVersion(5, "a"), emptyList())
+        val text = UnsentPlans(listOf(week)).encode()
+        for (damaged in listOf("5", "{}", "[]", """{"at":7,"versionId":"c","plan":{"days":5}}""")) {
+            val stored = text.replaceFirst("{\"id\":", "{\"askedAbout\":$damaged,\"id\":")
+            assertTrue(damaged in stored)
+            assertEquals(listOf(week), UnsentPlans.decode(stored).weeks)
+        }
     }
 }

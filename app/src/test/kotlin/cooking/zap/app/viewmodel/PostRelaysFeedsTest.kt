@@ -3,7 +3,6 @@ package cooking.zap.app.viewmodel
 import android.app.Application
 import android.content.SharedPreferences
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.NostrEvent
@@ -16,11 +15,9 @@ import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.ProfileRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -35,6 +32,7 @@ import java.io.File
 /** Hashtag pages, OnlyFood, trending and For You on the relays that replaced nostrarchives. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PostRelaysFeedsTest {
+    private val ownWork = OwnWork(this)
     private val primal = "relay.primal.net"
     private val ditto = "relay.ditto.pub"
     // Older than the six hours OnlyFood's untagged search covers, so only the hashtag request finds these.
@@ -56,10 +54,10 @@ class PostRelaysFeedsTest {
     @Before fun up() = Dispatchers.setMain(Dispatchers.Unconfined)
 
     @After fun down() {
-        screens.forEach { it.viewModelScope.cancel() }
+        ownWork.cancel()
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private fun post(at: Long, by: Keys.Keypair = cook, content: String = "made-up food post $at", tags: List<List<String>> = emptyList()) =
@@ -74,8 +72,8 @@ class PostRelaysFeedsTest {
         try { withTimeout(9_000) { while (!check()) delay(20) } } catch (e: Exception) { throw AssertionError("never: $what", e) }
     }
 
-    private fun hashtagPage() = HashtagFeedViewModel(app).also { screens += it; it.loadHashtag("foodstr", relays.pool, repo, mutes) }
-    private fun onlyFood() = OnlyFoodFeedViewModel().also { screens += it; it.init(relays.pool, repo, mutes, ContactRepository(app)) }
+    private fun hashtagPage() = HashtagFeedViewModel(app).also { ownWork.of(it); it.loadHashtag("foodstr", relays.pool, repo, mutes) }
+    private fun onlyFood() = OnlyFoodFeedViewModel().also { ownWork.of(it); it.init(relays.pool, repo, mutes, ContactRepository(app)) }
 
     // ---- hashtag pages ----------------------------------------------------------
 
@@ -160,7 +158,7 @@ class PostRelaysFeedsTest {
             relays.modes.clear()
             if (broken != null) relays.modes[broken] = FakeRelays.Mode.DOWN
             startOver()
-            val vm = OnlyFoodFeedViewModel().also { screens += it }
+            val vm = OnlyFoodFeedViewModel().also { ownWork.of(it) }
             // A new store each time, or the saved post would be shown without any relay.
             vm.init(relays.pool, EventRepository(null, mutes), mutes, ContactRepository(app))
             until("OnlyFood without $broken") { vm.notes.value == listOf(p) && !vm.isLoading.value }

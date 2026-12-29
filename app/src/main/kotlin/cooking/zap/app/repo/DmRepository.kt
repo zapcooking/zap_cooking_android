@@ -14,6 +14,7 @@ import cooking.zap.app.nostr.FlatNotificationItem
 import cooking.zap.app.nostr.NotificationType
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,7 +38,7 @@ class DmRepository(
             participants.toSortedSet().joinToString(",")
     }
 
-    private var myPubkey: String? = pubkeyHex
+    @Volatile private var myPubkey: String? = pubkeyHex
     private var prefs: SharedPreferences? =
         context?.getSharedPreferences("wisp_dm_${pubkeyHex ?: "anon"}", Context.MODE_PRIVATE)
     private var lastReadDmTimestamp: Long = prefs?.getLong("last_read_dm", 0L) ?: 0L
@@ -61,8 +62,8 @@ class DmRepository(
     private val rumorIdIndex = ConcurrentHashMap<String, Pair<String, String>>()
     private val dmRelayCache = LruCache<String, List<String>>(200)
 
-    // Pending gift wraps for remote signer mode (stored raw, decrypted on demand)
-    data class PendingGiftWrap(val event: NostrEvent, val relayUrl: String)
+    // Gift wraps a signer app still has to open. See [GiftWrapOpener].
+    data class PendingGiftWrap(val event: NostrEvent, val relayUrl: String, val openedSeal: String? = null)
     private val pendingGiftWraps = mutableListOf<PendingGiftWrap>()
     private val pendingLock = Any()
 
@@ -76,10 +77,22 @@ class DmRepository(
     private val _pendingDecryptCount = MutableStateFlow(0)
     val pendingDecryptCount: StateFlow<Int> = _pendingDecryptCount
 
-    /** True while any coroutine is actively decrypting pending gift wraps. */
-    private val _decrypting = MutableStateFlow(false)
-    val decrypting: StateFlow<Boolean> = _decrypting
-    private val decryptingRefCount = java.util.concurrent.atomic.AtomicInteger(0)
+    /** The signer app doesn't open what is waiting without asking, so it needs the member's tap. */
+    private val _needsApproval = MutableStateFlow(false)
+    val needsApproval: StateFlow<Boolean> = _needsApproval
+
+    /**
+     * What the signer opened that isn't saved as a message, by gift wrap id: the content, or ""
+     * if it can't be used. Kept on the phone so the signer isn't asked for it again.
+     */
+    private var opened: SharedPreferences? = openedFile(pubkeyHex)
+    private fun openedFile(pubkey: String?) =
+        pubkey?.let { context?.getSharedPreferences("wisp_dm_opened_$it", Context.MODE_PRIVATE) }
+
+    /** Changes with every [clear], so an answer from the signer can't end up in another account. */
+    @Volatile var session = 0
+        private set
+    private val sessionLock = Any()
 
     /** Only play sounds for DMs created after this timestamp (set at subscription time). */
     @Volatile var soundEligibleAfter: Long = System.currentTimeMillis() / 1000
@@ -95,10 +108,11 @@ class DmRepository(
     val dmNotifications: StateFlow<List<FlatNotificationItem>> = _dmNotifications
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var seeding: Job? = null
 
     init {
         // Seeding queries ObjectBox — dispatch off the main thread so cold-start UI isn't blocked.
-        ioScope.launch { seedFromPersistence() }
+        seeding = ioScope.launch { seedFromPersistence() }
     }
 
     /**
@@ -215,17 +229,6 @@ class DmRepository(
                     ))
                 }
             }
-        }
-    }
-
-    fun markDecryptingStart() {
-        decryptingRefCount.incrementAndGet()
-        _decrypting.value = true
-    }
-
-    fun markDecryptingEnd() {
-        if (decryptingRefCount.decrementAndGet() <= 0) {
-            _decrypting.value = false
         }
     }
 
@@ -480,6 +483,7 @@ class DmRepository(
             }
             return
         }
+        if (openedBefore(event.id) != null) return
         synchronized(pendingLock) {
             // Dedup by event id
             if (pendingGiftWraps.any { it.event.id == event.id }) return
@@ -488,36 +492,54 @@ class DmRepository(
         }
     }
 
-    /** Pop a single pending gift wrap for decryption. Returns null when empty. */
-    fun takeNextPendingGiftWrap(): PendingGiftWrap? {
-        return synchronized(pendingLock) {
-            val wrap = pendingGiftWraps.removeFirstOrNull()
-            _pendingDecryptCount.value = pendingGiftWraps.size
-            wrap
+    /** What the signer opened earlier, "" if it can't be used, null if it isn't known. */
+    fun openedBefore(giftWrapId: String): String? = opened?.getString(giftWrapId, null)
+
+    fun isSavedMessage(giftWrapId: String): Boolean = seenGiftWraps.containsKey(giftWrapId)
+
+    /** The next one to open, which stays in the queue. Null when there is none. */
+    fun nextPendingGiftWrap(): PendingGiftWrap? = synchronized(pendingLock) { pendingGiftWraps.firstOrNull() }
+
+    /** Tried without success: let the others go first. */
+    fun postponePendingGiftWrap(wrap: PendingGiftWrap, openedSeal: String?) = synchronized(pendingLock) {
+        if (pendingGiftWraps.removeAll { it.event.id == wrap.event.id }) {
+            pendingGiftWraps.add(wrap.copy(openedSeal = openedSeal))
         }
     }
 
-    fun takePendingGiftWraps(): List<PendingGiftWrap> {
-        return synchronized(pendingLock) {
-            val copy = pendingGiftWraps.toList()
-            pendingGiftWraps.clear()
-            _pendingDecryptCount.value = 0
-            copy
+    /** It's opened. [content] is kept unless it was saved as a message. Null to try again after the next start. */
+    fun finishPendingGiftWrap(giftWrapId: String, content: String?) {
+        if (content != null && !isSavedMessage(giftWrapId)) opened?.edit()?.putString(giftWrapId, content)?.apply()
+        synchronized(pendingLock) {
+            pendingGiftWraps.removeAll { it.event.id == giftWrapId }
+            _pendingDecryptCount.value = pendingGiftWraps.size
         }
+    }
+
+    fun setNeedsApproval(needed: Boolean) { _needsApproval.value = needed }
+
+    /** Until the messages saved on the phone are loaded, it isn't known which ones were opened before. */
+    suspend fun awaitSaved() { seeding?.join() }
+
+    /** Run [block] only if this is still [pubkey]'s [session], which then can't end before it's done. */
+    fun ifStill(pubkey: String, session: Int, block: () -> Unit): Boolean = synchronized(sessionLock) {
+        (this.session == session && myPubkey == pubkey).also { if (it) block() }
     }
 
     /** Call when switching accounts — clears all state and re-keys to the new pubkey. */
     fun reload(pubkeyHex: String) {
         clear()
         myPubkey = pubkeyHex
+        opened = openedFile(pubkeyHex)
         prefs = context?.getSharedPreferences("wisp_dm_$pubkeyHex", Context.MODE_PRIVATE)
         lastReadDmTimestamp = prefs?.getLong("last_read_dm", 0L) ?: 0L
         latestGiftWrapTs = prefs?.getLong("latest_gwrap_ts", 0L) ?: 0L
         // Hydrate decrypted DMs for the new account so we don't re-decrypt on switch.
-        ioScope.launch { seedFromPersistence() }
+        seeding = ioScope.launch { seedFromPersistence() }
     }
 
     fun clear() {
+        synchronized(sessionLock) { session++ }
         // Wipe persistence for the previous owner — clear() is invoked on logout / account
         // switch where keeping decrypted DMs around would be wrong.
         myPubkey?.let { persistence?.deleteAllForOwner(it) }
@@ -538,9 +560,10 @@ class DmRepository(
         }
         _conversationList.value = emptyList()
         _hasUnreadDms.value = false
-        _decrypting.value = false
+        _needsApproval.value = false
         _dmNotifications.value = emptyList()
-        decryptingRefCount.set(0)
+        // Its messages are gone from the phone, so all of it has to be opened again.
+        opened?.edit()?.clear()?.apply()
         soundEligibleAfter = System.currentTimeMillis() / 1000
         latestGiftWrapTs = 0L
         prefs?.edit()?.clear()?.apply()
