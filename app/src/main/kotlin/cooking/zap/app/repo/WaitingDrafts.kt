@@ -18,9 +18,9 @@ import kotlin.coroutines.CoroutineContext
  * connection. Only signed events are kept, whose text is encrypted to the author, each under
  * its own account. A draft's delete (an empty copy, NIP-37) waits here in the same way.
  */
-class WaitingDrafts internal constructor(private val prefs: SharedPreferences) {
+class WaitingDrafts(context: Context, private val keyRepo: KeyRepository) {
 
-    constructor(context: Context) : this(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+    private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     enum class Kept { YES, NO, DELETED }
 
@@ -32,6 +32,9 @@ class WaitingDrafts internal constructor(private val prefs: SharedPreferences) {
     fun keep(event: NostrEvent, isDeleted: () -> Boolean = { false }): Kept = synchronized(lock) {
         val dTag = dTag(event) ?: return Kept.NO
         if (isDeleted()) return Kept.DELETED
+        // Logged out while the signer was asked. The logout clears what is here after it removes
+        // the account, so nothing can be written behind it.
+        if (!keyRepo.hasAccount(event.pubkey)) return Kept.NO
         val key = key(event.pubkey, dTag)
         val held = read(key)
         if (held != null && held.created_at > event.created_at) return Kept.YES
@@ -60,9 +63,13 @@ class WaitingDrafts internal constructor(private val prefs: SharedPreferences) {
         if (held.id == event.id || held.created_at < event.created_at) prefs.edit().remove(key).apply()
     }
 
-    /** A relay said OK to the event [id]. A version saved since then has another id, and stays. */
+    /**
+     * A relay of the open account said OK to the event [id]. A version saved since then has
+     * another id, and stays. So does another account's draft: its own relays may not have it.
+     */
     fun confirmed(id: String): Unit = synchronized(lock) {
-        val key = prefs.all.keys.firstOrNull { read(it)?.id == id } ?: return
+        val open = keyRepo.getPubkeyHex() ?: return
+        val key = prefs.all.keys.firstOrNull { it.startsWith(key(open, "")) && read(it)?.id == id } ?: return
         prefs.edit().remove(key).apply()
     }
 
@@ -77,6 +84,7 @@ class WaitingDrafts internal constructor(private val prefs: SharedPreferences) {
     /**
      * Sends a draft that was just saved or deleted. With no relay connected, a [kept] one is
      * left to [WaitingDraftSender]; otherwise the pool holds it in memory, the best it can do.
+     * Not once another account is open: the relays are that account's.
      */
     suspend fun send(relayPool: RelayPool, event: NostrEvent, kept: Boolean) {
         val message = ClientMessage.event(event)
@@ -84,6 +92,7 @@ class WaitingDrafts internal constructor(private val prefs: SharedPreferences) {
         val writes = relayPool.ensureWriteRelaysConnected(2_000) > 0
         // Deleted, replaced or already sent in those seconds.
         if (kept && of(event.pubkey).none { it.id == event.id }) return
+        if (keyRepo.getPubkeyHex() != event.pubkey) return
         if (writes) {
             relayPool.sendToWriteRelays(message)
         } else if (!kept || relayPool.getRelayUrls().any(relayPool::isRelayConnected)) {
@@ -154,8 +163,10 @@ class WaitingDraftSender(
     }
 
     private fun sendAll() {
-        val events = waiting.of(author() ?: return)
+        val open = author() ?: return
+        val events = waiting.of(open)
         for (url in draftRelays().filter(relayPool::isRelayConnected)) {
+            if (author() != open) return
             for (event in events) relayPool.sendToRelay(url, ClientMessage.event(event))
         }
     }

@@ -15,6 +15,7 @@ import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.repo.ContactRepository
 import cooking.zap.app.repo.DeletedEventsRepository
 import cooking.zap.app.repo.EventRepository
+import cooking.zap.app.repo.KeyRepository
 import cooking.zap.app.repo.PowPreferences
 import cooking.zap.app.repo.ProfileRepository
 import kotlinx.coroutines.CoroutineScope
@@ -55,6 +56,7 @@ class DraftDeletionTest {
 
     @Before fun up() {
         Dispatchers.setMain(Dispatchers.Default)
+        KeyRepository(app).saveKeypair(ann)
         relays.takes = { _, _ -> true }
         relays.pool.updateRelays(listOf(RelayConfig("wss://nos.lol", read = true, write = true)))
         runBlocking { withTimeout(20_000) { relays.pool.ensureWriteRelaysConnected(10_000) } }

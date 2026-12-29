@@ -139,6 +139,9 @@ class KeyRepository internal constructor(
 
     fun setAsideFile(pubkeyHex: String?): SharedPreferences = openPrefs(SetAsideFile.name(pubkeyHex))
 
+    /** Whether [pubkeyHex] is signed in on this phone, open or not. Read afresh: another instance may have logged it out. */
+    fun hasAccount(pubkeyHex: String): Boolean = loadAccountList().any { it.pubkeyHex == pubkeyHex }
+
     fun getAccountCount(): Int = _accounts.value.size
 
     fun getActivePubkey(): String? = encPrefs.getString("active_pubkey", null)

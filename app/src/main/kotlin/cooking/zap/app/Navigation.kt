@@ -1123,7 +1123,7 @@ fun WispNavHost(
                     // Clear the compose "continue where you left off" cache so a logged-out account's
                     // draft can't resurrect on next login (it's pubkey-keyed and survives logout).
                     val lastDraftCache = cooking.zap.app.repo.LastDraftCache(context)
-                    val waitingDrafts = cooking.zap.app.repo.WaitingDrafts(context)
+                    val waitingDrafts = cooking.zap.app.repo.WaitingDrafts(context, authViewModel.keyRepo)
                     when (cooking.zap.app.repo.LastDraftCache.logoutCacheAction(hasRemaining)) {
                         cooking.zap.app.repo.LastDraftCache.LogoutCacheAction.CLEAR_REMOVED_ACCOUNT ->
                             removedPubkey?.let {

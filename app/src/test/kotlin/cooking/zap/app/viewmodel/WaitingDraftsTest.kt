@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.SavedStateHandle
+import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.Nip37
@@ -23,6 +24,7 @@ import cooking.zap.app.repo.ProfileRepository
 import cooking.zap.app.repo.UnsentGroceryStore
 import cooking.zap.app.repo.WaitingDraftSender
 import cooking.zap.app.repo.WaitingDrafts
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -60,12 +62,13 @@ class WaitingDraftsTest {
         override fun getApplicationContext(): Context = this
         override fun getFilesDir(): File = dir
     }
-    private val waiting = WaitingDrafts(app)
+    /** Both accounts are on the phone, and Ann's is open. */
+    private val keys = KeyRepository(app).apply { for (who in listOf(bob, ann)) savePubkeyOnly(who.pubkeyHex, null) }
+    private val waiting = WaitingDrafts(app, keys)
     private val relays = FakeRelays()
     private val ownWork = OwnWork(this)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    @Volatile private var account: String? = ann.pubkeyHex
-    private val sender = WaitingDraftSender(waiting, relays.pool, scope, Dispatchers.Default) { account }
+    private val sender = WaitingDraftSender(waiting, relays.pool, scope, Dispatchers.Default) { keys.getPubkeyHex() }
 
     @Before fun up() {
         Dispatchers.setMain(Dispatchers.Default)
@@ -333,7 +336,7 @@ class WaitingDraftsTest {
         runBlocking { delay(1_000) }
         assertEquals(listOf(ann.pubkeyHex), drafts().map { it.pubkey })
         assertEquals("bob's still waits", 1, held(bob).size)
-        account = bob.pubkeyHex
+        keys.switchToAccount(bob.pubkeyHex)
         sender.resume()
         until("bob's was sent") { held(bob).isEmpty() }
     }
@@ -348,6 +351,120 @@ class WaitingDraftsTest {
         waiting.clearAll()
         assertEquals(emptyList<NostrEvent>(), held(bob))
     }
+
+    /** As the app does: the relays of the account that was open go first, those of [who] come last. */
+    private fun open(who: NostrSigner, on: String) {
+        relays.pool.disconnectAll()
+        keys.switchToAccount(who.pubkeyHex)
+        relays.modes[on] = FakeRelays.Mode.ANSWERS
+        relays.pool.updateRelays(listOf(RelayConfig("wss://$on", read = true, write = true)))
+        runBlocking { assertTrue(relays.pool.ensureWriteRelaysConnected(20_000) > 0) }
+    }
+
+    @Test fun `another account opened while a save waits for a relay, its relays don't get the draft`() {
+        leave("soup")
+        until("kept") { held().isNotEmpty() }
+        open(bob, "relay.primal.net")
+        // Longer than the save waits for a relay, and than the sender does.
+        runBlocking { delay(4_000) }
+        assertEquals(emptyList<NostrEvent>(), drafts())
+        assertEquals("soup", text(held().single()))
+        open(ann, host)
+        sender.resume()
+        until("her own relay's yes") { held().isEmpty() }
+        assertEquals(setOf(host), relays.published.filter { it.second.kind == Nip37.KIND_DRAFT }.map { it.first }.toSet())
+    }
+
+    @Test fun `a yes from another account's relay doesn't end the wait`() = runBlocking {
+        val soup = signed("a", "soup", 100)
+        waiting.keep(soup)
+        open(bob, "relay.primal.net")
+        val yes = async(Dispatchers.Default) { relays.pool.publishResults.first { it.eventId == soup.id && it.accepted } }
+        delay(300)
+        relays.pool.sendToRelay("wss://relay.primal.net", ClientMessage.event(soup))
+        assertNotNull("the relay said yes", withTimeoutOrNull(20_000) { yes.await() })
+        delay(500)
+        assertEquals(listOf(soup.id), held().map { it.id })
+        keys.switchToAccount(ann.pubkeyHex)
+        waiting.confirmed(soup.id)
+        assertEquals(emptyList<NostrEvent>(), held())
+    }
+
+    @Test fun `logged out while a draft is being signed, nothing of that account stays on the phone`() {
+        val asked = CompletableDeferred<Unit>()
+        val approve = CompletableDeferred<Unit>()
+        val signed = CompletableDeferred<Unit>()
+        val slow = object : NostrSigner by ann {
+            override suspend fun signEvent(kind: Int, content: String, tags: List<List<String>>, createdAt: Long): NostrEvent {
+                asked.complete(Unit)
+                approve.await()
+                return ann.signEvent(kind, content, tags, createdAt).also { signed.complete(Unit) }
+            }
+        }
+        leave(signer = slow)
+        runBlocking { assertNotNull("asked to sign", withTimeoutOrNull(20_000) { asked.await() }) }
+        // As the app logs out: the account first, then what waits for it.
+        relays.pool.disconnectAll()
+        keys.removeAccount(ann.pubkeyHex)
+        waiting.clear(ann.pubkeyHex)
+        open(bob, "relay.primal.net")
+        approve.complete(Unit)
+        runBlocking {
+            assertNotNull("signed", withTimeoutOrNull(20_000) { signed.await() })
+            delay(4_000)
+        }
+        assertEquals(emptySet<String>(), files.getValue(WaitingDrafts.PREFS_NAME).all.keys)
+        assertEquals(emptyList<NostrEvent>(), drafts())
+    }
+
+    /**
+     * A draft is deleted from the list, and another account is opened when the signer is asked for
+     * [heldKind], or with [afterSigning] just after it signed. The delete reaches only the relays of
+     * the draft's own account, once that is open again.
+     */
+    private fun deleteStaysWithItsAccount(heldKind: Int, afterSigning: Boolean) {
+        val asked = CompletableDeferred<Unit>()
+        val approve = CompletableDeferred<Unit>()
+        val done = CompletableDeferred<Unit>()
+        val signer = object : NostrSigner by ann {
+            override suspend fun signEvent(kind: Int, content: String, tags: List<List<String>>, createdAt: Long): NostrEvent {
+                if (kind != heldKind) return ann.signEvent(kind, content, tags, createdAt)
+                asked.complete(Unit)
+                approve.await()
+                return ann.signEvent(kind, content, tags, createdAt).also { done.complete(Unit) }
+            }
+        }
+        runBlocking { waiting.keep(signed("a", "soup", 100)) }
+        list().also { it.shows("soup") }.deleteDraft("a", relays.pool, signer)
+        runBlocking {
+            assertNotNull("asked to sign", withTimeoutOrNull(20_000) { asked.await() })
+            if (afterSigning) {
+                approve.complete(Unit)
+                assertNotNull("signed", withTimeoutOrNull(20_000) { done.await() })
+                // It now waits up to 2 seconds for a relay.
+                delay(300)
+            }
+        }
+        open(bob, "relay.primal.net")
+        approve.complete(Unit)
+        until("the delete waits") { held().singleOrNull()?.content == "" }
+        runBlocking { delay(4_000) }
+        assertEquals(emptyList<Pair<String, NostrEvent>>(), relays.published.toList())
+        assertEquals("", held().single().content)
+        open(ann, host)
+        sender.resume()
+        until("her own relay's yes") { held().isEmpty() }
+        assertEquals(setOf(host), relays.published.map { it.first }.toSet())
+        assertTrue("the text isn't sent", drafts().isNotEmpty() && drafts().all { it.content == "" })
+    }
+
+    @Test fun `a draft's delete stays with its own account, asked to sign the request`() = deleteStaysWithItsAccount(5, afterSigning = false)
+
+    @Test fun `a draft's delete stays with its own account, waiting for a relay with the request`() = deleteStaysWithItsAccount(5, afterSigning = true)
+
+    @Test fun `a draft's delete stays with its own account, asked to sign the empty copy`() = deleteStaysWithItsAccount(Nip37.KIND_DRAFT, afterSigning = false)
+
+    @Test fun `a draft's delete stays with its own account, waiting for a relay with the empty copy`() = deleteStaysWithItsAccount(Nip37.KIND_DRAFT, afterSigning = true)
 
     private fun saysSaved(signer: NostrSigner): Boolean = runBlocking {
         val vm = composer()

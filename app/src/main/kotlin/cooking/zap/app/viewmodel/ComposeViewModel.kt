@@ -365,7 +365,7 @@ class ComposeViewModel internal constructor(
     private val lastDraftCache = cooking.zap.app.repo.LastDraftCache(app)
 
     /** Every draft, encrypted, until a relay has it. */
-    private val waitingDrafts = WaitingDrafts(app)
+    private val waitingDrafts = WaitingDrafts(app, keyRepo)
 
     // Emits when a draft is saved so the UI can drop an orange "Draft saved" pill (iOS parity).
     private val _draftSaved = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
