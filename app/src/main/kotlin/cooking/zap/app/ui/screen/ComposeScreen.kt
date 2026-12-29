@@ -863,11 +863,15 @@ fun ComposeScreen(
                     val enabled = !publishing && countdownSeconds == null
 
                     // Sync ViewModel -> TextFieldState (for programmatic updates: mention select, draft restore)
+                    // What was typed must not come back: by then the field may hold newer letters,
+                    // and copying the older text over it loses them.
+                    val typed = remember { arrayOfNulls<TextFieldValue>(1) }
                     LaunchedEffect(content) {
-                        if (textFieldState.text.toString() != content.text) {
+                        val latest = viewModel.content.value
+                        if (latest !== typed[0] && textFieldState.text.toString() != latest.text) {
                             textFieldState.edit {
-                                replace(0, length, content.text)
-                                selection = content.selection
+                                replace(0, length, latest.text)
+                                selection = latest.selection
                             }
                         }
                     }
@@ -877,8 +881,10 @@ fun ComposeScreen(
                         snapshotFlow {
                             textFieldState.text.toString() to textFieldState.selection
                         }.collect { (text, selection) ->
-                            if (text != content.text) {
+                            if (text != viewModel.content.value.text) {
                                 viewModel.updateContent(TextFieldValue(text, selection))
+                                // Not when it was changed on the way, as a pasted npub is: the field needs that.
+                                typed[0] = viewModel.content.value.takeIf { it.text == text }
                             }
                         }
                     }
