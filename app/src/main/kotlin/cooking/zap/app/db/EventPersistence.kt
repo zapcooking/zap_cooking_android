@@ -40,7 +40,9 @@ internal fun EventEntity.toNostrEvent(): NostrEvent? {
 }
 
 class EventPersistence(
-    var currentUserPubkey: String?
+    var currentUserPubkey: String?,
+    /** Told the cutoff, in seconds, just before [prune] deletes everything older. */
+    private val onPrune: (Long) -> Unit = {},
 ) {
     private val box: Box<EventEntity> = WispObjectBox.store.boxFor(EventEntity::class.java)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -93,6 +95,14 @@ class EventPersistence(
                 .use { query -> query.find().mapTo(HashSet()) { it.eventId } }
             box.put(new.values.filter { it.id !in stored }.map { it.toEntity() })
         }
+    }
+
+    /** Like [persistEvent], but returns once they are stored. Not for the main thread. */
+    fun persistNow(events: List<NostrEvent>) {
+        val now = System.currentTimeMillis() / 1000
+        // The same future-date rule as EventRepository.cacheEvent.
+        val keep = events.filter { shouldPersist(it) && it.created_at <= now + 30 }
+        if (keep.isNotEmpty()) write(keep)
     }
 
     fun persistEvent(event: NostrEvent) {
@@ -288,6 +298,7 @@ class EventPersistence(
             if (count <= maxEvents) return
 
             val cutoff = System.currentTimeMillis() / 1000 - maxAgeDays * 86400L
+            onPrune(cutoff)
             val query = if (currentUserPubkey != null) {
                 box.query(
                     EventEntity_.createdAt.less(cutoff)
