@@ -25,6 +25,10 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
+/** Whether a relay refused something only because nobody is logged in. */
+internal fun wantsLogin(reason: String) =
+    reason.startsWith("auth-required", ignoreCase = true) || reason.contains("requires authentication", ignoreCase = true)
+
 data class RelayFailure(val relayUrl: String, val httpCode: Int?, val message: String)
 
 class Relay(
@@ -108,6 +112,8 @@ class Relay(
     private var challengeIsQuiet = false
     /** Something the app wants was refused for lack of a login, on this connection. */
     private var loginIsNeeded = false
+    /** How often [lastChallenge] was passed on without a [loginDone] yet. */
+    private var openLogins = 0
 
     /** Counts what the relay sent on the connection it has now. */
     private val heard = MutableStateFlow(0L)
@@ -118,8 +124,14 @@ class Relay(
     /** The last connection failed, was given up or was lost, and nothing new was sent or asked for since. */
     @Volatile private var givenUp = false
 
+    /** Events to send again if this connection is lost before the relay answers. Null for connections that shouldn't. */
+    internal var unanswered: UnansweredEvents? = null
+
+    /** Whether an event waits for a connection, or for an answer that a lost connection can't bring any more. */
+    val holdsEvents: Boolean get() = unanswered?.any() == true
+
     /** Not connected, not connecting, and no message waits for a connection that wasn't tried yet. */
-    val isIdle: Boolean get() = webSocket == null && (givenUp || pendingMessages.isEmpty())
+    val isIdle: Boolean get() = webSocket == null && !holdsEvents && (givenUp || pendingMessages.isEmpty())
 
     /** Optional hooks for byte-level tracking (set by RelayPool). */
     var onBytesReceived: ((url: String, size: Int) -> Unit)? = null
@@ -127,6 +139,8 @@ class Relay(
     /** A message waits for a connection, and one that waited went out. */
     var onQueued: ((message: String) -> Unit)? = null
     var onQueuedSent: ((message: String) -> Unit)? = null
+    /** An event is about to be sent or queued. */
+    var onEvent: ((message: String) -> Unit)? = null
 
     fun connect() {
         // No lock here: connectLock is held while a socket is made, and callers can be on the main thread.
@@ -167,6 +181,7 @@ class Relay(
                                 reconnectWait.opened()
                                 synchronized(sendLock) {
                                     isConnected = true
+                                    unanswered?.again()?.forEach { webSocket.send(it) }
                                     drainPendingMessages(webSocket)
                                 }
                             }
@@ -181,11 +196,12 @@ class Relay(
                     if (this@Relay.webSocket === webSocket) heard.update { it + 1 }
                     val msg = RelayMessage.parse(text) ?: return
                     if (msg is RelayMessage.Auth) {
-                        if (this@Relay.webSocket === webSocket && hearChallenge(msg.challenge)) _authChallenges.tryEmit(msg.challenge)
+                        if (this@Relay.webSocket === webSocket && hearChallenge(msg.challenge)) passOn(msg.challenge)
                         return
                     }
                     if (isAboutQuestion(webSocket, msg)) return
-                    if (saysLoginNeeded(msg)) needLogin()?.let { _authChallenges.tryEmit(it) }
+                    if (msg is RelayMessage.Ok) unanswered?.answered(msg.eventId, msg.accepted, wantsLogin(msg.message))
+                    if (saysLoginNeeded(msg)) needLogin()?.let(::passOn)
                     _messages.tryEmit(msg)
                 }
 
@@ -249,6 +265,7 @@ class Relay(
      * A queued event also ends the wait before the next try: someone may have just posted it.
      */
     fun send(message: String): Boolean {
+        if (isEvent(message)) onEvent?.invoke(message)
         // All writes go through one lock: OkHttp's WebSocket writer is not thread-safe, and
         // cancel() must not run in the middle of one.
         val sent = synchronized(sendLock) {
@@ -257,7 +274,7 @@ class Relay(
                 queue(message)
                 null
             } else {
-                ws.send(message)
+                ws.send(message).also { if (it) unanswered?.sent(message) }
             }
         }
         if (sent == null) {
@@ -265,6 +282,17 @@ class Relay(
             return false
         }
         onBytesSent?.invoke(config.url, message.length)
+        return sent
+    }
+
+    /**
+     * Sends [message] if this relay is connected. It never waits for a connection and isn't sent again
+     * after a lost one: whoever sends it finds out in another way what came of it.
+     */
+    fun sendOnce(message: String): Boolean {
+        if (isEvent(message)) onEvent?.invoke(message)
+        val sent = synchronized(sendLock) { webSocket?.takeIf { isConnected }?.send(message) == true }
+        if (sent) onBytesSent?.invoke(config.url, message.length)
         return sent
     }
 
@@ -277,21 +305,56 @@ class Relay(
         }
         pendingMessages.add(message)
         givenUp = false
+        unanswered?.waits(message)
         onQueued?.invoke(message)
     }
 
-    private fun isEvent(message: String) = message.startsWith("[\"EVENT\"")
+    private fun isEvent(message: String) = SentEvent.isEvent(message)
 
     /** Try now instead of after the wait. Leaves a relay alone that was let go or is cooling down. */
     private fun connectSooner() {
-        if (!wanted || !autoReconnect || !reconnectEnabled) return
+        if (!wanted || !(autoReconnect || holdsEvents) || !reconnectEnabled) return
         reconnectWait.reset()
         connectExecutor.execute { connectBlocking() }
     }
 
     /** Don't send [message] any more if it still waits. After this it can't be going out right now either. */
     fun withdraw(message: String) {
-        synchronized(sendLock) { while (pendingMessages.remove(message)) Unit }
+        synchronized(sendLock) {
+            while (pendingMessages.remove(message)) Unit
+            unanswered?.forget(message, onlyWaiting = true)
+        }
+    }
+
+    /** Like [withdraw], and don't send [message] again either if this relay was given it already. */
+    fun forget(message: String) {
+        withdraw(message)
+        unanswered?.forget(message, onlyWaiting = false)
+    }
+
+    /** The member deleted or replaced something with [newer]: don't send the older one any more. */
+    internal fun forgetOlder(newer: SentEvent) {
+        synchronized(sendLock) {
+            unanswered?.dropReplacedBy(newer)
+            // One can wait here longer than it's kept there.
+            pendingMessages.removeAll { waiting -> SentEvent.of(waiting)?.let(newer::replaces) == true }
+        }
+    }
+
+    /** The relay may not be given events any more. */
+    fun forgetEvents() {
+        synchronized(sendLock) {
+            pendingMessages.removeAll { isEvent(it) }
+            unanswered?.clear()
+        }
+    }
+
+    /** The relay accepted a login. What it refused for lack of one, after a lost connection, goes out again. */
+    fun sendAfterLogin() {
+        synchronized(sendLock) {
+            val ws = webSocket.takeIf { isConnected } ?: return
+            unanswered?.afterLogin()?.forEach { ws.send(it) }
+        }
     }
 
     fun clearPendingMessages() {
@@ -319,12 +382,25 @@ class Relay(
             challengeIsQuiet = false
             lastChallenge
         }
-        challenge?.let { _authChallenges.tryEmit(it) }
+        challenge?.let(::passOn)
     }
+
+    private fun passOn(challenge: String) = synchronized(challengeLock) {
+        if (_authChallenges.subscriptionCount.value > 0 && _authChallenges.tryEmit(challenge) && challenge == lastChallenge) openLogins++
+    }
+
+    /** Whoever was asked to log in for [challenge] did, or didn't want to. */
+    fun loginDone(challenge: String) = synchronized(challengeLock) {
+        if (challenge == lastChallenge && openLogins > 0) openLogins--
+    }
+
+    /** Somebody is being asked for a login on this connection right now. */
+    val isLoginOpen: Boolean get() = synchronized(challengeLock) { openLogins > 0 }
 
     /** A challenge is for one connection. A login for it is no use on the next one. */
     private fun forgetChallenge() = synchronized(challengeLock) {
         lastChallenge = null
+        openLogins = 0
         challengeIsQuiet = false
         loginIsNeeded = false
         openQuestions.clear()
@@ -333,6 +409,7 @@ class Relay(
     /** Whether somebody should log in for [challenge]. Not when it's a repeated one, or about our own question. */
     private fun hearChallenge(challenge: String): Boolean = synchronized(challengeLock) {
         if (challenge == lastChallenge && !challengeIsQuiet) return false
+        if (challenge != lastChallenge) openLogins = 0
         lastChallenge = challenge
         val now = System.nanoTime() / 1_000_000
         openQuestions.values.removeAll { it < now }
@@ -405,7 +482,10 @@ class Relay(
         var count = 0
         var msg = pendingMessages.poll()
         while (msg != null) {
-            if (ws.send(msg)) onQueuedSent?.invoke(msg)
+            if (ws.send(msg)) {
+                unanswered?.sent(msg)
+                onQueuedSent?.invoke(msg)
+            }
             count++
             msg = pendingMessages.poll()
         }
@@ -445,6 +525,7 @@ class Relay(
     fun close() {
         closed = true
         forceDisconnect()
+        forgetEvents()
     }
 
     /** Immediate TCP teardown — no graceful close handshake. Use when replacing the
@@ -484,8 +565,9 @@ class Relay(
 
     /** Call with [connectLock] held. */
     private fun planReconnect() {
-        if (!autoReconnect || !reconnectEnabled) return
-        val waitMs = reconnectWait.next(eventQueued = pendingMessages.any(::isEvent))
+        val holdsEvents = holdsEvents
+        if (!(autoReconnect || holdsEvents) || !reconnectEnabled) return
+        val waitMs = reconnectWait.next(eventQueued = holdsEvents || pendingMessages.any(::isEvent))
         val delayMs = maxOf(waitMs, cooldownUntil - System.currentTimeMillis())
         val tryAgain = Runnable { connectExecutor.execute { connectBlocking() } }
         if (scope != null) {

@@ -166,7 +166,9 @@ class RoomChanges(
             logins.left--
             return false
         }
-        if (!required && !wantsLogin(said?.refused.orEmpty())) return true
+        // No answer in time, but a challenge: the relay can be waiting for the login before it answers.
+        val waitsForLogin = said == null && pool.hasAskedForLogin(relayUrl)
+        if (!required && !waitsForLogin && !wantsLogin(said?.refused.orEmpty())) return true
         logins.left--
         pool.askForLogin(relayUrl)
         return awaitLogin(relayUrl, connection)
@@ -190,7 +192,9 @@ class RoomChanges(
         val listening = launch(start = CoroutineStart.UNDISPATCHED) {
             answer.complete(pool.publishResults.first { it.eventId == event.id && it.relayUrl == relayUrl })
         }
-        val sent = pool.sendToRelayOrEphemeral(relayUrl, ClientMessage.event(event), skipBadCheck = true)
+        // Once. Sent again after a lost connection, it would come before the login, and a no to that
+        // says nothing about the first time. The relay's record does.
+        val sent = pool.sendOnce(relayUrl, ClientMessage.event(event))
         val result = if (sent) withTimeoutOrNull(answerMs) { answer.await() } else null
         listening.cancel()
         when {
@@ -234,8 +238,5 @@ class RoomChanges(
         private const val LOOK_MS = 250L
         /** The longest a login waits for a member who is in another app. */
         private const val MAX_AWAY_MS = 5 * 60_000L
-
-        private fun wantsLogin(reason: String) =
-            reason.startsWith("auth-required", ignoreCase = true) || reason.contains("requires authentication", ignoreCase = true)
     }
 }

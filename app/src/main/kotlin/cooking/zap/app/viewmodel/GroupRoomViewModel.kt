@@ -319,7 +319,7 @@ class GroupRoomViewModel(app: Application) : AndroidViewModel(app) {
                 val eventId = event.id
                 watcher = viewModelScope.launch(Dispatchers.Default) {
                     val result = withTimeoutOrNull(REJECTION_TIMEOUT_MS) {
-                        relayPool.publishResults.first { it.eventId == eventId && it.relayUrl == relayUrl }
+                        relayPool.publishResults.first { it.eventId == eventId && it.relayUrl == relayUrl && !it.sentAgain }
                     }
                     if (result != null && !result.accepted) {
                         _sendError.value = "Couldn't send — you're not a member of this group"

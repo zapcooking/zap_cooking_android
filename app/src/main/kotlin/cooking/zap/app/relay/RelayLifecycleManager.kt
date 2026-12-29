@@ -205,6 +205,7 @@ class RelayLifecycleManager(
         connectivityJob = null
         // Planned for the account that is leaving.
         returnJob?.cancel()
+        reconnectJob?.cancel()
         started = false
     }
 }

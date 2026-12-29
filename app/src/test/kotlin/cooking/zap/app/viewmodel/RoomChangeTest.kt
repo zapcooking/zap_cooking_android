@@ -254,7 +254,39 @@ class RoomChangeTest {
         }
     }
 
-    @Test fun `when finding out would take a third login, nobody says it worked or didn't`() = eachCase { case ->
+    /** As in the app, the answer can still come when the connection is back. */
+    private fun waitsLongerThanAReconnect() {
+        vm.roomChangesOn = { RoomChanges(it, askMs = 1_000, loginMs = 1_500, answerMs = 6_000) }
+    }
+
+    private val someCases = cases.filter { it.action == Action.REMOVE || it.action == Action.LEAVE }
+
+    @Test fun `when the member declines the next login, nobody says the relay said no`() = eachCase(someCases) { case ->
+        waitsLongerThanAReconnect()
+        // Nothing can be read without a login, the room's record neither.
+        relays.wantsLogin += host
+        relays.pool.setAuthSigner { relay, challenge ->
+            check(sent(case.kind).isEmpty()) { "declined" }
+            signer.signEvent(22242, "", listOf(listOf("relay", relay), listOf("challenge", challenge)))
+        }
+        relays.dropsAfter = { it.kind == case.kind }
+        case.ask(signer)
+        assertEquals(State.Unknown, settled()!!.state)
+        assertFalse(case.shown())
+        assertEquals(1, sent(case.kind).size)
+        assertEquals(emptyList<Any>(), relays.refused)
+    }
+
+    @Test fun `when finding out would take a third login, nobody says it worked or didn't`() =
+        eachCase { case -> twoLoginsAndNoAnswer(case) }
+
+    @Test fun `also when the connection is back before the app stops waiting`() = eachCase(someCases) { case ->
+        waitsLongerThanAReconnect()
+        twoLoginsAndNoAnswer(case)
+        assertEquals(emptyList<Any>(), relays.refused)
+    }
+
+    private fun twoLoginsAndNoAnswer(case: Case) {
         // The rooms' own requests need no login here, so every login below is for the change.
         relays.publicRooms += listOf(room, "bread")
         val signed = java.util.concurrent.atomic.AtomicInteger()

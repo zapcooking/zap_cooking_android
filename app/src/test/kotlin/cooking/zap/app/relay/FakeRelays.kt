@@ -41,6 +41,8 @@ internal class FakeRelays : AutoCloseable {
     val asked = CopyOnWriteArrayList<Pair<String, String>>()
     /** Host to subscription, for every request the app closed. */
     val closed = CopyOnWriteArrayList<Pair<String, String>>()
+    /** What a host that is DOWN says. */
+    @Volatile var downCode = 503
     /** How long every relay takes to connect. */
     @Volatile var connectMs = 0L
     /** Host to event. `*` is held by every relay. */
@@ -120,7 +122,7 @@ internal class FakeRelays : AutoCloseable {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val host = request.path!!.trim('/')
                 Thread.sleep(connectMs)
-                if (mode(host) == Mode.DOWN) return MockResponse().setResponseCode(503)
+                if (mode(host) == Mode.DOWN) return MockResponse().setResponseCode(downCode)
                 connections += host
                 return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                     private val challenge = "challenge-${System.nanoTime()}"
@@ -247,6 +249,27 @@ internal class FakeRelays : AutoCloseable {
         pool.updateRelays(emptyList())
         runCatching { server.shutdown() }
     }
+}
+
+/**
+ * A relay that drops the connection at the first event, asks for a login at the next one, and is
+ * like any other after that.
+ */
+internal class DropsThenWantsLogin {
+    private val events = ConcurrentHashMap<String, Int>()
+
+    /** Whether this was all the relay does with it. */
+    fun hears(webSocket: WebSocket, url: String, eventId: String): Boolean = when (events.merge(url, 1, Int::plus)) {
+        1 -> { webSocket.cancel(); true }
+        2 -> {
+            webSocket.send("""["AUTH","challenge of $url"]""")
+            webSocket.send("""["OK","$eventId",false,"auth-required: log in first"]""")
+        }
+        else -> false
+    }
+
+    /** How many events every one of [urls] was sent. */
+    fun heard(urls: List<String>) = urls.map { events[it] ?: 0 }
 }
 
 /**

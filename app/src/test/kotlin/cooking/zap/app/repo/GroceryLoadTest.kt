@@ -9,6 +9,7 @@ import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.SignerCancelledException
+import cooking.zap.app.relay.DropsThenWantsLogin
 import cooking.zap.app.relay.OutboxRouter
 import cooking.zap.app.relay.OwnRecordReader
 import cooking.zap.app.relay.RelayConfig
@@ -187,6 +188,9 @@ class GroceryLoadTest {
 
     @Volatile private var relayListsUnanswered = false
 
+    /** Set when relays lose the connection at the next save. */
+    @Volatile private var drops: DropsThenWantsLogin? = null
+
     /** What every relay does once it has been sent a save. */
     @Volatile private var afterSave: Mode? = null
 
@@ -231,7 +235,10 @@ class GroceryLoadTest {
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         val m = Json.parseToJsonElement(text).jsonArray
                         when (m[0].jsonPrimitive.content) {
+                            "AUTH" -> webSocket.send("""["OK",${m[1].jsonObject["id"]},true,""]""")
                             "EVENT" -> {
+                                val id = m[1].jsonObject["id"]!!.jsonPrimitive.content
+                                if (drops?.hears(webSocket, url, id) == true) return
                                 offered.merge(url, 1, Int::plus)
                                 val took = url !in refuseEvents
                                 if (took || url in storeAnyway) store(url, m[1].jsonObject)
@@ -945,6 +952,56 @@ class GroceryLoadTest {
         awaitSaved("Milk", "Bread", "Tea")
     }
 
+    /** The pool sends it again on the next connection. A relay that wants a login first hasn't said no yet. */
+    @Test
+    fun connectionLostDuringASave_andALoginWantedAfterIt_itIsSaved() = runBlocking {
+        save(list(1_760_000_000, "Milk"))
+        open(); load()
+        repo.confirmMs = 15_000
+        pool.setPinnedRelays(urls.toSet())
+        pool.setAuthSigner { relay, challenge ->
+            me.signEvent(22242, "", listOf(listOf("relay", relay), listOf("challenge", challenge)))
+        }
+        val relays = DropsThenWantsLogin().also { drops = it }
+        me.approvals.set(0)
+        add("Eggs")
+        repo.saveNow("a")
+        assertNull(notice())
+        assertFalse(repo.isDirty("a"))
+        assertEquals(1, me.approvals.get())
+        withTimeout(10_000) { while (relays.heard(urls) != listOf(3, 3, 3)) delay(20) }
+        assertEquals(listOf("Milk", "Eggs"), saved())
+    }
+
+    /** A save the app gave up on can still reach a relay later. */
+    @Test
+    fun anOlderVersionThatArrivesLate_changesNothingHere() = runBlocking {
+        for (madeHere in listOf(false, true)) {
+            synchronized(stored) { stored.clear() }
+            phone.clear(); later.clear()
+            save(list(1_760_000_000, "Milk"))
+            open(); load()
+            if (madeHere) {
+                add("Bread")
+                repo.saveNow("a")
+            } else {
+                save(list(1_760_000_100, "Milk", "Bread"))
+                load()
+            }
+            assertEquals(listOf("Milk", "Bread"), shown())
+            // On relays that never had the newer one.
+            synchronized(stored) { stored.clear() }
+            save(list(1_760_000_050, "Milk", "Eggs"))
+            load()
+            assertEquals("made here: $madeHere", listOf("Milk", "Bread"), shown())
+            add("Tea")
+            repo.saveNow("a")
+            assertNull(notice())
+            assertEquals("made here: $madeHere", listOf("Milk", "Bread", "Tea"), saved())
+            repo.reset()
+        }
+    }
+
     // ---- relays that don't answer ----------------------------------------------------
 
     @Test
@@ -1566,6 +1623,12 @@ class GroceryLoadTest {
         return Json.parseToJsonElement(me.readDirectly(e["content"]!!.jsonPrimitive.content, me.pubkeyHex)).jsonObject
     }
 
+    /** The first relay's list once it has [item]. A list counts as saved when any relay took it. */
+    private suspend fun savedPayloadWith(item: String): JsonObject = withTimeout(20_000) {
+        while (item !in savedPayload().toString()) delay(20)
+        savedPayload()
+    }
+
     private fun JsonObject.item(name: String) = this["items"]!!.jsonArray.map { it.jsonObject }
         .single { it["name"]!!.jsonPrimitive.content == name }
 
@@ -1853,8 +1916,9 @@ class GroceryLoadTest {
         add("Jam")
         repo.saveNow("a")
         assertFalse("it's saved", repo.isDirty("a"))
-        assertEquals("\"2 bags\"", savedPayload().item("Flour")["quantity"].toString())
-        assertEquals("the tick is still waiting", "false", savedPayload().item("Oats")["checked"].toString())
+        val meanwhile = savedPayloadWith("Jam")
+        assertEquals("\"2 bags\"", meanwhile.item("Flour")["quantity"].toString())
+        assertEquals("the tick is still waiting", "false", meanwhile.item("Oats")["checked"].toString())
         val saved = readableAgain()
         assertNewestWebFields(saved, amount = "2 bags")
         saved.item("Jam")
@@ -1884,7 +1948,7 @@ class GroceryLoadTest {
             add("Jam")
             repo.saveNow("a")
             assertFalse("it's saved", repo.isDirty("a"))
-            assertEquals("\"3 cups\"", savedPayload().item("Flour")["quantity"].toString())
+            assertEquals("\"3 cups\"", savedPayloadWith("Jam").item("Flour")["quantity"].toString())
             if (restart) reopen()
             val saved = readableAgain()
             assertNewestWebFields(saved, amount = "1 bag")

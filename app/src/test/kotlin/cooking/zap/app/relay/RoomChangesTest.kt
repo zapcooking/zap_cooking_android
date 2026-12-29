@@ -318,6 +318,107 @@ class RoomChangesTest {
         assertEquals(1, relays.published.size)
     }
 
+    /** The relay makes the change, but the connection drops before its answer. The app waits until long after it's back. */
+    private suspend fun losesTheAnswer(logins: RoomChanges.Logins): RoomAnswer {
+        relays.dropsAfter = { it.kind == 9001 }
+        val before = relays.connections.size
+        val answer = RoomChanges(pool, askMs = 1_000, loginMs = 1_000, answerMs = 6_000)
+            .send(url, room, signer, 9001, logins = logins)
+        assertTrue("connected again", relays.connections.size > before + 1 && pool.isRelayConnected(url))
+        assertEquals("sent once", 1, relays.published.size)
+        assertEquals("not sent without a login", emptyList<Any>(), relays.refused)
+        return answer
+    }
+
+    @Test fun `a change isn't sent again after a lost connection`() = runBlocking {
+        assertEquals(RoomAnswer.Unanswered, losesTheAnswer(RoomChanges.Logins()))
+    }
+
+    @Test fun `with the answer lost and the next login declined, nobody knows`() = runBlocking {
+        relays.wantsLogin += host
+        val signing = java.util.concurrent.atomic.AtomicInteger()
+        pool.setAuthSigner { relay, challenge ->
+            if (signing.incrementAndGet() > 1) {
+                delay(300)
+                error("declined")
+            }
+            signer.signEvent(22242, "", listOf(listOf("relay", relay), listOf("challenge", challenge)))
+        }
+        val logins = RoomChanges.Logins()
+        assertEquals(RoomAnswer.Unanswered, losesTheAnswer(logins))
+        assertNull(changes.record(url, room, Nip29.KIND_GROUP_MEMBERS, signer.pubkeyHex, logins))
+        assertEquals(2, signing.get())
+    }
+
+    @Test fun `a login request that is never answered ends the change in time, and so does the next try`() = runBlocking {
+        val signing = java.util.concurrent.atomic.AtomicInteger()
+        pool.setAuthSigner { _, _ ->
+            signing.incrementAndGet()
+            kotlinx.coroutines.awaitCancellation()
+        }
+        for (attempt in 1..2) {
+            val start = System.currentTimeMillis()
+            assertEquals(RoomAnswer.NotSent, remove())
+            val took = System.currentTimeMillis() - start
+            assertTrue("took $took ms", took < 3_000)
+        }
+        assertEquals("the same request is still open", 1, signing.get())
+        assertEquals(emptyList<Any>(), relays.published + relays.refused)
+    }
+
+    /** The first login is for a connection that is replaced meanwhile, and the second one is accepted. */
+    private suspend fun losesTheAnswerAfterTwoLogins() {
+        val signing = reconnectsWhileSigning(times = 1)
+        val logins = RoomChanges.Logins()
+        assertEquals(RoomAnswer.Unanswered, losesTheAnswer(logins))
+        assertNull(changes.record(url, room, Nip29.KIND_GROUP_MEMBERS, signer.pubkeyHex, logins))
+        delay(500)
+        assertEquals(2, signing.get())
+    }
+
+    @Test fun `nor with both logins used`() = runBlocking {
+        relays.wantsLogin += host
+        losesTheAnswerAfterTwoLogins()
+    }
+
+    @Test fun `nor on a relay that asks for a login when something is published`() = runBlocking {
+        asksForEverything()
+        losesTheAnswerAfterTwoLogins()
+    }
+
+    /** The relay only answers our question after the login, and the member takes longer than we wait for the answer. */
+    private fun slowLogins(replacedDuring: Int? = null): java.util.concurrent.atomic.AtomicInteger {
+        asksForEverything()
+        relays.refusesAfterLogin = true
+        changes = RoomChanges(pool, askMs = 300, loginMs = 3_000, answerMs = 1_000)
+        val signing = java.util.concurrent.atomic.AtomicInteger()
+        pool.setAuthSigner { relay, challenge ->
+            val now = signing.incrementAndGet()
+            delay(900)
+            if (now == replacedDuring) {
+                pool.forceReconnectAll()
+                until("connection") { pool.isRelayConnected(url) }
+            }
+            signer.signEvent(22242, "", listOf(listOf("relay", relay), listOf("challenge", challenge)))
+        }
+        return signing
+    }
+
+    @Test fun `a slow login comes before the change too`() = runBlocking {
+        val signing = slowLogins()
+        assertEquals(RoomAnswer.Accepted, remove())
+        assertEquals(1, signing.get())
+        assertEquals(emptyList<Any>(), relays.refused)
+    }
+
+    @Test fun `and a slow login counts`() = runBlocking {
+        val signing = slowLogins(replacedDuring = 2)
+        assertEquals(RoomAnswer.NotSent, changes.send(url, room, slowSigner(), 9001))
+        delay(1_500)
+        assertEquals(2, signing.get())
+        assertEquals(emptyList<Any>(), relays.published + relays.refused)
+    }
+
     @Test fun `a relay that can't be reached never got it`() = runBlocking {
         relays.modes[host] = Mode.DOWN
         assertTrue(RoomChanges(pool, connectMs = 500).send(url, room, signer, 9001) is RoomAnswer.NotSent)

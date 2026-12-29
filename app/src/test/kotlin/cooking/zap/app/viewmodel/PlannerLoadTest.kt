@@ -13,6 +13,7 @@ import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.SignerCancelledException
+import cooking.zap.app.relay.DropsThenWantsLogin
 import cooking.zap.app.relay.OutboxRouter
 import cooking.zap.app.relay.OwnRecordReader
 import cooking.zap.app.relay.OwnRecordRelays
@@ -179,6 +180,9 @@ class PlannerLoadTest {
 
     @Volatile private var relayListsUnanswered = false
 
+    /** Set when relays lose the connection at the next save. */
+    @Volatile private var drops: DropsThenWantsLogin? = null
+
     private fun onRelay(url: String, filter: JsonObject): List<JsonObject> = synchronized(stored) {
         if (filter["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == 10002 } == true) return relayLists.toList()
         if (filter["kinds"]?.jsonArray?.any { it.jsonPrimitive.int == 5 } == true) {
@@ -237,7 +241,10 @@ class PlannerLoadTest {
                         val m = Json.parseToJsonElement(text).jsonArray
                         heard += "${System.currentTimeMillis() % 100_000} $url ${modes[url]} ${text.take(60)}"
                         when (m[0].jsonPrimitive.content) {
+                            "AUTH" -> webSocket.send("""["OK",${m[1].jsonObject["id"]},true,""]""")
                             "EVENT" -> {
+                                val id = m[1].jsonObject["id"]!!.jsonPrimitive.content
+                                if (drops?.hears(webSocket, url, id) == true) return
                                 eventsOffered += url
                                 lastOffered = m[1].jsonObject
                                 val took = url !in refuseEvents
@@ -1502,6 +1509,59 @@ class PlannerLoadTest {
         saveNow(vm)
         awaitClean(vm)
         assertEquals(listOf("Cod", "Soup"), saved())
+    }
+
+    /** The pool sends it again on the next connection. A relay that wants a login first hasn't said no yet. */
+    @Test
+    fun connectionLostDuringASave_andALoginWantedAfterIt_itIsSaved() = runBlocking {
+        save(plan(1_760_000_000, me, "mon" to "Cod"))
+        val vm = planner()
+        open(vm)
+        repo.confirmMs = 15_000
+        pool.setPinnedRelays(urls.toSet())
+        pool.setAuthSigner { relay, challenge ->
+            me.signEvent(22242, "", listOf(listOf("relay", relay), listOf("challenge", challenge)))
+        }
+        val relays = DropsThenWantsLogin().also { drops = it }
+        me.approvals.set(0)
+        assertTrue(add(vm, "tue", "Soup"))
+        saveNow(vm)
+        assertEquals(null, vm.unsaved.value[week])
+        assertFalse(vm.isDirty(week))
+        assertEquals(1, me.approvals.get())
+        withTimeout(10_000) { while (relays.heard(urls) != listOf(3, 3, 3)) delay(20) }
+        assertEquals(listOf("Cod", "Soup"), saved())
+    }
+
+    /** A save the app gave up on can still reach a relay later. */
+    @Test
+    fun anOlderVersionThatArrivesLate_changesNothingHere() = runBlocking {
+        for (madeHere in listOf(false, true)) {
+            synchronized(stored) { stored.clear() }
+            phone.clear()
+            save(plan(1_760_000_000, me, "mon" to "Cod"))
+            val vm = planner()
+            open(vm)
+            if (madeHere) {
+                assertTrue(add(vm, "thu", "Pizza"))
+                saveNow(vm)
+                awaitClean(vm)
+            } else {
+                save(plan(1_760_000_100, me, "mon" to "Cod", "thu" to "Pizza"))
+                refresh(vm)
+            }
+            assertEquals(listOf("Cod", "Pizza"), shown(vm))
+            // On relays that never had the newer one.
+            synchronized(stored) { stored.clear() }
+            save(plan(1_760_000_050, me, "mon" to "Cod", "tue" to "Soup"))
+            refresh(vm)
+            assertEquals("made here: $madeHere", listOf("Cod", "Pizza"), shown(vm))
+            assertTrue(add(vm, "fri", "Tacos"))
+            saveNow(vm)
+            awaitClean(vm)
+            assertEquals("made here: $madeHere", listOf("Cod", "Pizza", "Tacos"), saved())
+            vm.clear()
+        }
     }
 
     @Test
