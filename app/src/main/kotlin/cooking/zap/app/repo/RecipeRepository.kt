@@ -113,6 +113,7 @@ class RecipeRepository internal constructor(
     private val store: RecipeFeedStore = PhoneRecipeFeedStore(eventRepo, null),
     private val timeouts: FeedTimeouts = FeedTimeouts(),
     private val now: () -> Long = { System.currentTimeMillis() / 1000 },
+    private val isGenuine: (NostrEvent) -> Boolean = NostrEvent::verifySignature,
 ) : RecipeFeedSource {
     internal data class FeedTimeouts(
         /** How long a page waits for relays that haven't answered. */
@@ -364,6 +365,9 @@ class RecipeRepository internal constructor(
      * Reads each relay's own answer rather than [RelayPool.relayEvents], which leaves
      * out events already seen anywhere in the app and can drop some in a burst. A
      * recipe left out here would never be fetched again.
+     *
+     * Those answers come unchecked, so each event is checked here. Call this on
+     * [processingContext]: a fill can check hundreds.
      */
     private suspend fun fetchPage(
         subIdPrefix: String,
@@ -373,7 +377,11 @@ class RecipeRepository internal constructor(
         filling: Boolean = false,
     ): Page {
         val subId = "$subIdPrefix-${subCounter.getAndIncrement()}"
+        // Checked ones only.
         val events = LinkedHashMap<String, NostrEvent>()
+        // By relay: the ids it sent, checked or not, and the date of its oldest checked event.
+        val sent = HashMap<String, HashSet<String>>()
+        val oldest = HashMap<String, Long>()
         val recipes = ArrayList<NostrEvent>()
         val finished = HashSet<String>()
         val answered = HashSet<String>()
@@ -390,7 +398,16 @@ class RecipeRepository internal constructor(
                 if (!answer.refused) answered += answer.relayUrl
                 return
             }
-            if (events.put(event.id, event) != null || RecipeFormats.forEvent(event) == null) return
+            val inPage = until == null || event.created_at <= until
+            if (inPage) sent.getOrPut(answer.relayUrl) { HashSet() } += event.id
+            // A copy that fails the check doesn't stand for its id, so another relay's still can,
+            // and its date says nothing. It only fills a place in its relay's page.
+            val known = events[event.id]
+            val checked = known ?: event.takeIf(isGenuine) ?: return
+            if (inPage) oldest[answer.relayUrl] = minOf(oldest[answer.relayUrl] ?: checked.created_at, checked.created_at)
+            if (known != null) return
+            events[event.id] = event
+            if (RecipeFormats.forEvent(event) == null) return
             // This listener gets events before the pool drops blocked accounts. Theirs are left
             // out only after being counted above, or a full page would look short.
             if (MuteRepository.isAppBlocked(event)) return
@@ -425,7 +442,8 @@ class RecipeRepository internal constructor(
         runCatching { store.store(recipes) }.onFailure { storeFailed = true }
         // Some relays ignore `until` and send their newest again. Those say nothing about this page.
         val dates = events.values.map { it.created_at }.filter { until == null || it <= until }
-        val reach = pageReach(dates, until, limit)
+        val fullTo = sent.filterValues { it.size >= limit }.keys.mapNotNull { oldest[it] }.maxOrNull()
+        val reach = pageReach(dates, until, limit, fullTo)
         coordMutex.withLock {
             if (!filling) {
                 // All of them again: running out of time can interrupt one being added.
@@ -1314,13 +1332,17 @@ class RecipeRepository internal constructor(
  * [limit]-th newest of them all, one relay may have recipes it didn't send. [dates] are
  * of distinct events, counted before dropping articles that aren't recipes, as the
  * relays count them.
+ *
+ * [fullTo] is where a relay that sent a whole page stopped, the newest if several did. It
+ * matters when some of that page failed the check: [dates] are then fewer than [limit],
+ * though that relay may have more recipes below.
  */
-internal fun pageReach(dates: List<Long>, until: Long?, limit: Int): Long? {
+internal fun pageReach(dates: List<Long>, until: Long?, limit: Int, fullTo: Long? = null): Long? {
     val newestFirst = dates.sortedDescending()
     val oldest = newestFirst.lastOrNull() ?: return null
-    val reach = if (newestFirst.size >= limit) newestFirst[limit - 1] else oldest
+    val reach = maxOf(if (newestFirst.size >= limit) newestFirst[limit - 1] else oldest, fullTo ?: oldest)
     if (until == null) return reach
-    if (oldest >= until && newestFirst.size < limit) return null
+    if (oldest >= until && newestFirst.size < limit && fullTo == null) return null
     // A whole page in one second can't be paged through, so step over it.
     return minOf(reach, until - 1)
 }

@@ -1,5 +1,7 @@
 package cooking.zap.app.repo
 
+import cooking.zap.app.nostr.ClientMessage
+import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.SubscriptionManager
@@ -7,11 +9,14 @@ import cooking.zap.app.repo.RecipeFeedCoverage.Span
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -21,7 +26,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.Timeout
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
 
 /**
  * Recipes between the newest page and the ones already on the phone are never
@@ -59,26 +66,40 @@ class RecipeFeedGapTest {
         relays.close()
     }
 
-    private fun recipe(index: Int, at: Long = 1_000_000L - index, isRecipe: Boolean = true) = NostrEvent(
-        id = "%064x".format(index + 10_000),
-        pubkey = "%064x".format(index % 37 + 1),
-        created_at = at,
-        kind = 30023,
-        tags = listOf(listOf("d", "r$index"), listOf("t", "zapcooking"), listOf("title", "Recipe $index")),
-        content = if (isRecipe) "## Ingredients\n\n- flour\n\n## Directions\n\n1. Mix." else "An article.",
-        sig = "0".repeat(128),
-    )
+    /** Really signed: the loader checks what relays send. */
+    private fun recipe(index: Int, at: Long = 1_000_000L - index, isRecipe: Boolean = true) =
+        signed.getOrPut(Triple(index, at, isRecipe)) {
+            val cook = cooks[index % cooks.size]
+            NostrEvent.create(
+                privkey = cook.privkey,
+                pubkey = cook.pubkey,
+                kind = 30023,
+                content = if (isRecipe) "## Ingredients\n\n- flour\n\n## Directions\n\n1. Mix." else "An article.",
+                tags = listOf(listOf("d", "r$index"), listOf("t", "zapcooking"), listOf("title", "Recipe $index")),
+                createdAt = at,
+            )
+        }
+
+    /** The same id, but not what the cook signed. */
+    private fun NostrEvent.badCopy(at: Long = created_at) =
+        copy(created_at = at, tags = tags.map { if (it[0] == "title") listOf("title", BAD_TITLE) else it })
 
     private fun relaysHold(indexes: Iterable<Int>, host: String = NOS) {
         relays.events.removeAll { it.first == host }
         relays.events.addAll(indexes.map { host to recipe(it) })
     }
 
-    private fun launchApp(fillMs: Long = 20_000, olderMs: Long = 8_000, newestMs: Long = 10_000): RecipeRepository {
+    private fun launchApp(
+        fillMs: Long = 20_000,
+        olderMs: Long = 8_000,
+        newestMs: Long = 10_000,
+        processing: CoroutineContext = Dispatchers.Default,
+        isGenuine: (NostrEvent) -> Boolean = NostrEvent::verifySignature,
+    ): RecipeRepository {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default).also { scopes += it }
         return RecipeRepository(
-            relays.pool, EventRepository(), SubscriptionManager(relays.pool), scope, store = phone,
-            timeouts = RecipeRepository.FeedTimeouts(newestMs, olderMs, fillMs), now = { clock },
+            relays.pool, EventRepository(), SubscriptionManager(relays.pool), scope, processing, store = phone,
+            timeouts = RecipeRepository.FeedTimeouts(newestMs, olderMs, fillMs), now = { clock }, isGenuine = isGenuine,
         )
     }
 
@@ -104,7 +125,7 @@ class RecipeFeedGapTest {
     }
 
     private val RecipeRepository.indexes get() = recipes.value.map { it.dTag.drop(1).toInt() }.toSet()
-    private val Phone.indexes get() = events.keys.map { it.toInt(16) - 10_000 }.toSet()
+    private val Phone.indexes get() = events.values.map { e -> e.tags.first { it[0] == "d" }[1].drop(1).toInt() }.toSet()
 
     /** A phone that has fetched exactly these, down to the last. */
     private suspend fun phoneHas(indexes: IntRange) {
@@ -296,12 +317,17 @@ class RecipeFeedGapTest {
         relaysHold(listOf(VERY_OLD), PRIMAL)
     }
 
+    /** Nobody but those accounts can sign their recipes, so theirs pass the check unsigned. */
+    private suspend fun openWithBlockedOnes() =
+        launchApp { it.pubkey in MuteRepository.APP_BLOCKED_PUBKEYS || it.verifySignature() }
+            .also { it.loadFeed(); it.idle() }
+
     private fun allowed(until: Int) = (0 until until).filter { it % 50 != 25 }.toSet() + VERY_OLD
 
     @Test
     fun blockedAccountsRecipes_areNeverShownOrSaved_andSkipNothing() = runBlocking {
         relaysHoldWithBlockedOnes(500)
-        val repo = open()
+        val repo = openWithBlockedOnes()
         assertEquals((0 until 100).filter { it % 50 != 25 }.toSet() + VERY_OLD, repo.indexes)
         repo.loadToTheEnd()
         assertEquals(allowed(500), repo.indexes)
@@ -313,9 +339,87 @@ class RecipeFeedGapTest {
     fun blockedAccountsRecipes_inAFill_areNeverShownOrSaved_andSkipNothing() = runBlocking {
         phoneHas(499..499)
         relaysHoldWithBlockedOnes(500)
+        val repo = openWithBlockedOnes()
+        assertEquals(allowed(500), repo.indexes)
+        assertEquals(allowed(500), phone.indexes)
+    }
+
+    // ---- Copies that aren't what the cook signed
+
+    private val RecipeRepository.titles get() = recipes.value.map { it.title }.toSet()
+    private val Phone.titles get() = events.values.map { e -> e.tags.first { it[0] == "title" }[1] }.toSet()
+
+    @Test
+    fun badCopyFirst_theGenuineOneAfterItIsShownAndSaved() = runBlocking {
+        relays.events += NOS to recipe(7).badCopy()
+        relays.events += PRIMAL to recipe(7)
+        relays.lateMs[PRIMAL] = 500
+        val repo = open()
+        assertEquals(setOf("Recipe 7"), repo.titles)
+        assertEquals(listOf(recipe(7)), phone.events.values.toList())
+    }
+
+    /**
+     * NOS has two bad copies in every full page, and PRIMAL has a single very old recipe. Every
+     * answer starts with one more bad copy, dated before all of them.
+     */
+    private fun relaysHoldWithBadCopies(until: Int) {
+        relays.events.clear()
+        relays.events.addAll((0 until until).map { NOS to if (it % 50 == 25) recipe(it).badCopy() else recipe(it) })
+        relaysHold(listOf(VERY_OLD), PRIMAL)
+        val oldest = Json.parseToJsonElement(ClientMessage.event(recipe(400).badCopy(at = 1_000))).jsonArray[1]
+        relays.sendsFirst = { sub -> listOf("""["EVENT","$sub",$oldest]""") }
+    }
+
+    @Test
+    fun fullPageWithBadCopies_skipsNothing() = runBlocking {
+        relaysHoldWithBadCopies(500)
+        val repo = open()
+        repo.loadToTheEnd()
+        assertEquals(allowed(500), repo.indexes)
+        assertEquals(allowed(500), phone.indexes)
+        assertFalse(BAD_TITLE in repo.titles + phone.titles)
+    }
+
+    @Test
+    fun fullPageWithBadCopies_inAFill_skipsNothing() = runBlocking {
+        phoneHas(499..499)
+        relaysHoldWithBadCopies(500)
         val repo = open()
         assertEquals(allowed(500), repo.indexes)
         assertEquals(allowed(500), phone.indexes)
+        assertFalse(BAD_TITLE in repo.titles + phone.titles)
+    }
+
+    /** Changed to look very old, on a page that is short because the other relay was down. */
+    @Test
+    fun badCopysDate_doesNotMoveThePage() = runBlocking {
+        relaysHold(0 until 300)
+        relaysHold(0 until 10, PRIMAL)
+        relays.events += PRIMAL to recipe(400).badCopy(at = 1_000)
+        relays.modes[NOS] = FakeRelays.Mode.REFUSES
+        val repo = open()
+        assertEquals((0 until 10).toSet(), repo.indexes)
+        relays.modes.clear()
+        repo.loadToTheEnd()
+        assertEquals((0 until 300).toSet(), repo.indexes)
+    }
+
+    @Test
+    fun recipesAreChecked_onTheProcessingThread() = runBlocking {
+        relaysHold(0 until 250)
+        val threads = ConcurrentHashMap.newKeySet<String>()
+        Executors.newSingleThreadExecutor { Thread(it, "processing") }.asCoroutineDispatcher().use { processing ->
+            val repo = launchApp(processing = processing) {
+                threads += Thread.currentThread().name.substringBefore(" @")
+                it.verifySignature()
+            }
+            repo.loadFeed()
+            repo.idle()
+            repo.loadToTheEnd()
+            assertEquals((0 until 250).toSet(), repo.indexes)
+        }
+        assertEquals(setOf("processing"), threads.toSet())
     }
 
     // ---- Carrying on
@@ -553,11 +657,18 @@ class RecipeFeedGapTest {
         assertNull(pageReach(listOf(1_000L), 1_000L, 100))
         // More in one second than a page holds.
         assertEquals(999L, pageReach(List(100) { 1_000L }, 1_000L, 100))
+        // A relay sent a whole page, but part of it failed the check.
+        assertEquals(903L, pageReach(dates.take(98) + 5L, null, 100, fullTo = 903L))
+        assertEquals(999L, pageReach(listOf(1_000L), 1_000L, 100, fullTo = 1_000L))
     }
 
     private companion object {
         const val NOS = "nos.lol"
         const val PRIMAL = "relay.primal.net"
         const val VERY_OLD = 9_000
+        const val BAD_TITLE = "Not what the cook signed"
+
+        val cooks = List(37) { Keys.generate() }
+        val signed = ConcurrentHashMap<Triple<Int, Long, Boolean>, NostrEvent>()
     }
 }
