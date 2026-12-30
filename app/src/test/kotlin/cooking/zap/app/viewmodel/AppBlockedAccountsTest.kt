@@ -3,7 +3,6 @@ package cooking.zap.app.viewmodel
 import android.app.Application
 import android.content.SharedPreferences
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
 import cooking.zap.app.db.EventEntity
 import cooking.zap.app.db.toNostrEvent
 import cooking.zap.app.fresh.FreshFeedWiring
@@ -27,6 +26,8 @@ import cooking.zap.app.repo.LiveStreamRepository
 import cooking.zap.app.repo.MetadataFetcher
 import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.OnlyFoodFilter
+import cooking.zap.app.repo.OwnLists
+import cooking.zap.app.repo.OwnRecord
 import cooking.zap.app.repo.ProfileRepository
 import cooking.zap.app.repo.RelayListRepository
 import cooking.zap.app.viewmodel.thread.ThreadItem
@@ -39,7 +40,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -59,6 +59,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class AppBlockedAccountsTest {
+    private val ownWork = OwnWork(this)
     private val spam = MuteRepository.APP_BLOCKED_PUBKEYS.first()
     private val cook = "c".repeat(64)
     private val now = System.currentTimeMillis() / 1000 - 1000
@@ -80,22 +81,21 @@ class AppBlockedAccountsTest {
     @Before fun up() = Dispatchers.setMain(Dispatchers.Unconfined)
 
     /** Closed after each test, so a screen's timers can't go off during a later one. */
-    private val screens = mutableListOf<ViewModel>()
-    private fun <T : ViewModel> opened(screen: T) = screen.also { screens += it }
+    private fun <T : ViewModel> opened(screen: T) = ownWork.of(screen)
 
     @After fun down() {
-        screens.forEach { it.viewModelScope.cancel() }
-        scope.cancel()
+        ownWork.of("scope", scope)
+        ownWork.cancel()
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private var made = 0
     private fun ev(
         by: String, kind: Int = 1, content: String = "made-up food post",
-        tags: List<List<String>> = emptyList(), at: Long = now + made,
-    ) = NostrEvent((++made).toString(16).padStart(64, '0'), by, at, kind, tags, content, "0".repeat(128))
+        tags: List<List<String>> = emptyList(), at: Long = now + ++made,
+    ) = NostrEvent.createUnsigned(by, kind, content, tags, at).withSignature("0".repeat(128))
 
     private fun json(event: NostrEvent) = ClientMessage.event(event).removePrefix("[\"EVENT\",").removeSuffix("]")
     private fun repostOf(event: NostrEvent) = ev(cook, 6, json(event), listOf(listOf("e", event.id), listOf("p", event.pubkey)))
@@ -214,7 +214,7 @@ class AppBlockedAccountsTest {
     }
 
     @Test fun `nothing of theirs gets past the relay connection`() = runBlocking {
-        val ok = ev(cook, 0, """{"name":"a cook"}""")
+        val ok = Keys.generate().let { LocalSigner(it.privkey, it.pubkey).signEvent(0, """{"name":"a cook"}""", emptyList(), now) }
         MuteRepository.APP_BLOCKED_PUBKEYS.forEach { relays.events += "*" to ev(it, 0, """{"name":"made-up"}""") }
         MuteRepository.APP_BLOCKED_PUBKEYS.forEach { relays.events += "*" to ev(it) }
         relays.events += "*" to ok
@@ -524,6 +524,13 @@ class AppBlockedAccountsTest {
         set("relayPool", pool)
         set("scope", scope)
         set("getSigner", { me })
+        // Its published list is looked for on relays, which have none.
+        val record = OwnRecord(
+            savedAt = { mutes.date.savedAt }, isChecked = { mutes.date.isChecked && mutes.isCompared },
+            unchecked = { emptyList() }, use = { _, _ -> }, confirmNone = { mutes.confirmNone() },
+        )
+        set("ownLists", OwnLists(pool, relays.outboxRouter(me.pubkeyHex), { emptyList() }, { me.pubkeyHex }, mapOf(Nip51.KIND_MUTE_LIST to record),
+            mayBeAnothers = { false }, asideFile = { app.getSharedPreferences("aside", 0) }, oldRooms = null))
 
         mutes.blockUser(cook)
         actions.updateMutedWords() // publishes the whole list

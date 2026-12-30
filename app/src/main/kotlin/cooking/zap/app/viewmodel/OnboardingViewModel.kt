@@ -27,7 +27,10 @@ import cooking.zap.app.nostr.Nip78
 import cooking.zap.app.repo.BlossomRepository
 import cooking.zap.app.repo.ContactRepository
 import cooking.zap.app.repo.ExtendedNetworkRepository
+import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.KeyRepository
+import cooking.zap.app.repo.OwnLists
+import cooking.zap.app.repo.ProfileContent
 import cooking.zap.app.repo.SparkRepository
 import cooking.zap.app.repo.WalletMode
 import cooking.zap.app.repo.WalletModeRepository
@@ -270,9 +273,14 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
         relayPool: RelayPool,
         sparkRepo: SparkRepository? = null,
         walletModeRepo: WalletModeRepository? = null,
-        signer: NostrSigner? = null
+        signer: NostrSigner? = null,
+        ownLists: OwnLists,
+        eventRepo: EventRepository
     ): Boolean {
         val s = signer ?: keyRepo.getKeypair()?.let { LocalSigner(it.privkey, it.pubkey) } ?: return false
+        // Any other account that ends up here may have a relay list and a profile already.
+        val isNew = keyRepo.isFromSignUp()
+        if (isNew) ownLists.startedNew(s.pubkeyHex)
         val discovered = _discoveredRelays.value ?: RelayConfig.DEFAULTS
         // Always include The Pantry (zap.cooking's members relay) in the new
         // account's NIP-65 list. Read+write so the user publishes to and reads
@@ -289,7 +297,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
             // From here on the account exists outside this phone (a lightning address, a relay
             // list, a profile), so Back must no longer remove its key.
             keyRepo.keepSignUpKey()
-            keyRepo.saveRelays(relays)
+            if (isNew) keyRepo.saveRelays(relays)
             relayPool.updateRelays(relays)
 
             // Wait for Spark wallet and register lightning address
@@ -328,7 +336,25 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
             _phase.value = OnboardingPhase.BROADCASTING
 
             val relayTags = Nip65.buildRelayTags(relays)
+            if (!isNew) {
+                val known = ownLists.edit(s, 10002, alsoTo = RelayConfig.DEFAULT_INDEXER_RELAYS, quiet = true) {
+                    // Theirs stays.
+                    if (keyRepo.relayListDate(10002).savedAt != null) null else OwnLists.Draft(relayTags)
+                }
+                val fields = listOf("name" to _name.value, "about" to _about.value, "picture" to _picture.value, "lud16" to lightningAddress)
+                val saved = ownLists.edit(s, 0, alsoTo = RelayConfig.DEFAULT_INDEXER_RELAYS, quiet = true) {
+                    val new = fields.filter { !it.second.isNullOrBlank() }
+                    if (new.isEmpty()) null
+                    else ProfileContent.edited(eventRepo.getSignedProfile(s.pubkeyHex), eventRepo.getProfileToShow(s.pubkeyHex), new.toMap())
+                }
+                val failed = listOf(known, saved).firstOrNull { it == OwnLists.Result.NOT_LOADED || it == OwnLists.Result.CANT_REPLACE }
+                _publishing.value = false
+                if (failed != null) _error.value = OwnLists.messageFor(if (failed == saved) 0 else 10002, failed)
+                return failed == null
+            }
+
             val relayListEvent = s.signEvent(kind = 10002, content = "", tags = relayTags)
+            keyRepo.saveRelayList(relayListEvent, certain = true)
             val relayListMsg = ClientMessage.event(relayListEvent)
             relayPool.sendToWriteRelays(relayListMsg)
             for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
@@ -562,7 +588,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
      * Suspend so contactRepo is updated before Navigation proceeds to feed.
      */
     suspend fun finishOnboarding(
-        relayPool: RelayPool,
+        ownLists: OwnLists,
         contactRepo: ContactRepository,
         selectedPubkeys: Set<String>,
         signer: NostrSigner? = null
@@ -572,22 +598,12 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
 
         val allFollows = selectedPubkeys + myPubkey
 
-        var follows = contactRepo.getFollowList()
-        for (pubkey in allFollows) {
-            follows = Nip02.addFollow(follows, pubkey)
+        if (keyRepo.isFromSignUp()) ownLists.startedNew(myPubkey)
+        ownLists.edit(s, 3, alsoTo = RelayConfig.DEFAULT_INDEXER_RELAYS) {
+            val now = contactRepo.getFollowList()
+            val follows = allFollows.fold(now) { list, pubkey -> Nip02.addFollow(list, pubkey) }
+            if (follows == now) null else OwnLists.Draft(Nip02.buildFollowTags(follows))
         }
-        val tags = Nip02.buildFollowTags(follows)
-        val event = s.signEvent(kind = 3, content = "", tags = tags)
-        contactRepo.updateFromEvent(event)
         keyRepo.markOnboardingComplete()
-
-        // Fire-and-forget relay publishing
-        viewModelScope.launch {
-            val msg = ClientMessage.event(event)
-            relayPool.sendToWriteRelays(msg)
-            for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-                relayPool.sendToRelayOrEphemeral(url, msg)
-            }
-        }
     }
 }

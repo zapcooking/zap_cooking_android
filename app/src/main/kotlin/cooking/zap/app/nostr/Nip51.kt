@@ -208,13 +208,16 @@ object Nip51 {
         return arr.toString()
     }
 
-    fun parsePrivateTagsGeneric(json: String): List<List<String>> {
+    fun parsePrivateTagsGeneric(json: String): List<List<String>> = parsePrivateTagsOrNull(json).orEmpty()
+
+    /** Null when [json] isn't a list of tags. */
+    fun parsePrivateTagsOrNull(json: String): List<List<String>>? {
         return try {
             val arr = kotlinx.serialization.json.Json.parseToJsonElement(json).jsonArray
             arr.map { element ->
                 element.jsonArray.map { it.jsonPrimitive.content }
             }
-        } catch (_: Exception) { emptyList() }
+        } catch (_: Exception) { null }
     }
 
     fun parseFollowSet(event: NostrEvent, decryptedContent: String? = null): FollowSet? {
@@ -237,7 +240,8 @@ object Nip51 {
                 }
             }
         }
-        val isPrivate = members.isEmpty() || (event.tags.none { it.size >= 2 && it[0] == "p" } && decryptedContent != null)
+        // Also when the private part couldn't be read.
+        val isPrivate = members.isEmpty() || (event.tags.none { it.size >= 2 && it[0] == "p" } && event.content.isNotBlank())
         return FollowSet(
             pubkey = event.pubkey,
             dTag = dTag,
@@ -246,22 +250,6 @@ object Nip51 {
             createdAt = event.created_at,
             isPrivate = isPrivate
         )
-    }
-
-    fun buildFollowSetTags(dTag: String, members: Set<String>, title: String? = null): List<List<String>> {
-        val tags = mutableListOf<List<String>>()
-        tags.add(listOf("d", dTag))
-        if (title != null) tags.add(listOf("title", title))
-        for (pubkey in members) tags.add(listOf("p", pubkey))
-        return tags
-    }
-
-    fun buildFollowSetPrivate(dTag: String, members: Set<String>, title: String? = null): Pair<List<List<String>>, String> {
-        val tags = listOf(listOf("d", dTag))
-        val privateTags = mutableListOf<List<String>>()
-        if (title != null) privateTags.add(listOf("title", title))
-        for (pubkey in members) privateTags.add(listOf("p", pubkey))
-        return Pair(tags, buildPrivateContent(privateTags))
     }
 
     fun parseBookmarkSet(event: NostrEvent, decryptedContent: String? = null): BookmarkSet? {
@@ -293,7 +281,8 @@ object Nip51 {
                 }
             }
         }
-        val isPrivate = !hasPublicItems && decryptedContent != null
+        // Also when the private part couldn't be read.
+        val isPrivate = !hasPublicItems && event.content.isNotBlank()
         return BookmarkSet(
             pubkey = event.pubkey,
             dTag = dTag,
@@ -304,46 +293,6 @@ object Nip51 {
             createdAt = event.created_at,
             isPrivate = isPrivate
         )
-    }
-
-    fun buildBookmarkSetTags(
-        dTag: String,
-        eventIds: Set<String>,
-        coordinates: Set<String> = emptySet(),
-        hashtags: Set<String> = emptySet(),
-        title: String? = null,
-        relayHints: Map<String, String> = emptyMap()
-    ): List<List<String>> {
-        val tags = mutableListOf<List<String>>()
-        tags.add(listOf("d", dTag))
-        if (title != null) tags.add(listOf("title", title))
-        for (id in eventIds) {
-            val hint = relayHints[id]
-            if (hint != null) tags.add(listOf("e", id, hint)) else tags.add(listOf("e", id))
-        }
-        for (coord in coordinates) tags.add(listOf("a", coord))
-        for (tag in hashtags) tags.add(listOf("t", tag))
-        return tags
-    }
-
-    fun buildBookmarkSetPrivate(
-        dTag: String,
-        eventIds: Set<String>,
-        coordinates: Set<String> = emptySet(),
-        hashtags: Set<String> = emptySet(),
-        title: String? = null,
-        relayHints: Map<String, String> = emptyMap()
-    ): Pair<List<List<String>>, String> {
-        val tags = listOf(listOf("d", dTag))
-        val privateTags = mutableListOf<List<String>>()
-        if (title != null) privateTags.add(listOf("title", title))
-        for (id in eventIds) {
-            val hint = relayHints[id]
-            if (hint != null) privateTags.add(listOf("e", id, hint)) else privateTags.add(listOf("e", id))
-        }
-        for (coord in coordinates) privateTags.add(listOf("a", coord))
-        for (tag in hashtags) privateTags.add(listOf("t", tag))
-        return Pair(tags, buildPrivateContent(privateTags))
     }
 
     fun parseBookmarkList(event: NostrEvent): BookmarkList {
@@ -359,17 +308,6 @@ object Nip51 {
             }
         }
         return BookmarkList(eventIds, coordinates, hashtags, event.created_at)
-    }
-
-    fun buildBookmarkListTags(eventIds: Set<String>, coordinates: Set<String> = emptySet(), hashtags: Set<String> = emptySet(), relayHints: Map<String, String> = emptyMap()): List<List<String>> {
-        val tags = mutableListOf<List<String>>()
-        for (id in eventIds) {
-            val hint = relayHints[id]
-            if (hint != null) tags.add(listOf("e", id, hint)) else tags.add(listOf("e", id))
-        }
-        for (coord in coordinates) tags.add(listOf("a", coord))
-        for (tag in hashtags) tags.add(listOf("t", tag))
-        return tags
     }
 
     fun parseInterestSet(event: NostrEvent): InterestSet? {

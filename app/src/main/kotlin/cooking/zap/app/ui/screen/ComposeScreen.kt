@@ -226,6 +226,8 @@ fun ComposeScreen(
     quoteTo: NostrEvent? = null,
     onBack: () -> Unit,
     onSaveDraft: () -> Unit = {},
+    /** The restored text was discarded. */
+    onDiscardRestored: () -> Unit = {},
     outboxRouter: cooking.zap.app.relay.OutboxRouter? = null,
     eventRepo: EventRepository? = null,
     profileRepo: ProfileRepository? = null,
@@ -747,7 +749,11 @@ fun ComposeScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.weight(1f)
                             )
-                            TextButton(onClick = { viewModel.discardRestoredDraft(relayPool, signer) }) {
+                            TextButton(onClick = {
+                                viewModel.discardRestoredDraft(relayPool, signer)
+                                viewModel.configureForReply(replyTo)
+                                onDiscardRestored()
+                            }) {
                                 Text(stringResource(R.string.compose_restored_draft_discard))
                             }
                         }
@@ -857,11 +863,15 @@ fun ComposeScreen(
                     val enabled = !publishing && countdownSeconds == null
 
                     // Sync ViewModel -> TextFieldState (for programmatic updates: mention select, draft restore)
+                    // What was typed must not come back: by then the field may hold newer letters,
+                    // and copying the older text over it loses them.
+                    val typed = remember { arrayOfNulls<TextFieldValue>(1) }
                     LaunchedEffect(content) {
-                        if (textFieldState.text.toString() != content.text) {
+                        val latest = viewModel.content.value
+                        if (latest !== typed[0] && textFieldState.text.toString() != latest.text) {
                             textFieldState.edit {
-                                replace(0, length, content.text)
-                                selection = content.selection
+                                replace(0, length, latest.text)
+                                selection = latest.selection
                             }
                         }
                     }
@@ -871,8 +881,10 @@ fun ComposeScreen(
                         snapshotFlow {
                             textFieldState.text.toString() to textFieldState.selection
                         }.collect { (text, selection) ->
-                            if (text != content.text) {
+                            if (text != viewModel.content.value.text) {
                                 viewModel.updateContent(TextFieldValue(text, selection))
+                                // Not when it was changed on the way, as a pasted npub is: the field needs that.
+                                typed[0] = viewModel.content.value.takeIf { it.text == text }
                             }
                         }
                     }
@@ -1476,7 +1488,7 @@ fun ComposeScreen(
                                 )
                         ) {
                             Column(modifier = Modifier.padding(12.dp)) {
-                                val userProfile = userPubkey?.let { profileRepo?.get(it) }
+                                val userProfile = userPubkey?.let { profileRepo?.getToShow(it) }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)

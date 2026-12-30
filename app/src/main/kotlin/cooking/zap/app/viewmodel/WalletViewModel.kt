@@ -27,7 +27,10 @@ import cooking.zap.app.repo.BalanceUnit
 import cooking.zap.app.repo.NofferClient
 import cooking.zap.app.repo.NwcLiveness
 import cooking.zap.app.repo.NwcRepository
-import cooking.zap.app.repo.OwnProfilePublisher
+import cooking.zap.app.repo.OwnLists
+import cooking.zap.app.repo.ProfileContent
+import cooking.zap.app.repo.OnchainPayment
+import cooking.zap.app.repo.PreparedPayment
 import cooking.zap.app.repo.SparkRepository
 import cooking.zap.app.repo.StableBalanceState
 import cooking.zap.app.repo.StoredPhrase
@@ -38,17 +41,21 @@ import android.util.Log
 import cooking.zap.app.repo.WalletTransaction
 import cooking.zap.app.repo.ZapSender
 import cooking.zap.app.repo.checkedOfferInvoice
+import cooking.zap.app.repo.formatMsatsAsSats
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.relay.deleteWalletBackups
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -144,7 +151,9 @@ sealed class WalletPage {
         val invoice: String,
         val amountSats: Long?,
         val paymentHash: String?,
-        val description: String?
+        val description: String?,
+        /** Shown above Pay when the invoice isn't for the amount the member typed. */
+        val amountNote: String? = null
     ) : WalletPage()
     data class Sending(val invoice: String) : WalletPage()
     data class SendResult(val success: Boolean, val message: String) : WalletPage()
@@ -163,8 +172,7 @@ sealed class WalletPage {
     data class OnchainSendConfirm(
         val address: String,
         val amountSats: Long,
-        val feeQuote: cooking.zap.app.repo.SparkRepository.OnchainFeeQuote,
-        val prepareData: Any
+        val feeQuote: cooking.zap.app.repo.SparkRepository.OnchainFeeQuote
     ) : WalletPage()
     data class OnchainSendResult(
         val success: Boolean,
@@ -181,6 +189,7 @@ class WalletViewModel(
     val relayPool: RelayPool,
     val keyRepo: KeyRepository,
     private val contentResolver: ContentResolver? = null,
+    private val ownLists: OwnLists? = null,
 ) : ViewModel() {
 
     private val _walletMode = MutableStateFlow(walletModeRepo.getMode())
@@ -216,6 +225,13 @@ class WalletViewModel(
     private val pageStack = mutableListOf<WalletPage>(WalletPage.Home)
     private val _currentPage = MutableStateFlow<WalletPage>(WalletPage.Home)
     val currentPage: StateFlow<WalletPage> = _currentPage
+
+    /** Whether the member is looking at the wallet. Its pages stay open when they go to another screen. */
+    var isOnScreen = false
+
+    /** How a payment ended (true: sent) whose own page the member wasn't on. Kept until it is shown. */
+    private val _resultsElsewhere = Channel<Boolean>(Channel.UNLIMITED)
+    val resultsElsewhere: Flow<Boolean> = _resultsElsewhere.receiveAsFlow()
 
     // Send flow
     private val _sendInput = MutableStateFlow("")
@@ -263,7 +279,8 @@ class WalletViewModel(
     // Fee estimation
     private val _feeState = MutableStateFlow<FeeState>(FeeState.Idle)
     val feeState: StateFlow<FeeState> = _feeState
-    private var _preparedPaymentData: Any? = null
+    /** The fee and the prepared payment, for the invoice on the confirm page. */
+    private val preparedInvoice = PreparedPayment<String, Pair<Long?, Any>>()
 
     // On-chain state
     val unclaimedDeposits: StateFlow<List<breez_sdk_spark.DepositInfo>> = sparkRepo.unclaimedDeposits
@@ -275,7 +292,7 @@ class WalletViewModel(
     // Quote) before navigating to the confirm screen.
     private val _onchainFeeQuote = MutableStateFlow<SparkRepository.OnchainFeeQuote?>(null)
     val onchainFeeQuote: StateFlow<SparkRepository.OnchainFeeQuote?> = _onchainFeeQuote
-    private var _onchainPrepareData: Any? = null
+    private val preparedOnchain = PreparedPayment<OnchainPayment, Pair<SparkRepository.OnchainFeeQuote, Any>>()
     // Bitcoin deposit address shown inline in the Receive screen's Bitcoin tab.
     private val _depositAddress = MutableStateFlow<String?>(null)
     val depositAddress: StateFlow<String?> = _depositAddress
@@ -400,6 +417,9 @@ class WalletViewModel(
      * clearing here.
      */
     private fun clearWalletDisplayState() {
+        // A payment one wallet prepared is never kept for the next one.
+        clearFeeState()
+        clearOnchainQuote()
         _transactions.value = emptyList()
         _transactionsError.value = null
         _hasMoreTransactions.value = true
@@ -562,12 +582,15 @@ class WalletViewModel(
         _phraseNotSaved.value = false
         val leaving = pageStack.removeAt(pageStack.lastIndex)
         if (leaving is WalletPage.SendConfirm) clearFeeState()
+        if (leaving is WalletPage.OnchainSendAmount) clearOnchainQuote()
         _currentPage.value = pageStack.last()
         return true
     }
 
     fun navigateHome() {
         stopSyncPolling()
+        clearFeeState()
+        clearOnchainQuote()
         pageStack.clear()
         pageStack.add(WalletPage.Home)
         _currentPage.value = WalletPage.Home
@@ -1052,7 +1075,11 @@ class WalletViewModel(
         }
     }
 
-    fun refreshBalance() {
+    /**
+     * Reads the balance again. With [keepShown], a balance on screen stays when it can't be read:
+     * an error here replaces the whole wallet, which would hide how a payment ended.
+     */
+    fun refreshBalance(keepShown: Boolean = false) {
         viewModelScope.launch {
             val result = activeProvider.fetchBalance()
             result.fold(
@@ -1060,6 +1087,7 @@ class WalletViewModel(
                     _walletState.value = WalletState.Connected(balanceMsats)
                 },
                 onFailure = { e ->
+                    if (keepShown && _walletState.value is WalletState.Connected) return@launch
                     _walletState.value = WalletState.Error(e.message ?: "Failed to fetch balance")
                 }
             )
@@ -1323,29 +1351,19 @@ class WalletViewModel(
     fun addAddressToNostrBio() {
         val address = _registeredAddress.value ?: return
         val signer = buildSigner() ?: return
+        val lists = ownLists ?: return
         _showBioPrompt.value = false
-        _lightningAddressLoading.value = true
 
         viewModelScope.launch {
-            val published = try {
-                // Changes only the lightning address. The rest of the profile stays as it is.
-                OwnProfilePublisher(relayPool, eventRepo).publish(signer, mapOf("lud16" to address)) ==
-                    OwnProfilePublisher.Result.PUBLISHED
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                false
-            } finally {
-                _lightningAddressLoading.value = false
+            // When it can't be saved, OwnLists.messages says why.
+            lists.edit(signer, 0) {
+                ProfileContent.edited(
+                    eventRepo.getSignedProfile(signer.pubkeyHex), eventRepo.getProfileData(signer.pubkeyHex), mapOf("lud16" to address),
+                )
             }
 
             _registeredAddress.value = null
-            if (published) {
-                navigateBack()
-            } else {
-                _lightningAddressError.value =
-                    "Your address is registered, but it couldn't be added to your profile. You can add it in Edit Profile."
-            }
+            navigateBack()
         }
     }
 
@@ -1531,57 +1549,62 @@ class WalletViewModel(
     }
 
     fun prepareFee(invoice: String) {
+        clearFeeState()
         if (_walletMode.value != WalletMode.SPARK) {
             _feeState.value = FeeState.Unavailable
             return
         }
         _feeState.value = FeeState.Loading
-        viewModelScope.launch {
-            sparkRepo.prepareSendPayment(invoice).fold(
-                onSuccess = { (feeSats, prepareData) ->
-                    _preparedPaymentData = prepareData
-                    _feeState.value = if (feeSats != null) FeeState.Estimated(feeSats) else FeeState.Unavailable
-                },
-                onFailure = {
-                    _feeState.value = FeeState.Unavailable
-                }
-            )
+        preparedInvoice.prepare(viewModelScope, invoice, sparkRepo::prepareSendPayment) { answer ->
+            val feeSats = answer.getOrNull()?.first
+            _feeState.value = if (feeSats != null) FeeState.Estimated(feeSats) else FeeState.Unavailable
         }
     }
 
     private fun clearFeeState() {
         _feeState.value = FeeState.Idle
-        _preparedPaymentData = null
+        preparedInvoice.clear()
     }
 
     fun payInvoice(invoice: String) {
-        navigateTo(WalletPage.Sending(invoice))
+        // Only the invoice on the page, and only once: after the first tap the page is Sending.
+        if ((_currentPage.value as? WalletPage.SendConfirm)?.invoice != invoice) return
+        val prepared = preparedInvoice.take(invoice)
+        clearFeeState()
+        val sending = WalletPage.Sending(invoice)
+        navigateTo(sending)
         viewModelScope.launch {
-            val preparedData = _preparedPaymentData
-            clearFeeState()
-
-            val result = if (preparedData != null && _walletMode.value == WalletMode.SPARK) {
-                sparkRepo.sendPreparedPayment(preparedData)
+            val result = if (prepared != null && _walletMode.value == WalletMode.SPARK) {
+                sparkRepo.sendPreparedPayment(prepared.second)
             } else {
+                // Nothing was prepared for this invoice, so the wallet prepares it now.
                 activeProvider.payInvoice(invoice)
             }
 
             result.fold(
                 onSuccess = {
-                    pageStack.removeAt(pageStack.lastIndex)
-                    val resultPage = WalletPage.SendResult(true, "Payment sent!")
-                    pageStack.add(resultPage)
-                    _currentPage.value = resultPage
-                    refreshBalance()
+                    showResult(sending, WalletPage.SendResult(true, "Payment sent!"), success = true)
+                    refreshBalance(keepShown = true)
                 },
                 onFailure = { e ->
-                    pageStack.removeAt(pageStack.lastIndex)
-                    val resultPage = WalletPage.SendResult(false, e.message ?: "Payment failed")
-                    pageStack.add(resultPage)
-                    _currentPage.value = resultPage
+                    showResult(sending, WalletPage.SendResult(false, e.message ?: "Payment failed"), success = false)
                 }
             )
         }
+    }
+
+    /**
+     * Puts a payment's [result] where that payment's own page is, also when another page is on top.
+     * When the member has left that page, no other page is touched and [resultsElsewhere] tells them.
+     * It also tells them when they are on another screen: the Wallet tab would close the page unseen.
+     */
+    private fun showResult(own: WalletPage, result: WalletPage, success: Boolean) {
+        // The same page, not an equal one: the same invoice can be opened again meanwhile.
+        val at = pageStack.indexOfFirst { it === own }
+        if (at < 0 || !isOnScreen) _resultsElsewhere.trySend(success)
+        if (at < 0) return
+        pageStack[at] = result
+        _currentPage.value = pageStack.last()
     }
 
     // --- On-chain flow ---
@@ -1609,48 +1632,64 @@ class WalletViewModel(
      * screen shows the breakdown + Continue). Does not navigate.
      */
     fun prepareOnchainSend(address: String, amountSats: Long) {
+        clearOnchainQuote()
         _onchainFeeLoading.value = true
         _onchainError.value = null
-        viewModelScope.launch {
-            sparkRepo.prepareOnchainSend(address, amountSats).fold(
-                onSuccess = { (feeQuote, prepareData) ->
-                    _onchainFeeQuote.value = feeQuote
-                    _onchainPrepareData = prepareData
-                },
+        preparedOnchain.prepare(
+            viewModelScope,
+            OnchainPayment(address, amountSats),
+            { sparkRepo.prepareOnchainSend(it.address, it.amountSats) }
+        ) { answer ->
+            answer.fold(
+                onSuccess = { (feeQuote, _) -> _onchainFeeQuote.value = feeQuote },
                 onFailure = { e -> _onchainError.value = e.message ?: "Failed to estimate fee" }
             )
             _onchainFeeLoading.value = false
         }
     }
 
-    /** Discard a held fee quote (e.g. when the amount changes or on back). */
+    /** Discard a fee quote, held or on its way (e.g. when the amount changes or on back). */
     fun clearOnchainQuote() {
         _onchainFeeQuote.value = null
-        _onchainPrepareData = null
+        _onchainFeeLoading.value = false
+        preparedOnchain.clear()
     }
 
     /** Advance from the amount screen to the confirm screen using the held quote. */
     fun continueToOnchainConfirm(address: String, amountSats: Long) {
-        val quote = _onchainFeeQuote.value ?: return
-        val prepareData = _onchainPrepareData ?: return
-        navigateTo(WalletPage.OnchainSendConfirm(address, amountSats, quote, prepareData))
+        // A quote for another address or amount is dropped, which brings "Get Fee Quote" back.
+        val (quote, _) = preparedOnchain.find(OnchainPayment(address, amountSats)) ?: return clearOnchainQuote()
+        navigateTo(WalletPage.OnchainSendConfirm(address, amountSats, quote))
     }
 
-    fun sendOnchain(prepareData: Any, speed: breez_sdk_spark.OnchainConfirmationSpeed = breez_sdk_spark.OnchainConfirmationSpeed.MEDIUM) {
+    /** Sends what was prepared for exactly this address and amount, once. */
+    fun sendOnchain(
+        address: String,
+        amountSats: Long,
+        speed: breez_sdk_spark.OnchainConfirmationSpeed = breez_sdk_spark.OnchainConfirmationSpeed.MEDIUM
+    ) {
+        val prepared = preparedOnchain.take(OnchainPayment(address, amountSats))
+        clearOnchainQuote()
+        if (prepared == null) {
+            // A second tap while it is being sent changes nothing. Otherwise there is nothing to
+            // send for this page, so go back to where a new fee can be asked for.
+            if (!_isLoading.value && _currentPage.value is WalletPage.OnchainSendConfirm) navigateBack()
+            return
+        }
         _isLoading.value = true
+        val confirming = pageStack.last()
         viewModelScope.launch {
-            sparkRepo.sendOnchain(prepareData, speed).fold(
+            sparkRepo.sendOnchain(prepared.second, speed).fold(
                 onSuccess = { paymentId ->
-                    val resultPage = WalletPage.OnchainSendResult(true, paymentId, "Payment sent")
-                    pageStack.removeAt(pageStack.lastIndex)
-                    pageStack.add(resultPage)
-                    _currentPage.value = resultPage
+                    showResult(confirming, WalletPage.OnchainSendResult(true, paymentId, "Payment sent"), success = true)
+                    refreshBalance(keepShown = true)
                 },
                 onFailure = { e ->
-                    val resultPage = WalletPage.OnchainSendResult(false, null, e.message ?: "Payment failed")
-                    pageStack.removeAt(pageStack.lastIndex)
-                    pageStack.add(resultPage)
-                    _currentPage.value = resultPage
+                    showResult(
+                        confirming,
+                        WalletPage.OnchainSendResult(false, null, e.message ?: "Payment failed"),
+                        success = false
+                    )
                 }
             )
             _isLoading.value = false
@@ -2318,8 +2357,10 @@ internal suspend fun lightningAddressConfirmPage(
 
 /**
  * The confirm page for an offer's invoice, which always shows the invoice's own amount.
- * [typedSats] is null when the service sets the price. Throws [InvoiceMismatchException]
- * when the invoice isn't for the typed amount, or its amount can't be read.
+ * [typedSats] is null when the member typed no amount. For a variable offer it is only a
+ * guide, because the service sets the price: the page says so when the invoice differs.
+ * Throws [InvoiceMismatchException] when the invoice isn't for the amount typed for any
+ * other offer, or its amount can't be read.
  */
 internal fun offerConfirmPage(
     noffer: NofferData,
@@ -2327,7 +2368,11 @@ internal fun offerConfirmPage(
     invoice: String,
     payeeName: String?
 ): WalletPage.SendConfirm {
-    val checked = checkedOfferInvoice(invoice, typedSats)
+    val isGuide = noffer.pricing == NofferPricing.VARIABLE
+    val checked = checkedOfferInvoice(invoice, typedSats.takeUnless { isGuide })
+    val amountNote = typedSats
+        ?.takeIf { isGuide && InvoiceAmountCheck.askedMsats(it) != checked.msats }
+        ?.let { "You entered ${java.text.DecimalFormat("#,##0").format(it)} sats, but the invoice is for ${formatMsatsAsSats(checked.msats)} sats." }
     val decoded = Bolt11.decode(invoice)
     // Map the payment hash to the offer's service pubkey so the
     // transaction history resolves the payee's profile, same as zaps.
@@ -2339,6 +2384,7 @@ internal fun offerConfirmPage(
         paymentHash = decoded?.paymentHash,
         description = decoded?.description?.takeIf { it.isNotBlank() }
             ?: payeeName?.let { "CLINK offer to $it" }
-            ?: "CLINK offer"
+            ?: "CLINK offer",
+        amountNote = amountNote
     )
 }

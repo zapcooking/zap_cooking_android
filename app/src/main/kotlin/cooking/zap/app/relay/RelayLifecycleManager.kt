@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 
 /**
@@ -18,15 +19,19 @@ import kotlinx.coroutines.launch
  * Call [onAppPause] / [onAppResume] from the Activity lifecycle.
  */
 class RelayLifecycleManager(
-    private val context: Context,
+    context: Context,
     private val relayPool: RelayPool,
     private val scope: CoroutineScope,
+    private val network: Flow<ConnectivityStatus> = ConnectivityFlow.observe(context),
     private val onReconnected: (force: Boolean) -> Unit
 ) {
     private var connectivityJob: Job? = null
     private var reconnectJob: Job? = null
     @Volatile private var started = false
+    private var returnJob: Job? = null
     @Volatile private var lastReconnectMs = 0L
+    /** When [onReconnected] was last called or planned. */
+    @Volatile private var lastRefreshMs = 0L
     @Volatile private var lastReconnectForce = false
 
     /** Suppress network-change reconnects until this time (prevents double reconnect after resume). */
@@ -51,7 +56,7 @@ class RelayLifecycleManager(
         connectivityJob = scope.launch {
             var lastNetworkId: Long? = null
             var initialEmission = true
-            ConnectivityFlow.observe(context).collect { status ->
+            network.collect { status ->
                 when (status) {
                     is ConnectivityStatus.Active -> {
                         if (initialEmission) {
@@ -93,6 +98,7 @@ class RelayLifecycleManager(
      * App moved to background. Records health sessions and marks pool inactive.
      */
     fun onAppPause() {
+        relayPool.inBackground = true
         if (!started) return
         Log.d("RLC", "[Lifecycle] onAppPause — connectedCount=${relayPool.connectedCount.value}")
         relayPool.appIsActive = false
@@ -100,18 +106,37 @@ class RelayLifecycleManager(
     }
 
     /**
-     * App returned to foreground. Reconnects relays based on pause duration.
+     * App returned to foreground.
      * Long pause (≥30s): force reconnect all + full re-subscribe.
-     * Short pause (<30s): lightweight reconnect + resume existing subscriptions.
+     * Short pause (<30s): keep the connections that still work. A member who approves something in
+     * a signing app comes back just after it was sent, and closing the connection would lose it.
      */
     fun onAppResume(pausedMs: Long) {
+        relayPool.inBackground = false
         if (!started) return
         val force = pausedMs >= FORCE_THRESHOLD_MS
         Log.d("RLC", "[Lifecycle] onAppResume — paused ${pausedMs/1000}s, force=$force, connectedCount=${relayPool.connectedCount.value}")
+        if (!force) return keepConnections()
         // Set suppression window to prevent network-change reconnects from
         // firing shortly after this resume and causing a double reconnect.
         resumeReconnectUntilMs = System.currentTimeMillis() + RESUME_SUPPRESSION_MS
-        reconnect(force = force)
+        reconnect(force = true)
+    }
+
+    /** Each return does this, however soon after the last one. Only the refresh isn't done again within a few seconds. */
+    private fun keepConnections() {
+        // From here on, a relay that drops is tried again.
+        relayPool.appIsActive = true
+        relayPool.healthTracker?.discardAllSessions()
+        relayPool.keepWorkingConnections()
+        val now = System.currentTimeMillis()
+        if (now - lastRefreshMs < DEBOUNCE_MS) return
+        lastRefreshMs = now
+        returnJob?.cancel()
+        returnJob = scope.launch {
+            relayPool.awaitAnyConnected(minCount = 1, timeoutMs = 5_000)
+            onReconnected(false)
+        }
     }
 
     /**
@@ -137,8 +162,10 @@ class RelayLifecycleManager(
             }
         }
         lastReconnectMs = now
+        lastRefreshMs = now
         lastReconnectForce = force
 
+        returnJob?.cancel()
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             // Lifecycle manager owns appIsActive — set false before reconnect,
@@ -176,6 +203,9 @@ class RelayLifecycleManager(
     fun stop() {
         connectivityJob?.cancel()
         connectivityJob = null
+        // Planned for the account that is leaving.
+        returnJob?.cancel()
+        reconnectJob?.cancel()
         started = false
     }
 }

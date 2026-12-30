@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -27,7 +28,7 @@ interface NostrSigner {
         throw UnsupportedOperationException("nip04Decrypt not supported by this signer")
 
     /**
-     * Silent-only variants that NEVER launch an approval UI: they return null instead of falling
+     * Silent-only variant that NEVER launches an approval UI: it returns null instead of falling
      * back to the intent path. Used to retry a background delete-sign once after a rejection
      * without popping the signer app in the user's face. The default delegates to the normal
      * method — correct for [LocalSigner], which signs locally and never prompts; [RemoteSigner]
@@ -35,8 +36,8 @@ interface NostrSigner {
      */
     suspend fun signEventSilently(kind: Int, content: String, tags: List<List<String>> = emptyList(), createdAt: Long = System.currentTimeMillis() / 1000): NostrEvent? =
         signEvent(kind, content, tags, createdAt)
-    suspend fun nip44EncryptSilently(plaintext: String, peerPubkeyHex: String): String? =
-        nip44Encrypt(plaintext, peerPubkeyHex)
+    suspend fun nip44DecryptSilently(ciphertext: String, peerPubkeyHex: String): String? =
+        nip44Decrypt(ciphertext, peerPubkeyHex)
 }
 
 /** Post-failure policy for a background delete-sign. See [signerDeleteFailureAction]. */
@@ -143,9 +144,11 @@ class RemoteSigner(
         }
     }
 
-    override suspend fun nip44EncryptSilently(plaintext: String, peerPubkeyHex: String): String? {
+    override suspend fun nip44DecryptSilently(ciphertext: String, peerPubkeyHex: String): String? {
         return try {
-            tryContentResolver("NIP44_ENCRYPT", plaintext, peerPubkeyHex)
+            tryContentResolver("NIP44_DECRYPT", ciphertext, peerPubkeyHex)?.takeIf { it.isNotBlank() }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             null
         }

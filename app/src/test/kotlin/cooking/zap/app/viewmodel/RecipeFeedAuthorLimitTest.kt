@@ -2,6 +2,7 @@ package cooking.zap.app.viewmodel
 
 import cooking.zap.app.nostr.RecipeParser
 import cooking.zap.app.repo.FinishedPage
+import cooking.zap.app.repo.PageEnd
 import cooking.zap.app.repo.RecipeFeedSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -9,6 +10,8 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -70,8 +73,16 @@ class RecipeFeedAuthorLimitTest {
         override val isRefreshing = MutableStateFlow(false)
         override val exhausted = MutableStateFlow(false)
         override val lastPage = MutableStateFlow(FinishedPage())
+        override val isFilling = MutableStateFlow(false)
+        override val fills = MutableStateFlow(0)
 
         private val fetched = mutableSetOf<Entry>()
+        /** Already on the phone, above and below any gap. */
+        var stored = emptyList<Entry>()
+        /** Recipes the fill after the newest page finds, and how long it takes. */
+        var gap = emptyList<Entry>()
+        var fillMs = 5_000L
+        private var reached = Long.MAX_VALUE
         private var job: Job? = null
         var pages = 0
         var window = 50
@@ -97,9 +108,20 @@ class RecipeFeedAuthorLimitTest {
             if (noRelayAccepts) return
             flag.value = true
             job = scope.launch {
-                if (!offline) receive(catalog.sortedByDescending { it.createdAt }.take(minOf(limit, window)))
+                fetched += stored
+                val newest = catalog.sortedByDescending { it.createdAt }.take(minOf(limit, window))
+                if (!offline) receive(newest)
+                reached = minOf(reached, newest.minOf { it.createdAt })
                 delay(2_000)
+                isFilling.value = gap.isNotEmpty()
                 flag.value = false
+                if (gap.isEmpty()) return@launch
+                delay(fillMs)
+                fetched += gap
+                reached = minOf(reached, (gap + stored).minOf { it.createdAt })
+                recipes.value = fetched.map { it.recipe }.sortedByDescending { it.publishedAt }
+                fills.value++
+                isFilling.value = false
             }
         }
 
@@ -107,17 +129,23 @@ class RecipeFeedAuthorLimitTest {
         override fun refresh(limit: Int) = newest(limit, isRefreshing)
 
         override fun loadMore(pageSize: Int) {
-            if (isLoading.value || isRefreshing.value || isLoadingMore.value || exhausted.value) return
+            if (isLoading.value || isRefreshing.value || isFilling.value || isLoadingMore.value || exhausted.value) return
             pages++
             isLoadingMore.value = true
             job = scope.launch {
-                val oldest = fetched.minOf { it.createdAt }
+                val oldest = reached
                 val older = if (offline) emptyList() else
                     catalog.filter { it.createdAt < oldest }.sortedByDescending { it.createdAt }.take(page)
                 receive(older)
                 delay(if (oneRelaySilent || offline) 8_000 else 100)
                 if (older.isEmpty() && !oneRelaySilent && !offline) exhausted.value = true
-                lastPage.value = FinishedPage(lastPage.value.number + 1, older.isNotEmpty())
+                older.minOfOrNull { it.createdAt }?.let { reached = it }
+                val end = when {
+                    older.isNotEmpty() -> PageEnd.MOVED
+                    offline -> PageEnd.FAILED
+                    else -> PageEnd.NOTHING_OLDER
+                }
+                lastPage.value = FinishedPage(lastPage.value.number + 1, end)
                 isLoadingMore.value = false
             }
         }
@@ -138,6 +166,9 @@ class RecipeFeedAuthorLimitTest {
     }
 
     private val RecipeFeedViewModel.cards get() = recipes.value
+
+    /** Six cards on screen, the last at [index]. */
+    private fun RecipeFeedViewModel.scrollTo(index: Int) = onVisible(maxOf(0, index - 5), index)
 
     private fun worst(cards: List<RecipeParser.Recipe>) =
         cards.chunked(20).map { block -> block.groupingBy { it.author }.eachCount().values.max() }
@@ -163,7 +194,7 @@ class RecipeFeedAuthorLimitTest {
         val before = vm.cards
         assertEquals(44, before.size)
         assertEquals(0, relays.pages)
-        vm.onLastVisible(before.lastIndex)
+        vm.scrollTo(before.lastIndex)
         advanceUntilIdle()
         assertTrue(vm.cards.size > before.size)
         assertEquals(before, vm.cards.take(before.size))
@@ -185,7 +216,7 @@ class RecipeFeedAuthorLimitTest {
         var rounds = 0
         while (vm.cards.size < 500 && rounds++ < 600) {
             val before = vm.cards
-            vm.onLastVisible(before.lastIndex)
+            vm.scrollTo(before.lastIndex)
             advanceUntilIdle()
             assertEquals(before, vm.cards.take(before.size))
         }
@@ -208,13 +239,13 @@ class RecipeFeedAuthorLimitTest {
     fun oneSilentRelay_doesNotHoldUpThePage() = test {
         val (vm, relays) = tab(List(200) { entry(it, cook(it % 37)) }) { oneRelaySilent = true }
         advanceUntilIdle()
-        vm.onLastVisible(vm.cards.lastIndex)
+        vm.scrollTo(vm.cards.lastIndex)
         advanceTimeBy(1_500)
         runCurrent()
         assertTrue(relays.isLoadingMore.value)
         assertEquals(100, vm.cards.size)
         assertEquals(relays.recipes.value, vm.cards)
-        vm.onLastVisible(-1)
+        vm.onVisible(-1, -1)
         advanceUntilIdle()
     }
 
@@ -239,7 +270,7 @@ class RecipeFeedAuthorLimitTest {
 
         relays.offline = false
         val pages = relays.pages
-        vm.onLastVisible(released.lastIndex)
+        vm.scrollTo(released.lastIndex)
         advanceUntilIdle()
         assertTrue(relays.pages > pages)
         assertTrue(vm.cards.size > 50)
@@ -275,12 +306,12 @@ class RecipeFeedAuthorLimitTest {
         val (vm, _) = tab(List(200) { entry(it, cook(it % 37), publishedAt = if (it == 60) 2_000_000L else 1_000_000L - it) })
         advanceUntilIdle()
         val before = vm.cards
-        vm.onLastVisible(before.lastIndex)
+        vm.scrollTo(before.lastIndex)
         advanceUntilIdle()
         assertEquals(before, vm.cards.take(before.size))
         assertTrue(vm.cards.drop(before.size).any { it.dTag == "r60" })
         // Pull-to-refresh arranges from the top, where the sort puts it first.
-        vm.onLastVisible(-1)
+        vm.onVisible(-1, -1)
         vm.refresh()
         advanceUntilIdle()
         assertEquals("r60", vm.cards.first().dTag)
@@ -290,9 +321,9 @@ class RecipeFeedAuthorLimitTest {
     fun refreshWithNoRelays_stillArrangesFromTheTop() = test {
         val (vm, relays) = tab(List(200) { entry(it, cook(it % 37), publishedAt = if (it == 60) 2_000_000L else 1_000_000L - it) })
         advanceUntilIdle()
-        vm.onLastVisible(vm.cards.lastIndex)
+        vm.scrollTo(vm.cards.lastIndex)
         advanceUntilIdle()
-        vm.onLastVisible(-1)
+        vm.onVisible(-1, -1)
         relays.noRelayAccepts = true
         vm.refresh()
         advanceUntilIdle()
@@ -329,6 +360,140 @@ class RecipeFeedAuthorLimitTest {
             assertEquals(relays.recipes.value.isEmpty(), vm.cards.isEmpty())
         }
         advanceUntilIdle()
+    }
+
+    /** 250 new recipes, 200 of them the archive's, over 150 stored ones. The newest 50 are in. */
+    private fun TestScope.filling(): Pair<RecipeFeedViewModel, Relays> {
+        val all = List(400) { entry(it, if (it < 250 && it % 5 != 0) ARCHIVE else cook(it % 37)) }
+        val (vm, relays) = tab(all) {
+            stored = all.drop(250)
+            gap = all.subList(50, 250)
+        }
+        advanceTimeBy(4_000)
+        runCurrent()
+        assertTrue(relays.isFilling.value)
+        return vm to relays
+    }
+
+    /** Scrolled down: no card moves down to the last one on screen. What was found comes next. */
+    @Test
+    fun fillWhileScrolledDown_leavesTheCardsBeingRead() = test {
+        val (vm, _) = filling()
+        val before = vm.cards
+        vm.scrollTo(35)
+        advanceUntilIdle()
+        assertEquals(before.take(36), vm.cards.take(36))
+        assertTrue(vm.cards.subList(36, 80).any { it.dTag.drop(1).toInt() in 50..249 })
+        assertTrue(worst(vm.cards).all { it <= 4 })
+    }
+
+    /** A recipe is open over the grid, so nothing is on screen. */
+    @Test
+    fun fillWhileARecipeIsOpen_keepsThePlace() = test {
+        val (vm, _) = filling()
+        val before = vm.cards
+        vm.scrollTo(35)
+        vm.onVisible(-1, -1)
+        advanceUntilIdle()
+        assertEquals(before.take(36), vm.cards.take(36))
+    }
+
+    /** The newest page is all the archive's, so stored recipes are in the first rows until the gap is filled. */
+    @Test
+    fun fillAtTheTop_goesInRankingOrder() = test {
+        val all = List(400) { entry(it, if (it < 50) ARCHIVE else cook(it % 37)) }
+        val (vm, relays) = tab(all) { stored = all.drop(250); gap = all.subList(50, 250) }
+        advanceTimeBy(4_000)
+        runCurrent()
+        assertEquals("r250", vm.cards[4].dTag)
+        vm.scrollTo(5)
+        advanceUntilIdle()
+        val fromTheTop = RecipeFeedSpread.arrange(relays.recipes.value) { it.author }.cards
+        assertEquals(fromTheTop, vm.cards)
+        assertEquals("r50", vm.cards[4].dTag)
+    }
+
+    @Test
+    fun endOnScreenDuringAFill_loadsNothingUntilItEnds() = test {
+        val all = List(600) { entry(it, cook(it % 37)) }
+        val (vm, relays) = tab(all) { stored = all.subList(250, 400); gap = all.subList(50, 250) }
+        advanceTimeBy(4_000)
+        runCurrent()
+        vm.scrollTo(vm.cards.lastIndex)
+        advanceUntilIdle()
+        // The fill's recipes went in below, so the end is no longer on screen.
+        assertEquals(0, relays.pages)
+        assertEquals(400, vm.cards.size)
+        vm.scrollTo(vm.cards.lastIndex)
+        advanceUntilIdle()
+        assertTrue(relays.pages > 0)
+        assertTrue(vm.cards.size > 400)
+    }
+
+    /** The end is still on screen when the fill ends and adds nothing to the grid. */
+    @Test
+    fun fillThatAddsNothing_stillCarriesOn() = test {
+        val all = List(600) { entry(it, cook(it % 37)) }
+        val (vm, relays) = tab(all) { stored = all.subList(50, 400); gap = all.subList(50, 250) }
+        advanceTimeBy(4_000)
+        runCurrent()
+        vm.scrollTo(vm.cards.lastIndex)
+        advanceUntilIdle()
+        assertTrue(relays.pages > 0)
+        assertTrue(vm.cards.size > 400)
+    }
+
+    /** A page of recipes we had adds no card, and isn't the end. */
+    @Test
+    fun pageOfRecipesWeHad_carriesOn() = test {
+        val all = List(500) { entry(it, cook(it % 37)) }
+        val (vm, _) = tab(all) { stored = all.subList(50, 350) }
+        advanceUntilIdle()
+        vm.scrollTo(vm.cards.lastIndex)
+        advanceUntilIdle()
+        assertTrue(vm.cards.size > 350)
+    }
+
+    /** One relay never answers, so the catalog never reads as finished. Don't keep asking. */
+    @Test
+    fun nothingOlderWithASilentRelay_asksOnlyWhenScrolled() = test {
+        val (vm, relays) = tab(List(40) { entry(it, cook(it % 37)) }) { oneRelaySilent = true }
+        advanceUntilIdle()
+        vm.scrollTo(vm.cards.lastIndex)
+        advanceUntilIdle()
+        assertEquals(1, relays.pages)
+        vm.scrollTo(vm.cards.lastIndex)
+        advanceUntilIdle()
+        assertEquals(2, relays.pages)
+    }
+
+    /**
+     * Five cards on a screen that fits nine, so the loading footer is on screen too.
+     * The footer coming and going isn't a scroll.
+     */
+    @Test
+    fun loadingFooter_doesNotAskForAnotherPage() = test {
+        val (vm, relays) = tab(List(5) { entry(it, cook(it)) }) { oneRelaySilent = true }
+        val grid = launch {
+            combine(vm.recipes, vm.isLoadingMore) { cards, footer ->
+                if (cards.isEmpty()) -1 to -1
+                else cardsOnScreen(0, if (footer) cards.size else cards.lastIndex, endsWithFooter = footer)
+            }.distinctUntilChanged().collect { (first, last) -> vm.onVisible(first, last) }
+        }
+        advanceTimeBy(600_000)
+        assertEquals(5, vm.cards.size)
+        assertFalse(relays.exhausted.value)
+        assertEquals(1, relays.pages)
+        grid.cancel()
+    }
+
+    @Test
+    fun cardsOnScreen_countsTheFooterAsTheLastCard() {
+        assertEquals(4 to 9, cardsOnScreen(4, 9, endsWithFooter = false))
+        assertEquals(4 to 9, cardsOnScreen(4, 10, endsWithFooter = true))
+        // Only the footer is on screen.
+        assertEquals(9 to 9, cardsOnScreen(10, 10, endsWithFooter = true))
+        assertEquals(-1 to -1, cardsOnScreen(-1, -1, endsWithFooter = false))
     }
 
     /** The full list and the paging stay the repository's: nothing is dropped from them. */

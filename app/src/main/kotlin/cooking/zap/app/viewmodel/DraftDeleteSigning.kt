@@ -4,7 +4,9 @@ import android.app.Application
 import android.util.Log
 import android.widget.Toast
 import cooking.zap.app.R
+import cooking.zap.app.nostr.Nip37
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.SignerFailureAction
 import cooking.zap.app.nostr.signerDeleteFailureAction
 import kotlinx.coroutines.Dispatchers
@@ -57,6 +59,19 @@ object DraftDeleteSigning {
                 }
             }
         }
+    }
+
+    /**
+     * The event that deletes draft [dTag] under NIP-37: a replacement whose content is an empty
+     * string. Not encrypted, since NIP-44 has no empty text. Null if it couldn't be signed.
+     */
+    suspend fun blankOrNull(signer: NostrSigner, dTag: String): NostrEvent? {
+        val tags = Nip37.buildDraftTags(dTag, 1)
+        return signOrNull(
+            label = "draft delete (empty replacement)",
+            normal = { signer.signEvent(kind = Nip37.KIND_DRAFT, content = "", tags = tags) },
+            silent = { signer.signEventSilently(kind = Nip37.KIND_DRAFT, content = "", tags = tags) }
+        )
     }
 
     /**
