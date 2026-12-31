@@ -166,7 +166,8 @@ object IngredientParser {
         for (line in sectionMatch.groupValues[1].split('\n')) {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
-            if (trimmed.startsWith("#")) continue
+            // A name of a part or another heading. "#10 can" is an ingredient.
+            if (trimmed.startsWith("#") && trimmed.getOrNull(1) !in '0'..'9') continue
             if (trimmed.startsWith("**") && trimmed.endsWith("**")) continue
 
             when {

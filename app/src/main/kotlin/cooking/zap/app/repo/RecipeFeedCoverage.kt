@@ -52,6 +52,16 @@ internal data class RecipeFeedCoverage(
     fun without(olderThan: Long): RecipeFeedCoverage =
         copy(spans = spans.filter { it.top >= olderThan }.map { Span(it.top, maxOf(it.bottom, olderThan)) })
 
+    /** With a gap at each of [dates]: what was fetched there isn't stored, so it's fetched again after a restart. */
+    fun withGapsAt(dates: Collection<Long>): RecipeFeedCoverage = copy(
+        spans = dates.toSet().fold(spans) { all, date ->
+            all.flatMap { span ->
+                if (date !in span.bottom..span.top) listOf(span)
+                else listOf(Span(span.top, date + 1), Span(date - 1, span.bottom)).filter { it.top >= it.bottom }
+            }
+        },
+    )
+
     /** A fill got all the way down. */
     fun completed(now: Long) = if (completedAt == null) copy(completedAt = now) else this
 
@@ -111,7 +121,8 @@ internal class PhoneRecipeFeedStore(
             ?.let { runCatching { Json.decodeFromString<RecipeFeedCoverage>(it) }.getOrNull() }
             ?: RecipeFeedCoverage()
         set(value) {
-            prefs?.edit()?.putString(COVERAGE, Json.encodeToString(value))?.apply()
+            val unsaved = eventRepo.eventPersistence?.unsaved?.dates(RecipeFormats.active.mapTo(HashSet()) { it.kind }).orEmpty()
+            prefs?.edit()?.putString(COVERAGE, Json.encodeToString(value.withGapsAt(unsaved)))?.apply()
         }
 
     override val prunedBefore: Long get() = prefs?.getLong(PRUNED_BEFORE, 0L) ?: 0L

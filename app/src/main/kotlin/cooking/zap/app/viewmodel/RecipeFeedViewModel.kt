@@ -3,6 +3,7 @@ package cooking.zap.app.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cooking.zap.app.api.ZapCookingApi
+import cooking.zap.app.nostr.RecipeDiscoveryHoldOut
 import cooking.zap.app.nostr.RecipeParser
 import cooking.zap.app.repo.PageEnd
 import cooking.zap.app.repo.RecipeFeedSource
@@ -43,6 +44,9 @@ internal fun cardsOnScreen(first: Int, last: Int, endsWithFooter: Boolean): Pair
  *  - they are released, in ranking order, when there is nothing older, when no
  *    relay answered, or when [OPENING_PAGE_LIMIT] pages haven't filled the first
  *    block. Scrolling can still ask for more after that.
+ *
+ * Accounts in [RecipeDiscoveryHoldOut] are left out here too, not in the repository.
+ * While the first block is short, that asks for older pages the same way.
  *
  * Cards already shown don't move on load more, though the repository sorts by
  * `publishedAt` and pages by `created_at`: an older page goes after them.
@@ -101,6 +105,8 @@ class RecipeFeedViewModel : ViewModel() {
     /** The last page got nowhere. Only scrolling asks again. */
     private var stopped = false
     private var openingPages = 0
+    /** The repository has recipes by an account held out of discovery. */
+    private var leftSomeOut = false
     private var lastVisibleIndex = -1
     /** The first and last cards on screen, as they were when the grid last showed. */
     private var reading = 0 to 0
@@ -158,10 +164,11 @@ class RecipeFeedViewModel : ViewModel() {
         val isLoading = source.isLoading.value
         val isRefreshing = source.isRefreshing.value
         val isLoadingMore = source.isLoadingMore.value
+        val isFilling = source.isFilling.value
         val exhausted = source.exhausted.value
         val page = source.lastPage.value
         val fills = source.fills.value
-        val ranked = source.recipes.value
+        val ranked = ranked(source)
 
         val pageFinished = page.number != lastPageSeen
         lastPageSeen = page.number
@@ -187,11 +194,17 @@ class RecipeFeedViewModel : ViewModel() {
         }
 
         _recipes.value = order.cards
-        _isLoading.value = isLoading
         _isLoadingMore.value = isLoadingMore
         _exhausted.value = exhausted
         _isRefreshing.value = isRefreshing
         carryOn(source)
+        // Everything so far was left out and more is coming: still loading, not empty.
+        _isLoading.value = isLoading || (order.cards.isEmpty() && (source.isLoadingMore.value || (isFilling && leftSomeOut)))
+    }
+
+    private fun ranked(source: RecipeFeedSource): List<RecipeParser.Recipe> {
+        val all = source.recipes.value
+        return all.filterNot { RecipeDiscoveryHoldOut.contains(it.author) }.also { leftSomeOut = it.size < all.size }
     }
 
     /**
@@ -203,7 +216,7 @@ class RecipeFeedViewModel : ViewModel() {
         placeJob?.cancel()
         placeJob = viewModelScope.launch {
             delay(PLACE_DELAY_MS)
-            order.keepShown(source.recipes.value)
+            order.keepShown(ranked(source))
             _recipes.value = order.cards
             carryOn(source)
         }
@@ -218,9 +231,9 @@ class RecipeFeedViewModel : ViewModel() {
         if (stopped || !isIdle(source)) return
         val openingShort = order.cards.size < RecipeFeedSpread.BLOCK
         if (openingShort && openingPages >= OPENING_PAGE_LIMIT) {
-            order.keepShown(source.recipes.value, releaseHeld = true)
+            order.keepShown(ranked(source), releaseHeld = true)
             _recipes.value = order.cards
-        } else if ((openingShort && order.held.isNotEmpty()) || isEndVisible()) {
+        } else if ((openingShort && (order.held.isNotEmpty() || leftSomeOut)) || isEndVisible()) {
             loadMore(source)
         }
     }

@@ -99,6 +99,28 @@ import cooking.zap.app.ui.util.AmountFormatter
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+/** Who a zap can be seen by. */
+internal enum class ZapPrivacy {
+    PUBLIC, ANONYMOUS, PRIVATE;
+
+    companion object {
+        /**
+         * What the dialog shows and sends. [forced] beats everything. [preferred] can turn true
+         * while the dialog is open, so it never changes what the member [picked].
+         */
+        fun of(picked: ZapPrivacy?, forced: Boolean, preferred: Boolean): ZapPrivacy = when {
+            forced -> PRIVATE
+            picked != null -> picked
+            preferred -> PRIVATE
+            else -> PUBLIC
+        }
+
+        /** Whether the member can choose. Once they have, the menu stays. */
+        fun showsMenu(picked: ZapPrivacy?, forced: Boolean, preferred: Boolean): Boolean =
+            !forced && (picked != null || !preferred)
+    }
+}
+
 /**
  * Zap composer — iOS-faithful layout in a draggable bottom sheet.
  *
@@ -131,6 +153,8 @@ fun ZapDialog(
      * e-tag pointing at the rumor id on public relays.
      */
     forcePrivate: Boolean = false,
+    /** Private without a menu, like [forcePrivate], unless the member picked something before this turned true. */
+    preferPrivate: Boolean = false,
     /** When opening from a quick preset (e.g. chat actions sheet), pre-select that amount in sats. */
     initialSatsHint: Int? = null,
     /** Recipient pubkey for the optional recipient header row. */
@@ -183,6 +207,7 @@ fun ZapDialog(
             zapPrefsRepo = zapPrefsRepo,
             canPrivateZap = canPrivateZap,
             forcePrivate = forcePrivate,
+            preferPrivate = preferPrivate,
             initialSatsHint = initialSatsHint,
             recipientPubkey = recipientPubkey,
             profileLookup = profileLookup,
@@ -205,6 +230,7 @@ fun ZapDialogContent(
     zapPrefsRepo: ZapPreferences? = null,
     canPrivateZap: Boolean = false,
     forcePrivate: Boolean = false,
+    preferPrivate: Boolean = false,
     initialSatsHint: Int? = null,
     recipientPubkey: String? = null,
     profileLookup: (String) -> ProfileData? = { null },
@@ -223,8 +249,10 @@ fun ZapDialogContent(
     var customAmountTfv by remember { mutableStateOf(TextFieldValue("")) }
     val customAmount = customAmountTfv.text
     var message by remember { mutableStateOf("") }
-    var isAnonymous by remember { mutableStateOf(false) }
-    var isPrivate by remember(forcePrivate) { mutableStateOf(forcePrivate) }
+    var pickedPrivacy by remember { mutableStateOf<ZapPrivacy?>(null) }
+    val privacy = ZapPrivacy.of(pickedPrivacy, forcePrivate, preferPrivate)
+    val isAnonymous = privacy == ZapPrivacy.ANONYMOUS
+    val isPrivate = privacy == ZapPrivacy.PRIVATE
     var instantZapsEnabled by remember { mutableStateOf(interfacePrefs.isQuickZapEnabled()) }
     var showLargeAmountConfirm by remember { mutableStateOf(false) }
     var showEditPresetsSheet by remember { mutableStateOf(false) }
@@ -461,7 +489,7 @@ fun ZapDialogContent(
             )
 
             // ── 6. Privacy dropdown ─────────────────────────────────
-            if (!forcePrivate) {
+            if (ZapPrivacy.showsMenu(pickedPrivacy, forcePrivate, preferPrivate)) {
                 Box(modifier = Modifier.fillMaxWidth()) {
                     Surface(
                         modifier = Modifier
@@ -513,8 +541,7 @@ fun ZapDialogContent(
                             text = { Text("Public") },
                             leadingIcon = { Icon(Icons.Outlined.Visibility, null) },
                             onClick = {
-                                isPrivate = false
-                                isAnonymous = false
+                                pickedPrivacy = ZapPrivacy.PUBLIC
                                 privacyMenuExpanded = false
                             }
                         )
@@ -522,8 +549,7 @@ fun ZapDialogContent(
                             text = { Text("Anonymous") },
                             leadingIcon = { Icon(Icons.Outlined.VisibilityOff, null) },
                             onClick = {
-                                isAnonymous = true
-                                isPrivate = false
+                                pickedPrivacy = ZapPrivacy.ANONYMOUS
                                 privacyMenuExpanded = false
                             }
                         )
@@ -532,8 +558,7 @@ fun ZapDialogContent(
                                 text = { Text("Private") },
                                 leadingIcon = { Icon(Icons.Filled.Lock, null) },
                                 onClick = {
-                                    isPrivate = true
-                                    isAnonymous = false
+                                    pickedPrivacy = ZapPrivacy.PRIVATE
                                     privacyMenuExpanded = false
                                 }
                             )

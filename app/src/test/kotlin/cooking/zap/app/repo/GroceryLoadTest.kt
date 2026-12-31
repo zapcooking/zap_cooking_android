@@ -2079,7 +2079,67 @@ class GroceryLoadTest {
         assertEquals(listOf("Milk", "Eggs"), shown())
     }
 
-    // ---- the member's own deletions ------------------------------------------------
+    // ---- deletions by id and by address ------------------------------------------------
+
+    private suspend fun request(signer: TestSigner, vararg tags: List<String>, at: Long = 1_760_000_500) =
+        signer.inner.signEvent(kind = 5, content = "", tags = tags.toList(), createdAt = at)
+
+    private val address get() = "30078:${me.pubkeyHex}:grocery-a"
+
+    @Test
+    fun idOnlyDeletion_newestVersionStillLoads() = runBlocking {
+        val newest = list(1_760_000_100, "Milk", "Bread")
+        onPhone += list(1_760_000_000, "Milk")
+        save(newest)
+        open()
+        events.addEvent(request(someoneElse, listOf("e", newest.id)))
+        load()
+        assertEquals(listOf("Milk", "Bread"), shown())
+        add("Eggs")
+        repo.saveNow("a")
+        assertEquals(listOf("Milk", "Bread", "Eggs"), saved())
+    }
+
+    @Test
+    fun idOnlyDeletion_versionSavedElsewhereIsFoundBeforeASave() = runBlocking {
+        val old = list(1_760_000_000, "Milk")
+        onPhone += old
+        save(old)
+        open(); load()
+        val newest = list(1_760_000_100, "Milk", "Bread")
+        save(newest)
+        events.addEvent(request(someoneElse, listOf("e", newest.id)))
+        assertEquals(listOf("Milk"), shown())
+        add("Eggs")
+        repo.saveNow("a")
+        assertEquals(setOf("Milk", "Bread", "Eggs"), saved()!!.toSet())
+    }
+
+    @Test
+    fun newestIdWasSavedAsDeletedEarlier_itStillLoads_andIsFoundBeforeASave() = runBlocking {
+        val storage = PhoneStorage()
+        val newest = list(1_760_000_100, "Milk", "Bread")
+        val later = list(1_760_000_200, "Milk", "Bread", "Jam")
+        storage.savedAsDeleted(newest, later)
+        onPhone += list(1_760_000_000, "Milk")
+        save(newest)
+        val deleted = deletedEventsForTest(storage)
+        assertTrue("the ids are still saved", deleted.isDeleted(newest) && deleted.isDeleted(later))
+        open(deleted); load()
+        assertEquals(listOf("Milk", "Bread"), shown())
+        save(later)
+        add("Eggs")
+        repo.saveNow("a")
+        assertEquals(setOf("Milk", "Bread", "Jam", "Eggs"), saved()!!.toSet())
+    }
+
+    @Test
+    fun onlyThePhoneHasIt_andItsIdWasSavedAsDeleted_itStillLoads() = runBlocking {
+        val mine = list(1_760_000_000, "Milk")
+        onPhone += mine
+        open(deletedEventsForTest(PhoneStorage().also { it.savedAsDeleted(mine) })); load()
+        assertEquals(listOf("Milk"), shown())
+    }
 
     @Test
     fun ownDeletionByAddress_staysAfterARestart_andALaterVersionComesBack() = runBlocking {
@@ -2097,6 +2157,23 @@ class GroceryLoadTest {
         save(list(1_760_000_100, "Milk", "Bread"))
         load()
         assertEquals(listOf("Milk", "Bread"), shown())
+    }
+
+    @Test
+    fun anotherAccountsDeletionByAddress_changesNothing() = runBlocking {
+        val old = list(1_760_000_000, "Milk")
+        onPhone += old
+        save(old)
+        val theirs = request(someoneElse, listOf("a", address), listOf("e", old.id))
+        urls.forEach { store(it, raw(theirs)) }
+        open()
+        events.addEvent(theirs)
+        load()
+        assertEquals(listOf("Milk"), shown())
+        add("Eggs")
+        repo.saveNow("a")
+        assertNull(notice())
+        assertEquals(listOf("Milk", "Eggs"), saved())
     }
 
     private suspend fun relaysStopAfterASave(how: Mode) {

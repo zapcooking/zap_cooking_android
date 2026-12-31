@@ -128,6 +128,7 @@ class FreshFeedLayoutTest {
             items,
         )
         assertEquals(Item.Post(posts[0], 0), FreshFeedLayout.items(state, showTeaser = false).first())
+        assertEquals("the line about a feed that is gone tops it all", listOf(Item.MovedLine) + items, FreshFeedLayout.items(state, showTeaser = true, showMovedLine = true))
     }
 
     @Test

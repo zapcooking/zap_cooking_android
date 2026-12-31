@@ -360,20 +360,17 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
                             eventRepo.cacheEvent(event)
                             if (event.created_at < oldestNoteTimestamp) oldestNoteTimestamp = event.created_at
                             // Show the reposted event in profile's root notes
-                            if (event.content.isNotBlank()) {
-                                try {
-                                    val inner = NostrEvent.fromJson(event.content)
-                                    if (MuteRepository.isAppBlocked(inner.pubkey)) return@collect
-                                    eventRepo.cacheEvent(inner)
-                                    _repostAuthors[inner.id] = event.pubkey
-                                    _repostSortTime[inner.id] = event.created_at
-                                    val current = _rootNotes.value.toMutableList()
-                                    current.removeAll { it.id == inner.id }
-                                    current.add(inner)
-                                    current.sortByDescending { _repostSortTime[it.id] ?: it.created_at }
-                                    _rootNotes.value = current
-                                } catch (_: Exception) {}
-                            }
+                            val inner = eventRepo.repostedPost(event) ?: return@collect
+                            if (MuteRepository.isAppBlocked(inner.pubkey)) return@collect
+                            if (!eventRepo.isFeedPost(inner) || !eventRepo.isCurrent(inner)) return@collect
+                            eventRepo.cacheEvent(inner)
+                            _repostAuthors[inner.id] = event.pubkey
+                            _repostSortTime[inner.id] = event.created_at
+                            val current = _rootNotes.value.toMutableList()
+                            current.removeAll { it.id == inner.id }
+                            current.add(inner)
+                            current.sortByDescending { _repostSortTime[it.id] ?: it.created_at }
+                            _rootNotes.value = current
                         }
                         3 -> {
                             if (event.created_at <= latestFollowListTimestamp) return@collect

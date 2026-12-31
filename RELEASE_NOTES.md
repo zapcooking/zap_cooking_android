@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.11.0]
+
+🌱 Fresh is the main feed — Food posts from cooks our community knows. Fresh replaces OnlyFood, Trending and For You.
+
+🍳 More recipes — The Recipes tab and category pages now load older recipes they used to skip.
+
+📖 Recipe parts — Names such as "For the sauce" now show in the recipe, and stay there when you edit it.
+
+✏️ Safer recipe edits — If you saved a newer version somewhere else, the app asks before yours replaces it.
+
+🚩 Better reports — Report posts, recipes, comments and people with clearer reasons, and block the person right after. What you report is hidden on your phone.
+
+⚡ Clearer zaps and payments — If something goes wrong, the app tells you whether nothing was paid or you should check your wallet first.
+
+📝 Drafts — Drafts are kept when you're offline, and deleted drafts stay deleted. Article and recipe drafts from the website are no longer opened as notes.
+
+🛒 Grocery lists and meal plan — Fixes for rare cases where a change could get lost.
+
+📶 Better connections — The app reconnects by itself after the connection drops.
+
+💬 Signer apps — With a signer app such as Amber, private replies and reactions now show under the post they belong to.
+
+🛠️ Security and stability — Security fixes and many smaller improvements.
+
 ## [1.10.3]
 
 🛒 Grocery lists and meal plan — The app now makes sure it has your newest version before it saves a change.

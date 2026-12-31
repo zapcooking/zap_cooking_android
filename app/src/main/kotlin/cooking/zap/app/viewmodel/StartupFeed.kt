@@ -17,10 +17,11 @@ internal object StartupFeed {
             RelayFeedStatus.NoEvents, RelayFeedStatus.TimedOut, RelayFeedStatus.RateLimited, RelayFeedStatus.Disconnected,
             is RelayFeedStatus.BadRelay, is RelayFeedStatus.Cooldown, is RelayFeedStatus.ConnectionFailed -> true
         }
-        // Lists streams, not posts, and says so when nobody is live. After an account switch it is
-        // still the last account's feed, until this one's is picked.
+        // Lists streams, not posts, and says so when nobody is live.
         FeedType.LIVE_VIDEO -> initDone
-        FeedType.FOR_YOU, FeedType.FOLLOWS, FeedType.EXTENDED_FOLLOWS, FeedType.LIST -> false
+        // Nobody followed, or nobody who posted lately: the feed says so once loading is done.
+        FeedType.FOLLOWS -> initDone
+        FeedType.FOR_YOU, FeedType.EXTENDED_FOLLOWS, FeedType.LIST -> false
     }
 
     enum class Next { WAIT, OPEN, OPEN_AFTER_A_MOMENT }

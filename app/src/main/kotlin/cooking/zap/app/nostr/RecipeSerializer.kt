@@ -29,32 +29,50 @@ object RecipeSerializer {
         // and the "same title → same d-tag" guarantee.
         title.lowercase(java.util.Locale.ROOT).replace(" ", "-")
 
-    /** Structured body → `##`-section markdown (mirrors web `createMarkdown`). */
+    /**
+     * Structured body → `##`-section markdown (mirrors web `createMarkdown`). The name of a
+     * part goes back as its own line, and step numbers carry on across parts. Text the
+     * edit form has no field for goes back where it was.
+     */
     fun toContent(recipe: RecipeParser.Recipe): String {
         val c = recipe.content
+        val detailLines = c.otherSections.filter { it.inside }
         return buildString {
+            fun othersAfter(name: String) = c.otherSections
+                .filter { it.after == name && !it.inside }
+                .forEach { append("\n${it.text}\n") }
+
+            othersAfter("")
             c.chefNotes?.takeIf { it.isNotBlank() }?.let { append("\n## Chef's notes\n\n$it\n") }
+            othersAfter("Chef's notes")
 
             val d = c.details
-            if (d.prepTime != null || d.cookTime != null || d.servings != null) {
+            if (d.prepTime != null || d.cookTime != null || d.servings != null || detailLines.isNotEmpty()) {
                 append("\n## Details\n\n")
                 d.prepTime?.let { append("- ⏲️ Prep time: $it\n") }
                 d.cookTime?.let { append("- 🍳 Cook time: $it\n") }
+                // Where nearly every recipe has its total time.
+                detailLines.forEach { append("${it.text}\n") }
                 d.servings?.let { append("- 🍽️ Servings: $it\n") }
             }
+            othersAfter("Details")
 
-            if (c.ingredients.isNotEmpty()) {
+            if (c.ingredientLines.isNotEmpty()) {
                 append("\n## Ingredients\n\n")
-                c.ingredients.forEach { append("- $it\n") }
+                c.ingredientLines.forEach { append(if (RecipeParser.partName(it) == null) "- $it\n" else "$it\n") }
             }
+            othersAfter("Ingredients")
 
-            if (c.directions.isNotEmpty()) {
+            if (c.directionLines.isNotEmpty()) {
                 append("\n\n## Directions\n\n")
-                c.directions.forEachIndexed { i, step -> append("${i + 1}. $step\n") }
+                var step = 0
+                c.directionLines.forEach { append(if (RecipeParser.partName(it) == null) "${++step}. $it\n" else "$it\n") }
             }
+            othersAfter("Directions")
 
             c.additionalMarkdown?.takeIf { it.isNotBlank() }
                 ?.let { append("\n\n## Additional Resources\n\n$it\n\n") }
+            othersAfter("Additional Resources")
         }
     }
 

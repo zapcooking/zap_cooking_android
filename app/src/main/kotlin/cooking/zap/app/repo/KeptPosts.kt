@@ -57,6 +57,8 @@ data class KeptPost(
     val privateReply: Boolean = false,
     /** An answer to a private reply, which can't be made public. */
     val privateReplyLocked: Boolean = false,
+    /** Who gets that answer, when the draft it came from said so. */
+    val privateRecipient: String? = null,
     val gallery: Boolean = false,
     val poll: Boolean = false,
     val pollOptions: List<String> = emptyList(),

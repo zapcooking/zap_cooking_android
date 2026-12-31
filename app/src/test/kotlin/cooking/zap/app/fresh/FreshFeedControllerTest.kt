@@ -1046,22 +1046,139 @@ class FreshFeedControllerTest {
         assertEquals(0, rig.state.pendingNewCount)
     }
 
-    /** page 1 failed: posts arriving on the tail show the list with the pill, not the error message */
-    @Test
-    fun failedFirstPageThenTailShowsPill() = runTest {
-        val a = Author()
-        val rig = makeRig()
+    /** Page 1 failed and nothing shows; returns the tail's request. */
+    private fun TestScope.failFirstPage(rig: Rig): Req {
         rig.controller.activate()
         runCurrent()
         rig.closed(rig.reqs().single(), "error: down")
         runCurrent()
         assertTrue(rig.state.showsFailureMessage)
-        val tail = rig.reqs().first { it.isTail }
-        rig.answer(tail, listOf(a.event(NOW - 5)), eose = false)
+        return rig.reqs().first { it.isTail }
+    }
+
+    /** The posts show, with nothing waiting: so no pill over the line at the top of the list. */
+    private fun assertShownWithoutPill(rig: Rig, expected: List<NostrEvent>) {
+        assertEquals(expected.map { it.id }, rig.postIds)
+        assertEquals(0, rig.state.pendingNewCount)
+        assertFalse(rig.state.showsPendingPill)
+        assertEquals(FreshFeedLayout.Screen.LIST, FreshFeedLayout.screen(rig.state))
+        assertEquals(
+            FreshFeedLayout.Item.MovedLine,
+            FreshFeedLayout.items(rig.state, showTeaser = false, showMovedLine = true).first(),
+        )
+    }
+
+    /** page 1 failed: the tail's whole backlog goes into the list; what comes after it waits behind the pill */
+    @Test
+    fun failedFirstPageThenTailFillsTheList() = runTest {
+        val a = Author()
+        val b = Author()
+        val rig = makeRig()
+        val tail = failFirstPage(rig)
+        val backlog = listOf(a.event(NOW - 5), b.event(NOW - 7), a.event(NOW - 9))
+        rig.answer(tail, backlog.take(1), eose = false)
         runCurrent()
+        assertShownWithoutPill(rig, backlog.take(1))
+        rig.answer(tail, backlog.drop(1).reversed())
+        runCurrent()
+        assertShownWithoutPill(rig, backlog)
+
+        val later = b.event(NOW - 1)
+        rig.answer(tail, listOf(later), eose = false)
+        runCurrent()
+        assertEquals(backlog.map { it.id }, rig.postIds)
         assertEquals(1, rig.state.pendingNewCount)
-        assertFalse(rig.state.showsFailureMessage || rig.state.showsEmptyMessage)
         assertTrue(rig.state.showsPendingPill)
+    }
+
+    /** page 1 failed and the connection dropped: once it is back by itself, the posts show */
+    @Test
+    fun failedFirstPageThenRevivedTailFillsTheList() = runTest {
+        val a = Author()
+        val rig = makeRig(retryMs = 40)
+        rig.controller.activate()
+        runCurrent()
+        rig.socket?.drop()
+        runCurrent()
+        assertTrue(rig.state.showsFailureMessage)
+        rig.socket?.drop() // the tail's own first try
+        runCurrent()
+        assertEquals(FreshTailStatus.LOST, rig.state.tailStatus)
+        advanceTimeBy(41)
+        runCurrent()
+        assertEquals(FreshTailStatus.LIVE, rig.state.tailStatus)
+        val posts = (1..9).map { a.event(NOW - it) }
+        rig.answer(rig.reqs().single { it.isTail }, posts)
+        runCurrent()
+        assertShownWithoutPill(rig, posts)
+    }
+
+    /** nothing in the backlog: the first live post shows, the next one waits */
+    @Test
+    fun firstLivePostShowsWhenNothingElseDoes() = runTest {
+        val a = Author()
+        val rig = makeRig()
+        val tail = failFirstPage(rig)
+        rig.answer(tail, emptyList())
+        runCurrent()
+        val first = a.event(NOW - 5)
+        rig.answer(tail, listOf(first), eose = false)
+        runCurrent()
+        assertShownWithoutPill(rig, listOf(first))
+        rig.answer(tail, listOf(a.event(NOW - 1)), eose = false)
+        runCurrent()
+        assertEquals(listOf(first.id), rig.postIds)
+        assertTrue(rig.state.showsPendingPill)
+    }
+
+    /** a backlog that was filling the list and broke off: from there on the pill, as always */
+    @Test
+    fun aBrokenOffBacklogDoesNotKeepFilling() = runTest {
+        val a = Author()
+        val rig = makeRig(retryMs = 40)
+        val tail = failFirstPage(rig)
+        val first = a.event(NOW - 5)
+        rig.answer(tail, listOf(first), eose = false)
+        runCurrent()
+        rig.socket?.drop()
+        runCurrent()
+        advanceTimeBy(41)
+        runCurrent()
+        rig.answer(rig.reqs().single { it.isTail }, listOf(a.event(NOW - 1)))
+        runCurrent()
+        assertEquals(listOf(first.id), rig.postIds)
+        assertEquals(1, rig.state.pendingNewCount)
+    }
+
+    /** nothing shows and a retry breaks off after some posts: those show */
+    @Test
+    fun partialRetryFillsAnEmptyList() = runTest {
+        val a = Author()
+        val rig = makeRig()
+        failFirstPage(rig)
+        val pageReq = refreshPageReq(rig, nth = 2)
+        val arrived = listOf(a.event(NOW - 10), a.event(NOW - 20))
+        rig.answer(pageReq, arrived, eose = false)
+        runCurrent()
+        rig.closed(pageReq, "error: overloaded")
+        runCurrent()
+        assertShownWithoutPill(rig, arrived)
+    }
+
+    /** posts of the user's own show already: tail posts wait, also when page 1 failed */
+    @Test
+    fun ownPostsShowingKeepThePill() = runTest {
+        val me = Author()
+        val mine = me.event(NOW - 150)
+        val rig = makeRig(pubkey = me.pubkey) { own = listOf(mine) }
+        rig.controller.activate()
+        runCurrent()
+        rig.closed(rig.reqs().single(), "error: down")
+        runCurrent()
+        rig.answer(rig.reqs().first { it.isTail }, listOf(Author().event(NOW - 5)))
+        runCurrent()
+        assertEquals(listOf(mine.id), rig.postIds)
+        assertEquals(1, rig.state.pendingNewCount)
     }
 
     // Deletions

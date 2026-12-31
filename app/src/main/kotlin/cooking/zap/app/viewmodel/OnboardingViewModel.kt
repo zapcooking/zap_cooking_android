@@ -7,6 +7,7 @@ import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import cooking.zap.app.fresh.FreshActiveCooks
 import cooking.zap.app.media.uploadErrorText
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
@@ -16,19 +17,21 @@ import cooking.zap.app.nostr.Nip65
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
-import cooking.zap.app.nostr.FoodHashtags
 import cooking.zap.app.nostr.ProfileData
 import cooking.zap.app.nostr.toHex
 import cooking.zap.app.relay.OnboardingPhase
+import cooking.zap.app.relay.PostRelays
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.relay.RelayProber
 import cooking.zap.app.nostr.Nip78
+import cooking.zap.app.nostr.RecipeDiscoveryHoldOut
 import cooking.zap.app.repo.BlossomRepository
 import cooking.zap.app.repo.ContactRepository
 import cooking.zap.app.repo.ExtendedNetworkRepository
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.KeyRepository
+import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.OwnLists
 import cooking.zap.app.repo.ProfileContent
 import cooking.zap.app.repo.SparkRepository
@@ -131,7 +134,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
         /** Cap on curated creators shown so "Meet the creators" stays browsable. */
         private const val MAX_CREATORS = 24
 
-        /** Cap on "Active in the kitchen" food posters shown. */
+        /** Cap on "Active in the kitchen" cooks shown. */
         private const val MAX_ACTIVE = 20
 
         private val COLORS = listOf(
@@ -411,7 +414,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Load food-first follow suggestions in two parallel sections: curated creators
-     * (the ZC curator's food seed) and recent #foodstr posters. Zap Cooking is
+     * (the ZC curator's food seed) and recent Fresh authors. Zap Cooking is
      * pre-selected so a new user follows it by default.
      */
     fun loadSuggestions(relayPool: RelayPool, extendedNetworkRepo: ExtendedNetworkRepository) {
@@ -461,36 +464,18 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * "Active in the kitchen": recent #foodstr posters from the OnlyFood relays.
-     * Mirrors the OnlyFood feed query (notes/reposts/polls tagged with the food
-     * hashtags) and dedups by author. No `since` floor — the food stream is lower
-     * volume, so we take the newest window to avoid an empty section.
+     * "Active in the kitchen": authors of the newest posts in Fresh. Not anyone who used a
+     * food tag, which could suggest a spam account to someone brand-new. Nothing from Fresh:
+     * the section is left out.
      */
     private suspend fun loadActiveNow(relayPool: RelayPool) {
         try {
-            val subId = "onb-active"
-            val filter = Filter(
-                kinds = FeedSubscriptionManager.ONLY_FOOD_KINDS,
-                tTags = FoodHashtags.ALL,
-                limit = 200,
-            )
-            val reqMsg = ClientMessage.req(subId, filter)
-            val relays = FeedSubscriptionManager.ONLY_FOOD_RELAYS
-            for (url in relays) relayPool.sendToRelayOrEphemeral(url, reqMsg)
-
-            val authors = mutableSetOf<String>()
-            collectUntilEose(relayPool, subId, relays.size, 8_000) { event ->
-                authors.add(event.pubkey)
-            }
-
-            if (authors.isEmpty()) {
-                _activeNow.value = SuggestionSection(isLoading = false)
-                return
-            }
-
-            val selected = authors.shuffled().take(MAX_ACTIVE)
-            val profiles = fetchProfiles(relayPool, selected, "onb-active-p", relays)
+            val authors = FreshActiveCooks.authors(MAX_ACTIVE)
+                .filterNot(MuteRepository::isAppBlocked)
+            val profiles = fetchProfiles(relayPool, authors, "onb-active-p", PostRelays.HASHTAGS)
             _activeNow.value = SuggestionSection(profiles = profiles, isLoading = false)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "loadActiveNow failed: ${e.message}")
             _activeNow.value = SuggestionSection(isLoading = false)
@@ -505,8 +490,9 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
         try {
             extendedNetworkRepo.ensureFoodSeedLoaded()
             val seed = extendedNetworkRepo.getFoodSeedPubkeys()
-            val pubkeys = (listOf(ZC_PUBKEY) + seed).distinct().take(MAX_CREATORS)
-            val profiles = fetchProfiles(relayPool, pubkeys, "onb-creators", FeedSubscriptionManager.ONLY_FOOD_RELAYS)
+            val pubkeys = (listOf(ZC_PUBKEY) + seed).distinct()
+                .filterNot(RecipeDiscoveryHoldOut::contains).take(MAX_CREATORS)
+            val profiles = fetchProfiles(relayPool, pubkeys, "onb-creators", PostRelays.HASHTAGS)
             // Always keep a Zap Cooking card (it's pre-selected) — fall back to a
             // placeholder if its kind-0 didn't load, so the follow stays visible and
             // toggleable. Zap Cooking first; remaining creators follow.

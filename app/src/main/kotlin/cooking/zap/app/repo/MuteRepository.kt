@@ -2,7 +2,6 @@ package cooking.zap.app.repo
 
 import android.content.Context
 import android.content.SharedPreferences
-import cooking.zap.app.nostr.MuteList
 import cooking.zap.app.nostr.Nip51
 import cooking.zap.app.nostr.Nip53
 import cooking.zap.app.nostr.NostrEvent
@@ -12,8 +11,52 @@ import cooking.zap.app.lazarus.getContentEncryption
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
+
+/**
+ * A mute list as the member signed it. The next version starts from this one, so entries this app
+ * doesn't know stay as they are, public ones stay public, and an entry keeps what other apps
+ * wrote behind it.
+ */
+@Serializable
+data class MuteListContents(val tags: List<List<String>>, val privateItems: List<JsonElement>) {
+    /** What this app mutes by, as in [MuteRepository]. */
+    val entries: Set<String> get() = (tags.mapNotNull(::entryOf) + privateItems.mapNotNull(::entryOf)).toSet()
+
+    /** This list with exactly [wanted] of the entries this app knows. New ones are private. */
+    fun with(wanted: Set<String>): MuteListContents {
+        fun stays(entry: String?) = entry == null || entry in wanted
+        return MuteListContents(
+            tags.filter { stays(entryOf(it)) },
+            privateItems.filter { stays(entryOf(it)) } + (wanted - entries).map {
+                JsonArray(listOf(JsonPrimitive(it.substringBefore(':')), JsonPrimitive(it.substringAfter(':'))))
+            },
+        )
+    }
+
+    /** What to encrypt. Null when nothing is private. */
+    fun privateText(): String? = if (privateItems.isEmpty()) null else JsonArray(privateItems).toString()
+
+    companion object {
+        val EMPTY = MuteListContents(emptyList(), emptyList())
+        private val KNOWN = setOf("p", "word", "e", "t")
+
+        private fun entryOf(tag: List<String>): String? =
+            if (tag.size >= 2 && tag[0] in KNOWN && tag[1].isNotBlank()) "${tag[0]}:${tag[1]}" else null
+
+        /** Other apps' entries needn't be lists of text. */
+        private fun entryOf(item: JsonElement): String? {
+            val texts = (item as? JsonArray)?.take(2)?.map { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content ?: return null }
+            return entryOf(texts ?: return null)
+        }
+    }
+}
 
 class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
     private var prefs: SharedPreferences =
@@ -81,6 +124,12 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
     /** See [guessed]. */
     val hasGuessed: Boolean @Synchronized get() = guessed.isNotEmpty()
 
+    /**
+     * The list as they signed it. Null when it isn't known, as for one saved by an earlier version:
+     * that kept only what it knew, so it's read again before a change.
+     */
+    private var signed: MuteListContents? = null
+
     init {
         loadFromPrefs()
     }
@@ -93,30 +142,29 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
      */
     fun loadFromEvent(event: NostrEvent, certain: Boolean = false) {
         if (!accepts(event, certain)) return
-        applyMutes(event.created_at, Nip51.parseMuteList(event), MuteList(), certain, complete = event.content.isBlank())
+        applyMutes(event.created_at, MuteListContents(event.tags, emptyList()), certain, complete = event.content.isBlank())
     }
 
     /** @param event checked by the caller. @param certain see [CheckedDate.accepts]. */
     suspend fun loadFromEvent(event: NostrEvent, signer: NostrSigner, certain: Boolean = false) {
         if (!accepts(event, certain)) return
         val file = prefs
-        val privateMutes = if (event.content.isNotBlank()) {
+        val privateItems: List<JsonElement> = if (event.content.isNotBlank()) {
             try {
                 val decrypted = when (getContentEncryption(event.content)) {
                     LazarusEncryption.NIP04 -> signer.nip04Decrypt(event.content, signer.pubkeyHex)
                     else -> signer.nip44Decrypt(event.content, signer.pubkeyHex)
                 }
                 Json.parseToJsonElement(decrypted).jsonArray // or it isn't a list
-                Nip51.parsePrivateTags(decrypted)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 // Without them the list would lose its private items, here and at the next edit.
                 return
             }
-        } else MuteList()
+        } else emptyList()
         if (file !== prefs) return // another account, while a signer app was asked
-        applyMutes(event.created_at, Nip51.parseMuteList(event), privateMutes, certain)
+        applyMutes(event.created_at, MuteListContents(event.tags, privateItems), certain)
     }
 
     private fun accepts(event: NostrEvent, certain: Boolean): Boolean {
@@ -141,12 +189,14 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
             changed = false
             guessed = emptySet()
         }
-        applyMutes(event.created_at, Nip51.parseMuteList(event), privateTags.toMuteList(), certain = true)
+        val privateItems = privateTags.map { tag -> JsonArray(tag.map(::JsonPrimitive)) }
+        applyMutes(event.created_at, MuteListContents(event.tags, privateItems), certain = true)
     }
 
     @Synchronized
-    private fun applyMutes(createdAt: Long, publicMutes: MuteList, privateMutes: MuteList, certain: Boolean, complete: Boolean = true) {
-        val listed = publicMutes.entries() + privateMutes.entries()
+    private fun applyMutes(createdAt: Long, contents: MuteListContents, certain: Boolean, complete: Boolean = true) {
+        val listed = contents.entries
+        signed = contents.takeIf { complete }
         use(listed + added - removed)
         if (certain && complete) {
             // One of these may be a block of their own that was never published, so they're told.
@@ -163,16 +213,33 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
         save(editor)
     }
 
-    /** What the list to publish holds. */
+    /**
+     * The list to publish, or null when the published one already says all of it.
+     * Call it once the published list is known.
+     */
     @Synchronized
-    fun current(): MuteList = MuteList(blockedSet, wordSet, threadSet, hashtagSet)
+    fun toPublish(): MuteListContents? {
+        val before = signed ?: if (date.savedAt == null) MuteListContents.EMPTY else throw SignedList.PrivatePartUnread()
+        val next = before.with(entries())
+        // When relays have no list, all of it still has to be published.
+        if (next != before || (!date.isFromEvent && next != MuteListContents.EMPTY)) return next
+        // What waited here is done as well. Left in place, it would undo a later change from another device.
+        if (changed || added.isNotEmpty() || removed.isNotEmpty()) {
+            added = emptySet()
+            removed = emptySet()
+            changed = false
+            save(prefs.edit())
+        }
+        return null
+    }
 
     /** Relays confirmed there is no published list. */
     @Synchronized
     fun confirmNone() {
         isCompared = true
+        signed = signed ?: MuteListContents.EMPTY
         date.confirmNone()
-        prefs.edit().putBoolean(COMPARED, true).apply()
+        save(prefs.edit())
     }
 
     /** Don't add what a version before 1.10.1 saved to the member's published list. */
@@ -192,11 +259,12 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
     @Synchronized
     fun setAside(): SetAside {
         val own = added - guessed
-        val hadSome = (current().entries() - own).isNotEmpty()
+        val hadSome = (entries() - own).isNotEmpty()
         if (!date.keepAside()) return SetAside.FAILED
         added = own
         guessed = emptySet()
         isCompared = true
+        signed = MuteListContents.EMPTY
         use(own)
         save(date.checkedWithoutDate(prefs.edit()))
         return if (hadSome) SetAside.KEPT else SetAside.EMPTY
@@ -204,9 +272,10 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
 
     /** [event] was signed with exactly [list]. */
     @Synchronized
-    fun published(event: NostrEvent, list: MuteList) {
+    fun published(event: NostrEvent, list: MuteListContents) {
         if (!date.accepts(event.created_at, certain = true)) return
-        if (current() == list) {
+        signed = list
+        if (entries() == list.entries) {
             added = emptySet()
             removed = emptySet()
             changed = false
@@ -219,8 +288,9 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
     /** created_at of the mute list this copy was built from; 0 when none. */
     fun lastUpdatedAt(): Long = date.savedAt ?: 0
 
-    private fun MuteList.entries(): Set<String> =
-        (pubkeys.map { "p:$it" } + words.map { "word:$it" } + threads.map { "e:$it" } + hashtags.map { "t:$it" }).toSet()
+    /** Everything muted here. */
+    private fun entries(): Set<String> =
+        (blockedSet.map { "p:$it" } + wordSet.map { "word:$it" } + threadSet.map { "e:$it" } + hashtagSet.map { "t:$it" }).toSet()
 
     private fun use(entries: Set<String>) {
         fun of(name: String) = entries.filter { it.startsWith("$name:") }.mapTo(HashSet()) { it.substringAfter(':') }
@@ -240,7 +310,7 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
         guessed = guessed - entry
         removed = if (add) removed - entry else removed + entry
         if (publish) changed = true
-        use(if (add) current().entries() + entry else current().entries() - entry)
+        use(if (add) entries() + entry else entries() - entry)
         save(date.note(prefs.edit()))
     }
 
@@ -299,6 +369,7 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
         changed = false
         guessed = emptySet()
         isCompared = false
+        signed = null
         prefs = context.getSharedPreferences(prefsName(null), Context.MODE_PRIVATE)
     }
 
@@ -320,6 +391,7 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
             .putBoolean("unpublished_changed", changed)
             .putStringSet("unpublished_guessed", guessed.toMutableSet())
             .putBoolean(COMPARED, isCompared)
+            .putString(SIGNED, signed?.let { Json.encodeToString(it) })
             .apply()
     }
 
@@ -350,11 +422,18 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
         // Saved by an earlier version, it can hold blocks the published list never got, so they
         // all stay until the member removes them or the published list has them.
         val savedAdded = prefs.getStringSet("unpublished_added", null)?.toSet()
-        added = savedAdded ?: current().entries()
+        added = savedAdded ?: entries()
         guessed = if (savedAdded == null) added else prefs.getStringSet("unpublished_guessed", null)?.toSet().orEmpty()
+        signed = try {
+            prefs.getString(SIGNED, null)?.let { Json.decodeFromString<MuteListContents>(it) }
+        } catch (_: Exception) {
+            null
+        }
+        if (signed == null && date.savedAt != null) date.forgetCheck()
     }
 
     companion object {
+        private const val SIGNED = "signed_mutes"
         private val CONTENT = listOf("blocked_pubkeys", "muted_words", "muted_threads", "muted_hashtags")
 
         /** Versions before 1.10.2 used "unpublished_compared", which doesn't count any more. */
@@ -396,22 +475,4 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
         private fun prefsName(pubkeyHex: String?): String =
             if (pubkeyHex != null) "wisp_mutes_$pubkeyHex" else "wisp_mutes"
     }
-}
-
-/** Decrypted mute items a caller already holds (a Lazarus restore), as a [MuteList]. */
-private fun List<List<String>>.toMuteList(): MuteList {
-    val pubkeys = mutableSetOf<String>()
-    val words = mutableSetOf<String>()
-    val threads = mutableSetOf<String>()
-    val hashtags = mutableSetOf<String>()
-    for (tag in this) {
-        if (tag.size < 2) continue
-        when (tag[0]) {
-            "p" -> pubkeys.add(tag[1])
-            "word" -> words.add(tag[1])
-            "e" -> threads.add(tag[1])
-            "t" -> hashtags.add(tag[1])
-        }
-    }
-    return MuteList(pubkeys, words, threads, hashtags)
 }

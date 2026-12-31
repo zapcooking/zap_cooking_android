@@ -33,11 +33,10 @@ import cooking.zap.app.nostr.OnlyFoodCompose
 
 /**
  * The full food-tag set behind the composer row's "+": every tag the
- * OnlyFood filter matches on ([FoodHashtags.ALL]), "Popular" first (the
+ * app counts as food ([FoodHashtags.ALL]), "Popular" first (the
  * suggestion pills), then the rest alphabetically, with a search field.
  *
- * Why this set and not the food-topics taxonomy: a tag from this list is
- * what makes a note reachable in OnlyFood. Taps go through the same
+ * Taps go through the same
  * [cooking.zap.app.viewmodel.ComposeViewModel.toggleFoodTag] as the row, so
  * the body stays the single source of truth and the cap applies.
  */
@@ -73,7 +72,7 @@ fun FoodTagPickerSheet(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = stringResource(R.string.tag_picker_hint),
+                    text = stringResource(R.string.tag_row_hint),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f)

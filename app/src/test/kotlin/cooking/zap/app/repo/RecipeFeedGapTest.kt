@@ -3,6 +3,7 @@ package cooking.zap.app.repo
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.nostr.RecipeParser
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.SubscriptionManager
 import cooking.zap.app.repo.RecipeFeedCoverage.Span
@@ -80,6 +81,9 @@ class RecipeFeedGapTest {
             )
         }
 
+    /** The same id, but the words are someone else's. */
+    private fun NostrEvent.tampered() = copy(content = content.replace("flour", "sawdust"))
+
     /** The same id, but not what the cook signed. */
     private fun NostrEvent.badCopy(at: Long = created_at) =
         copy(created_at = at, tags = tags.map { if (it[0] == "title") listOf("title", BAD_TITLE) else it })
@@ -125,7 +129,7 @@ class RecipeFeedGapTest {
     }
 
     private val RecipeRepository.indexes get() = recipes.value.map { it.dTag.drop(1).toInt() }.toSet()
-    private val Phone.indexes get() = events.values.map { e -> e.tags.first { it[0] == "d" }[1].drop(1).toInt() }.toSet()
+    private val Phone.indexes get() = events.values.map { RecipeParser.dTag(it).drop(1).toInt() }.toSet()
 
     /** A phone that has fetched exactly these, down to the last. */
     private suspend fun phoneHas(indexes: IntRange) {
@@ -299,6 +303,96 @@ class RecipeFeedGapTest {
             repo.idle()
         }
         assertEquals((0 until 500).toSet(), repo.indexes)
+    }
+
+    // ---- Copies with a bad signature
+
+    /** NOS sends the bad copy of each first, and only that relay has them. */
+    @Test
+    fun badCopyFirst_doesNotKeepTheGenuineOneOut() = runBlocking {
+        relays.events.addAll((0 until 20).flatMap { listOf(NOS to recipe(it).tampered(), NOS to recipe(it)) })
+        val repo = open()
+        assertEquals((0 until 20).toSet(), repo.indexes)
+        assertEquals((0 until 20).toSet(), phone.indexes)
+        assertTrue("a bad copy was shown", repo.recipes.value.none { "sawdust" in it.content.toString() })
+        assertTrue("a bad copy was saved", phone.events.values.all { it.verifySignature() })
+    }
+
+    /**
+     * NOS has a bad copy in every page, and PRIMAL one very old recipe. NOS's page is full, but
+     * looks short without that copy. Down to the very old one would then look fetched.
+     */
+    @Test
+    fun fullPageWithABadCopy_skipsNothing() = runBlocking {
+        relays.events.addAll((0 until 500).map { NOS to if (it % 50 == 25) recipe(it).tampered() else recipe(it) })
+        relaysHold(listOf(VERY_OLD), PRIMAL)
+        val repo = open()
+        val genuine = (0 until 500).filter { it % 50 != 25 }.toSet() + VERY_OLD
+        repo.loadToTheEnd()
+        assertEquals(genuine, repo.indexes)
+        assertEquals(genuine, phone.indexes)
+    }
+
+    /** The same while filling the gap down to stored recipes. */
+    @Test
+    fun fullPageWithABadCopy_inAFill_skipsNothing() = runBlocking {
+        phoneHas(499..499)
+        relays.events.clear()
+        relays.events.addAll((0 until 500).map { NOS to if (it % 50 == 25) recipe(it).tampered() else recipe(it) })
+        relaysHold(listOf(VERY_OLD), PRIMAL)
+        open()
+        assertEquals((0 until 500).filter { it % 50 != 25 }.toSet() + VERY_OLD, phone.indexes)
+    }
+
+    /** A date nobody signed says nothing about how far a page got. */
+    @Test
+    fun badCopyWithAnOldDate_doesNotHideAGap() = runBlocking {
+        phoneHas(250 until 251)
+        relaysHold(0 until 60)
+        relays.events += NOS to recipe(61).copy(created_at = 1_000)
+        open()
+        assertTrue("fetched down to the made-up date", phone.coverage.spans.all { it.bottom >= 1_000_000 - 250 })
+    }
+
+    /** It may still have recipes, so its answer doesn't end the catalog. */
+    @Test
+    fun onlyBadCopies_areNotTheEnd() = runBlocking {
+        relaysHold(0 until 20, PRIMAL)
+        relays.events.addAll((30 until 35).map { NOS to recipe(it).tampered() })
+        val repo = open()
+        repo.loadMore()
+        repo.idle()
+        assertEquals(PageEnd.NOTHING_OLDER, repo.lastPage.value.end)
+        assertFalse(repo.exhausted.value)
+        relays.events.removeAll { it.first == NOS }
+        repo.loadToTheEnd()
+        assertEquals((0 until 20).toSet(), repo.indexes)
+    }
+
+    /** One relay sends nothing but bad copies. The others are paged through as if it were silent. */
+    @Test
+    fun relayWithOnlyBadCopies_doesNotHoldPagingBack() = runBlocking {
+        relaysHold(0 until 300)
+        relays.events.addAll((0 until 300).map { PRIMAL to recipe(it).copy(sig = "0".repeat(128), content = "## Ingredients") })
+        val repo = open()
+        repeat(4) {
+            repo.loadMore()
+            repo.idle()
+        }
+        assertEquals((0 until 300).toSet(), repo.indexes)
+    }
+
+    /** Its page is full, but only the newest recipe in it is genuine. It doesn't say where the page ends. */
+    @Test
+    fun relayWithMostlyBadCopies_doesNotHoldPagingBack() = runBlocking {
+        relaysHold(0 until 300)
+        relays.events += PRIMAL to recipe(0)
+        // Of recipes that no relay has a genuine copy of, dated like the others.
+        relays.events.addAll((1 until 300).map { PRIMAL to recipe(1_000 + it).badCopy(at = 1_000_000L - it) })
+        val repo = open()
+        repo.loadMore()
+        repo.idle()
+        assertTrue("only down to ${repo.indexes.max()}", repo.indexes.size > 150)
     }
 
     // ---- Accounts the app blocks for everyone

@@ -398,10 +398,10 @@ class OlderCopiesTest {
     // ---- blocks -----------------------------------------------------------------------------------------
 
     private suspend fun muteList(me: LocalSigner, vararg n: Int, at: Long) = me.signEvent(
-        10000, me.nip44Encrypt(Nip51.buildMuteListContent(n.map(::id).toSet(), emptySet()), me.pubkeyHex), emptyList(), at,
+        10000, me.nip44Encrypt(Nip51.buildPrivateContent(n.map { listOf("p", id(it)) }), me.pubkeyHex), emptyList(), at,
     )
     private suspend fun blocksIn(event: NostrEvent, me: LocalSigner) =
-        Nip51.parsePrivateTags(me.nip44Decrypt(event.content, me.pubkeyHex)).pubkeys
+        Nip51.parsePrivateTagsGeneric(me.nip44Decrypt(event.content, me.pubkeyHex)).filter { it[0] == "p" }.map { it[1] }.toSet()
     private fun ids(vararg n: Int) = n.map(::id).toSet()
 
     /** 7 and 8 were saved by the version before. 3 was blocked here, and isn't published yet. */

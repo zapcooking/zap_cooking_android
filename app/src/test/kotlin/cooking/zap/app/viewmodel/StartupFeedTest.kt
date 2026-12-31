@@ -38,8 +38,16 @@ class StartupFeedTest {
 
     @Test
     fun `feeds without a message of their own wait for posts, whatever another feed left behind`() {
-        for (type in listOf(FeedType.FOR_YOU, FeedType.FOLLOWS, FeedType.EXTENDED_FOLLOWS, FeedType.LIST)) {
+        for (type in listOf(FeedType.FOR_YOU, FeedType.EXTENDED_FOLLOWS, FeedType.LIST)) {
             for (status in underWay + over) assertEquals("$type $status", Next.WAIT, next(type, status, initDone = true))
+        }
+    }
+
+    @Test
+    fun `Follows without posts opens as soon as loading is done, not before`() {
+        for (status in underWay + over) {
+            assertEquals("$status", Next.OPEN_AFTER_A_MOMENT, next(FeedType.FOLLOWS, status, initDone = true))
+            assertEquals("$status", Next.WAIT, next(FeedType.FOLLOWS, status, initDone = false))
         }
     }
 

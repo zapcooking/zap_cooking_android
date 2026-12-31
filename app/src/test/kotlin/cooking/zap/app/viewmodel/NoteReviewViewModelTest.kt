@@ -114,6 +114,18 @@ class NoteReviewViewModelTest {
         ownWork.endThenResetMain()
     }
 
+    /** The card hides it, but this is the function that sends. */
+    @Test
+    fun privateReply_isNeverSentForReview() {
+        vm.open(parent = parentEvent.copy(sig = ""), imageUrls = listOf(imageUrl))
+        vm.choose(NoteReviewMode.COMMENT, api, signer)
+        assertEquals(NoteReview.Phase.ERROR, vm.state.value.phase)
+        vm.regenerate(api, signer)
+        assertEquals(NoteReview.Phase.ERROR, vm.state.value.phase)
+        Thread.sleep(300)
+        assertEquals(0, server.requestCount)
+    }
+
     // --- applyResult: every API result → phase (pure, no HTTP) ---
 
     @Test

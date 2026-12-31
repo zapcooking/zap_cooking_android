@@ -129,6 +129,18 @@ class SendAgainTest {
         }
     }
 
+    @Test fun `not to a room's relay that was blocked`() {
+        val room = "room.example"
+        pool.ensureGroupRelay(url(room))
+        until("connection") { pool.isRelayConnected(url(room)) }
+        post(room, event("soup"))
+        until("event") { arrivals(room).size == 1 }
+        pool.updateBlockedUrls(listOf(url(room)))
+        reconnects(room, ::longPause)
+        Thread.sleep(300)
+        assertEquals(listOf("soup"), arrivals(room))
+    }
+
     @Test fun `not when the member deleted or replaced it since, also through another relay`() {
         val post = event("soup")
         val list = event("old list", kind = 10_003)

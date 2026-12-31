@@ -305,6 +305,9 @@ class RecipeBookmarkRepository(
         }
     }
 
+    /** The same as [listsKnown], without asking for them. */
+    fun areListsKnown(pubkey: String): Boolean = _lists.value.isNotEmpty() || answeredFor == pubkey
+
     /**
      * Whether [lists] can be trusted for [pubkey]: some are here, or a relay said there
      * are none. Waits for a load that's running, and starts one if none is.
@@ -539,7 +542,7 @@ class RecipeBookmarkRepository(
             // deletion's created_at is recorded so a strictly newer republish
             // (web/other device) still revives the address.
             eventRepo.deletedEventsRepo?.let {
-                it.markDeleted(base.id)
+                it.markDeleted(listOf(base.id), author)
                 it.markDeletedAddress(LIST_KIND, author, dTag, signed.created_at)
             }
             // Optimistic local removal so the Saved grid updates immediately.
@@ -703,7 +706,7 @@ class RecipeBookmarkRepository(
         if (ids.isEmpty()) return@withContext ResolveResult(events = emptyList(), complete = true)
         val resolved = LinkedHashMap<String, NostrEvent>()
         ids.forEach { id -> eventRepo.getEvent(id)?.let { resolved[id] = it } }
-        val missing = ids.filterNot { it in resolved }.toSet()
+        val missing = eventRepo.withoutPrivate(ids.filterNot { it in resolved }).toSet()
         if (missing.isEmpty()) return@withContext ResolveResult(events = resolved.values.toList(), complete = true)
 
         val subId = "recipe-bm-migrate-${subCounter.getAndIncrement()}"

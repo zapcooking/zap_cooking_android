@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Text
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.painter.BitmapPainter
+import cooking.zap.app.report.isIn
 import cooking.zap.app.util.MediaHashDecoder
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -59,6 +60,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -113,14 +115,25 @@ import androidx.compose.material3.TextButton
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import cooking.zap.app.R
+import cooking.zap.app.repo.PaymentProblem
+import cooking.zap.app.repo.ZapNotStartedException
+import cooking.zap.app.repo.ZapPaymentException
 import cooking.zap.app.repo.ZapRefusedException
+import cooking.zap.app.repo.ZapUnansweredException
 import cooking.zap.app.repo.payLnurl
+import cooking.zap.app.repo.paymentProblem
 import cooking.zap.app.ui.theme.WispThemeColors
 import cooking.zap.app.ui.util.LocalCanSign
 import cooking.zap.app.ui.util.InvoicePayRefusal
+import cooking.zap.app.ui.util.UnclearInvoices
 import cooking.zap.app.ui.util.classifyInvoicePayRefusal
+import cooking.zap.app.ui.util.invoiceCardLines
+import cooking.zap.app.ui.util.isUnclearPayment
+import cooking.zap.app.ui.util.isUnclearZap
+import cooking.zap.app.ui.util.paymentErrorText
 import cooking.zap.app.ui.util.zapInsteadNeedsConfirm
 import cooking.zap.app.ui.util.zapInsteadOffered
+import cooking.zap.app.ui.util.zapInsteadReady
 import cooking.zap.app.nostr.Bolt11
 import cooking.zap.app.nostr.BlossomUri
 import cooking.zap.app.nostr.InvoiceMismatchException
@@ -726,6 +739,12 @@ private fun LightningInvoiceCard(
     var errorText by remember(invoice) { mutableStateOf<String?>(null) }
     // The zap was refused outright: no lightning address, no zap support, amount out of range.
     var zapInsteadRefused by remember(invoice) { mutableStateOf(false) }
+    // The invoice or the zap may have been paid, so a zap is never offered again, also after Pay is
+    // tapped once more. [UnclearInvoices] knows it when the card is opened again. The card's own
+    // copy is for when Android closes the app in the background and brings the screen back.
+    val account = noteActions?.userPubkey
+    var zapUnconfirmed by rememberSaveable(invoice, account) { mutableStateOf(false) }
+    val unclear = zapUnconfirmed || UnclearInvoices.has(account, invoice)
     var zapArmed by remember(invoice) { mutableStateOf(false) }
     var zapping by remember(invoice) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -745,9 +764,10 @@ private fun LightningInvoiceCard(
         sendZapInstead != null && LocalCanSign.current &&
             zapInsteadOffered(it, noteEvent?.id, noteEvent?.pubkey, noteActions?.userPubkey)
     }?.takeIf {
-        (isExpired || refusal != null) && payState != InvoicePayState.Paying &&
-            payState != InvoicePayState.Paid &&
-            payState != InvoicePayState.Zapped && !zapInsteadRefused
+        // While its own zap runs, the button stays and says so.
+        zapInsteadReady(isExpired, refusal, zapInsteadRefused, unclear && !zapping) &&
+            payState != InvoicePayState.Paying && payState != InvoicePayState.Paid &&
+            payState != InvoicePayState.Zapped
     }
 
     // The invoice can no longer be paid: say why, and put a zap in its place.
@@ -769,12 +789,22 @@ private fun LightningInvoiceCard(
         zapping = true
         errorText = null
         scope.launch {
-            val result = zap(event, amountMsats)
+            val result = UnclearInvoices.during(account, invoice, ::isUnclearZap) { zap(event, amountMsats) }
             zapping = false
             zapArmed = false
             val error = result.exceptionOrNull()
             when {
                 result.isSuccess -> payState = InvoicePayState.Zapped
+                // It counts as sent, but nobody said yes: no second zap once this card forgets "Zapped".
+                error is ZapUnansweredException -> {
+                    payState = InvoicePayState.Zapped
+                    zapUnconfirmed = true
+                }
+                error is ZapPaymentException -> {
+                    errorText = ctx.getString(error.problem.paymentText)
+                    if (error.problem == PaymentProblem.UNCONFIRMED) zapUnconfirmed = true
+                }
+                error is ZapNotStartedException -> errorText = ctx.getString(error.text)
                 else -> {
                     errorText = error?.message?.takeIf { it.isNotBlank() } ?: zapFailedLine
                     // Sending again cannot succeed: no lightning address, no zap support, amount refused.
@@ -810,14 +840,20 @@ private fun LightningInvoiceCard(
                         payState = InvoicePayState.Paying
                         refusal = null
                         errorText = null
-                        val result = onPayInvoice(invoice)
-                        val invoiceRefusal = classifyInvoicePayRefusal(result.exceptionOrNull())
+                        val result = UnclearInvoices.during(account, invoice, ::isUnclearPayment) { onPayInvoice(invoice) }
+                        val error = result.exceptionOrNull()
+                        val invoiceRefusal = classifyInvoicePayRefusal(error)
                         if (result.isSuccess) {
                             payState = InvoicePayState.Paid
                         } else if (invoiceRefusal != null) {
                             payState = InvoicePayState.Idle
                             refuse(invoiceRefusal)
+                        } else if (error != null && paymentProblem(error) == PaymentProblem.UNCONFIRMED) {
+                            errorText = ctx.getString(PaymentProblem.UNCONFIRMED.paymentText)
+                            zapUnconfirmed = true
+                            payState = InvoicePayState.Idle
                         } else {
+                            errorText = error?.let { ctx.getString(paymentErrorText(it)) }
                             payState = InvoicePayState.Failed
                             delay(3000)
                             payState = InvoicePayState.Idle
@@ -878,7 +914,10 @@ private fun LightningInvoiceCard(
                             color = MaterialTheme.colorScheme.error
                         )
                     }
-                    errorText?.let { line ->
+                    // Not while this card waits for an answer, or has a good one.
+                    val tellUnclear = unclear && !zapping && payState != InvoicePayState.Paying &&
+                        payState != InvoicePayState.Paid && payState != InvoicePayState.Zapped
+                    invoiceCardLines(errorText, stringResource(PaymentProblem.UNCONFIRMED.paymentText), tellUnclear).forEach { line ->
                         Text(
                             text = line,
                             style = MaterialTheme.typography.bodySmall,
@@ -988,6 +1027,7 @@ private fun LnurlPayableCard(
     val isLnurl = value.startsWith("lnurl1", ignoreCase = true)
     val primary = MaterialTheme.colorScheme.primary
     val onPrimary = MaterialTheme.colorScheme.onPrimary
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var payState by remember { mutableStateOf(LnurlPayState.Idle) }
@@ -995,7 +1035,7 @@ private fun LnurlPayableCard(
     var sheetAmount by remember { mutableStateOf<LightningPayAmount>(LightningPayAmount.AnyAmount) }
     var pendingCallback by remember { mutableStateOf<String?>(null) }
     var showQrDialog by remember { mutableStateOf(false) }
-    // Why the last payment wasn't made, when it was refused. Stays until the next try.
+    // Why the last payment wasn't made, or that it may have been. Stays until the next try.
     var refusedLine by remember { mutableStateOf<String?>(null) }
 
     val displayLabel = remember(value) {
@@ -1022,10 +1062,19 @@ private fun LnurlPayableCard(
                     scope.launch {
                         payState = LnurlPayState.Paying
                         val result = onPayInvoice?.let { payLnurl(callback, amountSats, httpClient, it) }
-                        refusedLine = (result?.exceptionOrNull() as? InvoiceMismatchException)?.message
-                        payState = if (result?.isSuccess == true) LnurlPayState.Success else LnurlPayState.Failed
-                        delay(3000)
-                        payState = LnurlPayState.Idle
+                        val error = result?.exceptionOrNull()
+                        refusedLine = (error as? InvoiceMismatchException)?.message
+                            ?: error?.let { context.getString(paymentErrorText(it)) }
+                        payState = when {
+                            result?.isSuccess == true -> LnurlPayState.Success
+                            error != null && paymentProblem(error) == PaymentProblem.UNCONFIRMED -> LnurlPayState.Idle
+                            else -> LnurlPayState.Failed
+                        }
+                        // Without a result to show, the button is back already and may start another payment.
+                        if (payState != LnurlPayState.Idle) {
+                            delay(3000)
+                            payState = LnurlPayState.Idle
+                        }
                     }
                 }
             )
@@ -1793,6 +1842,12 @@ fun QuotedNote(
     val event = remember(eventId, version) { eventRepo.getEvent(eventId) }
     val profile = remember(event, version) { event?.let { eventRepo.getProfileData(it.pubkey) } }
 
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    if (eventId in hiddenHere || event?.isIn(hiddenHere) == true) {
+        ReportedNotice()
+        return
+    }
+
     // A blocked author's event is never cached (dropped on ingest), so it would
     // otherwise spin forever. Resolve the author from the nevent pointer, or —
     // for a bare note1 — from the id we recorded when the event was dropped.
@@ -2122,6 +2177,12 @@ private fun QuotedAddressableNote(
     quoteDepth: Int = 0,
     style: TextStyle
 ) {
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    if ("$kind:$author:$dTag" in hiddenHere) {
+        ReportedNotice()
+        return
+    }
+
     val version by eventRepo.quotedEventVersion.collectAsState()
     val event = remember(kind, author, dTag, version) {
         eventRepo.findAddressableEvent(kind, author, dTag)
@@ -2261,6 +2322,12 @@ private fun ArticleCard(
     onArticleClick: ((Int, String, String) -> Unit)?,
     onProfileClick: ((String) -> Unit)?
 ) {
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    if ("30023:$author:$dTag" in hiddenHere) {
+        ReportedNotice()
+        return
+    }
+
     val version by eventRepo.quotedEventVersion.collectAsState()
     val event = remember(author, dTag, version) {
         eventRepo.findAddressableEvent(30023, author, dTag)
@@ -3215,7 +3282,7 @@ internal fun InlineVideoPlayerWithFullscreen(
             }
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
-                context.updateKeepScreenOn(playing)
+                context.updateKeepScreenOn(this, playing)
                 if (!playing && player.playbackState == Player.STATE_READY) {
                     userPaused = true
                 }
@@ -3225,6 +3292,9 @@ internal fun InlineVideoPlayerWithFullscreen(
             }
         }
         player.addListener(listener)
+        // A video taken back from the mini player is already playing, so no
+        // change is reported.
+        context.updateKeepScreenOn(listener, player.isPlaying)
         if (playOnCreate) {
             playOnCreate = false
             activeVideoUrl.value = url
@@ -3238,7 +3308,7 @@ internal fun InlineVideoPlayerWithFullscreen(
             resumePositionMs = player.currentPosition
             isPlaying = false
             isBuffering = false
-            context.updateKeepScreenOn(false)
+            context.updateKeepScreenOn(listener, false)
             exoPlayer = null
             // Only release if not handed off to PiP
             if (PipController.pipState.value?.url != url) {
@@ -3571,7 +3641,7 @@ private fun InlineVideoPlayer(url: String, modifier: Modifier = Modifier) {
             }
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
-                context.updateKeepScreenOn(playing)
+                context.updateKeepScreenOn(this, playing)
                 if (!playing && player.playbackState == Player.STATE_READY) {
                     userPaused = true
                 }
@@ -3581,6 +3651,9 @@ private fun InlineVideoPlayer(url: String, modifier: Modifier = Modifier) {
             }
         }
         player.addListener(listener)
+        // A video taken back from the mini player is already playing, so no
+        // change is reported.
+        context.updateKeepScreenOn(listener, player.isPlaying)
         if (playOnCreate) {
             playOnCreate = false
             activeVideoUrl.value = url
@@ -3593,7 +3666,7 @@ private fun InlineVideoPlayer(url: String, modifier: Modifier = Modifier) {
             resumePositionMs = player.currentPosition
             isPlaying = false
             isBuffering = false
-            context.updateKeepScreenOn(false)
+            context.updateKeepScreenOn(listener, false)
             exoPlayer = null
             if (PipController.pipState.value?.url != url) {
                 player.release()

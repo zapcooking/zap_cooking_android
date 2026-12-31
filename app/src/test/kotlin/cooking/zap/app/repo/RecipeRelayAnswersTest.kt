@@ -1,6 +1,8 @@
 package cooking.zap.app.repo
 
+import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.nostr.toHex
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.SubscriptionManager
 import kotlinx.coroutines.CoroutineDispatcher
@@ -10,9 +12,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -26,11 +30,13 @@ import kotlin.coroutines.CoroutineContext
  * says it's done twice. The app's real relay pool against made-up relays and events.
  */
 class RecipeRelayAnswersTest {
-    private val cook = "cd".repeat(32)
+    private val cookKeys = Keys.generate()
+    private val cook = cookKeys.pubkey.toHex()
     private val slowHost = "relay.noswhere.com"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val relays = FakeRelays()
-    private val recipes = RecipeRepository(relays.pool, EventRepository(), SubscriptionManager(relays.pool), scope)
+    private val events = EventRepository()
+    private val recipes = RecipeRepository(relays.pool, events, SubscriptionManager(relays.pool), scope)
 
     @After
     fun down() {
@@ -38,10 +44,18 @@ class RecipeRelayAnswersTest {
         relays.close()
     }
 
-    private val recipe = NostrEvent.createUnsigned(
-        cook, 30023, "## Ingredients\n- pasta\n\n## Directions\n1. Boil.",
-        listOf(listOf("d", "pasta"), listOf("title", "Pasta"), listOf("t", "zapcooking")),
+    private val tags = listOf(listOf("d", "pasta"), listOf("title", "Pasta"), listOf("t", "zapcooking"))
+    private val recipe = NostrEvent.create(
+        cookKeys.privkey, cookKeys.pubkey, 30023, "## Ingredients\n- pasta\n\n## Directions\n1. Boil.", tags, 1_000,
+    )
+
+    /** Newer, and at the same address, but the cook never signed it. */
+    private val bad = NostrEvent.createUnsigned(
+        cook, 30023, "## Ingredients\n- sand\n\n## Directions\n1. Boil.", tags, 2_000,
     ).withSignature("0".repeat(128))
+
+    private suspend fun byLink() = recipes.requestRecipe(cook, "pasta")?.id
+    private suspend fun byAddress() = recipes.requestRecipeEventByCoordinate(30023, cook, "pasta")?.id
 
     /** Only [slowHost] has the recipe, and it answers well after all the others are done. */
     private fun found(before: suspend () -> Unit = {}, lookUp: suspend () -> Any?): Any? = runBlocking {
@@ -107,6 +121,94 @@ class RecipeRelayAnswersTest {
         assertNotNull(lookUpInTime())
     }
 
+    // ---- ZC-SEC-127: only an event with a good signature counts ---------------
+
+    @Test
+    fun newerCopyWithABadSignature_theRealRecipeIsUsed() {
+        relays.events += listOf("nos.lol" to bad, slowHost to recipe)
+        assertEquals(recipe.id, runBlocking { byLink() })
+        assertEquals(recipe.id, events.findAddressableEvent(30023, cook, "pasta")?.id)
+    }
+
+    @Test
+    fun newerCopyWithABadSignature_theRealSavedRecipeIsUsed() {
+        relays.events += listOf("nos.lol" to bad, slowHost to recipe)
+        assertEquals(recipe.id, runBlocking { byAddress() })
+        assertEquals(recipe.id, events.findAddressableEvent(30023, cook, "pasta")?.id)
+    }
+
+    @Test
+    fun onlyACopyWithABadSignature_isNotFound() {
+        relays.events += "*" to bad
+        assertNull(runBlocking { byLink() })
+        assertNull(runBlocking { byAddress() })
+        assertNull(events.findAddressableEvent(30023, cook, "pasta"))
+    }
+
+    /** The bad one comes first, and the real one only after the time given to a newer version. */
+    @Test
+    fun copyWithABadSignature_doesntEndTheWaitForASlowRelay() {
+        relays.events += "nos.lol" to bad
+        assertEquals(recipe.id, found { byLink() })
+    }
+
+    @Test
+    fun copyWithABadSignature_doesntEndTheWaitForASavedRecipe() {
+        relays.events += "nos.lol" to bad
+        assertEquals(recipe.id, found { byAddress() })
+    }
+
+    /** What the app keeps in memory comes from its router. */
+    @Test
+    fun badCopyInMemory_theRealRecipeBehindItIsUsed() = runBlocking {
+        events.cacheEvent(bad)
+        events.cacheEvent(recipe)
+        assertEquals(recipe.id, byLink())
+        assertEquals(recipe.id, byAddress())
+        assertEquals("the recipe page's own event", recipe.id, recipes.findRecipeEvent(cook, "pasta")?.id)
+        assertEquals("nothing had to be asked", emptyList<Pair<String, String>>(), relays.requests.toList())
+    }
+
+    @Test
+    fun onlyABadCopyInMemory_theRealRecipeIsLookedUp() {
+        events.cacheEvent(bad)
+        relays.events += slowHost to recipe
+        assertEquals(recipe.id, runBlocking { byAddress() })
+        assertEquals(recipe.id, runBlocking { byLink() })
+    }
+
+    /** The check can be done before the router has got to the event. */
+    @Test
+    fun badCopyThatArrivesAfterItsRemoval_isntKept() = runBlocking {
+        events.cacheEvent(recipe)
+        events.removeBadCopy(bad)
+        events.cacheEvent(bad)
+        events.addEvent(bad)
+        events.addRelayFeedEvent(bad)
+        assertEquals(recipe.id, events.findAddressableEvent(30023, cook, "pasta")?.id)
+        assertNull(events.getEvent(bad.id))
+        assertEquals(recipe.id, byLink())
+        assertEquals(recipe.id, byAddress())
+    }
+
+    @Test
+    fun genuineEvent_isKeptAfterABadCopyWithItsId() {
+        // Another signature, and the genuine one on other words.
+        for (copy in listOf(recipe.withSignature("0".repeat(128)), recipe.copy(content = "made-up words"))) {
+            for (keep in listOf<(NostrEvent) -> Unit>(events::cacheEvent, events::addEvent)) {
+                events.cacheEvent(copy)
+                events.removeBadCopy(copy)
+                keep(copy)
+                assertNull(events.getEvent(recipe.id))
+                keep(recipe)
+                assertEquals(recipe, events.getEvent(recipe.id))
+                events.removeBadCopy(copy) // the same copy again, from another relay
+                assertEquals(recipe, events.getEvent(recipe.id))
+                events.removeEvent(recipe.id)
+            }
+        }
+    }
+
     /** A busy phone: what a lookup starts in the background before it asks a relay begins 400 ms late. */
     private inner class StartsLate : CoroutineDispatcher() {
         private val first = AtomicBoolean(true)
@@ -117,6 +219,14 @@ class RecipeRelayAnswersTest {
                 Dispatchers.Default.dispatch(context, block)
             }
         }
+    }
+
+    @Test
+    fun copyWithABadSignature_isntInTheAuthorsRecipes() = runBlocking {
+        relays.events += listOf("*" to bad, "*" to recipe)
+        recipes.loadProfileAuthoredRecipes(cook)
+        withTimeout(30_000) { recipes.isProfileAuthoredLoading.first { !it } }
+        assertEquals(listOf(recipe.id), recipes.profileAuthoredRecipes.value.map { it.id })
     }
 
     /** The relays answer at once, so a lookup that asks before it listens misses the recipe. */

@@ -117,6 +117,9 @@ sealed interface FreshTailUpdate {
     /** A verified post not already returned by a page or the tail. */
     data class Event(val event: NostrEvent) : FreshTailUpdate
 
+    /** The relay sent what it had when the tail started or was revived; what follows is live. */
+    data object BacklogEnd : FreshTailUpdate
+
     /**
      * The connection carrying the tail dropped (or the relay closed it for a
      * non-verdict reason): nothing arrives until it is revived.
@@ -688,8 +691,12 @@ class FreshRelayClient(
                     receiveTailEvent(json)
                 }
             }
-            // A tail's EOSE ends its backlog; it stays open.
-            "EOSE" -> finishRequest(frame.getOrNull(1).stringOrNull() ?: return, FreshOutcome.Answered)
+            "EOSE" -> {
+                val subId = frame.getOrNull(1).stringOrNull() ?: return
+                // A tail's EOSE ends its backlog; it stays open.
+                if (subId == tail?.subId) tail?.updates?.trySend(FreshTailUpdate.BacklogEnd)
+                else finishRequest(subId, FreshOutcome.Answered)
+            }
             "CLOSED" -> {
                 val subId = frame.getOrNull(1).stringOrNull() ?: return
                 val outcome = outcome(frame.getOrNull(2).stringOrNull() ?: "")

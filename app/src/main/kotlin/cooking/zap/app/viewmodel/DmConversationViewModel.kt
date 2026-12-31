@@ -51,10 +51,13 @@ data class PeerDeliveryRelays(
     val source: DeliveryRelaySource = DeliveryRelaySource.DM_RELAYS
 )
 
-/** A random name for a request. */
+/** A name for a request about private things. It holds no part of an id or a pubkey. */
 internal fun privateSubId(): String = "zap-rcpt-dm-" + java.util.UUID.randomUUID().toString().take(12)
 
-/** Asks our inbox relays for the zap receipts (kind 9735) of [messages], to show them again after a restart. */
+/**
+ * Asks for the zap receipts (kind 9735) of [messages], to show them again after a restart. Only
+ * our inbox relays are asked.
+ */
 internal suspend fun RelayPool.askForDmZapReceipts(messages: List<DmMessage>, openMs: Long = 8000) {
     val rumorIds = messages.mapNotNull { it.rumorId.ifEmpty { null } }
     if (rumorIds.isEmpty() || !hasDmRelays()) return

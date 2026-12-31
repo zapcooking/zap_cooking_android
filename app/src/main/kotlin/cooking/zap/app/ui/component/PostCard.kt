@@ -96,14 +96,19 @@ import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.ProfileData
 import cooking.zap.app.nostr.RecipeParser
 import cooking.zap.app.nostr.hexToByteArray
+import cooking.zap.app.FeatureFlags
 import cooking.zap.app.R
+import cooking.zap.app.bites.BiteRules
 import androidx.compose.foundation.shape.RoundedCornerShape
 import cooking.zap.app.nostr.Nip30
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.material3.CircularProgressIndicator
 import cooking.zap.app.nostr.Nip69
 import cooking.zap.app.nostr.Nip88
+import cooking.zap.app.report.ReportTarget
+import cooking.zap.app.report.isIn
 import cooking.zap.app.repo.EventRepository
+import cooking.zap.app.repo.holdsPrivately
 import cooking.zap.app.repo.Nip05Repository
 import cooking.zap.app.repo.ZapDetail
 import cooking.zap.app.repo.Nip05Status
@@ -187,8 +192,16 @@ fun PostCard(
     autoTranslate: Boolean = false,
     quoteDepth: Int = 0,
     modifier: Modifier = Modifier,
-    showDivider: Boolean = true
+    showDivider: Boolean = true,
+    /** Shown under the recipe itself: no card for the recipe, and "Replying to" comes after the author. */
+    inRecipeThread: Boolean = false
 ) {
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    if (event.isIn(hiddenHere)) {
+        ReportedNotice(modifier)
+        return
+    }
+
     val displayName = remember(event.pubkey, profile?.displayString) {
         profile?.displayString
             ?: event.pubkey.toNpub().let { "${it.take(12)}...${it.takeLast(4)}" }
@@ -268,7 +281,9 @@ fun PostCard(
     // is LocalCanSign-gated upstream, and the menu entry re-checks it
     // because the menu renders for read-only accounts too (finding 0.4).
     val onAskCheffyAction = noteActions?.onAskCheffy
-    val cheffyEligible = onAskCheffyAction != null &&
+    // Asked here and not only by the screen, so no card can leave it out.
+    val staysPrivate = isPrivate || eventRepo.holdsPrivately(event)
+    val cheffyEligible = onAskCheffyAction != null && !staysPrivate &&
         remember(event.id) {
             cooking.zap.app.cheffy.NoteReviewTrigger.isEligible(event.content)
         }
@@ -362,44 +377,48 @@ fun PostCard(
         // comment carries no p-tag recipient, so without the latter the row would
         // render blank and the comment looks like it's replying to nobody.
         val contextLabel = commentingOnLabel
-            ?: replyToName?.let { stringResource(R.string.post_replying_to_prefix) + " " + it }
-        if (contextLabel != null || onHideMuted != null) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(bottom = 4.dp)
-            ) {
-                if (contextLabel != null) {
-                    Icon(
-                        imageVector = if (externalCommentRef != null) Icons.Outlined.Link
-                            else Icons.AutoMirrored.Outlined.Reply,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = if (externalCommentRef != null) "Commenting on $contextLabel" else contextLabel,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        // Yield the tail to the "Hide" control when one is present.
-                        modifier = if (onHideMuted != null) Modifier.weight(1f, fill = false) else Modifier
-                    )
-                }
-                if (onHideMuted != null) {
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        text = stringResource(R.string.thread_tap_to_hide),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .clickable(onClick = onHideMuted)
-                            .padding(start = 8.dp)
-                    )
+            // Under a recipe, only an answer to another comment names someone.
+            ?: replyToName?.takeIf { !inRecipeThread || Nip22.parentKind(event) == Nip22.KIND_COMMENT }?.let { stringResource(R.string.post_replying_to_prefix) + " " + it }
+        val contextRow: @Composable () -> Unit = {
+            if (contextLabel != null || onHideMuted != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(bottom = 4.dp)
+                ) {
+                    if (contextLabel != null) {
+                        Icon(
+                            imageVector = if (externalCommentRef != null) Icons.Outlined.Link
+                                else Icons.AutoMirrored.Outlined.Reply,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (externalCommentRef != null) "Commenting on $contextLabel" else contextLabel,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            // Yield the tail to the "Hide" control when one is present.
+                            modifier = if (onHideMuted != null) Modifier.weight(1f, fill = false) else Modifier
+                        )
+                    }
+                    if (onHideMuted != null) {
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            text = stringResource(R.string.thread_tap_to_hide),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .clickable(onClick = onHideMuted)
+                                .padding(start = 8.dp)
+                        )
+                    }
                 }
             }
         }
+        if (!inRecipeThread) contextRow()
         Row(verticalAlignment = Alignment.CenterVertically) {
             ProfilePicture(
                 url = profile?.picture,
@@ -447,7 +466,7 @@ fun PostCard(
                     )
                 }
             }
-            if (isPrivate) {
+            if (staysPrivate) {
                 Icon(
                     imageVector = Icons.Outlined.VisibilityOff,
                     contentDescription = "Private reply",
@@ -544,6 +563,10 @@ fun PostCard(
                             }
                         )
                     }
+                    ReportMenuItem(
+                        ReportTarget.of(event, staysPrivate),
+                        closeMenu = { menuExpanded = false }
+                    )
                     if (onMuteThread != null) {
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.btn_mute_thread)) },
@@ -554,22 +577,24 @@ fun PostCard(
                             }
                         )
                     }
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.btn_share)) },
-                        trailingIcon = { Icon(Icons.Outlined.IosShare, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            try {
-                                val nevent = Nip19.neventEncode(event.id.hexToByteArray())
-                                val url = "https://njump.me/$nevent"
-                                val intent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_TEXT, url)
-                                }
-                                context.startActivity(Intent.createChooser(intent, null))
-                            } catch (_: Exception) {}
-                        }
-                    )
+                    if (!staysPrivate) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.btn_share)) },
+                            trailingIcon = { Icon(Icons.Outlined.IosShare, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                try {
+                                    val nevent = Nip19.neventEncode(event.id.hexToByteArray())
+                                    val url = "https://njump.me/$nevent"
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, url)
+                                    }
+                                    context.startActivity(Intent.createChooser(intent, null))
+                                } catch (_: Exception) {}
+                            }
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.btn_copy_note_text)) },
                         trailingIcon = { Icon(Icons.Outlined.ContentCopy, contentDescription = null) },
@@ -612,7 +637,7 @@ fun PostCard(
                             } catch (_: Exception) {}
                         }
                     )
-                    noteActions?.onBroadcast?.let { broadcast ->
+                    noteActions?.onBroadcast?.takeIf { !staysPrivate && eventRepo?.staysInPantry(event) != true }?.let { broadcast ->
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.btn_broadcast)) },
                             trailingIcon = { Icon(Icons.Outlined.Podcasts, contentDescription = null) },
@@ -623,20 +648,26 @@ fun PostCard(
                         )
                     }
                     if (isOwnEvent) {
-                        DropdownMenuItem(
-                            text = { Text(if (isPinned) stringResource(R.string.btn_unpin_from_profile) else stringResource(R.string.btn_pin_to_profile)) },
-                            trailingIcon = { Icon(Icons.Outlined.PushPin, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onPin()
-                            }
-                        )
+                        // Pins are public. One pinned earlier can still be taken off.
+                        if (isPinned || !staysPrivate) {
+                            DropdownMenuItem(
+                                text = { Text(if (isPinned) stringResource(R.string.btn_unpin_from_profile) else stringResource(R.string.btn_pin_to_profile)) },
+                                trailingIcon = { Icon(Icons.Outlined.PushPin, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onPin()
+                                }
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.btn_delete)) },
                             trailingIcon = { Icon(Icons.Outlined.DeleteOutline, contentDescription = null) },
                             onClick = {
                                 menuExpanded = false
-                                showDeleteConfirm = true
+                                // A Bite has its own question, which FeedViewModel.deleteEvent asks for a clip it holds.
+                                val asksItself = FeatureFlags.BITES_ENABLED && BiteRules.isClipKind(event.kind) &&
+                                    eventRepo?.getEvent(event.id) != null
+                                if (asksItself) onDelete() else showDeleteConfirm = true
                             }
                         )
                     }
@@ -674,7 +705,7 @@ fun PostCard(
                     AlertDialog(
                         onDismissRequest = { showDeleteConfirm = false },
                         title = { Text(stringResource(R.string.title_delete_note)) },
-                        text = { Text(stringResource(R.string.msg_delete_note_confirm)) },
+                        text = { Text(stringResource(if (staysPrivate) R.string.msg_delete_private_confirm else R.string.msg_delete_note_confirm)) },
                         confirmButton = {
                             TextButton(onClick = {
                                 showDeleteConfirm = false
@@ -697,6 +728,7 @@ fun PostCard(
         }
         Spacer(Modifier.height(6.dp))
 
+        if (inRecipeThread) contextRow()
         if (contentWarning != null && !contentRevealed) {
             // Content warning overlay
             Surface(
@@ -746,7 +778,7 @@ fun PostCard(
             // render that subject above the text so the comment reads in context.
             // The card resolves the subject itself and no-ops for any other root
             // kind, so note/poll-rooted comments render without a subject card.
-            eventCommentRef?.let { ref ->
+            eventCommentRef?.takeIf { !inRecipeThread }?.let { ref ->
                 eventRepo?.let { repo ->
                     EventCommentCard(
                         ref = ref,
@@ -926,6 +958,7 @@ fun PostCard(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 ActionBar(
                     onReply = onReply,
+                    mayRepost = { eventRepo?.staysInPantry(event) != true },
                     onReact = onReact,
                     userReactionEmojis = userReactionEmojis,
                     onRepost = onRepost,
@@ -946,7 +979,7 @@ fun PostCard(
                     resolvedEmojis = resolvedEmojis,
                     unicodeEmojis = unicodeEmojis,
                     onOpenEmojiLibrary = onOpenEmojiLibrary,
-                    isPrivate = isPrivate,
+                    isPrivate = staysPrivate,
                     zapEnabled = zapEnabled && !isOwnEvent,
                     showZap = authorZapOfferable,
                     onZapDisabledTap = onZapDisabledTap,
@@ -1655,6 +1688,11 @@ private fun EventCommentCard(
 ) {
     val addressable = ref as? Nip22.EventRootRef.Addressable
     if (addressable == null || addressable.kind != RecipeParser.RECIPE_KIND) return
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    if ("${addressable.kind}:${addressable.pubkey}:${addressable.dTag}" in hiddenHere) {
+        ReportedNotice()
+        return
+    }
 
     val version by eventRepo.quotedEventVersion.collectAsState()
     val subject = remember(addressable.pubkey, addressable.dTag, version) {

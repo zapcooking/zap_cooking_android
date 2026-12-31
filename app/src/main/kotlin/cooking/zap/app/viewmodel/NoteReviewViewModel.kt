@@ -17,6 +17,7 @@ import cooking.zap.app.repo.NoteReviewReplyPublisher
 import cooking.zap.app.repo.PendingInvoiceStore
 import cooking.zap.app.repo.StoredInvoice
 import cooking.zap.app.repo.WalletProvider
+import cooking.zap.app.repo.isUnsignedPrivate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -650,6 +651,13 @@ class NoteReviewViewModel @JvmOverloads constructor(
         signer: NostrSigner?,
         showSigning: Boolean,
     ) {
+        // The card doesn't offer it for a private reply. Checked here too, whichever way it was started.
+        if (_state.value.parent?.isUnsignedPrivate() == true) {
+            _state.update {
+                it.copy(phase = NoteReview.Phase.ERROR, mode = mode, message = NoteReview.PRIVATE_REPLY_LINE)
+            }
+            return
+        }
         // Defensive only — the trigger is gated on LocalCanSign, so a null
         // signer here is a wiring bug, surfaced in Cheffy voice.
         if (signer == null) {

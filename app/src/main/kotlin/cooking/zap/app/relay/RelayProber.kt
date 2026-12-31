@@ -8,18 +8,23 @@ import cooking.zap.app.nostr.Nip11
 import cooking.zap.app.nostr.Nip65
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.RelayMessage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
-
-data class ProbeResult(val url: String, val passed: Boolean, val latencyMs: Long, val reason: String)
 
 enum class OnboardingPhase(val display: String) {
     CONNECTING("Connecting to bootstrap relays..."),
@@ -39,63 +44,118 @@ object RelayProber {
     const val MIN_FREQUENCY = 3
     const val TOP_EXCLUDE = 5
     const val CANDIDATES_TO_PROBE = 15
-    const val TARGET_COUNT = 8
     const val PROBE_TIMEOUT_MS = 8000L
     const val NIP11_TIMEOUT_MS = 5000L
     private const val HARVEST_TIMEOUT_MS = 3000L
+
+    /** The longest one round of tests takes, whatever the relays do. Harvesting before it has its own limits. */
+    const val TEST_LIMIT_MS = 15_000L
 
     suspend fun discoverAndSelect(
         keypair: Keys.Keypair,
         onPhase: (OnboardingPhase) -> Unit,
         onProbing: (String) -> Unit = {}
     ): List<RelayConfig> = withContext(Dispatchers.IO) {
+        val nip11Client = HttpClientFactory.createHttpClient(
+            connectTimeoutSeconds = NIP11_TIMEOUT_MS / 1000,
+            readTimeoutSeconds = NIP11_TIMEOUT_MS / 1000
+        )
+        val wsClient = HttpClientFactory.createRelayClient()
         try {
-            // 1. Connect to bootstrap relays and harvest kind 10002
-            onPhase(OnboardingPhase.CONNECTING)
-            val harvested = harvestRelayLists { onPhase(OnboardingPhase.DISCOVERING) }
-            if (harvested.isEmpty()) {
-                Log.w(TAG, "No relay lists harvested, using defaults")
-                onPhase(OnboardingPhase.FAILED)
-                return@withContext RelayConfig.DEFAULTS
-            }
-            Log.d(TAG, "Harvested ${harvested.size} relay list events")
+            select(
+                harvest = ::harvestRelayLists,
+                test = { url -> probe(url, keypair, nip11Client, wsClient) },
+                onPhase = onPhase,
+                onProbing = onProbing
+            )
+        } finally {
+            HttpClientFactory.safeShutdownClient(nip11Client)
+            HttpClientFactory.safeShutdownClient(wsClient)
+        }
+    }
 
-            // 2. Tally relay URL frequency and filter to middle tier
-            onPhase(OnboardingPhase.SELECTING)
-            val tally = tallyRelayUrls(harvested)
-            Log.d(TAG, "Tallied ${tally.size} unique relay URLs")
+    /** [discoverAndSelect] without the network. Which relays are kept: [SignUpRelays.choose]. */
+    internal suspend fun select(
+        harvest: suspend (onFirstEvent: () -> Unit) -> List<NostrEvent>,
+        test: suspend (String) -> ProbeResult,
+        onPhase: (OnboardingPhase) -> Unit = {},
+        onProbing: (String) -> Unit = {},
+        limitMs: Long = TEST_LIMIT_MS
+    ): List<RelayConfig> = coroutineScope {
+        onPhase(OnboardingPhase.CONNECTING)
+        // Tested while the relay lists come in, so they don't make sign-up longer. The defaults
+        // are for when no lists come.
+        val known = (SignUpRelays.ALWAYS_TESTED + RelayConfig.DEFAULTS.map { it.url })
+            .distinctBy(RelayConfig::normalizeForCompare)
+        val knownTests = async { testAll(known, limitMs, test) }
 
-            val candidates = filterMiddleTier(tally)
-            if (candidates.isEmpty()) {
-                Log.w(TAG, "No middle-tier candidates, using defaults")
-                onPhase(OnboardingPhase.FAILED)
-                return@withContext RelayConfig.DEFAULTS
-            }
-            Log.d(TAG, "Selected ${candidates.size} candidates for probing: $candidates")
-
-            // 3. Probe candidates concurrently
-            onPhase(OnboardingPhase.TESTING)
-            val results = probeCandidates(candidates, keypair, onProbing)
-            val passed = results.filter { it.passed }.sortedBy { it.latencyMs }
-            Log.d(TAG, "${passed.size} relays passed probing")
-
-            // 4. Select top 8
-            val selected = if (passed.isEmpty()) {
-                Log.w(TAG, "No relays passed probing, using defaults")
-                onPhase(OnboardingPhase.FAILED)
-                return@withContext RelayConfig.DEFAULTS
-            } else {
-                passed.take(TARGET_COUNT).map { RelayConfig(it.url, read = true, write = true) }
-            }
-
-            Log.d(TAG, "Selected ${selected.size} relays: ${selected.map { it.url }}")
-            onPhase(OnboardingPhase.DONE)
-            selected
+        // 1. Harvest kind 10002 from the bootstrap relays
+        val harvested = try {
+            harvest { onPhase(OnboardingPhase.DISCOVERING) }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Discovery failed: ${e.message}", e)
-            onPhase(OnboardingPhase.FAILED)
-            RelayConfig.DEFAULTS
+            emptyList()
         }
+        Log.d(TAG, "Harvested ${harvested.size} relay list events")
+
+        // 2. Tally relay URL frequency and filter to middle tier
+        onPhase(OnboardingPhase.SELECTING)
+        val candidates = filterMiddleTier(tallyRelayUrls(harvested))
+        Log.d(TAG, "Selected ${candidates.size} candidates for probing: $candidates")
+
+        // 3. Probe candidates concurrently
+        val tested = if (candidates.isEmpty()) {
+            Log.w(TAG, "No candidates, using defaults")
+            knownTests.await()
+        } else {
+            onPhase(OnboardingPhase.TESTING)
+            val wanted = candidates.map(RelayConfig::normalizeForCompare)
+            val others = candidates.filter { url -> known.none { it == RelayConfig.normalizeForCompare(url) } }
+            testAll(others, limitMs, test, onProbing) +
+                knownTests.await().filter { it.url in SignUpRelays.ALWAYS_TESTED || it.url in wanted }
+        }
+        val passed = tested.count { it.answer == ProbeResult.Answer.ACCEPTED }
+        Log.d(TAG, "$passed relays passed probing")
+
+        // 4. Select
+        val selected = SignUpRelays.choose(tested)
+        Log.d(TAG, "Selected ${selected.size} relays: $selected")
+        onPhase(if (candidates.isEmpty() || passed == 0) OnboardingPhase.FAILED else OnboardingPhase.DONE)
+        selected.map { RelayConfig(it, read = true, write = true) }
+    }
+
+    /** Tests [urls] at the same time. One that isn't done after [limitMs] counts as silent and isn't waited for. */
+    private suspend fun testAll(
+        urls: List<String>,
+        limitMs: Long,
+        test: suspend (String) -> ProbeResult,
+        onProbing: (String) -> Unit = {}
+    ): List<ProbeResult> {
+        // Its own scope: a test stuck in a blocking call can't be cancelled, and coroutineScope would wait for it.
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val done = Channel<ProbeResult>(Channel.UNLIMITED)
+        val results = ArrayList<ProbeResult>()
+        try {
+            for (url in urls) scope.launch {
+                onProbing(url)
+                done.send(
+                    try {
+                        test(url)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        ProbeResult(url, ProbeResult.Answer.SILENT, reason = "Error: ${e.message}")
+                    }
+                )
+            }
+            withTimeoutOrNull(limitMs) { repeat(urls.size) { results += done.receive() } }
+        } finally {
+            scope.cancel()
+        }
+        return results + urls.filter { url -> results.none { it.url == url } }
+            .map { ProbeResult(it, ProbeResult.Answer.SILENT, reason = "Time limit") }
     }
 
     private suspend fun harvestRelayLists(onFirstEvent: () -> Unit = {}): List<NostrEvent> {
@@ -189,31 +249,6 @@ object RelayProber {
             .map { it.key }
     }
 
-    private suspend fun probeCandidates(
-        candidates: List<String>,
-        keypair: Keys.Keypair,
-        onProbing: (String) -> Unit
-    ): List<ProbeResult> = coroutineScope {
-        val nip11Client = HttpClientFactory.createHttpClient(
-            connectTimeoutSeconds = NIP11_TIMEOUT_MS / 1000,
-            readTimeoutSeconds = NIP11_TIMEOUT_MS / 1000
-        )
-
-        val wsClient = HttpClientFactory.createRelayClient()
-
-        val results = candidates.map { url ->
-            async(Dispatchers.IO) {
-                onProbing(url)
-                probe(url, keypair, nip11Client, wsClient)
-            }
-        }.awaitAll()
-
-        HttpClientFactory.safeShutdownClient(nip11Client)
-        HttpClientFactory.safeShutdownClient(wsClient)
-
-        results
-    }
-
     private suspend fun probe(
         url: String,
         keypair: Keys.Keypair,
@@ -225,24 +260,20 @@ object RelayProber {
         // NIP-11 check — null (no doc) is OK, restrictive fields cause rejection
         val relayInfo = Nip11.fetchRelayInfo(url, nip11Client)
         if (relayInfo != null && !relayInfo.isOpenPublicRelay()) {
-            return ProbeResult(url, false, 0, "NIP-11: restricted")
+            return ProbeResult(url, ProbeResult.Answer.REFUSED, reason = "NIP-11: restricted")
         }
 
         // Ephemeral write test: connect, send kind 20242, await OK
+        val relay = Relay(RelayConfig(url, read = true, write = true), wsClient)
+        relay.autoReconnect = false
         return try {
-            val relay = Relay(RelayConfig(url, read = true, write = true), wsClient)
-            relay.autoReconnect = false
             relay.connect()
 
             val connected = withTimeoutOrNull(PROBE_TIMEOUT_MS) {
                 while (!relay.isConnected) delay(100)
                 true
             } ?: false
-
-            if (!connected) {
-                relay.disconnect()
-                return ProbeResult(url, false, 0, "Connection timeout")
-            }
+            if (!connected) return ProbeResult(url, ProbeResult.Answer.SILENT, reason = "Connection timeout")
 
             val event = NostrEvent.create(
                 privkey = keypair.privkey,
@@ -250,40 +281,23 @@ object RelayProber {
                 kind = 20242,
                 content = ""
             )
-            relay.send(ClientMessage.event(event))
-
-            // Use CompletableDeferred to get the result out of collect
-            val resultDeferred = CompletableDeferred<ProbeResult>()
-            val collectJob = coroutineScope {
-                launch {
-                    relay.messages.collect { msg ->
-                        if (msg is RelayMessage.Ok && msg.eventId == event.id) {
-                            val latency = System.currentTimeMillis() - startTime
-                            val result = if (msg.accepted) {
-                                ProbeResult(url, true, latency, "OK")
-                            } else {
-                                ProbeResult(url, false, latency, "Rejected: ${msg.message}")
-                            }
-                            resultDeferred.complete(result)
-                        }
-                    }
-                }.also { job ->
-                    launch {
-                        val result = withTimeoutOrNull(PROBE_TIMEOUT_MS) {
-                            resultDeferred.await()
-                        }
-                        if (result == null) {
-                            resultDeferred.complete(ProbeResult(url, false, 0, "OK timeout"))
-                        }
-                        job.cancel()
-                    }
+            coroutineScope {
+                // Listens before the event goes out, or a fast answer would be missed.
+                val answer = async(start = CoroutineStart.UNDISPATCHED) {
+                    relay.messages.filterIsInstance<RelayMessage.Ok>().first { it.eventId == event.id }
+                }
+                relay.send(ClientMessage.event(event))
+                val ok = withTimeoutOrNull(PROBE_TIMEOUT_MS) { answer.await() }
+                answer.cancel()
+                val latency = System.currentTimeMillis() - startTime
+                when {
+                    ok == null -> ProbeResult(url, ProbeResult.Answer.SILENT, reason = "OK timeout")
+                    ok.accepted -> ProbeResult(url, ProbeResult.Answer.ACCEPTED, latency, "OK")
+                    else -> ProbeResult(url, ProbeResult.Answer.REFUSED, latency, "Rejected: ${ok.message}")
                 }
             }
-
+        } finally {
             relay.disconnect()
-            resultDeferred.await()
-        } catch (e: Exception) {
-            ProbeResult(url, false, 0, "Error: ${e.message}")
         }
     }
 }

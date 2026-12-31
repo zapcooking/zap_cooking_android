@@ -106,6 +106,7 @@ class FreshRelayClientTest {
     /** Records one tail flow. */
     private class TailBox {
         val eventIds = mutableListOf<String>()
+        var backlogEnds = 0
         var lostCount = 0
         val revivedSince = mutableListOf<Long>()
         val ended = mutableListOf<FreshOutcome>()
@@ -113,6 +114,7 @@ class FreshRelayClientTest {
         fun add(update: FreshTailUpdate) {
             when (update) {
                 is FreshTailUpdate.Event -> eventIds.add(update.event.id)
+                FreshTailUpdate.BacklogEnd -> backlogEnds++
                 FreshTailUpdate.Lost -> lostCount++
                 is FreshTailUpdate.Revived -> revivedSince.add(update.since)
                 is FreshTailUpdate.Ended -> ended.add(update.outcome)
@@ -671,6 +673,7 @@ class FreshRelayClientTest {
         feed(transport.latest, tailReq.subId, listOf(onPage, fresh, fresh), eose = false)
 
         runCurrent()
+        assertEquals(1, box.backlogEnds)
         assertEquals(listOf(fresh.id), box.eventIds)
         advanceTimeBy(50)
         runCurrent()

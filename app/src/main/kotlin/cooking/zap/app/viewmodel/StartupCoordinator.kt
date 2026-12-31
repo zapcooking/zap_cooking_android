@@ -48,6 +48,7 @@ import cooking.zap.app.repo.ZapPreferences
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.repo.InboxMover
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
@@ -185,6 +186,7 @@ class StartupCoordinator(
 
         // Clear stale data from previous account and re-key to new pubkey
         notifRepo.reload(newPubkey)
+        eventRepo.privatePosts?.reload(newPubkey) // before anything is read for the new account
         eventRepo.clearAll()
         if (newPubkey != null) dmRepo.reload(newPubkey) else dmRepo.clear()
 
@@ -355,7 +357,8 @@ class StartupCoordinator(
                 }
 
                 if ((added.isNotEmpty() || removed.isNotEmpty()) &&
-                    (feedSub.feedType.value == FeedType.FOR_YOU ||
+                    (!feedSub.landed ||
+                     feedSub.feedType.value == FeedType.FOR_YOU ||
                      feedSub.feedType.value == FeedType.FOLLOWS ||
                      feedSub.feedType.value == FeedType.EXTENDED_FOLLOWS)) {
                     rebuildRelayPool()
@@ -477,12 +480,16 @@ class StartupCoordinator(
             // starts, before the relay response arrives. The relay subscription only needs
             // to top up with events newer than the saved since timestamp.
             eventPersistence?.let { persistence ->
-                val cached = withContext(processingContext) { persistence.seedCache(limit = 2000) }
+                val cached = withContext(processingContext) {
+                    deletedEventsRepo.removeOldOnce(persistence::removePosts)
+                    persistence.seedCache(limit = 2000)
+                }
                 if (cached.isNotEmpty()) {
                     eventRepo.seedFromObjectBox(cached)
                     eventRepo.rebuildFeedFromCache()
                     Log.d("StartupCoord", "Seeded ${cached.size} events from ObjectBox into feed cache")
                 }
+                launch(Dispatchers.IO) { persistence.checkSaved() }
             }
 
             feedSub._initLoadingState.value = InitLoadingState.Subscribing
@@ -661,6 +668,8 @@ class StartupCoordinator(
                 Log.d("StartupCoord", "Seeded notifRepo with ${cached.size} cached events")
             }
         }
+
+        scope.launch(processingContext) { eventRouter.showSavedPrivateReplies() }
 
         // DMs and notifications are not feed-blocking — fire and forget
         subscribeDmsAndNotifications(myPubkey)
@@ -842,8 +851,11 @@ class StartupCoordinator(
         eventRouter.myOwnEventIds = myEventIdSet
         notifRepo.myOwnEventIds = myEventIdSet
 
+        // What comes back for a private reply is private too, and arrives on the message relays.
+        val publicIds = eventRepo.withoutPrivate(myEventIds)
+        if (publicIds.isEmpty()) return
         val since = notifRepo.getLatestNotifTimestamp()?.let { it - 5 * 60 }
-        val filters = myEventIds.chunked(OutboxRouter.MAX_ETAGS_PER_FILTER).map { chunk ->
+        val filters = publicIds.chunked(OutboxRouter.MAX_ETAGS_PER_FILTER).map { chunk ->
             Filter(kinds = listOf(1, Nip22.KIND_COMMENT), eTags = chunk, limit = 200, since = since)
         }
         val replyReqMsg = if (filters.size == 1) ClientMessage.req("notif-replies-etag", filters[0])
@@ -864,7 +876,7 @@ class StartupCoordinator(
             relayPool.sendToRelay(url, replyReqMsg)
         }
         // Also subscribe for quotes of our posts via #q tags
-        val quoteFilters = myEventIds.chunked(OutboxRouter.MAX_ETAGS_PER_FILTER).map { chunk ->
+        val quoteFilters = publicIds.chunked(OutboxRouter.MAX_ETAGS_PER_FILTER).map { chunk ->
             Filter(kinds = listOf(1), qTags = chunk, limit = 200, since = since)
         }
         val quoteReqMsg = if (quoteFilters.size == 1) ClientMessage.req("notif-quotes-qtag", quoteFilters[0])

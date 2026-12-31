@@ -3,12 +3,18 @@ package cooking.zap.app.repo
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
+import androidx.annotation.StringRes
+import cooking.zap.app.R
 import cooking.zap.app.nostr.Bolt11
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.Nip57
 import cooking.zap.app.nostr.Nip89
 import cooking.zap.app.nostr.NostrSigner
+import cooking.zap.app.nostr.SignerCancelledException
+import cooking.zap.app.nostr.SignerRejectedException
 import cooking.zap.app.relay.RelayPool
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import okhttp3.OkHttpClient
 
 /**
@@ -17,6 +23,14 @@ import okhttp3.OkHttpClient
  * it again cannot succeed, so a caller that offers a retry drops it instead.
  */
 class ZapRefusedException(message: String) : Exception(message)
+
+/** Something broke before the wallet was asked, so nothing was paid. [text] is what to tell the member. */
+class ZapNotStartedException(cause: Throwable) : Exception(cause.message, cause) {
+    @StringRes val text: Int = when (cause) {
+        is SignerRejectedException, is SignerCancelledException -> R.string.zap_not_approved
+        else -> R.string.zap_not_started
+    }
+}
 
 class ZapSender(
     private val keyRepo: KeyRepository,
@@ -78,6 +92,9 @@ class ZapSender(
         }
     }
 
+    /** Private zaps are signed and read with the key itself, so not with a remote signer. */
+    fun hasLocalKey(): Boolean = keyRepo.getKeypair() != null
+
     suspend fun sendZap(
         recipientLud16: String,
         recipientPubkey: String,
@@ -88,8 +105,46 @@ class ZapSender(
         isPrivate: Boolean = false,
         extraTags: List<List<String>> = emptyList(),
         extraRelayHints: List<String> = emptyList(),
-        eventCreatedAt: Long? = null
+        eventCreatedAt: Long? = null,
+        /** Asked before the request is made and again before it is paid. If not null, nothing is paid. */
+        refusal: () -> Exception? = { null }
     ): Result<Unit> {
+        val bolt11 = try {
+            invoiceFor(
+                recipientLud16, recipientPubkey, eventId, amountMsats, message, isAnonymous, isPrivate,
+                extraTags, extraRelayHints, eventCreatedAt, refusal,
+            )
+        } catch (e: Exception) {
+            // The app itself stopped this zap: nobody is waiting for it. A signer app that only
+            // stopped waiting is told like any other error.
+            currentCoroutineContext().ensureActive()
+            Result.failure(ZapNotStartedException(e))
+        }.getOrElse { return Result.failure(it) }
+
+        // Pay via wallet
+        val payResult = getWalletProvider().payInvoice(bolt11)
+        payResult.exceptionOrNull()?.let { error ->
+            // Callers know this one: the zap counts as on its way.
+            if (error is kotlinx.coroutines.CancellationException) return Result.failure(error)
+            return Result.failure(ZapPaymentException(paymentProblem(error), error))
+        }
+        return payResult.map { }
+    }
+
+    /** Everything before the wallet is asked: the invoice for a zap that the member signed. */
+    private suspend fun invoiceFor(
+        recipientLud16: String,
+        recipientPubkey: String,
+        eventId: String?,
+        amountMsats: Long,
+        message: String,
+        isAnonymous: Boolean,
+        isPrivate: Boolean,
+        extraTags: List<List<String>>,
+        extraRelayHints: List<String>,
+        eventCreatedAt: Long?,
+        refusal: () -> Exception?
+    ): Result<String> {
         if (amountMsats !in 1..Bolt11.MAX_SATS * 1000) {
             return Result.failure(ZapRefusedException("Amount out of range (1-${Bolt11.MAX_SATS} sats)"))
         }
@@ -133,6 +188,7 @@ class ZapSender(
             addAll(extraTags)
         }
 
+        refusal()?.let { return Result.failure(it) }
         val zapRequest = when {
             isAnonymous -> {
                 val throwaway = Keys.generate()
@@ -205,11 +261,11 @@ class ZapSender(
         val bolt11 = Nip57.fetchInvoice(payInfo.callback, amountMsats, zapRequest, httpClient)
             .getOrElse { return Result.failure(it) }
 
+        // The last check: from here to the payment nothing waits.
+        refusal()?.let { return Result.failure(it) }
+
         // 4. Record zap recipient for transaction history display
         recordZap(bolt11, recipientPubkey)
-
-        // 5. Pay via wallet
-        val payResult = getWalletProvider().payInvoice(bolt11)
-        return payResult.map { }
+        return Result.success(bolt11)
     }
 }

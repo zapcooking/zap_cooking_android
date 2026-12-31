@@ -102,15 +102,17 @@ fun OnboardingSuggestionsScreen(
 
             Spacer(Modifier.height(24.dp))
 
-            // Section: Active in the kitchen (recent #foodstr posters)
-            ActiveNowSection(
-                section = activeNow,
-                selectedPubkeys = selectedPubkeys,
-                onToggleFollowAll = { onToggleFollowAll(SectionType.ACTIVE_NOW) },
-                onTogglePubkey = onTogglePubkey
-            )
+            // Section: Active in the kitchen (recent Fresh authors). Left out with nobody to show.
+            if (activeNow.isLoading || activeNow.profiles.isNotEmpty()) {
+                ActiveNowSection(
+                    section = activeNow,
+                    selectedPubkeys = selectedPubkeys,
+                    onToggleFollowAll = { onToggleFollowAll(SectionType.ACTIVE_NOW) },
+                    onTogglePubkey = onTogglePubkey
+                )
 
-            Spacer(Modifier.height(24.dp))
+                Spacer(Modifier.height(24.dp))
+            }
         }
 
         // Bottom pinned button — above system nav bar
@@ -283,13 +285,6 @@ private fun ActiveNowSection(
         Box(modifier = Modifier.fillMaxWidth().height(60.dp), contentAlignment = Alignment.Center) {
             CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
         }
-    } else if (section.profiles.isEmpty()) {
-        Text(
-            text = "No active cooks found right now",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(vertical = 8.dp)
-        )
     } else {
         StackedAvatars(
             profiles = section.profiles,

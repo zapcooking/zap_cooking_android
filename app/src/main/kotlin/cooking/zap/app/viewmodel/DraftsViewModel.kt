@@ -91,7 +91,7 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
         val filter = Filter(
             kinds = listOf(Nip37.KIND_DRAFT),
             authors = listOf(signer.pubkeyHex),
-            limit = 50
+            limit = Nip37.DRAFTS_LIMIT
         )
         val job = viewModelScope.launch(Dispatchers.Default) {
             if (!loaded) showing.withLock { latestCreatedAt.clear() }
@@ -111,17 +111,19 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
             }.collect { event ->
                 if (event.kind != Nip37.KIND_DRAFT) return@collect
                 if (event.pubkey != signer.pubkeyHex) return@collect
-                // Signature checked: a forged copy must not throw out what waits here.
-                if (show(event, signer) && event.verifySignature()) waitingDrafts.relayHas(event)
+                if (show(event, signer)) waitingDrafts.relayHas(event)
             }
         }
         if (!loaded) draftsJob = job
     }
 
-    /** Puts [event] in the list, or takes its draft out if it's a delete. False if it can't be read. */
+    /** Puts [event] in the list, or takes its draft out if it's a delete. False if it isn't genuine or can't be read. */
     private suspend fun show(event: NostrEvent, signer: NostrSigner): Boolean = showing.withLock {
         val dTag = event.tags.firstOrNull { it.size >= 2 && it[0] == "d" }?.get(1) ?: return false
         if (loadedFor != signer.pubkeyHex) return false
+        // A bad copy must not count as the newest version, take a draft out, or throw out what waits
+        // on the phone.
+        if (!event.verifySignature()) return false
 
         val prev = latestCreatedAt[dTag]
         if (prev != null && event.created_at < prev) return true

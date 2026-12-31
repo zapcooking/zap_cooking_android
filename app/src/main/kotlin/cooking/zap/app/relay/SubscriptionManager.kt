@@ -4,12 +4,14 @@ import cooking.zap.app.nostr.NostrEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.takeWhile
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 class SubscriptionManager(private val relayPool: RelayPool) {
@@ -73,19 +75,24 @@ class SubscriptionManager(private val relayPool: RelayPool) {
 
     /**
      * Wait until each relay in [relays] is done or has refused, until [settleMs] after the first
-     * event that [wanted] accepts, or until [timeoutMs] elapses, whichever comes first.
+     * genuine event that [wanted] accepts, or until [timeoutMs] elapses, whichever comes first.
+     * True if such an event came.
      *
      * [awaitEoseCount] can't tell relays apart, and a relay that was still connecting can get a
      * request twice and end it twice. Get [answers] from [RelayPool.watchSubscription] before
      * sending the request, and end it with [RelayPool.unwatchSubscription].
+     *
+     * @param isGenuine checks the signature of each event in [answers].
+     * One that fails counts for nothing here. Never runs on the caller's thread.
      */
     suspend fun awaitEachDone(
         answers: ReceiveChannel<RelayPool.RelayAnswer>,
         relays: Set<String>,
         timeoutMs: Long,
         settleMs: Long,
+        isGenuine: (NostrEvent) -> Boolean,
         wanted: (NostrEvent) -> Boolean,
-    ) {
+    ): Boolean {
         val waiting = relays.toMutableSet()
         var foundAt: Long? = null
         withTimeoutOrNull(timeoutMs) {
@@ -100,11 +107,12 @@ class SubscriptionManager(private val relayPool: RelayPool) {
                 val event = answer.event
                 if (event == null) {
                     waiting -= answer.relayUrl
-                } else if (foundAt == null && wanted(event)) {
+                } else if (foundAt == null && wanted(event) && withContext(Dispatchers.Default) { isGenuine(event) }) {
                     foundAt = System.nanoTime()
                 }
             }
         }
+        return foundAt != null
     }
 
     /**

@@ -1,5 +1,6 @@
 package cooking.zap.app.viewmodel
 
+import cooking.zap.app.nostr.RecipeDiscoveryHoldOut
 import cooking.zap.app.nostr.RecipeParser
 import cooking.zap.app.repo.FinishedPage
 import cooking.zap.app.repo.PageEnd
@@ -506,7 +507,128 @@ class RecipeFeedAuthorLimitTest {
         assertTrue(relays.recipes.value.containsAll(vm.cards))
     }
 
+    // Accounts held out of recipe discovery
+
+    private fun mostlyHeldOut(count: Int, others: (Int) -> Boolean) =
+        List(count) { entry(it, if (others(it)) cook(it % 37) else HELD_OUT) }
+
+    /** The newest page has 5 recipes by others: older ones are asked for until a block is full. */
+    @Test
+    fun heldOutAccount_neverShows_andTheFirstBlockStillFills() = test {
+        val (vm, relays) = tab(mostlyHeldOut(400) { it % 10 == 0 })
+        advanceUntilIdle()
+        assertTrue(vm.cards.none { it.author == HELD_OUT })
+        assertEquals(20, vm.cards.size)
+        assertEquals(3, relays.pages)
+        assertTrue("the repository counts them", relays.recipes.value.any { it.author == HELD_OUT })
+    }
+
+    /** Nothing to show yet, and more is coming: the grid says loading, not "no recipes". */
+    @Test
+    fun wholePagesHeldOut_readAsLoading_notEmpty() = test {
+        val (vm, _) = tab(mostlyHeldOut(300) { it >= 150 })
+        runCurrent() // The tab's first update: before it, nothing is marked as loading yet.
+        val saidEmpty = mutableListOf<Boolean>()
+        val watch = launch {
+            combine(vm.recipes, vm.isLoading) { cards, loading -> cards.isEmpty() && !loading }.collect { saidEmpty += it }
+        }
+        advanceUntilIdle()
+        assertTrue(vm.cards.size >= 20)
+        assertFalse(vm.isLoading.value)
+        assertFalse(true in saidEmpty)
+        watch.cancel()
+    }
+
+    /** The same while the gap below the newest page is filled, which can take a while. */
+    @Test
+    fun heldOutAboveAGap_readsAsLoading_untilItIsFilled() = test {
+        val all = mostlyHeldOut(150) { it in 50..99 }
+        val (vm, relays) = tab(all) { stored = all.drop(100); gap = all.subList(50, 100) }
+        advanceTimeBy(4_000)
+        runCurrent()
+        assertTrue(relays.isFilling.value)
+        assertEquals(emptyList<RecipeParser.Recipe>(), vm.cards)
+        assertTrue(vm.isLoading.value)
+        advanceUntilIdle()
+        assertTrue(vm.cards.size >= 20)
+        assertFalse(vm.isLoading.value)
+    }
+
+    @Test
+    fun fillWithOnlyHeldOutRecipes_endsEmpty() = test {
+        val all = mostlyHeldOut(150) { false }
+        val (vm, relays) = tab(all) { stored = all.drop(100); gap = all.subList(50, 100) }
+        advanceTimeBy(4_000)
+        runCurrent()
+        assertTrue(relays.isFilling.value)
+        assertTrue(vm.isLoading.value)
+        advanceUntilIdle()
+        assertFalse(relays.isFilling.value)
+        assertEquals(emptyList<RecipeParser.Recipe>(), vm.cards)
+        assertFalse(vm.isLoading.value)
+    }
+
+    /** The end is on screen and a whole page is held out: the next one is asked for. */
+    @Test
+    fun scrollingPastAHeldOutPage_goesOn() = test {
+        val (vm, _) = tab(mostlyHeldOut(300) { it !in 50..149 })
+        advanceUntilIdle()
+        val before = vm.cards.size
+        vm.scrollTo(vm.cards.lastIndex)
+        advanceUntilIdle()
+        assertTrue(vm.cards.size > before)
+        assertTrue(vm.cards.none { it.author == HELD_OUT })
+    }
+
+    @Test
+    fun onlyHeldOutRecipes_endsEmpty_afterALimitedNumberOfPages() = test {
+        val (vm, relays) = tab(mostlyHeldOut(2_000) { false })
+        advanceUntilIdle()
+        assertEquals(emptyList<RecipeParser.Recipe>(), vm.cards)
+        assertFalse(vm.isLoading.value)
+        assertEquals(RecipeFeedViewModel.OPENING_PAGE_LIMIT, relays.pages)
+    }
+
+    /** "Save a few recipes" at sign-up picks from others' recipes, two each at most. */
+    @Test
+    fun signUpRecipes_comeFromOthers_andFillTheStep() = test {
+        val relays = Relays(mostlyHeldOut(400) { it % 10 == 0 }, this)
+        val picked = RecipeOnboardingViewModel.loadFeatured(relays)
+        assertEquals(9, picked.size)
+        assertTrue(picked.none { it.author == HELD_OUT })
+        assertTrue(picked.groupingBy { it.author }.eachCount().values.all { it <= 2 })
+    }
+
+    /** No relay answers: the step shows what the phone has soon, instead of waiting out both limits. */
+    @Test
+    fun signUpRecipes_offline_giveUp() = test {
+        val relays = Relays(mostlyHeldOut(100) { true }, this).apply {
+            offline = true
+            recipes.value = catalog.take(5).map { it.recipe }
+        }
+        val start = testScheduler.currentTime
+        assertEquals(5, RecipeOnboardingViewModel.loadFeatured(relays).size)
+        assertEquals(1, relays.pages)
+        assertTrue(testScheduler.currentTime - start <= 12_000)
+    }
+
+    /**
+     * No relay answers and the phone has no recipes. With nothing to page back from, the
+     * repository's `loadMore` does nothing and reports nothing, so no page is waited for.
+     */
+    @Test
+    fun signUpRecipes_offlineWithNoneStored_giveUpAfterTheFirstLoad() = test {
+        val relays = Relays(mostlyHeldOut(100) { true }, this).apply { offline = true }
+        val source = object : RecipeFeedSource by relays {
+            override fun loadMore(pageSize: Int) = Unit
+        }
+        val start = testScheduler.currentTime
+        assertEquals(emptyList<RecipeParser.Recipe>(), RecipeOnboardingViewModel.loadFeatured(source))
+        assertTrue(testScheduler.currentTime - start < 8_000)
+    }
+
     private companion object {
+        val HELD_OUT = RecipeDiscoveryHoldOut.PUBKEYS.single()
         val ARCHIVE = "e".repeat(64)
     }
 }

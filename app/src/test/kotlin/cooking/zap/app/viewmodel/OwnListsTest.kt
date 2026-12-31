@@ -354,6 +354,17 @@ class OwnListsTest {
         assertEquals(follows.values(1, 2, 3), last.tags.map { it[1] }.toSet())
     }
 
+    /** Sign-up gives new accounts relays Fresh reads. Nobody else's list may change for that. */
+    @Test fun `signing in keeps an existing relay list as it is, also when Fresh reads none of it`() = runBlocking {
+        val phone = phone()
+        val list = listOf(listOf("r", relayUrl(1)), listOf("r", relayUrl(2), "write"), listOf("r", relayUrl(3), "read"))
+        have(phone.me.signEvent(10002, "", list, now - 100))
+        phone.ask(10002)
+        phone.own.checkSaved()
+        assertEquals(list, cooking.zap.app.nostr.Nip65.buildRelayTags(phone.keys.getRelays()))
+        assertEquals(emptyList<NostrEvent>(), sent(10002))
+    }
+
     @Test fun `a new account signs its first list without waiting for relays`() = runBlocking {
         val phone = phone()
         phone.own.startedNew(phone.pubkey)
@@ -385,10 +396,11 @@ class OwnListsTest {
     // ---- blocks -------------------------------------------------------------------
 
     private suspend fun muteList(me: LocalSigner, vararg n: Int, at: Long) = me.signEvent(
-        10000, me.nip44Encrypt(Nip51.buildMuteListContent(n.map(::id).toSet(), emptySet()), me.pubkeyHex), emptyList(), at,
+        10000, me.nip44Encrypt(Nip51.buildPrivateContent(n.map { listOf("p", id(it)) }), me.pubkeyHex), emptyList(), at,
     )
+    private suspend fun privateIn(event: NostrEvent, me: LocalSigner) = me.nip44Decrypt(event.content, me.pubkeyHex)
     private suspend fun blocksIn(event: NostrEvent, me: LocalSigner) =
-        Nip51.parsePrivateTags(me.nip44Decrypt(event.content, me.pubkeyHex)).pubkeys
+        Nip51.parsePrivateTagsGeneric(privateIn(event, me)).filter { it[0] == "p" }.map { it[1] }.toSet()
 
     @Test fun `a false block list doesn't undo blocks, here or in the next signed one`() = runBlocking {
         for (content in listOf("", "junk")) {
@@ -445,6 +457,86 @@ class OwnListsTest {
         restarted.actions.publishWaitingMutes()
         delay(300)
         assertEquals("once", 1, sent(10000).size)
+    }
+
+    @Test fun `a block keeps everything else on the list as it was`() = runBlocking {
+        // Entries needn't be ones this app knows, or lists of text.
+        val private = """["p","${id(1)}","wss://relay.example.com","a name"],["word","spam"],["odd",5,null],"text",["e","${id(9)}"],["t","ads"]"""
+        val public = listOf(listOf("p", id(2)), listOf("t", "public"), listOf("alt", "my mutes"))
+        for (update in listOf(false, true)) {
+            relays.events.clear()
+            relays.published.clear()
+            var phone = phone()
+            have(phone.me.signEvent(10000, phone.me.nip44Encrypt("[$private]", phone.pubkey), public, now - 100))
+            phone.ask(10000)
+            if (update) {
+                // Saved by a version that kept only what it knew: read again first.
+                phone.close()
+                phone.storage.asBeforeSignedLists()
+                phone = phone(phone.me, phone.storage)
+            }
+            assertEquals(setOf(id(1), id(2)), phone.mutes.getBlockedPubkeys())
+            assertEquals(setOf("spam"), phone.mutes.getMutedWords())
+            assertEquals(setOf("ads", "public"), phone.mutes.getMutedHashtags())
+            assertTrue(phone.mutes.isThreadMuted(id(9)))
+            phone.mutes.blockUser(id(3))
+            phone.actions.updateMutedWords()
+            val sent = awaitSent(10000)
+            assertEquals("after an update: $update", """[$private,["p","${id(3)}"]]""", privateIn(sent, phone.me))
+            assertEquals("after an update: $update", public, sent.tags)
+            // The next one is made from that, also after a restart.
+            val restarted = phone.restarted()
+            restarted.mutes.unblockUser(id(3))
+            restarted.actions.updateMutedWords()
+            val next = awaitSent(10000, 2)
+            assertEquals("[$private]", privateIn(next, phone.me))
+            assertEquals(public, next.tags)
+        }
+    }
+
+    @Test fun `unblocking takes that account off both parts of the list`() = runBlocking {
+        val phone = phone()
+        val content = Nip51.buildPrivateContent(listOf(listOf("p", id(1)), listOf("p", id(2))))
+        have(phone.me.signEvent(10000, phone.me.nip44Encrypt(content, phone.pubkey), listOf(listOf("p", id(2)), listOf("p", id(3))), now - 100))
+        phone.ask(10000)
+        phone.mutes.unblockUser(id(2))
+        phone.actions.updateMutedWords()
+        val sent = awaitSent(10000)
+        assertEquals(setOf(id(1)), blocksIn(sent, phone.me))
+        assertEquals(listOf(listOf("p", id(3))), sent.tags)
+    }
+
+    @Test fun `a block taken back before it was published publishes nothing`() = runBlocking {
+        val phone = phone()
+        have(muteList(phone.me, 1, at = now - 100))
+        phone.ask(10000)
+        phone.own.checkSaved() // compared with the published list, as it usually is
+        phone.mutes.blockUser(id(2))
+        phone.mutes.unblockUser(id(2))
+        phone.actions.publishWaitingMutes()
+        assertFalse(phone.mutes.hasUnpublished)
+        assertEquals(emptyList<NostrEvent>(), sent(10000))
+        assertEquals(setOf(id(1)), phone.mutes.getBlockedPubkeys())
+        // Blocked on another device later on.
+        have(muteList(phone.me, 1, 2, at = now - 50))
+        phone.ask(10000)
+        assertEquals(setOf(id(1), id(2)), phone.mutes.getBlockedPubkeys())
+    }
+
+    @Test fun `a word muted twice doesn't come back after another device removed it`() = runBlocking {
+        val phone = phone()
+        suspend fun words(vararg words: String, at: Long) = phone.me.signEvent(10000, "", words.map { listOf("word", it) }, at)
+        have(words("spam", "ads", at = now - 100))
+        phone.ask(10000)
+        phone.own.checkSaved() // compared with the published list, as it usually is
+        phone.mutes.addMutedWord("spam")
+        phone.actions.publishWaitingMutes()
+        assertFalse(phone.mutes.hasUnpublished)
+        assertEquals(emptyList<NostrEvent>(), sent(10000))
+        have(words("ads", at = now - 50))
+        phone.ask(10000)
+        assertEquals(setOf("ads"), phone.mutes.getMutedWords())
+        assertEquals("after a restart", setOf("ads"), phone.restarted().mutes.getMutedWords())
     }
 
     // ---- profile ---------------------------------------------------------------------

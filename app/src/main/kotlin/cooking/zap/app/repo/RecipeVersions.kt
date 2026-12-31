@@ -101,9 +101,9 @@ class RecipeVersions(
             counted = own, also = relays.others() + RelayConfig.ARTICLES_RELAYS, skip = skip,
         )
 
-    /** The newest version on this phone, which may not have reached a relay yet. Only a signed copy. */
+    /** The newest signed version on this phone, which may not have reached a relay yet. */
     private fun known(of: NostrEvent) =
-        eventRepo.findAddressableEvent(of.kind, of.pubkey, RecipeParser.dTag(of))?.takeIf { it.verifySignature() }
+        eventRepo.findAddressableEvent(of.kind, of.pubkey, RecipeParser.dTag(of), NostrEvent::verifySignature)
 
     companion object {
         /** Null when there's nothing newer than what [replaces] says. */

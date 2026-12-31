@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
+import cooking.zap.app.nostr.ClientMessage
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -100,7 +101,9 @@ class DraftDeletionTest {
     /** The Drafts list once it has read everything the relay holds. */
     private fun listed(vararg held: NostrEvent): List<String> {
         val last = wrapper("last", "kept", 900)
-        relays.events += (held.toList() + last).map { "nos.lol" to it }
+        // In this order. By itself the relay would send the newest first.
+        relays.sendsFirst = { sub -> held.map { ClientMessage.event(it).replaceFirst("[\"EVENT\",", "[\"EVENT\",\"$sub\",") } }
+        relays.events += "nos.lol" to last
         val vm = list()
         vm.loadDrafts(relays.pool, signer)
         return runBlocking { withTimeout(20_000) { vm.drafts.first { all -> all.any { it.dTag == "last" } } } }
@@ -202,11 +205,103 @@ class DraftDeletionTest {
         assertEquals("", vm.content.value.text)
     }
 
+    /** A live draft "a", and [deleted] newer drafts that were deleted. Relays answer newest first, up to the limit. */
+    private fun holdOldDraftUnder(deleted: Int) {
+        relays.pages = true
+        relays.events += "nos.lol" to wrapper("a", "soup tonight", 100)
+        repeat(deleted) { relays.events += "nos.lol" to wrapper("gone$it", "", 200L + it, raw = "") }
+    }
+
+    @Test fun `deleted drafts don't push an older one out of the list`() {
+        holdOldDraftUnder(60)
+        val vm = list()
+        vm.loadDrafts(relays.pool, signer)
+        val drafts = runBlocking { withTimeout(20_000) { vm.drafts.first { it.isNotEmpty() } } }
+        assertEquals(listOf("a"), drafts.map { it.dTag })
+    }
+
+    @Test fun `deleted drafts don't keep the composer from bringing back an older one`() {
+        holdOldDraftUnder(30)
+        val vm = composer()
+        vm.restoreLatestDraft(relays.pool, signer)
+        runBlocking { withTimeout(20_000) { vm.content.first { it.text == "soup tonight" } } }
+        assertEquals("a", vm.currentDraftId)
+    }
+
     @Test fun `the composer still brings back a live draft`() {
         relays.events += "nos.lol" to wrapper("a", "soup tonight", 100)
         val vm = composer()
         vm.restoreLatestDraft(relays.pool, signer)
         runBlocking { withTimeout(20_000) { vm.content.first { it.text == "soup tonight" } } }
         assertEquals("a", vm.currentDraftId)
+    }
+
+    @Test fun `the composer doesn't bring back an article draft, only the note before it`() {
+        val inner = Nip37.serializeDraftContent(signer.pubkeyHex, 30023, "# Biscuits", listOf(listOf("title", "Biscuits")))
+        val article = runBlocking {
+            signer.signEvent(
+                Nip37.KIND_DRAFT, signer.nip44Encrypt(inner, signer.pubkeyHex), Nip37.buildDraftTags("article", 30023), 200
+            )
+        }
+        relays.events += "nos.lol" to article
+        relays.events += "nos.lol" to wrapper("a", "soup tonight", 100)
+        val vm = composer()
+        vm.restoreLatestDraft(relays.pool, signer)
+        runBlocking { withTimeout(20_000) { vm.content.first { it.text.isNotEmpty() } } }
+        assertEquals("soup tonight", vm.content.value.text)
+        assertEquals("a", vm.currentDraftId)
+    }
+
+    // ---- ZC-SEC-127: only a copy with a good signature counts ----
+
+    private fun NostrEvent.bad() = withSignature("0".repeat(128))
+
+    @Test fun `a newer copy with a bad signature doesn't replace a draft in the list`() {
+        val real = wrapper("a", "soup tonight", 200)
+        val old = wrapper("a", "sou", 300).bad()
+        for (held in listOf(listOf(old, real), listOf(real, old))) {
+            relays.events.clear()
+            val vm = list()
+            relays.sendsFirst = { sub -> held.map { ClientMessage.event(it).replaceFirst("[\"EVENT\",", "[\"EVENT\",\"$sub\",") } }
+            relays.events += "nos.lol" to wrapper("last", "kept", 900)
+            vm.loadDrafts(relays.pool, signer)
+            val drafts = runBlocking { withTimeout(20_000) { vm.drafts.first { all -> all.any { it.dTag == "last" } } } }
+            assertEquals("soup tonight", drafts.single { it.dTag == "a" }.content)
+            relays.pool.clearSeenEvents()
+        }
+    }
+
+    @Test fun `an empty copy with a bad signature doesn't take a draft out of the list`() {
+        val real = wrapper("a", "soup tonight", 100)
+        assertEquals(listOf("a"), listed(real, wrapper("a", "", 200, raw = "").bad()))
+    }
+
+    @Test fun `an empty copy with a bad signature that comes first doesn't hide a draft`() {
+        val real = wrapper("a", "soup tonight", 100)
+        assertEquals(listOf("a"), listed(wrapper("a", "", 200, raw = "").bad(), real))
+    }
+
+    private fun broughtBack(vararg held: NostrEvent) {
+        relays.sendsFirst = { sub -> held.map { ClientMessage.event(it).replaceFirst("[\"EVENT\",", "[\"EVENT\",\"$sub\",") } }
+        val vm = composer()
+        vm.restoreLatestDraft(relays.pool, signer)
+        runBlocking { withTimeout(20_000) { vm.content.first { it.text.isNotEmpty() } } }
+        assertEquals("soup tonight", vm.content.value.text)
+        assertEquals("a", vm.currentDraftId)
+    }
+
+    @Test fun `the composer brings back the real draft, not a newer copy with a bad signature`() =
+        broughtBack(wrapper("a", "sou", 200).bad(), wrapper("a", "soup tonight", 100))
+
+    @Test fun `the composer brings back a draft whose empty copy has a bad signature`() =
+        broughtBack(wrapper("a", "soup tonight", 100), wrapper("a", "", 200, raw = "").bad())
+
+    @Test fun `the composer brings back nothing when the only copy has a bad signature`() {
+        relays.events += "nos.lol" to wrapper("a", "soup tonight", 100).bad()
+        val vm = composer()
+        vm.restoreLatestDraft(relays.pool, signer)
+        runBlocking { delay(3_000) }
+        assertNull(vm.currentDraftId)
+        assertEquals("", vm.content.value.text)
     }
 }

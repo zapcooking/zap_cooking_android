@@ -33,6 +33,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -60,6 +61,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -569,15 +571,16 @@ private fun RowEditor(
     addLabel: String,
     ordered: Boolean = false,
 ) {
+    val numbers = if (ordered) RecipeComposeViewModel.stepNumbers(rows) else emptyList()
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         rows.forEachIndexed { index, row ->
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                if (ordered) {
+                numbers.getOrNull(index)?.let { number ->
                     Text(
-                        "${index + 1}.",
+                        "$number.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -586,6 +589,11 @@ private fun RowEditor(
                     value = row.text,
                     onValueChange = { onUpdate(row.id, it) },
                     placeholder = { Text(placeholder) },
+                    textStyle = if (RecipeParser.partName(row.text) == null) {
+                        LocalTextStyle.current
+                    } else {
+                        LocalTextStyle.current.copy(fontWeight = FontWeight.SemiBold)
+                    },
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(onClick = { onRemove(row.id) }) {

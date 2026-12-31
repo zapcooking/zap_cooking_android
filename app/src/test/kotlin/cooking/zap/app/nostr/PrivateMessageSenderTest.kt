@@ -93,7 +93,7 @@ class PrivateMessageSenderTest {
     }
 
     @Test fun `every kind the app takes opens when another app made it`() {
-        for (kind in listOf(14, 15, 7, 1)) {
+        for (kind in listOf(14, 15, 7, 1, 1111)) {
             val rumor = open(wrap(seal(message(sender.hex, kind))))
             assertEquals("kind $kind", sender.hex, rumor?.pubkey)
             assertEquals(kind, rumor?.kind)
@@ -123,7 +123,7 @@ class PrivateMessageSenderTest {
     }
 
     @Test fun `a message opens only when its author signed it`() {
-        for (kind in listOf(14, 15, 7, 1)) {
+        for (kind in listOf(14, 15, 7, 1, 1111)) {
             for ((name, wrap) in unsound(kind)) assertNull("$name, kind $kind", open(wrap))
         }
     }
@@ -172,7 +172,7 @@ class PrivateMessageSenderTest {
 
     @Test fun `only a sound message starts a conversation`() {
         val phone = Phone()
-        for (kind in listOf(14, 15, 7, 1)) {
+        for (kind in listOf(14, 15, 7, 1, 1111)) {
             for ((name, wrap) in unsound(kind)) {
                 phone.receive(wrap)
                 assertTrue("$name, kind $kind", phone.dms.conversationList.value.isEmpty())

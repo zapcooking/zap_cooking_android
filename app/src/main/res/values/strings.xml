@@ -16,11 +16,11 @@
     <string name="drawer_set_up_wallet">Set up wallet</string>
     <string name="drawer_feeds">Feeds</string>
     <string name="drawer_memories">Memories</string>
+    <string name="drawer_bites">Bites</string>
     <string name="drawer_my_kitchen">My Kitchen</string>
     <string name="drawer_recipes">Recipes</string>
     <string name="drawer_souschef">Sous Chef</string>
     <string name="drawer_cheffy">Cheffy</string>
-    <string name="drawer_onlyfood">OnlyFood</string>
     <string name="drawer_lists">Lists</string>
     <string name="drawer_drafts">Drafts &amp; Scheduled</string>
     <string name="drawer_settings">Settings</string>
@@ -392,6 +392,8 @@
         <item quantity="one">%d post was hidden by the food trust filter.</item>
         <item quantity="other">%d posts were hidden by the food trust filter.</item>
     </plurals>
+    <string name="feed_onlyfood_moved">OnlyFood is now Fresh. Food posts from cooks our community knows.</string>
+    <string name="feed_trending_moved">Trending is no longer in the app, so we opened Fresh for you.</string>
     <string name="feed_onlyfood_show_all">Show all posts</string>
     <string name="tab_feed">Feed</string>
     <string name="interests">Interests</string>
@@ -564,17 +566,14 @@
 
     <!-- Poll -->
     <string name="poll_option">Option %d</string>
-    <string name="tag_row_hint">Tap a tag so this shows up in OnlyFood.</string>
+    <string name="tag_row_hint">Add a food tag to help people find your post.</string>
     <string name="tag_count_label">%1$d/%2$d tags</string>
-    <string name="tag_picker_hint">Any of these puts the note in OnlyFood.</string>
+    <string name="tag_over_limit">Fresh leaves out posts with more than %1$d tags.</string>
     <string name="tag_picker_search_hint">Search food tags</string>
     <string name="tag_picker_popular">Popular</string>
     <string name="tag_picker_all">All food tags</string>
     <string name="tag_picker_more">+</string>
-    <string name="tag_picker_empty">No food tag matches \"%1$s\". You can still type it in the note, but it won\'t reach OnlyFood.</string>
-    <string name="tag_confirm_title">No food tag yet</string>
-    <string name="tag_confirm_add_default">Add #foodstr</string>
-    <string name="tag_confirm_post_anyway">Post anyway</string>
+    <string name="tag_picker_empty">No food tag matches “%1$s”. You can still type it in your post.</string>
     <string name="poll_compat_note">On clients that don\'t display polls, this post won\'t be visible.</string>
     <string name="poll_add_option">+ Add option</string>
     <string name="poll_single_choice">Single choice</string>
@@ -660,6 +659,28 @@
     <string name="zap_private_requires_dm_relays">Private zap requires DM relays on both sides</string>
     <string name="zap_x_sats">Zap %d sats</string>
     <string name="zap_failed">Zap Failed</string>
+    <!-- The wallet was asked to pay a zap, and its answer doesn't say whether it did. -->
+    <string name="zap_unconfirmed_title">We couldn\'t confirm this zap</string>
+    <string name="zap_unconfirmed">It may still have gone through. Check your wallet before you zap again.</string>
+    <string name="zap_not_enough">There isn\'t enough in your wallet for this zap and its fee. Nothing was paid.</string>
+    <string name="zap_not_sent">Your wallet couldn\'t send this zap. Nothing was paid.</string>
+    <!-- Nothing was asked of the wallet: the member's signer app said no, or something else broke. -->
+    <string name="zap_not_approved">Your signer app didn\'t approve this zap. Nothing was paid.</string>
+    <string name="zap_not_started">This zap couldn\'t be sent. Nothing was paid.</string>
+    <!-- A second zap to the same post while the first one is still being sent. -->
+    <string name="zap_on_its_way_title">Still sending</string>
+    <string name="zap_on_its_way">This zap is already on its way.</string>
+    <!-- The same for other payments: in the wallet, and on an invoice, address or offer in a post. -->
+    <string name="payment_unconfirmed_title">We couldn\'t confirm this payment</string>
+    <!-- Below that title. The next one is for places without a title. -->
+    <string name="payment_unconfirmed_hint">It may still have gone through. Check your wallet before you pay again.</string>
+    <string name="payment_unconfirmed">We couldn\'t confirm this payment. It may still have gone through. Check your wallet before you pay again.</string>
+    <string name="payment_unconfirmed_elsewhere">We couldn\'t confirm your payment. Check your wallet.</string>
+    <string name="payment_not_enough">There isn\'t enough in your wallet for this payment and its fee. Nothing was paid.</string>
+    <string name="payment_not_sent">Your wallet couldn\'t send this payment. Nothing was paid.</string>
+    <!-- These two are for zaps and for other payments. -->
+    <string name="payment_over_limit">This is over your wallet\'s spending limit. Nothing was paid.</string>
+    <string name="payment_not_allowed">Your wallet doesn\'t allow payments from this app. Nothing was paid.</string>
     <string name="badge_article">ARTICLE</string>
     <string name="badge_recipe">RECIPE</string>
     <string name="lightning_invoice_pay_now">Pay Now</string>
@@ -1142,7 +1163,7 @@
     <string name="error_search_hint">Search recipes, people, and notes</string>
     <string name="error_no_notifications">No notifications yet</string>
     <string name="error_no_messages">No messages yet</string>
-    <string name="signer_items_waiting">You may have private messages waiting. To open them, approve the request in your signer app. If nothing new shows up, it may be a private reply or reaction, which this version doesn\'t show when you use a signer app.</string>
+    <string name="signer_items_waiting">You may have private messages waiting. To open them, approve the request in your signer app. If nothing new shows up here, it may be a private reply, or a reaction to one. You\'ll find those under the post they belong to.</string>
     <string name="signer_items_open">Open with signer app</string>
     <string name="error_send_message_hint">Send a message from someone\'s profile</string>
     <string name="loading_searching_profile">Searching for your profile…</string>
@@ -1263,11 +1284,21 @@
     <string name="no_scheduled_posts">No scheduled posts</string>
     <string name="draft_label">Draft</string>
     <string name="reply_label">Reply</string>
+    <string name="draft_untitled">Untitled</string>
+    <string name="draft_not_editable">This kind of draft can\'t be edited here yet. Open it in the app you wrote it in.</string>
     <string name="delete_draft">Delete draft</string>
     <string name="empty_content">(empty)</string>
     <string name="remove_from_schedule">Remove from schedule</string>
     <string name="scheduled_kind_note">Note</string>
     <string name="scheduled_kind_reply">Reply</string>
+    <string name="recipe_comments_title">Comments</string>
+    <string name="recipe_comments_title_count">Comments (%1$d)</string>
+    <string name="recipe_comments_none">No comments yet. Be the first to comment!</string>
+    <string name="recipe_comments_none_read_only">No comments yet.</string>
+    <string name="recipe_comments_not_loaded">Couldn\'t load comments.</string>
+    <string name="recipe_comments_try_again">Try again</string>
+    <string name="recipe_comments_write">Write a comment…</string>
+    <string name="recipe_comment_not_sent">Your comment wasn\'t sent. Your text is still here.</string>
     <string name="scheduled_kind_comment">Comment</string>
     <string name="scheduled_kind_picture">Picture</string>
     <string name="scheduled_kind_video">Video</string>
@@ -1294,6 +1325,13 @@
 
     <!-- Compose Errors -->
     <string name="error_post_empty">Post cannot be empty</string>
+    <!-- Shown when Android closed the app and the post didn't come back with the text. -->
+    <string name="error_answered_post_missing">The post you were replying to or quoting didn\'t load, so this can\'t be published. Copy your text before you leave, then open that post and try again.</string>
+    <!-- The composer showed another author than the post turns out to have. The name is corrected when this shows. -->
+    <string name="error_answered_someone_else">The post you\'re answering is by someone else than shown before. Check the name above, then send again.</string>
+    <string name="error_private_reply_quoted">This reply is private, so it can\'t be quoted.</string>
+    <!-- An answer to the member's own private reply, when the app can't tell who that one went to. -->
+    <string name="error_private_reply_recipient">We couldn\'t tell who this private reply should go to, so it wasn\'t sent. Your text is still here.</string>
     <string name="error_not_logged_in">Not logged in</string>
     <string name="error_schedule_date_required">Pick a date and time to schedule</string>
     <!-- Shown after a successful schedule. Must say "scheduled" and when; never "posted". %1$s = date and time -->
@@ -1499,6 +1537,10 @@
     <string name="msg_delete_group_confirm">Permanently delete this group? This cannot be undone.</string>
     <string name="title_delete_note">Delete note?</string>
     <string name="msg_delete_note_confirm">Send a deletion request to relays for this note? This cannot be guaranteed.</string>
+    <string name="msg_delete_private_confirm">Delete it on this phone only? The other person can still see it.</string>
+    <string name="msg_pantry_post_stays">This post is only in the Pantry, so it stays there.</string>
+    <string name="msg_private_reaction_not_sent">We couldn\'t confirm that your reaction was delivered, so it was removed.</string>
+    <string name="msg_deleted_on_phone">Deleted on this phone only. The other person can still see it.</string>
     <!--
       msg_delete_recipe_confirm reads almost exactly like msg_delete_note_confirm
       one line above it BY CHOICE, not because the two deletes agree. A note is
@@ -1600,18 +1642,27 @@
     <string name="title_report">Report</string>
     <string name="msg_report_pick_category">Why are you reporting this?</string>
     <string name="label_report_reason">Add details (optional)</string>
-    <string name="report_cat_child_safety">Child Safety / CSAM</string>
-    <string name="report_cat_spam">Spam</string>
-    <string name="report_cat_harassment">Harassment</string>
+    <string name="report_cat_child_safety">Child safety</string>
     <string name="report_cat_illegal">Illegal content</string>
-    <string name="report_cat_other">Other</string>
-    <!-- Publicity notice + result. The notice renders above the reason field, never in a
-         confirmation: "anything you write below" is only true from there, and someone who learns
-         their report is public after pressing Report cannot unsend it. -->
-    <string name="msg_report_public_notice">Reports are public. Yours is signed by your account and names the person you\'re reporting, along with anything you write below.</string>
-    <string name="msg_report_sent">Report sent.</string>
-    <string name="msg_report_failed">Couldn\'t send that report. You can try again.</string>
-    <string name="msg_report_needs_key">Reporting is signed with your key. Sign in with a key to report this.</string>
+    <string name="report_cat_nudity">Nudity or sexual content</string>
+    <string name="report_cat_harassment">Harassment or hate</string>
+    <string name="report_cat_spam">Spam or scam</string>
+    <string name="report_cat_other">Something else</string>
+    <!-- Who will read the report. Shown above the note, for the reason that's chosen. -->
+    <string name="msg_report_private_notice">This report is private. It goes only to Zap Cooking.</string>
+    <string name="msg_report_public_notice">This report goes to Zap Cooking, and it\'s also public. Anyone can see that you reported this, and what you chose and wrote here.</string>
+    <string name="msg_report_group_notice">This report goes to Zap Cooking and to this group\'s admins, and it\'s also public. Anyone can see that you reported this, and what you chose and wrote here.</string>
+    <string name="msg_report_child_safety_first">We look at these first. Please don\'t share or save it.</string>
+    <string name="msg_report_child_safety_danger">If a child is in danger now, contact your local emergency services.</string>
+    <string name="msg_report_sent">Report sent. Thank you.</string>
+    <string name="msg_report_failed">Couldn\'t send your report. Please try again.</string>
+    <string name="msg_report_too_many">Your report wasn\'t sent: too many reports came from your connection. Please try again later.</string>
+    <string name="report_sending">Sending…</string>
+    <string name="report_try_again">Try again</string>
+    <string name="report_done">Done</string>
+    <string name="report_block_person">Block this person</string>
+    <string name="report_person_blocked">Blocked. You won\'t see their posts. To undo this, go to Settings &gt; Safety &gt; Muted Users.</string>
+    <string name="report_hidden_here">You reported this, so it\'s hidden on this phone.</string>
     <string name="title_remove_ban">Remove &amp; ban</string>
     <string name="msg_remove_ban_confirm">Remove and ban %s from this group? They won\'t be able to rejoin, even with an invite.</string>
 
@@ -2020,4 +2071,46 @@
     <string name="room_change_leave_phone_only">You can also remove the group from this phone only. That won\'t take you out of the group.</string>
     <string name="room_change_remove_from_phone">Remove from this phone</string>
     <string name="room_change_try_again">Try again</string>
+
+    <!-- Step-by-step cooking. Same words as the iOS and web apps. -->
+    <string name="cooking_exit">Exit</string>
+    <string name="cooking_step_position">Step %1$d of %2$d</string>
+    <string name="cooking_add_timer">Add timer</string>
+    <string name="cooking_ingredients">Ingredients</string>
+    <string name="cooking_ingredients_count">Ingredients · %1$d</string>
+    <string name="cooking_servings">Servings: %1$s</string>
+    <string name="cooking_no_ingredients">No ingredients</string>
+
+    <!-- Bites: short cooking clips -->
+    <string name="bites_view_recipe">View recipe</string>
+    <string name="bites_more_bites">More Bites</string>
+    <string name="bites_end">You\'ve seen all the Bites for now.</string>
+    <string name="bites_empty">No Bites yet.</string>
+    <string name="bites_load_failed">We couldn\'t load Bites. Check your connection and try again.</string>
+    <string name="bites_offline">You\'re offline. Bites will load when you\'re connected again.</string>
+    <string name="bites_try_again">Try again</string>
+    <string name="bites_more">more</string>
+    <string name="bites_less">less</string>
+    <string name="bites_menu">More options</string>
+    <string name="bites_sound_on">Turn sound on</string>
+    <string name="bites_sound_off">Turn sound off</string>
+    <string name="bites_play">Play</string>
+    <string name="bites_pause">Pause</string>
+    <string name="bites_delete_title">Delete this Bite?</string>
+    <string name="bites_delete_body">It will be removed from Bites. Copies may still show in other apps, and the video file stays on the server it was uploaded to.</string>
+    <!-- Follows bites_delete_body, after a space. -->
+    <plurals name="bites_delete_copies">
+        <item quantity="one">This also deletes %1$d other post of the same video.</item>
+        <item quantity="other">This also deletes %1$d other posts of the same video.</item>
+    </plurals>
+    <string name="bites_deleting">Deleting...</string>
+    <string name="bites_deleted">Bite deleted.</string>
+    <!-- Under the title "Bite deleted." -->
+    <string name="bites_deleted_partly">Some servers haven\'t confirmed, so it may still show in other apps.</string>
+    <string name="bites_delete_unconfirmed">We couldn\'t confirm that your Bite was deleted. It may still be up. Try again.</string>
+    <string name="bites_delete_not_signed">Your Bite wasn\'t deleted.</string>
+    <string name="bites_page_deleted">This Bite was deleted.</string>
+    <string name="bites_page_deleted_by_creator">This Bite was deleted by its creator.</string>
+    <!-- For screen readers, when a clip has no title. -->
+    <string name="bites_video_by">Video by %1$s</string>
 </resources>

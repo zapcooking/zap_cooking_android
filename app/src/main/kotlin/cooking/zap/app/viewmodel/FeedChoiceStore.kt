@@ -11,18 +11,20 @@ import cooking.zap.app.FeatureFlags
  *   It used to be one per device, and was erased on every account switch.
  * - Only an explicit pick is saved ([save]). Landing on the default writes no
  *   choice, so "never picked one" stays distinct from "picked OnlyFood".
- * - An account that never picked lands on Fresh, but only when it signed in
- *   after [migrate] ran. Every account already on the device then keeps the
- *   feed it had: the device's saved choice for the active account, OnlyFood
- *   for the rest (what switching to them showed).
- * - A saved choice that can't be honoured (an unknown name, a relay or list
- *   that is gone, Fresh while the flag is off) is [LEGACY_DEFAULT], not
- *   Fresh: that account did choose.
+ * - An account that never picked lands on [fallback]: Fresh, or Follows while
+ *   Fresh is off. So does a saved choice that can't be honoured (an unknown
+ *   name, a relay or list that is gone, a feed that is switched off) and a
+ *   phone where nobody is signed in.
+ * - OnlyFood and Trending are switched off. An account that has one of them
+ *   saved, picked or given by [migrate], lands on [fallback] and is owed one
+ *   line that says so ([movedFrom]). The saved name is left alone, so the
+ *   choice is still there if the feed is switched on again.
+ * - For You is switched off too. Saved, it opens Follows, with no line.
  *
  * The marker (`fresh_default_applied_<pubkey>`) records that an account got
  * Fresh as its default. If the device flag is ever lost and [migrate] runs
- * again, marked accounts are skipped, so it can't move a new user who never
- * picked a feed back to OnlyFood.
+ * again, marked accounts are skipped, so a new user is never told that a feed
+ * they never had has moved.
  */
 class FeedChoiceStore(private val prefs: SharedPreferences) {
 
@@ -59,20 +61,34 @@ class FeedChoiceStore(private val prefs: SharedPreferences) {
 
     /**
      * Where [pubkey] lands at startup. Writes no choice; the Fresh default
-     * writes the marker. Null: nobody is signed in.
+     * writes the marker, and a saved feed that is gone is noted for the line.
+     * Null: nobody is signed in.
      */
-    fun landing(pubkey: String?, freshEnabled: Boolean = FeatureFlags.FRESH_FEED_ENABLED): Choice {
-        if (pubkey == null) return Choice(LEGACY_DEFAULT)
+    fun landing(
+        pubkey: String?,
+        freshEnabled: Boolean = FeatureFlags.FRESH_FEED_ENABLED,
+        onlyFoodEnabled: Boolean = FeatureFlags.ONLY_FOOD_ENABLED,
+        trendingEnabled: Boolean = FeatureFlags.TRENDING_FEED_ENABLED,
+        forYouEnabled: Boolean = FeatureFlags.FOR_YOU_FEED_ENABLED,
+    ): Choice {
+        val fallback = Choice(fallback(freshEnabled))
+        if (pubkey == null) return fallback
         val savedName = prefs.getString(key(KEY_TYPE, pubkey), null)
         if (savedName == null) {
-            // Never picked. Fresh only once the one-time write has run, so
+            // Never picked. Marked only once the one-time write has run, so
             // this account is known to be new.
-            if (!freshEnabled || !isMigrated) return Choice(LEGACY_DEFAULT)
-            prefs.edit().putBoolean(key(KEY_FRESH_DEFAULT, pubkey), true).apply()
-            return Choice(FeedType.FRESH)
+            if (freshEnabled && isMigrated) prefs.edit().putBoolean(key(KEY_FRESH_DEFAULT, pubkey), true).apply()
+            return fallback
         }
         val type = FeedType.entries.firstOrNull { it.name == savedName }
-        if (type == null || (type == FeedType.FRESH && !freshEnabled)) return Choice(LEGACY_DEFAULT)
+        if (type == null) return fallback
+        if (!FreshFeedSwitch.selectable(type, freshEnabled, onlyFoodEnabled, trendingEnabled, forYouEnabled)) {
+            if (type == FeedType.FOR_YOU) return Choice(FeedType.FOLLOWS)
+            if (type in LEFT_THE_APP && !prefs.contains(key(KEY_MOVED_LINE, pubkey))) {
+                prefs.edit().putString(key(KEY_MOVED_LINE, pubkey), type.name).apply()
+            }
+            return fallback
+        }
         return Choice(
             type = type,
             relayUrl = prefs.getString(key(KEY_RELAY_URL, pubkey), null),
@@ -82,6 +98,20 @@ class FeedChoiceStore(private val prefs: SharedPreferences) {
             listPubkey = prefs.getString(key(KEY_LIST_PUBKEY, pubkey), null),
             listDTag = prefs.getString(key(KEY_LIST_DTAG, pubkey), null),
         )
+    }
+
+    /**
+     * The feed [pubkey] was moved from, while the line that says so hasn't been
+     * shown: OnlyFood or Trending, else null. Kept apart from the saved choice:
+     * it waits while Fresh is off or doesn't answer, also when another feed is
+     * picked in the meantime.
+     */
+    fun movedFrom(pubkey: String): FeedType? =
+        prefs.getString(key(KEY_MOVED_LINE, pubkey), null)?.let { name -> LEFT_THE_APP.firstOrNull { it.name == name } }
+
+    /** The line was on screen: never again for [pubkey]. */
+    fun movedLineShown(pubkey: String) {
+        if (movedFrom(pubkey) != null) prefs.edit().putString(key(KEY_MOVED_LINE, pubkey), LINE_SHOWN).apply()
     }
 
     /** Has [migrate] run on this device? */
@@ -105,7 +135,8 @@ class FeedChoiceStore(private val prefs: SharedPreferences) {
                     prefs.getString(name, null)?.let { editor.putString(key(name, pubkey), it) }
                 }
             } else {
-                editor.putString(key(KEY_TYPE, pubkey), LEGACY_DEFAULT.name)
+                // What this account had before Fresh, whatever is switched on now.
+                editor.putString(key(KEY_TYPE, pubkey), FeedType.ONLY_FOOD.name)
             }
         }
         for (name in CHOICE_KEYS) editor.remove(name)
@@ -115,7 +146,7 @@ class FeedChoiceStore(private val prefs: SharedPreferences) {
 
     /** The account was removed from the device. Added again, it is a new sign-in. */
     fun forget(pubkey: String) {
-        val editor = prefs.edit().remove(key(KEY_FRESH_DEFAULT, pubkey))
+        val editor = prefs.edit().remove(key(KEY_FRESH_DEFAULT, pubkey)).remove(key(KEY_MOVED_LINE, pubkey))
         for (name in CHOICE_KEYS) editor.remove(key(name, pubkey))
         editor.apply()
     }
@@ -123,8 +154,28 @@ class FeedChoiceStore(private val prefs: SharedPreferences) {
     companion object {
         const val PREFS_NAME = "wisp_feed"
 
-        /** The landing feed before Fresh, and the fallback for a choice that can't be honoured. */
-        val LEGACY_DEFAULT = FeedType.ONLY_FOOD
+        /** The feed for whoever has no choice that can be honoured. Never OnlyFood or Trending. */
+        fun fallback(freshEnabled: Boolean = FeatureFlags.FRESH_FEED_ENABLED): FeedType =
+            if (freshEnabled) FeedType.FRESH else FeedType.FOLLOWS
+
+        /**
+         * The feed [choice] opens: its own, or [fallback] when the relay, relay
+         * set or list it names is gone. [hasList] asks for one of the account's lists.
+         */
+        fun opens(
+            choice: Choice,
+            freshEnabled: Boolean = FeatureFlags.FRESH_FEED_ENABLED,
+            hasList: (pubkey: String, dTag: String) -> Boolean,
+        ): FeedType {
+            val target = when (choice.type) {
+                FeedType.RELAY ->
+                    if (choice.relaySetName != null) choice.relaySetRelays.isNotEmpty() else choice.relayUrl != null
+                FeedType.LIST ->
+                    choice.listPubkey != null && choice.listDTag != null && hasList(choice.listPubkey, choice.listDTag)
+                else -> true
+            }
+            return if (target) choice.type else fallback(freshEnabled)
+        }
 
         // Per account with a `_<pubkey>` suffix; the bare names are the old
         // device-wide choice, read once by [migrate].
@@ -139,6 +190,11 @@ class FeedChoiceStore(private val prefs: SharedPreferences) {
         )
 
         private const val KEY_FRESH_DEFAULT = "fresh_default_applied"
+        private val LEFT_THE_APP = listOf(FeedType.ONLY_FOOD, FeedType.TRENDING)
+
+        // The feed's name until the line was shown.
+        private const val KEY_MOVED_LINE = "moved_to_fresh_line"
+        private const val LINE_SHOWN = "shown"
         private const val KEY_MIGRATED = "fresh_default_migration_v1_done"
 
         private fun key(name: String, pubkey: String) = "${name}_$pubkey"
