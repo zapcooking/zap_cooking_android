@@ -290,9 +290,10 @@ class ThreadViewModel : ViewModel() {
 
         // Also collect thread reactions/engagement + deletions for replies
         viewModelScope.launch {
-            relayPool.relayEvents.collect { (event, _, subscriptionId) ->
+            relayPool.relayEvents.collect { (event, relayUrl, subscriptionId) ->
                 if (!subscriptionId.startsWith("thread-reactions")) return@collect
                 when (event.kind) {
+                    1, Nip22.KIND_COMMENT -> attachReplyToHeldEvent(event, relayUrl, eventRepo, metadataFetcher)
                     5, 7, 6, 1018 -> eventRepo.addEvent(event)
                     9735 -> {
                         eventRepo.addEvent(event)
@@ -387,6 +388,30 @@ class ThreadViewModel : ViewModel() {
     }
 
     /**
+     * Adds a reply that doesn't name the conversation root, when the event it
+     * answers is already in the thread. See [answersHeldEvent].
+     */
+    private fun attachReplyToHeldEvent(
+        event: NostrEvent,
+        relayUrl: String,
+        eventRepo: EventRepository,
+        metadataFetcher: MetadataFetcher
+    ) {
+        if (event.id in threadEvents || !answersHeldEvent(event, threadEvents.keys)) return
+        if (eventRepo.deletedEventsRepo?.isDeleted(event.id) == true) return
+        eventRepo.cacheEvent(event)
+        eventRepo.addEventRelay(event.id, relayUrl)
+        threadEvents[event.id] = event
+        Nip10.getReplyTarget(event)?.let { eventRepo.addReplyCount(it, event.id) }
+        if (eventRepo.getProfileData(event.pubkey) == null) {
+            metadataFetcher.addToPendingProfiles(event.pubkey)
+        }
+        // Its own replies and reactions come with the next batch.
+        synchronized(pendingMetadataIds) { pendingMetadataIds.add(event.id) }
+        scheduleRebuild()
+    }
+
+    /**
      * The ids the reply stream and ingest guard scope to: the conversation
      * root, the seed (the tapped note), and the uppercase `E` anchor of every
      * kind-1111 comment already held — a NIP-22 subtree anchors on its `E`
@@ -460,7 +485,6 @@ class ThreadViewModel : ViewModel() {
 
         for (event in threadEvents.values) {
             if (event.id == rootId) continue
-            if (isIgnoredStrayKind1(event)) continue
             val parentId = Nip10.getReplyTarget(event) ?: rootId
             eventRepo.addReplyCount(parentId, event.id)
         }
@@ -484,7 +508,7 @@ class ThreadViewModel : ViewModel() {
             replyIds.chunked(50).forEachIndexed { index, batch ->
                 val subId = "thread-reactions-${index + 1}"
                 activeMetadataSubs.add(subId)
-                val filter = Filter(kinds = listOf(5, 7, 6, 1018, 9735), eTags = batch)
+                val filter = Filter(kinds = REPLY_ENGAGEMENT_KINDS, eTags = batch)
                 sendToEngagementRelays(relayPool, subId, filter, rootAuthorPubkey)
             }
         }
@@ -510,7 +534,7 @@ class ThreadViewModel : ViewModel() {
                 metadataBatchIndex++
                 val subId = "thread-reactions-b$metadataBatchIndex"
                 activeMetadataSubs.add(subId)
-                val filter = Filter(kinds = listOf(5, 7, 6, 1018, 9735), eTags = batch)
+                val filter = Filter(kinds = REPLY_ENGAGEMENT_KINDS, eTags = batch)
                 sendToEngagementRelays(relayPool, subId, filter, _rootEvent.value?.pubkey)
             }
         }
@@ -550,21 +574,6 @@ class ThreadViewModel : ViewModel() {
         activeMetadataSubs.clear()
     }
 
-
-    /**
-     * Kind 1 notes replying to a 1111 comment sit outside the comment namespace —
-     * they are main-feed notes, not comment-thread replies, so they are hidden
-     * from the thread tree and never counted. Private gift-wrapped replies are
-     * exempt: private comment publishing is not implemented yet, so a
-     * reply-to-a-comment rumor is still kind 1. Ports barrydeen/wisp#667.
-     */
-    private fun isIgnoredStrayKind1(event: NostrEvent): Boolean =
-        event.kind == 1 &&
-            eventRepoRef?.isPrivate(event.id) != true &&
-            Nip22.isStrayKind1OnComment(event) { id ->
-                (threadEvents[id] ?: eventRepoRef?.getEvent(id))?.kind
-            }
-
     private fun rebuildTree() {
         val parentToChildren = mutableMapOf<String, MutableList<NostrEvent>>()
         val spamEnabled = safetyPrefs?.spamFilterEnabled?.value == true
@@ -581,12 +590,11 @@ class ThreadViewModel : ViewModel() {
             // Muted replies stay in the tree, flagged for the UI's per-row
             // placeholder reveal (iOS/web parity) — their own replies still
             // hang off them. The placeholder wins over the filters below, as
-            // on iOS, so quote/WoT/stray checks are skipped for them.
+            // on iOS, so quote/WoT checks are skipped for them.
             val isMuted = muteRepo?.isBlocked(event.pubkey) == true
             if (!isMuted) {
                 if (Nip10.isStandaloneQuote(event)) continue
                 if (eventRepoRef?.isWotFiltered(event.pubkey, event.kind) == true) continue
-                if (isIgnoredStrayKind1(event)) continue
             }
             admissible.add(event)
             if (isMuted) mutedEventIds.add(event.id)
@@ -667,6 +675,23 @@ class ThreadViewModel : ViewModel() {
         }
     }
 }
+
+/** Asked for per reply. Kinds 1 and 1111 find the replies the reply stream can't; see [answersHeldEvent]. */
+private val REPLY_ENGAGEMENT_KINDS = listOf(1, Nip22.KIND_COMMENT, 5, 7, 6, 1018, 9735)
+
+/**
+ * True if [event] is a reply (kind 1 or 1111) to one of [heldIds], the events already
+ * in a thread.
+ *
+ * Where the two kinds mix, a reply may not name the conversation root: a kind 1
+ * answering a comment can carry only that comment, and a comment on a note partway
+ * down names that note as its root. The reply stream can't ask for either; they have
+ * to be looked up by the event they answer. A quote post cites the event rather than
+ * answering it, so it doesn't count.
+ */
+internal fun answersHeldEvent(event: NostrEvent, heldIds: Set<String>): Boolean =
+    (event.kind == 1 || event.kind == Nip22.KIND_COMMENT) &&
+        !Nip10.isStandaloneQuote(event) && Nip10.getReplyTarget(event) in heldIds
 
 /**
  * The ids of [events] whose parent chain of **held** events walks down from
