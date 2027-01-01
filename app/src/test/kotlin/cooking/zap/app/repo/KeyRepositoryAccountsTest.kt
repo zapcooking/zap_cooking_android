@@ -21,6 +21,9 @@ import org.junit.Test
 class KeyRepositoryAccountsTest {
     private val store = FakeSharedPreferences()
     private val files = HashMap<String, FakeSharedPreferences>()
+    /** Each restart of the app is a new run. */
+    private var run = 0
+    private var now = 1_800_000_000_000
     private var repo = open()
 
     private val signer = "b".repeat(64)
@@ -42,9 +45,12 @@ class KeyRepositoryAccountsTest {
         assertTrue("signed in", mayBeAnothers(own))
     }
 
-    private fun open() = KeyRepository(store) { name -> files.getOrPut(name) { FakeSharedPreferences() } }
+    private fun open() = KeyRepository(store, appRun = "run $run", now = { now }) { name ->
+        files.getOrPut(name) { FakeSharedPreferences() }
+    }
 
     private fun reopen() {
+        run++
         repo = open()
     }
 
@@ -334,6 +340,75 @@ class KeyRepositoryAccountsTest {
 
         assertKept(created)
         assertKept(other)
+    }
+
+    // --- Which accounts surely have nothing published ---
+
+    @Test
+    fun `a key sign-up just made is new`() {
+        importKey()
+        signUp()
+        assertTrue(repo.isJustMade())
+        // A photo upload, or a Continue that failed, doesn't change that.
+        repo.keepSignUpKey()
+        assertTrue(repo.isJustMade())
+    }
+
+    @Test
+    fun `a sign-up from before the app closed may have been used since`() {
+        signUp()
+        reopen()
+        assertFalse(repo.isJustMade())
+    }
+
+    @Test
+    fun `a sign-up left open for a long time may have been used since`() {
+        signUp()
+        now += 60 * 60 * 1000L
+        assertTrue(repo.isJustMade())
+        now += 1
+        assertFalse(repo.isJustMade())
+    }
+
+    @Test
+    fun `a clock moved back doesn't make a key new`() {
+        signUp()
+        now -= 1
+        assertFalse(repo.isJustMade())
+    }
+
+    @Test
+    fun `a sign-up started in an older version of the app may have been used since`() {
+        signUp()
+        store.edit().remove("sign_up_app_run").remove("sign_up_at").apply()
+        assertFalse(repo.isJustMade())
+    }
+
+    @Test
+    fun `an imported, signer or watch-only account is never new`() {
+        assertFalse("nobody is signed in", repo.isJustMade())
+        repo.saveKeypair(Keys.generate())
+        assertFalse(repo.isJustMade())
+        addSigner()
+        assertFalse(repo.isJustMade())
+        addWatchOnly()
+        assertFalse(repo.isJustMade())
+    }
+
+    @Test
+    fun `a generated key that was signed in with, switched away from or set up isn't new`() {
+        val other = importKey()
+        signUp().also { repo.saveKeypair(it) }
+        assertFalse(repo.isJustMade())
+
+        val left = signUp()
+        repo.switchToAccount(other.hex)
+        repo.switchToAccount(left.hex)
+        assertFalse(repo.isJustMade())
+
+        signUp()
+        repo.markOnboardingComplete()
+        assertFalse(repo.isJustMade())
     }
 
     // --- Signing in to an account that is already here ---

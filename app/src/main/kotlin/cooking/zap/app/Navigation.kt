@@ -5501,6 +5501,10 @@ fun WispNavHost(
             val scope = rememberCoroutineScope()
             BackHandler(onBack = onBack)
             LaunchedEffect(Unit) {
+                // First: with another account on the phone, its lists and dates are still open here,
+                // and Continue would compare this account's with those. Also stops the wallet, which
+                // startDiscovery starts again.
+                reloadForNewAccount()
                 onboardingViewModel.startDiscovery(feedViewModel.sparkRepo, feedViewModel.walletModeRepo)
             }
             OnboardingScreen(
