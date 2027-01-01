@@ -5,7 +5,9 @@ import android.content.Context
 import android.content.SharedPreferences
 import cooking.zap.app.db.EventEntity
 import cooking.zap.app.db.toNostrEvent
+import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.DmMessage
+import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.MadeUpInvoice
@@ -598,6 +600,9 @@ class PrivateReplyActionsTest {
 
             val profile = Phone(knowsAuthor = false)
             profile.connected()
+            // Requests arrive in order: once this one has, so has every one from the zaps before.
+            relays.pool.sendToReadRelays(ClientMessage.req("after-$way", Filter(kinds = listOf(9735), limit = 1)))
+            waitFor("$way: the requests so far arrive") { relays.asked.any { it.second.contains("after-$way") } }
             relays.asked.clear()
             // Undispatched: the zap has started, and waits for the profile, before the switch.
             scope.launch(start = CoroutineStart.UNDISPATCHED) { profile.zap() }
