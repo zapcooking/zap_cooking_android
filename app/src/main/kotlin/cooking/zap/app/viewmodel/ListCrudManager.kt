@@ -1,5 +1,6 @@
 package cooking.zap.app.viewmodel
 
+import cooking.zap.app.lazarus.getContentEncryption
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.CustomEmoji
 import cooking.zap.app.nostr.Filter
@@ -8,15 +9,20 @@ import kotlinx.coroutines.delay
 import cooking.zap.app.nostr.Nip09
 import cooking.zap.app.nostr.Nip30
 import cooking.zap.app.nostr.Nip51
+import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.relay.SubscriptionManager
+import cooking.zap.app.repo.BookmarkRepository
 import cooking.zap.app.repo.BookmarkSetRepository
 import cooking.zap.app.repo.CustomEmojiRepository
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.InterestRepository
 import cooking.zap.app.repo.ListRepository
 import cooking.zap.app.repo.MetadataFetcher
+import cooking.zap.app.repo.OwnLists
+import cooking.zap.app.repo.OwnLists.Draft
+import cooking.zap.app.repo.SignedList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -33,103 +39,99 @@ class ListCrudManager(
     private val listRepo: ListRepository,
     private val interestRepo: InterestRepository,
     private val bookmarkSetRepo: BookmarkSetRepository,
+    private val bookmarkRepo: BookmarkRepository,
     private val customEmojiRepo: CustomEmojiRepository,
     private val metadataFetcher: MetadataFetcher,
     private val outboxRouter: OutboxRouter?,
+    private val ownLists: OwnLists,
     private val scope: CoroutineScope,
     private val processingContext: CoroutineContext,
     private val getSigner: () -> NostrSigner?,
     private val getUserPubkey: () -> String?
 ) {
+    /** Change one of the member's lists. [build] runs once their newest version is known, see [OwnLists.edit]. */
+    private fun edit(kind: Int, dTag: String = "", build: suspend (NostrSigner) -> Draft?) {
+        val s = getSigner() ?: return
+        scope.launch { ownLists.edit(s, kind, dTag) { build(s) } }
+    }
+
+    // -- Lists that can have private entries --
+
+    /** Fails when a signer app answers with something else than encrypted text. */
+    private suspend fun NostrSigner.encryptForSelf(text: String) =
+        nip44Encrypt(text, pubkeyHex).also { check(getContentEncryption(it) != null) { "not encrypted" } }
+
+    private suspend fun save(event: NostrEvent, privateText: String?) = when (event.kind) {
+        Nip51.KIND_FOLLOW_SET -> listRepo.updateFromEvent(event, privateText, certain = true)
+        Nip51.KIND_BOOKMARK_SET -> bookmarkSetRepo.updateFromEvent(event, privateText, certain = true)
+        else -> bookmarkRepo.loadFromEvent(event, privateText, certain = true)
+    }
+
+    private suspend fun newList(s: NostrSigner, dTag: String, title: String, isPrivate: Boolean): Draft {
+        val open = listOf(listOf("d", dTag))
+        val name = listOf("title", title)
+        if (!isPrivate) return SignedList(open + listOf(name), "", emptyList()).toDraft(::save)
+        val private = listOf(name)
+        return SignedList(open, s.encryptForSelf(Nip51.buildPrivateContent(private)), private).toDraft(::save)
+    }
+
+    /**
+     * Add or remove one entry, and leave the rest as it is. In a list with any private entries a
+     * new one is private too, and in a private one without entries. The bookmark list itself adds
+     * publicly. A private reply is only added where that is private.
+     */
+    private fun changeEntry(kind: Int, dTag: String, type: String, value: String, add: Boolean) {
+        val s = getSigner() ?: return
+        scope.launch {
+            ownLists.edit(s, kind, dTag) { signed ->
+                val list = signed ?: if (kind == Nip51.KIND_BOOKMARK_LIST) SignedList.EMPTY else return@edit null
+                val privately = when (kind) {
+                    Nip51.KIND_BOOKMARK_LIST -> false
+                    // One without anybody in it counts as private, as it's shown.
+                    Nip51.KIND_FOLLOW_SET -> list.hasPrivatePart || list.tags.none { it.size >= 2 && it[0] == "p" }
+                    // An emptied one can be private without a private part.
+                    else -> list.hasPrivatePart || bookmarkSetRepo.getSet(s.pubkeyHex, dTag)?.isPrivate == true
+                }
+                if (add && !privately && type == "e" && eventRepo.isPrivate(value)) return@edit null
+                val hint = if (type == "e") eventRepo.getRelayHintsForEvents(setOf(value))[value] else null
+                val changed = if (add) list.adding(listOfNotNull(type, value, hint), privately) { s.encryptForSelf(it) }
+                else list.removing(listOf(type, value)) { s.encryptForSelf(it) }
+                changed?.toDraft(::save)
+            }
+        }
+    }
+
+    fun changeBookmark(eventId: String, add: Boolean) = changeEntry(Nip51.KIND_BOOKMARK_LIST, "", "e", eventId, add)
+
+    private fun dTagFor(name: String) = name.trim().lowercase().replace(Regex("[^a-z0-9-_]"), "-")
+
+    /** Delete one of the member's lists everywhere, then [remove] it here. */
+    private fun delete(kind: Int, dTag: String, remove: (pubkey: String) -> Unit) {
+        val s = getSigner() ?: return
+        scope.launch {
+            val event = s.signEvent(kind = 5, content = "", tags = Nip09.buildAddressableDeletionTags(kind, s.pubkeyHex, dTag))
+            relayPool.sendToWriteRelays(ClientMessage.event(event))
+            ownLists.deleted(event, kind, dTag)
+            remove(s.pubkeyHex)
+        }
+    }
+
     // -- Follow Set (kind 30000) CRUD --
 
+    /** When they already have a list with this name, it stays as it is. */
     fun createList(name: String, isPrivate: Boolean = false) {
-        val s = getSigner() ?: return
-        val title = name.trim()
-        val dTag = title.lowercase().replace(Regex("[^a-z0-9-_]"), "-")
-        if (isPrivate) {
-            val (tags, plaintext) = Nip51.buildFollowSetPrivate(dTag, emptySet(), title = title)
-            scope.launch {
-                val encrypted = s.nip44Encrypt(plaintext, s.pubkeyHex)
-                val event = s.signEvent(kind = Nip51.KIND_FOLLOW_SET, content = encrypted, tags = tags)
-                eventRepo.cacheEvent(event)
-                relayPool.sendToWriteRelays(ClientMessage.event(event))
-                listRepo.updateFromEvent(event, plaintext)
-            }
-        } else {
-            val tags = Nip51.buildFollowSetTags(dTag, emptySet(), title = title)
-            scope.launch {
-                val event = s.signEvent(kind = Nip51.KIND_FOLLOW_SET, content = "", tags = tags)
-                eventRepo.cacheEvent(event)
-                relayPool.sendToWriteRelays(ClientMessage.event(event))
-                listRepo.updateFromEvent(event)
-            }
+        val dTag = dTagFor(name)
+        edit(Nip51.KIND_FOLLOW_SET, dTag) { s ->
+            if (listRepo.getList(s.pubkeyHex, dTag) != null) null
+            else newList(s, dTag, name.trim(), isPrivate)
         }
     }
 
-    fun addToList(dTag: String, pubkey: String) {
-        val s = getSigner() ?: return
-        val myPubkey = s.pubkeyHex
-        val existing = listRepo.getList(myPubkey, dTag) ?: return
-        val newMembers = existing.members + pubkey
-        val title = existing.name.takeIf { it != existing.dTag }
-        if (existing.isPrivate) {
-            val (tags, plaintext) = Nip51.buildFollowSetPrivate(dTag, newMembers, title = title)
-            scope.launch {
-                val encrypted = s.nip44Encrypt(plaintext, myPubkey)
-                val event = s.signEvent(kind = Nip51.KIND_FOLLOW_SET, content = encrypted, tags = tags)
-                eventRepo.cacheEvent(event)
-                relayPool.sendToWriteRelays(ClientMessage.event(event))
-                listRepo.updateFromEvent(event, plaintext)
-            }
-        } else {
-            val tags = Nip51.buildFollowSetTags(dTag, newMembers, title = title)
-            scope.launch {
-                val event = s.signEvent(kind = Nip51.KIND_FOLLOW_SET, content = "", tags = tags)
-                eventRepo.cacheEvent(event)
-                relayPool.sendToWriteRelays(ClientMessage.event(event))
-                listRepo.updateFromEvent(event)
-            }
-        }
-    }
+    fun addToList(dTag: String, pubkey: String) = changeEntry(Nip51.KIND_FOLLOW_SET, dTag, "p", pubkey, add = true)
 
-    fun removeFromList(dTag: String, pubkey: String) {
-        val s = getSigner() ?: return
-        val myPubkey = s.pubkeyHex
-        val existing = listRepo.getList(myPubkey, dTag) ?: return
-        val newMembers = existing.members - pubkey
-        val title = existing.name.takeIf { it != existing.dTag }
-        if (existing.isPrivate) {
-            val (tags, plaintext) = Nip51.buildFollowSetPrivate(dTag, newMembers, title = title)
-            scope.launch {
-                val hasContent = newMembers.isNotEmpty() || title != null
-                val encrypted = if (hasContent) s.nip44Encrypt(plaintext, myPubkey) else ""
-                val event = s.signEvent(kind = Nip51.KIND_FOLLOW_SET, content = encrypted, tags = tags)
-                eventRepo.cacheEvent(event)
-                relayPool.sendToWriteRelays(ClientMessage.event(event))
-                listRepo.updateFromEvent(event, if (hasContent) plaintext else "[]")
-            }
-        } else {
-            val tags = Nip51.buildFollowSetTags(dTag, newMembers, title = title)
-            scope.launch {
-                val event = s.signEvent(kind = Nip51.KIND_FOLLOW_SET, content = "", tags = tags)
-                eventRepo.cacheEvent(event)
-                relayPool.sendToWriteRelays(ClientMessage.event(event))
-                listRepo.updateFromEvent(event)
-            }
-        }
-    }
+    fun removeFromList(dTag: String, pubkey: String) = changeEntry(Nip51.KIND_FOLLOW_SET, dTag, "p", pubkey, add = false)
 
-    fun deleteList(dTag: String) {
-        val s = getSigner() ?: return
-        val myPubkey = s.pubkeyHex
-        val deletionTags = Nip09.buildAddressableDeletionTags(Nip51.KIND_FOLLOW_SET, myPubkey, dTag)
-        scope.launch {
-            val deleteEvent = s.signEvent(kind = 5, content = "", tags = deletionTags)
-            relayPool.sendToWriteRelays(ClientMessage.event(deleteEvent))
-            listRepo.removeList(myPubkey, dTag)
-        }
-    }
+    fun deleteList(dTag: String) = delete(Nip51.KIND_FOLLOW_SET, dTag) { listRepo.removeList(it, dTag) }
 
     fun fetchUserLists(pubkey: String) {
         val subId = "user-lists-${pubkey.take(8)}"
@@ -143,104 +145,34 @@ class ListCrudManager(
 
     // -- Bookmark Set (kind 30003) CRUD --
 
+    /** When they already have a set with this name, it stays as it is. */
     fun createBookmarkSet(name: String, isPrivate: Boolean = false) {
-        val s = getSigner() ?: return
-        val title = name.trim()
-        val dTag = title.lowercase().replace(Regex("[^a-z0-9-_]"), "-")
-        if (isPrivate) {
-            val (tags, plaintext) = Nip51.buildBookmarkSetPrivate(dTag, emptySet(), title = title)
-            scope.launch {
-                val encrypted = s.nip44Encrypt(plaintext, s.pubkeyHex)
-                val event = s.signEvent(kind = Nip51.KIND_BOOKMARK_SET, content = encrypted, tags = tags)
-                eventRepo.cacheEvent(event)
-                relayPool.sendToWriteRelays(ClientMessage.event(event))
-                bookmarkSetRepo.updateFromEvent(event, plaintext)
-            }
-        } else {
-            val tags = Nip51.buildBookmarkSetTags(dTag, emptySet(), title = title)
-            scope.launch {
-                val event = s.signEvent(kind = Nip51.KIND_BOOKMARK_SET, content = "", tags = tags)
-                eventRepo.cacheEvent(event)
-                relayPool.sendToWriteRelays(ClientMessage.event(event))
-                bookmarkSetRepo.updateFromEvent(event)
-            }
+        val dTag = dTagFor(name)
+        edit(Nip51.KIND_BOOKMARK_SET, dTag) { s ->
+            if (bookmarkSetRepo.getSet(s.pubkeyHex, dTag) != null) null
+            else newList(s, dTag, name.trim(), isPrivate)
         }
     }
 
-    fun addNoteToBookmarkSet(dTag: String, eventId: String) {
-        val s = getSigner() ?: return
-        val myPubkey = s.pubkeyHex
-        val existing = bookmarkSetRepo.getSet(myPubkey, dTag) ?: return
-        val newIds = existing.eventIds + eventId
-        val title = existing.name.takeIf { it != existing.dTag }
-        val hints = eventRepo.getRelayHintsForEvents(newIds)
-        if (existing.isPrivate) {
-            val (tags, plaintext) = Nip51.buildBookmarkSetPrivate(dTag, newIds, existing.coordinates, existing.hashtags, title = title, relayHints = hints)
-            scope.launch {
-                val encrypted = s.nip44Encrypt(plaintext, myPubkey)
-                val event = s.signEvent(kind = Nip51.KIND_BOOKMARK_SET, content = encrypted, tags = tags)
-                eventRepo.cacheEvent(event)
-                relayPool.sendToWriteRelays(ClientMessage.event(event))
-                bookmarkSetRepo.updateFromEvent(event, plaintext)
-            }
-        } else {
-            val tags = Nip51.buildBookmarkSetTags(dTag, newIds, existing.coordinates, existing.hashtags, title = title, relayHints = hints)
-            scope.launch {
-                val event = s.signEvent(kind = Nip51.KIND_BOOKMARK_SET, content = "", tags = tags)
-                eventRepo.cacheEvent(event)
-                relayPool.sendToWriteRelays(ClientMessage.event(event))
-                bookmarkSetRepo.updateFromEvent(event)
-            }
-        }
-    }
+    fun addNoteToBookmarkSet(dTag: String, eventId: String) = changeEntry(Nip51.KIND_BOOKMARK_SET, dTag, "e", eventId, add = true)
 
-    fun removeNoteFromBookmarkSet(dTag: String, eventId: String) {
-        val s = getSigner() ?: return
-        val myPubkey = s.pubkeyHex
-        val existing = bookmarkSetRepo.getSet(myPubkey, dTag) ?: return
-        val newIds = existing.eventIds - eventId
-        val title = existing.name.takeIf { it != existing.dTag }
-        val hints = eventRepo.getRelayHintsForEvents(newIds)
-        if (existing.isPrivate) {
-            val (tags, plaintext) = Nip51.buildBookmarkSetPrivate(dTag, newIds, existing.coordinates, existing.hashtags, title = title, relayHints = hints)
-            scope.launch {
-                val hasContent = newIds.isNotEmpty() || existing.coordinates.isNotEmpty() || existing.hashtags.isNotEmpty() || title != null
-                val encrypted = if (hasContent) s.nip44Encrypt(plaintext, myPubkey) else ""
-                val event = s.signEvent(kind = Nip51.KIND_BOOKMARK_SET, content = encrypted, tags = tags)
-                eventRepo.cacheEvent(event)
-                relayPool.sendToWriteRelays(ClientMessage.event(event))
-                bookmarkSetRepo.updateFromEvent(event, if (hasContent) plaintext else "[]")
-            }
-        } else {
-            val tags = Nip51.buildBookmarkSetTags(dTag, newIds, existing.coordinates, existing.hashtags, title = title, relayHints = hints)
-            scope.launch {
-                val event = s.signEvent(kind = Nip51.KIND_BOOKMARK_SET, content = "", tags = tags)
-                eventRepo.cacheEvent(event)
-                relayPool.sendToWriteRelays(ClientMessage.event(event))
-                bookmarkSetRepo.updateFromEvent(event)
-            }
-        }
-    }
+    fun removeNoteFromBookmarkSet(dTag: String, eventId: String) = changeEntry(Nip51.KIND_BOOKMARK_SET, dTag, "e", eventId, add = false)
 
-    fun deleteBookmarkSet(dTag: String) {
-        val s = getSigner() ?: return
-        val myPubkey = s.pubkeyHex
-        val deletionTags = Nip09.buildAddressableDeletionTags(Nip51.KIND_BOOKMARK_SET, myPubkey, dTag)
-        scope.launch {
-            val deleteEvent = s.signEvent(kind = 5, content = "", tags = deletionTags)
-            relayPool.sendToWriteRelays(ClientMessage.event(deleteEvent))
-            bookmarkSetRepo.removeSet(myPubkey, dTag)
-        }
-    }
+    fun deleteBookmarkSet(dTag: String) = delete(Nip51.KIND_BOOKMARK_SET, dTag) { bookmarkSetRepo.removeSet(it, dTag) }
 
     fun fetchBookmarkSetEvents(dTag: String) {
         val myPubkey = getUserPubkey() ?: return
         val set = bookmarkSetRepo.getSet(myPubkey, dTag) ?: return
-        val ids = set.eventIds.toList()
-        if (ids.isEmpty()) return
-        val missing = ids.filter { eventRepo.getEvent(it) == null }
+        fetchMissing("fetch-bkset-${dTag.take(8)}", set.eventIds)
+    }
+
+    fun fetchBookmarkEvents() = fetchMissing("fetch-bookmarks", bookmarkRepo.getBookmarkedIds())
+
+    /** Ask relays for the posts of a list that aren't on this phone. */
+    private fun fetchMissing(subId: String, eventIds: Collection<String>) {
+        // A private reply that was deleted here isn't on the phone either, and no public relay has it.
+        val missing = eventRepo.withoutPrivate(eventIds.filter { eventRepo.getEvent(it) == null })
         if (missing.isEmpty()) return
-        val subId = "fetch-bkset-${dTag.take(8)}"
         val filter = Filter(ids = missing)
         relayPool.sendToTopRelays(ClientMessage.req(subId, filter))
         scope.launch {
@@ -255,145 +187,91 @@ class ListCrudManager(
 
     // -- Interest Set (kind 30015) CRUD --
 
-    fun followHashtag(hashtag: String, dTag: String) {
-        val s = getSigner() ?: return
-        val existing = interestRepo.getSet(dTag)
-        val newHashtags = (existing?.hashtags ?: emptySet()) + hashtag.lowercase()
-        val title = existing?.name?.takeIf { it != dTag }
-        val tags = Nip51.buildInterestSetTags(dTag, newHashtags, title = title)
-        scope.launch {
-            val event = s.signEvent(kind = Nip51.KIND_INTEREST_SET, content = "", tags = tags)
-            eventRepo.cacheEvent(event)
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
-            interestRepo.updateFromEvent(event)
-        }
-    }
+    fun followHashtag(hashtag: String, dTag: String) = followHashtags(setOf(hashtag), dTag)
 
     fun followHashtags(hashtags: Set<String>, dTag: String, setTitle: String? = null) {
         if (hashtags.isEmpty()) return
-        val s = getSigner() ?: return
-        val existing = interestRepo.getSet(dTag)
-        val newHashtags = (existing?.hashtags ?: emptySet()) + hashtags.map { it.lowercase() }
-        val title = setTitle ?: existing?.name?.takeIf { it != dTag }
-        val tags = Nip51.buildInterestSetTags(dTag, newHashtags, title = title)
-        scope.launch {
-            val event = s.signEvent(kind = Nip51.KIND_INTEREST_SET, content = "", tags = tags)
-            eventRepo.cacheEvent(event)
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
-            interestRepo.updateFromEvent(event)
+        edit(Nip51.KIND_INTEREST_SET, dTag) {
+            val existing = interestRepo.getSet(dTag)
+            val all = existing?.hashtags.orEmpty() + hashtags.map { it.lowercase() }
+            Draft(Nip51.buildInterestSetTags(dTag, all, title = setTitle ?: existing?.name?.takeIf { it != dTag }))
         }
     }
 
-    fun unfollowHashtag(hashtag: String, dTag: String) {
-        val s = getSigner() ?: return
-        val existing = interestRepo.getSet(dTag) ?: return
-        val newHashtags = existing.hashtags - hashtag.lowercase()
-        val title = existing.name.takeIf { it != dTag }
-        val tags = Nip51.buildInterestSetTags(dTag, newHashtags, title = title)
-        scope.launch {
-            val event = s.signEvent(kind = Nip51.KIND_INTEREST_SET, content = "", tags = tags)
-            eventRepo.cacheEvent(event)
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
-            interestRepo.updateFromEvent(event)
-        }
+    fun unfollowHashtag(hashtag: String, dTag: String) = edit(Nip51.KIND_INTEREST_SET, dTag) {
+        val existing = interestRepo.getSet(dTag) ?: return@edit null
+        Draft(Nip51.buildInterestSetTags(dTag, existing.hashtags - hashtag.lowercase(), title = existing.name.takeIf { it != dTag }))
     }
 
+    /** When they already have a set with this name, it stays as it is. */
     fun createInterestSet(name: String) {
-        val s = getSigner() ?: return
-        val title = name.trim()
-        val dTag = title.lowercase().replace(Regex("[^a-z0-9-_]"), "-")
-        val tags = Nip51.buildInterestSetTags(dTag, emptySet(), title = title)
-        scope.launch {
-            val event = s.signEvent(kind = Nip51.KIND_INTEREST_SET, content = "", tags = tags)
-            eventRepo.cacheEvent(event)
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
-            interestRepo.updateFromEvent(event)
+        val dTag = dTagFor(name)
+        edit(Nip51.KIND_INTEREST_SET, dTag) {
+            if (interestRepo.getSet(dTag) != null) null
+            else Draft(Nip51.buildInterestSetTags(dTag, emptySet(), title = name.trim()))
         }
     }
 
-    fun renameInterestSet(dTag: String, newName: String) {
-        val s = getSigner() ?: return
-        val existing = interestRepo.getSet(dTag) ?: return
-        val tags = Nip51.buildInterestSetTags(dTag, existing.hashtags, title = newName.trim())
-        scope.launch {
-            val event = s.signEvent(kind = Nip51.KIND_INTEREST_SET, content = "", tags = tags)
-            eventRepo.cacheEvent(event)
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
-            interestRepo.updateFromEvent(event)
-        }
+    fun renameInterestSet(dTag: String, newName: String) = edit(Nip51.KIND_INTEREST_SET, dTag) {
+        val existing = interestRepo.getSet(dTag) ?: return@edit null
+        Draft(Nip51.buildInterestSetTags(dTag, existing.hashtags, title = newName.trim()))
     }
 
     fun deleteInterestSet(dTag: String) {
         val s = getSigner() ?: return
-        val myPubkey = s.pubkeyHex
         // Persist the deletion locally so any future event for this coord returned by a relay is silently dropped.
-        eventRepo.deletedEventsRepo?.markDeletedAddress(Nip51.KIND_INTEREST_SET, myPubkey, dTag)
-        val deletionTags = Nip09.buildAddressableDeletionTags(Nip51.KIND_INTEREST_SET, myPubkey, dTag)
-        scope.launch {
-            val deleteEvent = s.signEvent(kind = 5, content = "", tags = deletionTags)
-            relayPool.sendToWriteRelays(ClientMessage.event(deleteEvent))
-            interestRepo.removeSet(dTag)
-        }
+        eventRepo.deletedEventsRepo?.markDeletedAddress(Nip51.KIND_INTEREST_SET, s.pubkeyHex, dTag)
+        delete(Nip51.KIND_INTEREST_SET, dTag) { interestRepo.removeSet(dTag) }
     }
 
     // -- Custom Emoji (NIP-30) CRUD --
 
     fun createEmojiSet(name: String, emojis: List<CustomEmoji>) {
-        val s = getSigner() ?: return
-        val dTag = name.trim().lowercase().replace(Regex("[^a-z0-9-_]"), "-")
-        val tags = Nip30.buildEmojiSetTags(dTag, name.trim(), emojis)
-        scope.launch {
-            val event = s.signEvent(kind = Nip30.KIND_EMOJI_SET, content = "", tags = tags)
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
-            customEmojiRepo.updateFromEvent(event)
+        val dTag = dTagFor(name)
+        edit(Nip30.KIND_EMOJI_SET, dTag) {
+            val existing = customEmojiRepo.getOwnSet(dTag)?.emojis.orEmpty()
+            Draft(Nip30.buildEmojiSetTags(dTag, name.trim(), (existing + emojis).distinct()))
         }
     }
 
     fun updateEmojiSet(dTag: String, title: String, emojis: List<CustomEmoji>) {
-        val s = getSigner() ?: return
-        val tags = Nip30.buildEmojiSetTags(dTag, title, emojis)
-        scope.launch {
-            val event = s.signEvent(kind = Nip30.KIND_EMOJI_SET, content = "", tags = tags)
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
-            customEmojiRepo.updateFromEvent(event)
+        val shown = customEmojiRepo.getOwnSet(dTag)?.emojis.orEmpty()
+        edit(Nip30.KIND_EMOJI_SET, dTag) {
+            val now = customEmojiRepo.getOwnSet(dTag)?.emojis.orEmpty()
+            Draft(Nip30.buildEmojiSetTags(dTag, title, changed(now, shown, emojis)))
         }
     }
 
-    fun deleteEmojiSet(dTag: String) {
-        val s = getSigner() ?: return
-        val myPubkey = s.pubkeyHex
-        val deletionTags = Nip09.buildAddressableDeletionTags(Nip30.KIND_EMOJI_SET, myPubkey, dTag)
-        scope.launch {
-            val deleteEvent = s.signEvent(kind = 5, content = "", tags = deletionTags)
-            relayPool.sendToWriteRelays(ClientMessage.event(deleteEvent))
-        }
-    }
+    fun deleteEmojiSet(dTag: String) = delete(Nip30.KIND_EMOJI_SET, dTag) {}
 
     fun publishUserEmojiList(emojis: List<CustomEmoji>, setRefs: List<String>) {
-        val s = getSigner() ?: return
-        val tags = Nip30.buildUserEmojiListTags(emojis, setRefs)
-        scope.launch {
-            val event = s.signEvent(kind = Nip30.KIND_USER_EMOJI_LIST, content = "", tags = tags)
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
-            customEmojiRepo.updateFromEvent(event)
+        val shown = customEmojiRepo.userEmojiList.value
+        editEmojiList { nowEmojis, nowRefs ->
+            changed(nowEmojis, shown?.emojis.orEmpty(), emojis) to changed(nowRefs, shown?.setReferences.orEmpty(), setRefs)
         }
     }
 
-    fun addSetToEmojiList(pubkey: String, dTag: String) {
-        val current = customEmojiRepo.userEmojiList.value
-        val emojis = current?.emojis ?: emptyList()
-        val refs = current?.setReferences?.toMutableList() ?: mutableListOf()
-        val newRef = Nip30.buildSetReference(pubkey, dTag)
-        if (newRef !in refs) refs.add(newRef)
-        publishUserEmojiList(emojis, refs)
+    /**
+     * [wanted] was made from [shown], but the newest list, [now], can be another one. So only
+     * what the member added and removed is applied to it.
+     */
+    private fun <T> changed(now: List<T>, shown: List<T>, wanted: List<T>): List<T> =
+        if (now == shown) wanted else (now - (shown - wanted.toSet()).toSet() + (wanted - shown.toSet())).distinct()
+
+    private fun editEmojiList(change: (List<CustomEmoji>, List<String>) -> Pair<List<CustomEmoji>, List<String>>) =
+        edit(Nip30.KIND_USER_EMOJI_LIST) {
+            val now = customEmojiRepo.userEmojiList.value
+            val (emojis, refs) = change(now?.emojis.orEmpty(), now?.setReferences.orEmpty())
+            Draft(Nip30.buildUserEmojiListTags(emojis, refs))
+        }
+
+    fun addSetToEmojiList(pubkey: String, dTag: String) = editEmojiList { emojis, refs ->
+        val ref = Nip30.buildSetReference(pubkey, dTag)
+        emojis to if (ref in refs) refs else refs + ref
     }
 
-    fun removeSetFromEmojiList(pubkey: String, dTag: String) {
-        val current = customEmojiRepo.userEmojiList.value
-        val emojis = current?.emojis ?: emptyList()
-        val refs = current?.setReferences?.toMutableList() ?: mutableListOf()
-        refs.remove(Nip30.buildSetReference(pubkey, dTag))
-        publishUserEmojiList(emojis, refs)
+    fun removeSetFromEmojiList(pubkey: String, dTag: String) = editEmojiList { emojis, refs ->
+        emojis to refs - Nip30.buildSetReference(pubkey, dTag)
     }
 
     fun fetchEmojiSets() {

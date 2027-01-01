@@ -23,6 +23,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
@@ -120,7 +122,9 @@ fun LazyListScope.recipeBody(
             Section(title = "Ingredients") {
                 ScalerChips(multiplier, onMultiplierChange)
                 Spacer(Modifier.height(8.dp))
-                recipe.content.ingredients.forEach { line ->
+                val names = recipe.content.ingredientNames
+                recipe.content.ingredients.forEachIndexed { index, line ->
+                    PartNames(names, before = index)
                     Row(Modifier.padding(vertical = 3.dp)) {
                         Text("•  ", color = MaterialTheme.colorScheme.primary)
                         Text(
@@ -130,6 +134,7 @@ fun LazyListScope.recipeBody(
                         )
                     }
                 }
+                PartNames(names, before = recipe.content.ingredients.size)
             }
         }
     }
@@ -138,6 +143,7 @@ fun LazyListScope.recipeBody(
         item(key = "directions") {
             Section(title = "Directions") {
                 recipe.content.directions.forEachIndexed { index, step ->
+                    PartNames(recipe.content.directionNames, before = index)
                     Row(Modifier.padding(vertical = 4.dp)) {
                         Text(
                             text = "${index + 1}.",
@@ -198,6 +204,21 @@ private fun ScalerChips(multiplier: Double, onSelect: (Double) -> Unit) {
                 label = { Text(label) },
             )
         }
+    }
+}
+
+/** The names of the parts that start at the item at [before]. */
+@Composable
+private fun PartNames(names: List<RecipeParser.PartName>, before: Int) {
+    names.filter { it.before == before }.forEach {
+        Text(
+            text = it.name,
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier
+                .padding(top = 8.dp, bottom = 4.dp)
+                .semantics { heading() },
+        )
     }
 }
 

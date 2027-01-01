@@ -1,6 +1,7 @@
 package cooking.zap.app.fresh
 
 import cooking.zap.app.nostr.HiddenRecipes
+import cooking.zap.app.nostr.RecipeDiscoveryHoldOut
 import cooking.zap.app.nostr.NostrEvent
 
 /**
@@ -50,6 +51,19 @@ object FreshPosts {
 
     /** Lowercase recipe hashtags (web `RECIPE_TAGS`). */
     val RECIPE_TAGS = setOf("zapcooking", "nostrcooking")
+
+    /**
+     * Two accounts kept out of the food feed, first in OnlyFood and now here:
+     * out of Fresh and of the sign-up suggestions made from it, and nowhere
+     * else. The accounts blocked everywhere are `MuteRepository.APP_BLOCKED_PUBKEYS`.
+     * Lowercase hex.
+     */
+    val FOOD_FEED_BLOCKED_PUBKEYS: Set<String> = setOf(
+        // npub1m354es2t3hpx0wslegv7qrrpt4dmjyzh6feazktpuze0vnqw6jcqx5ps3x
+        "dc695cc14b8dc267ba1fca19e00c615d5bb91057d273d15961e0b2f64c0ed4b0",
+        // npub1qvv7xqpkeugn4qsa9lqjuypjttpx6gewk3gzz80mew07lgpw57sq2u5jtf
+        "0319e30036cf113a821d2fc12e10325ac26d232eb450211dfbcb9fefa02ea7a0",
+    )
 
     enum class PostKind { NOTE, POLL, RECIPE, ARTICLE }
 
@@ -114,11 +128,15 @@ object FreshPosts {
     }
 
     /**
-     * The reader's own rules only, plus [HiddenRecipes]: for recipe-row picks,
+     * The reader's own rules only, plus [HiddenRecipes],
+     * [FOOD_FEED_BLOCKED_PUBKEYS] and recipes by [RecipeDiscoveryHoldOut]
+     * accounts, which hold with no mute list loaded: for recipe-row picks,
      * which keep old edits.
      */
     fun passesReaderFilters(e: NostrEvent, rules: FreshReaderRules?): Boolean {
         if (isHiddenAtIngest(e)) return false
+        if (e.pubkey.lowercase() in FOOD_FEED_BLOCKED_PUBKEYS) return false
+        if (isRecipe(e.kind, e.tags) && RecipeDiscoveryHoldOut.contains(e.pubkey)) return false
         if (rules == null) return true
         if (isMuted(e, rules)) return false
         val limit = rules.hellthreadPLimit

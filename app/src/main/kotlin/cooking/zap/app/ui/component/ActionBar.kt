@@ -72,6 +72,8 @@ import kotlin.math.sin
 @Composable
 fun ActionBar(
     onReply: () -> Unit,
+    /** Asked each time the menu opens. False leaves only Quote. No default, so no screen can forget it. */
+    mayRepost: () -> Boolean,
     onReact: (String) -> Unit = {},
     userReactionEmojis: Set<String> = emptySet(),
     onRepost: () -> Unit = {},
@@ -222,11 +224,14 @@ fun ActionBar(
                     )
                 }
                 if (showRepostMenu) {
+                    val offerRepost = remember { mayRepost() }
                     RepostPopup(
-                        onRepost = {
-                            onRepost()
-                            showRepostMenu = false
-                        },
+                        onRepost = if (offerRepost) {
+                            {
+                                onRepost()
+                                showRepostMenu = false
+                            }
+                        } else null,
                         onQuote = {
                             onQuote()
                             showRepostMenu = false
@@ -484,7 +489,7 @@ internal const val BOLT_ASPECT_RATIO = BOLT_VIEW_H / BOLT_VIEW_W
 
 @Composable
 private fun RepostPopup(
-    onRepost: () -> Unit,
+    onRepost: (() -> Unit)?,
     onQuote: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -500,7 +505,7 @@ private fun RepostPopup(
             tonalElevation = 4.dp
         ) {
             Row(modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)) {
-                TextButton(onClick = onRepost) {
+                if (onRepost != null) TextButton(onClick = onRepost) {
                     Text(stringResource(R.string.btn_retweet))
                 }
                 TextButton(onClick = onQuote) {

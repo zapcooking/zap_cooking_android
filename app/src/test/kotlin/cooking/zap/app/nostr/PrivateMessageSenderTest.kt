@@ -38,7 +38,8 @@ class PrivateMessageSenderTest {
     /** Opens [wrap] both ways, and checks that they agree. */
     private fun open(wrap: NostrEvent, by: Keys.Keypair = me): Nip17.Rumor? = runBlocking {
         val local = Nip17.unwrapGiftWrap(by.privkey, wrap)
-        assertEquals(local, Nip17.unwrapGiftWrapRemote(signer(by), wrap))
+        val asked = Nip17.openWithSigner(signer(by), wrap, ask = false)
+        assertEquals(local?.let { Nip17.Opened.Item(it) } ?: Nip17.Opened.Unusable, asked)
         local
     }
 
@@ -92,7 +93,7 @@ class PrivateMessageSenderTest {
     }
 
     @Test fun `every kind the app takes opens when another app made it`() {
-        for (kind in listOf(14, 15, 7, 1)) {
+        for (kind in listOf(14, 15, 7, 1, 1111)) {
             val rumor = open(wrap(seal(message(sender.hex, kind))))
             assertEquals("kind $kind", sender.hex, rumor?.pubkey)
             assertEquals(kind, rumor?.kind)
@@ -122,7 +123,7 @@ class PrivateMessageSenderTest {
     }
 
     @Test fun `a message opens only when its author signed it`() {
-        for (kind in listOf(14, 15, 7, 1)) {
+        for (kind in listOf(14, 15, 7, 1, 1111)) {
             for ((name, wrap) in unsound(kind)) assertNull("$name, kind $kind", open(wrap))
         }
     }
@@ -171,7 +172,7 @@ class PrivateMessageSenderTest {
 
     @Test fun `only a sound message starts a conversation`() {
         val phone = Phone()
-        for (kind in listOf(14, 15, 7, 1)) {
+        for (kind in listOf(14, 15, 7, 1, 1111)) {
             for ((name, wrap) in unsound(kind)) {
                 phone.receive(wrap)
                 assertTrue("$name, kind $kind", phone.dms.conversationList.value.isEmpty())

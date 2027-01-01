@@ -60,6 +60,9 @@ object NoteReview {
     const val SIGN_FAILED_LINE =
         "Cheffy couldn't get your signer's autograph. Check your signer and try again."
 
+    /** The card doesn't offer a review of a private reply, so nobody should see this. */
+    const val PRIVATE_REPLY_LINE = "This reply is private, so Cheffy can't read it."
+
     /** Verbatim from `noteReview.ts` `GENERIC_ERROR_LINE`. */
     const val GENERIC_ERROR_LINE = "Cheffy could not finish that one. Please try again."
 

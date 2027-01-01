@@ -1,5 +1,6 @@
 package cooking.zap.app.viewmodel
 
+import cooking.zap.app.FeatureFlags
 import cooking.zap.app.nostr.NostrEvent
 
 /**
@@ -67,9 +68,10 @@ internal object FreshFeedSwitch {
 
     /**
      * Subscription ids whose events `EventRouter` puts into a feed list
-     * whatever the current generation is, plus the list feed's prefetches.
+     * whatever the current generation is, plus the list feed's prefetches. An older
+     * page of a relay-backed feed has a name of its own, and the switch stops it first.
      */
-    val FIXED_FEED_SUB_IDS = listOf("loadmore", "relay-loadmore", "feed-backfill", "list-prefetch", "list-prefetch-more")
+    val FIXED_FEED_SUB_IDS = listOf("loadmore", "feed-backfill", "list-prefetch", "list-prefetch-more")
 
     /**
      * Every pool subscription to close when Fresh becomes the selected feed,
@@ -86,5 +88,17 @@ internal object FreshFeedSwitch {
     ): List<String> = (listOf(feedSubId, relayFeedSubId) + FIXED_FEED_SUB_IDS + engagementSubIds).distinct()
 
     /** May [type] be selected at all? */
-    fun selectable(type: FeedType, freshEnabled: Boolean): Boolean = type != FeedType.FRESH || freshEnabled
+    fun selectable(
+        type: FeedType,
+        freshEnabled: Boolean = FeatureFlags.FRESH_FEED_ENABLED,
+        onlyFoodEnabled: Boolean = FeatureFlags.ONLY_FOOD_ENABLED,
+        trendingEnabled: Boolean = FeatureFlags.TRENDING_FEED_ENABLED,
+        forYouEnabled: Boolean = FeatureFlags.FOR_YOU_FEED_ENABLED,
+    ): Boolean = when (type) {
+        FeedType.FRESH -> freshEnabled
+        FeedType.ONLY_FOOD -> onlyFoodEnabled
+        FeedType.TRENDING -> trendingEnabled
+        FeedType.FOR_YOU -> forYouEnabled
+        else -> true
+    }
 }

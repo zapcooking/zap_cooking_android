@@ -59,6 +59,7 @@ import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.FrontHand
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.SmartDisplay
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.Visibility
@@ -121,13 +122,14 @@ fun WispDrawerContent(
     onFeed: () -> Unit,
     onSearch: () -> Unit,
     onMemories: () -> Unit = {},
+    /** Null leaves the entry out. */
+    onBites: (() -> Unit)? = null,
     onMyKitchen: () -> Unit = {},
     onMessages: () -> Unit,
     onWallet: () -> Unit,
     onRecipes: () -> Unit = {},
     onSousChef: () -> Unit = {},
     onCheffy: () -> Unit = {},
-    onOnlyFood: () -> Unit = {},
     onLists: () -> Unit = {},
     onDrafts: () -> Unit = {},
     onGadgets: () -> Unit = {},
@@ -424,6 +426,15 @@ fun WispDrawerContent(
             onClick = onMemories,
             modifier = Modifier.height(48.dp).padding(horizontal = 12.dp)
         )
+        if (onBites != null) {
+            NavigationDrawerItem(
+                icon = { Icon(Icons.Outlined.SmartDisplay, contentDescription = null) },
+                label = { Text(stringResource(R.string.drawer_bites)) },
+                selected = false,
+                onClick = onBites,
+                modifier = Modifier.height(48.dp).padding(horizontal = 12.dp)
+            )
+        }
         // My Kitchen — the personal hub (Saved/Published/Grocery/Planner/Nourish)
         // inside the Recipes tab; this deep-links straight to it. Not sign-gated:
         // signed-out lands on the hub's sign-in prompt / teasers.
@@ -445,9 +456,9 @@ fun WispDrawerContent(
             // Wallet lives in the mini-wallet widget near the top of the
             // drawer now.
         }
-        // Recipes, Sous Chef, Cheffy, OnlyFood, and Lists drawer entries were
+        // Recipes, Sous Chef, Cheffy, and Lists drawer entries were
         // removed from the menu. Their callback params
-        // (onRecipes/onSousChef/onCheffy/onOnlyFood/onLists) are intentionally
+        // (onRecipes/onSousChef/onCheffy/onLists) are intentionally
         // kept on the function signature for API/call-site stability — the
         // destinations still exist and are reachable elsewhere — even though
         // they're no longer referenced here.

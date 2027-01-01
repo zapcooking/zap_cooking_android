@@ -17,10 +17,13 @@ import cooking.zap.app.relay.RelayLifecycleManager
 import cooking.zap.app.relay.OutboxRouter
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayHealthTracker
+import cooking.zap.app.relay.LoginAnswersFile
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.relay.RelayScoreBoard
 import cooking.zap.app.relay.ScoredRelay
 import cooking.zap.app.relay.SubscriptionManager
+import cooking.zap.app.repo.AccountSigner
+import cooking.zap.app.repo.GiftWrapOpener
 import cooking.zap.app.repo.BlossomRepository
 import cooking.zap.app.repo.BookmarkRepository
 import cooking.zap.app.repo.BookmarkSetRepository
@@ -41,7 +44,10 @@ import cooking.zap.app.repo.DeletedEventsRepository
 import cooking.zap.app.repo.LiveStreamRepository
 import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.NotificationRepository
+import cooking.zap.app.repo.OwnLists.Draft
+import cooking.zap.app.repo.PhoneRecipeFeedStore
 import cooking.zap.app.repo.PinRepository
+import cooking.zap.app.repo.PrivatePostAccounts
 import cooking.zap.app.repo.ProfileRepository
 import cooking.zap.app.repo.NwcRepository
 import cooking.zap.app.repo.SparkRepository
@@ -75,6 +81,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -154,8 +161,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
      *  ECDH decryption, so this gates the UI toggle. */
     val hasLocalKeypair: Boolean = keyRepo.getKeypair() != null
 
-    var signer: NostrSigner? = null
-        private set
+    val signer: NostrSigner? get() = accountSigner.signer
 
     /**
      * Transient hand-off for "Save" from a Cheffy structured recipe reply
@@ -185,41 +191,38 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         _openMyKitchenRequest.value = false
     }
 
-    fun setSigner(s: NostrSigner) {
-        signer = s
+    fun setSigner(s: NostrSigner) = accountSigner.set(s)
+
+    fun clearSigner() = accountSigner.clear()
+
+    private fun signZapsWith(s: NostrSigner?) {
         zapSender.signer = s
-        registerAuthSigner()
     }
 
-    fun clearSigner() {
-        signer = null
+    val relayPool = RelayPool().also {
+        LoginAnswersFile.deleteOwnerless(app)
+        it.loadLoginAnswers(pubkeyHex, LoginAnswersFile.of(app, pubkeyHex))
     }
-
-    private fun registerAuthSigner() {
-        val s = signer ?: return
-        relayPool.setAuthSigner { relayUrl, challenge ->
-            s.signEvent(
-                kind = 22242,
-                content = "",
-                tags = listOf(
-                    listOf("relay", relayUrl),
-                    listOf("challenge", challenge)
-                )
-            )
-        }
-    }
-
-    val relayPool = RelayPool(
-        prefs = app.getSharedPreferences("relay_auth_prefs_$pubkeyHex", android.content.Context.MODE_PRIVATE)
-    )
+    private val accountSigner = AccountSigner(relayPool) { signZapsWith(it) }
     val healthTracker = RelayHealthTracker(app, pubkeyHex)
     val profileRepo = ProfileRepository(app)
     val muteRepo = MuteRepository(app, pubkeyHex)
     val nip05Repo = Nip05Repository()
     val relayHintStore = RelayHintStore(app)
-    val deletedEventsRepo = DeletedEventsRepository(app, pubkeyHex)
+    val deletedEventsRepo = DeletedEventsRepository(
+        app, pubkeyHex, cooking.zap.app.report.ReportedPosts.of(app),
+        ownAccounts = { keyRepo.getAccountList().mapTo(HashSet()) { it.pubkeyHex } },
+        isFollowed = { contactRepo.isFollowing(it) },
+    )
+    private val recipeFeedPrefs =
+        app.getSharedPreferences(PhoneRecipeFeedStore.PREFS_NAME, android.content.Context.MODE_PRIVATE)
+
+    val privatePosts = PrivatePostAccounts(pubkeyHex) { app.getSharedPreferences(it, Context.MODE_PRIVATE) }
     val eventPersistence: EventPersistence? = if (WispObjectBox.isInitialized) {
-        EventPersistence(pubkeyHex)
+        EventPersistence(pubkeyHex, privatePosts, onPrune = { cutoff ->
+            // Recipes go too, so the Recipes feed has to fetch the older ones again.
+            recipeFeedPrefs.edit().putLong(PhoneRecipeFeedStore.PRUNED_BEFORE, cutoff).commit()
+        }, prefs = app.getSharedPreferences("wisp_event_database", Context.MODE_PRIVATE))
     } else null
     val dmPersistence: cooking.zap.app.db.DmPersistence? = if (WispObjectBox.isInitialized) {
         cooking.zap.app.db.DmPersistence()
@@ -228,9 +231,11 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         it.currentUserPubkey = pubkeyHex
         it.deletedEventsRepo = deletedEventsRepo
         it.eventPersistence = eventPersistence
+        it.privatePosts = privatePosts
         it.keyRepo = keyRepo
+        relayPool.onCopy = it.pantryPosts::arrived
     }
-    val contactRepo = ContactRepository(app, pubkeyHex).also {
+    val contactRepo: ContactRepository = ContactRepository(app, pubkeyHex).also {
         eventRepo.contactRepo = it
     }
     val listRepo = ListRepository(app, pubkeyHex)
@@ -322,6 +327,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         // Widen the recipe read union with the signed-in user's own kind-10002
         // READ relays (coverage), de-duped inside the repo.
         userReadRelaysProvider = { pubkeyHex?.let { relayListRepo.getReadRelays(it) } ?: emptyList() },
+        store = PhoneRecipeFeedStore(eventRepo, recipeFeedPrefs),
     )
 
     /** Read-only Recipe Packs listing repository (PR A). */
@@ -350,7 +356,34 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         userReadRelaysProvider = { pubkeyHex?.let { relayListRepo.getReadRelays(it) } ?: emptyList() },
         userPubkeyProvider = { getUserPubkey() },
         signerProvider = { signer },
+        ownLists = { ownLists },
     )
+
+    init {
+        eventPersistence?.let { saved ->
+            val kept = cooking.zap.app.repo.SavedByMember(
+                isOwn = { author -> author == getUserPubkey() || keyRepo.getAccountList().any { it.pubkeyHex == author } },
+                bookmarks = bookmarkRepo,
+                bookmarkSets = bookmarkSetRepo,
+                recipeCoordinates = { recipeBookmarkRepo.lists.value.flatMapTo(HashSet()) { it.coordinates } },
+                recipesKnown = { getUserPubkey()?.let(recipeBookmarkRepo::areListsKnown) ?: true },
+            )
+            val unsaved = cooking.zap.app.repo.UnsavedPosts(
+                onlyInPantry = eventRepo.pantryPosts::holds,
+                isKept = kept::has,
+                findOut = { getUserPubkey()?.let { recipeBookmarkRepo.listsKnown(it) } },
+                mayBeSaved = eventRepo::mayBeSavedLater,
+                scope = viewModelScope,
+                save = saved::saveHeldBack,
+            )
+            saved.unsaved = unsaved
+            eventRepo.pantryPosts.onPublic = unsaved::recheck
+            bookmarkRepo.onChange = unsaved::recheckAll
+            viewModelScope.launch(processingDispatcher) {
+                merge(bookmarkSetRepo.ownSets, recipeBookmarkRepo.lists).collect { unsaved.recheckAll() }
+            }
+        }
+    }
 
     /**
      * Encrypted grocery lists (kind 30078, NIP-44 self-encrypted) — My Kitchen
@@ -366,6 +399,16 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         userPubkeyProvider = { getUserPubkey() },
         signerProvider = { signer },
         unsentStore = cooking.zap.app.repo.EncryptedUnsentGroceryStore(app),
+        laterStore = cooking.zap.app.repo.PlainGroceryStore(app),
+    ).also { it.start() }
+
+    /** Drafts kept on the phone, sent again when a relay connects. */
+    private val draftSender = cooking.zap.app.repo.WaitingDraftSender(
+        waiting = cooking.zap.app.repo.WaitingDrafts(app, keyRepo),
+        relayPool = relayPool,
+        scope = viewModelScope,
+        context = processingDispatcher,
+        author = { getUserPubkey() },
     ).also { it.start() }
 
     /**
@@ -400,6 +443,63 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
 
     /** zap.cooking backend client (membership today; Phase 2 AI endpoints). */
     val zapCookingApi = cooking.zap.app.api.ZapCookingApi()
+    val memberBadgeRepo = cooking.zap.app.repo.MemberBadgeRepository(viewModelScope) {
+        zapCookingApi.getMemberBadgeAnswer(it)
+    }
+
+    /** The member's own profile, follows, blocks and lists: what may be used, and how each is changed. */
+    val ownLists: cooking.zap.app.repo.OwnLists by lazy {
+        cooking.zap.app.repo.OwnLists(
+            relayPool, outboxRouter,
+            userReadRelaysProvider = { getUserPubkey()?.let { relayListRepo.getReadRelays(it) } ?: emptyList() },
+            getUserPubkey = { getUserPubkey() },
+            records = cooking.zap.app.repo.ownRecords(
+                eventRepo, contactRepo, muteRepo, pinRepo, bookmarkRepo, blossomRepo, keyRepo, relayListRepo,
+                relaySetRepo, listRepo, bookmarkSetRepo, interestRepo, customEmojiRepo, recipeBookmarkRepo, relayPool,
+                getUserPubkey = { getUserPubkey() },
+                getSigner = { signer },
+                useInboxList = { event, certain -> eventRouter.useInboxList(event, certain) },
+            ),
+            mayBeAnothers = keyRepo::mayBeAnothers,
+            asideFile = keyRepo::setAsideFile,
+            oldRooms = cooking.zap.app.repo.oldRooms(groupRepo, keyRepo),
+            onSigned = { eventRepo.cacheEvent(it) },
+        )
+    }
+
+    init {
+        relayListRepo.isOwn = { it == getUserPubkey() }
+        profileRepo.isOwn = { it == getUserPubkey() }
+    }
+
+    /** Reporting posts and people, from any screen (see [cooking.zap.app.ui.component.LocalReporter]). */
+    val reporter = cooking.zap.app.report.ReportController(
+        scope = viewModelScope,
+        reported = checkNotNull(deletedEventsRepo.reported),
+        account = { getUserPubkey() },
+        signer = { signer },
+        save = { zapCookingApi.sendReport(it) },
+        publish = { event, group ->
+            val message = cooking.zap.app.nostr.ClientMessage.event(event)
+            if (group == null) relayPool.sendToWriteRelays(message)
+            else relayPool.sendToRelayOrEphemeral(group.relayUrl, message, skipBadCheck = true)
+        },
+        removeFromScreens = { target ->
+            target.eventId?.let { eventRepo.removeEvent(it) }
+            target.address?.let { recipeRepo.removeRecipe(it) }
+        },
+        isBlocked = { muteRepo.isBlocked(it) },
+        block = { blockUser(it) },
+        staysInPantry = eventRepo.pantryPosts::holds,
+    )
+
+    /** The site's block lists, for recipe comments. The same for every account on this phone. */
+    val commentBlockList by lazy {
+        cooking.zap.app.repo.CommentBlockList(
+            getApplication<Application>().getSharedPreferences("comment_block_list", android.content.Context.MODE_PRIVATE),
+            zapCookingApi::getBlockLists,
+        )
+    }
 
     /** Keeps the cook's private message inbox (kind 10050) on a relay that exists. */
     val inboxMover: cooking.zap.app.repo.InboxMover = cooking.zap.app.repo.InboxMover(
@@ -408,20 +508,29 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         getUserPubkey = { getUserPubkey() },
         localRelays = { keyRepo.getDmRelays() },
         listSeen = { pubkey ->
-            relayListRepo.getDmUpdatedAt(pubkey)?.let {
+            relayListRepo.getDmUpdatedAt(pubkey)?.takeIf { relayListRepo.isDmListChecked(pubkey) }?.let {
                 cooking.zap.app.repo.InboxMover.SeenList(relayListRepo.getDmRelays(pubkey).orEmpty(), it)
             }
         },
         onSaved = { eventRouter.useInboxList(it) },
         onDeclined = { eventRouter.useInboxes(it) },
+        isChecked = { keyRepo.relayListDate(Nip51.KIND_DM_RELAYS).isChecked },
+        isFromEvent = { keyRepo.relayListDate(Nip51.KIND_DM_RELAYS).isFromEvent },
+        wasEmptied = { keyRepo.hasEmptiedInboxes() },
     )
 
     fun moveInbox() {
         viewModelScope.launch { inboxMover.moveNow(signer) }
     }
 
+    /** Looks for a newer version before an edit to one of the member's recipes is opened or published. */
+    val recipeVersions = cooking.zap.app.repo.RecipeVersions(
+        relayPool, outboxRouter, eventRepo,
+        userReadRelaysProvider = { getUserPubkey()?.let { relayListRepo.getReadRelays(it) } ?: emptyList() },
+    )
+
     /** Recipe create spine — sign + publish kind-30023 (Sous Chef Publish, concern 2.2). */
-    val recipePublisher = cooking.zap.app.repo.RecipePublisher(relayPool, eventRepo, blossomRepo)
+    val recipePublisher = cooking.zap.app.repo.RecipePublisher(relayPool, eventRepo, blossomRepo, recipeVersions)
 
     /** Note Review publish spine — explicit-with-timeout kind-1 reply (Phase 3). */
     val noteReviewPublisher: cooking.zap.app.repo.NoteReviewReplyPublisher =
@@ -460,12 +569,11 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     )
 
     val eventRouter: EventRouter = EventRouter(
-        relayPool, eventRepo, contactRepo, muteRepo, notifRepo, listRepo, bookmarkRepo,
-        recipeBookmarkRepo,
-        bookmarkSetRepo, pinRepo, blossomRepo, customEmojiRepo, relayListRepo, interestRepo, relaySetRepo,
+        relayPool, eventRepo, muteRepo, notifRepo, listRepo,
+        bookmarkSetRepo, customEmojiRepo, relayListRepo, interestRepo, relaySetRepo,
         relayScoreBoard, relayHintStore, keyRepo, dmRepo, extendedNetworkRepo, groupRepo, liveStreamRepo, metadataFetcher,
+        ownLists = ownLists,
         getUserPubkey = { getUserPubkey() },
-        getSigner = { signer },
         getFeedSubId = { feedSub.feedSubId },
         getRelayFeedSubId = { feedSub.relayFeedSubId },
         getIsTrendingFeed = { feedSub.feedType.value == FeedType.TRENDING },
@@ -473,17 +581,26 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         onRelayFeedEventReceived = { feedSub.onRelayFeedEventReceived() }
     )
 
+    val giftWrapOpener = GiftWrapOpener(dmRepo, eventRouter::showOpenedBySigner)
+
+    /** Private items for an account with a signer app. Only [ask], after a tap, may bring up the signer. */
+    fun openPrivateItems(signer: NostrSigner, ask: Boolean = false) {
+        viewModelScope.launch(processingDispatcher) {
+            if (ask) giftWrapOpener.openAsking(signer) else giftWrapOpener.openAllowed(signer)
+        }
+    }
+
     val socialActions: SocialActionManager = SocialActionManager(
         relayPool, outboxRouter, eventRepo, contactRepo, muteRepo, notifRepo, dmRepo,
         pinRepo, deletedEventsRepo, { activeWalletProvider }, customEmojiRepo, zapSender, powPrefs, interfacePrefs,
-        relayListRepo, viewModelScope,
+        relayListRepo, ownLists, metadataFetcher, viewModelScope,
         getSigner = { signer },
         getUserPubkey = { getUserPubkey() }
     )
 
     val listCrud: ListCrudManager = ListCrudManager(
-        relayPool, subManager, eventRepo, listRepo, interestRepo, bookmarkSetRepo, customEmojiRepo,
-        metadataFetcher, outboxRouter, viewModelScope, processingDispatcher,
+        relayPool, subManager, eventRepo, listRepo, interestRepo, bookmarkSetRepo, bookmarkRepo, customEmojiRepo,
+        metadataFetcher, outboxRouter, ownLists, viewModelScope, processingDispatcher,
         getSigner = { signer },
         getUserPubkey = { getUserPubkey() }
     )
@@ -496,10 +613,12 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         nwcRepo, sparkRepo, walletModeRepo, dmRepo, liveStreamRepo, zapPrefs, lifecycleManager, eventRouter, feedSub,
         viewModelScope, processingDispatcher, pubkeyHex,
         getUserPubkey = { getUserPubkey() },
-        registerAuthSigner = { registerAuthSigner() },
+        registerAuthSigner = { accountSigner.logInWithIt() },
         fetchEmojiSets = { listCrud.fetchEmojiSets() },
         getSigner = { signer },
         inboxMover = inboxMover,
+        ownLists = ownLists,
+        publishWaitingMutes = { socialActions.publishWaitingMutes() },
         migrateRecipeBookmarks = { migrateRecipeBookmarksIfNeeded() },
         isLiveContentHidden = { interfacePrefs.isLiveStreamsHidden() }
     )
@@ -635,11 +754,16 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     val zapInProgress: StateFlow<Set<String>> = socialActions.zapInProgress
     /** Relay count per re-broadcast; 0 means nothing was reachable. */
     val broadcastResult: SharedFlow<Int> = socialActions.broadcastResult
+    val deletedOnPhone: SharedFlow<Unit> = socialActions.deletedOnPhone
+    val privateReactionNotSent: SharedFlow<Unit> = socialActions.privateReactionNotSent
+    val stayedInPantry: SharedFlow<Unit> = socialActions.stayedInPantry
     val zapSuccess: SharedFlow<String> = socialActions.zapSuccess
-    val zapError: SharedFlow<String> = socialActions.zapError
+    val zapFailures: StateFlow<List<ZapFailure>> = socialActions.zapFailures
     val reactionSent: SharedFlow<Unit> = socialActions.reactionSent
     /** Rejected cold-cache bookmark writes (relay check inconclusive — nothing published). */
     val recipeBookmarkWriteErrors: SharedFlow<String> = recipeBookmarkRepo.writeErrors
+    /** Why a change to one of the member's own lists wasn't saved. */
+    val ownListMessages: SharedFlow<String> get() = ownLists.messages
 
     // Feed chrome auto-hide: the feed screen's scroll-direction detector
     // hides the top/bottom bars on scroll-down; WispNavHost always shows the
@@ -681,6 +805,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         startup.initRelays()
     }
     fun resetForAccountSwitch() {
+        relayPool.clearLoginAnswers()
         startup.resetForAccountSwitch()
         groupRepo.clear()
         liveStreamRepo.clear()
@@ -692,6 +817,8 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         // NIP-98 headers are identity assertions — never let a cached one
         // survive into the next account's session (audit B2).
         zapCookingApi.clearAuthCache()
+        relayPool.loadLoginAnswers(getUserPubkey(), LoginAnswersFile.of(getApplication(), getUserPubkey()))
+        accountSigner.keepFor(getUserPubkey())
         safetyPrefs.reload(getUserPubkey())
         interfacePrefs.reload(getUserPubkey())
         zapPrefs.reload(getUserPubkey())
@@ -699,6 +826,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         groupRepo.reload(getUserPubkey())
         recipeBookmarkRepo.load(getUserPubkey())
         groceryRepo.resume()
+        draftSender.resume()
     }
 
     /** Cache-first paint + relay refresh of the canonical recipe-bookmark list. */
@@ -784,6 +912,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     fun onAppResume(pausedMs: Long) {
         // Forwarded whatever feed is selected, so Fresh always knows.
         freshController.value?.foregrounded()
+        feedSub.movedToFreshLine.reopened(pausedMs)
         startup.onAppResume(pausedMs)
     }
     fun refreshRelays() = startup.refreshRelays()
@@ -871,7 +1000,13 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleReaction(event: NostrEvent, emoji: String) = socialActions.toggleReaction(event, emoji)
     fun sendZap(event: NostrEvent, amountMsats: Long, message: String = "", isAnonymous: Boolean = false, isPrivate: Boolean = false, extraRelayHints: List<String> = emptyList(), recipientOverride: String? = null, eventATag: String? = null) = socialActions.sendZap(event, amountMsats, message, isAnonymous, isPrivate, extraRelayHints, recipientOverride, eventATag)
     fun togglePin(eventId: String) = socialActions.togglePin(eventId)
-    fun deleteEvent(eventId: String, kind: Int) = socialActions.deleteEvent(eventId, kind)
+    /** Set while Bites is on. Deleting a clip takes more than an ordinary post: see BiteDeletion. */
+    var onDeleteBite: ((NostrEvent) -> Unit)? = null
+    fun deleteEvent(eventId: String, kind: Int) {
+        val bite = if (cooking.zap.app.bites.BiteRules.isClipKind(kind)) eventRepo.getEvent(eventId) else null
+        val ask = onDeleteBite
+        if (bite != null && ask != null) ask(bite) else socialActions.deleteEvent(eventId, kind)
+    }
     fun followAll(pubkeys: Set<String>) = socialActions.followAll(pubkeys)
     fun muteThread(rootEventId: String) = socialActions.muteThread(rootEventId)
     fun publishPollVote(pollEventId: String, optionIds: List<String>) = socialActions.publishPollVote(pollEventId, optionIds)
@@ -906,58 +1041,16 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteBookmarkSet(dTag: String) = listCrud.deleteBookmarkSet(dTag)
     fun fetchBookmarkSetEvents(dTag: String) = listCrud.fetchBookmarkSetEvents(dTag)
 
-    fun fetchBookmarkEvents() {
-        val ids = bookmarkRepo.getBookmarkedIds().toList()
-        if (ids.isEmpty()) return
-        val missing = ids.filter { eventRepo.getEvent(it) == null }
-        if (missing.isEmpty()) return
-        val subId = "fetch-bookmarks"
-        val filter = cooking.zap.app.nostr.Filter(ids = missing)
-        relayPool.sendToTopRelays(cooking.zap.app.nostr.ClientMessage.req(subId, filter))
-        viewModelScope.launch {
-            subManager.awaitEoseWithTimeout(subId)
-            subManager.closeSubscription(subId)
-            eventRepo.bumpEventCacheVersion()
-            kotlinx.coroutines.withContext(processingDispatcher) {
-                metadataFetcher.sweepMissingProfiles()
-            }
-        }
-    }
+    fun fetchBookmarkEvents() = listCrud.fetchBookmarkEvents()
 
-    fun toggleBookmark(eventId: String) {
+    fun toggleBookmark(eventId: String) = listCrud.changeBookmark(eventId, add = !bookmarkRepo.isBookmarked(eventId))
+
+    fun removeBookmark(eventId: String) = listCrud.changeBookmark(eventId, add = false)
+
+    /** Change one of the member's lists. [build] runs once their newest version is known. */
+    private fun editOwn(kind: Int, dTag: String = "", build: suspend () -> Draft?) {
         val s = signer ?: return
-        if (bookmarkRepo.isBookmarked(eventId)) {
-            bookmarkRepo.removeBookmark(eventId)
-        } else {
-            bookmarkRepo.addBookmark(eventId)
-        }
-        publishBookmarkList(s)
-    }
-
-    fun removeBookmark(eventId: String) {
-        val s = signer ?: return
-        bookmarkRepo.removeBookmark(eventId)
-        publishBookmarkList(s)
-    }
-
-    private fun publishBookmarkList(s: cooking.zap.app.nostr.NostrSigner) {
-        val ids = bookmarkRepo.getBookmarkedIds()
-        val hints = eventRepo.getRelayHintsForEvents(ids)
-        val tags = cooking.zap.app.nostr.Nip51.buildBookmarkListTags(
-            ids,
-            bookmarkRepo.getCoordinates(),
-            bookmarkRepo.getHashtags(),
-            relayHints = hints
-        )
-        viewModelScope.launch {
-            val event = s.signEvent(
-                kind = cooking.zap.app.nostr.Nip51.KIND_BOOKMARK_LIST,
-                content = "",
-                tags = tags
-            )
-            eventRepo.cacheEvent(event)
-            relayPool.sendToWriteRelays(cooking.zap.app.nostr.ClientMessage.event(event))
-        }
+        viewModelScope.launch { ownLists.edit(s, kind, dTag) { build() } }
     }
     fun createEmojiSet(name: String, emojis: List<cooking.zap.app.nostr.CustomEmoji>) = listCrud.createEmojiSet(name, emojis)
     fun updateEmojiSet(dTag: String, title: String, emojis: List<cooking.zap.app.nostr.CustomEmoji>) = listCrud.updateEmojiSet(dTag, title, emojis)
@@ -1033,91 +1126,55 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     fun setSelectedRelaySet(relaySet: RelaySet) = feedSub.setSelectedRelaySet(relaySet)
 
     fun toggleFavoriteRelay(url: String) {
-        val isFav = relaySetRepo.isFavorite(url)
-        val updated = if (isFav) relaySetRepo.removeFavorite(url) else relaySetRepo.addFavorite(url)
-        publishFavoriteRelays(updated)
+        val add = !relaySetRepo.isFavorite(url)
+        val relay = url.trim().trimEnd('/')
+        fun changed(now: List<String>) = if (add) (now + relay).distinct() else now - relay
+        // An account that can't sign keeps its favorites on this phone.
+        if (signer == null) return relaySetRepo.keepFavoritesHere(changed(relaySetRepo.favoriteRelays.value))
+        editOwn(Nip51.KIND_FAVORITE_RELAYS) {
+            val now = relaySetRepo.favoriteRelays.value
+            val urls = changed(now)
+            if (urls == now) null else Draft(Nip51.buildRelaySetTags(urls))
+        }
     }
 
-    fun addRelayToSet(url: String, dTag: String) {
-        val updated = relaySetRepo.addRelayToSet(url, dTag) ?: return
-        publishRelaySet(updated)
+    /** [change] gets the newest version, or null when there's no such set. */
+    private fun editRelaySet(dTag: String, change: (RelaySet?) -> RelaySet?) {
+        fun current() = relaySetRepo.ownRelaySets.value.firstOrNull { it.dTag == dTag }
+        if (signer == null) {
+            change(current())?.let(relaySetRepo::keepSetHere)
+            return
+        }
+        editOwn(Nip51.KIND_RELAY_SET, dTag) {
+            val now = current()
+            change(now)?.takeIf { it != now }?.let { Draft(Nip51.buildRelaySetNamedTags(dTag, it.relays, it.name)) }
+        }
     }
 
-    fun removeRelayFromSet(url: String, dTag: String) {
-        val updated = relaySetRepo.removeRelayFromSet(url, dTag) ?: return
-        publishRelaySet(updated)
-    }
+    fun addRelayToSet(url: String, dTag: String) = editRelaySet(dTag) { it?.copy(relays = it.relays + url.trim().trimEnd('/')) }
 
+    fun removeRelayFromSet(url: String, dTag: String) = editRelaySet(dTag) { it?.copy(relays = it.relays - url.trim().trimEnd('/')) }
+
+    /** When they already have a set with this name, the relays are added to it. */
     fun createRelaySet(name: String, relays: Set<String> = emptySet()) {
-        val set = relaySetRepo.createRelaySet(name, relays) ?: return
-        publishRelaySet(set)
+        val pubkey = getUserPubkey() ?: return
+        val dTag = name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
+        val urls = relays.map { it.trim().trimEnd('/') }.filter { RelayConfig.isValidUrl(it) }
+        editRelaySet(dTag) { existing ->
+            val set = existing ?: RelaySet(pubkey, dTag, name, emptySet(), createdAt = 0)
+            set.copy(relays = set.relays + urls)
+        }
     }
 
     fun removeRelaySet(dTag: String) {
         relaySetRepo.removeRelaySet(dTag)
     }
 
-    private fun publishFavoriteRelays(urls: List<String>) {
-        val s = signer ?: return
-        viewModelScope.launch {
-            val tags = Nip51.buildRelaySetTags(urls)
-            val event = s.signEvent(
-                kind = Nip51.KIND_FAVORITE_RELAYS,
-                content = "",
-                tags = tags
-            )
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
-        }
-    }
-
-    private fun publishRelaySet(relaySet: RelaySet) {
-        val s = signer ?: return
-        viewModelScope.launch {
-            val tags = Nip51.buildRelaySetNamedTags(relaySet.dTag, relaySet.relays, relaySet.name)
-            val event = s.signEvent(
-                kind = Nip51.KIND_RELAY_SET,
-                content = "",
-                tags = tags
-            )
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
-        }
-    }
-
     /**
      * Fetch DM relays (kind 10050) for a pubkey if not already cached.
      * Returns true if the pubkey has DM relays (from cache or fresh fetch).
      */
-    suspend fun fetchDmRelaysIfMissing(pubkey: String): Boolean {
-        if (relayListRepo.hasDmRelays(pubkey)) return true
-
-        val subId = "zap_dm_relay_${pubkey.take(8)}"
-        val filter = Filter(
-            kinds = listOf(Nip51.KIND_DM_RELAYS),
-            authors = listOf(pubkey),
-            limit = 1
-        )
-        val reqMsg = ClientMessage.req(subId, filter)
-        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-            relayPool.sendToRelayOrEphemeral(url, reqMsg, skipBadCheck = true)
-        }
-        relayPool.sendToAll(reqMsg)
-
-        val result = withTimeoutOrNull(4000L) {
-            relayPool.relayEvents.first { it.subscriptionId == subId }
-        }
-
-        val closeMsg = ClientMessage.close(subId)
-        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-            relayPool.sendToRelay(url, closeMsg)
-        }
-        relayPool.sendToAll(closeMsg)
-
-        if (result != null) {
-            relayListRepo.updateDmRelaysFromEvent(result.event)
-        }
-
-        return relayListRepo.hasDmRelays(pubkey)
-    }
+    suspend fun fetchDmRelaysIfMissing(pubkey: String): Boolean = socialActions.fetchDmRelaysIfMissing(pubkey)
 
     override fun onCleared() {
         super.onCleared()

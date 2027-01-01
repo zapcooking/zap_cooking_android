@@ -29,6 +29,8 @@ fun AddNoteToListDialog(
     eventId: String,
     bookmarkSets: List<BookmarkSet>,
     isBookmarked: Boolean = false,
+    /** A private reply: only what's encrypted is offered, and what already has it, to take it off. */
+    isPrivate: Boolean = false,
     onToggleBookmark: ((String) -> Unit)? = null,
     onAddToSet: (dTag: String, eventId: String) -> Unit,
     onRemoveFromSet: (dTag: String, eventId: String) -> Unit,
@@ -43,7 +45,7 @@ fun AddNoteToListDialog(
         text = {
             Column {
                 // Global Bookmarks row
-                if (onToggleBookmark != null) {
+                if (onToggleBookmark != null && (isBookmarked || !isPrivate)) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
@@ -64,7 +66,7 @@ fun AddNoteToListDialog(
                     }
                 }
 
-                bookmarkSets.forEach { set ->
+                bookmarkSets.filter { !isPrivate || it.isPrivate || eventId in it.eventIds }.forEach { set ->
                     val isInSet = eventId in set.eventIds
                     Row(
                         verticalAlignment = Alignment.CenterVertically,

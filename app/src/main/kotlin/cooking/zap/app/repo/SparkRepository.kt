@@ -25,6 +25,7 @@ import breez_sdk_spark.ReceivePaymentMethod
 import breez_sdk_spark.ReceivePaymentRequest
 import breez_sdk_spark.RegisterLightningAddressRequest
 import breez_sdk_spark.SdkEvent
+import breez_sdk_spark.SdkException
 import breez_sdk_spark.Seed
 import breez_sdk_spark.SendPaymentMethod
 import breez_sdk_spark.SendPaymentOptions
@@ -690,15 +691,17 @@ class SparkRepository(
                 preferSpark = false,
                 completionTimeoutSecs = 30u
             )
-            val sendResponse = instance.sendPayment(
-                SendPaymentRequest(prepareResponse, options)
-            )
+            val sendResponse = try {
+                instance.sendPayment(SendPaymentRequest(prepareResponse, options))
+            } catch (e: Exception) {
+                throw sparkSendError(e)
+            }
 
-            val paymentId = sendResponse.payment.id
+            val paymentId = sendResponse.payment.let { sparkPaymentId(it.id, it.status) }
             emitStatus("Payment sent")
             Result.success(paymentId)
         } catch (e: Exception) {
-            emitStatus("Payment failed: ${e.message}")
+            emitStatus(sparkStatusLine(e))
             Result.failure(e)
         }
     }
@@ -739,15 +742,17 @@ class SparkRepository(
                 preferSpark = false,
                 completionTimeoutSecs = 30u
             )
-            val sendResponse = instance.sendPayment(
-                SendPaymentRequest(prepareResponse, options)
-            )
+            val sendResponse = try {
+                instance.sendPayment(SendPaymentRequest(prepareResponse, options))
+            } catch (e: Exception) {
+                throw sparkSendError(e)
+            }
 
-            val paymentId = sendResponse.payment.id
+            val paymentId = sendResponse.payment.let { sparkPaymentId(it.id, it.status) }
             emitStatus("Payment sent")
             Result.success(paymentId)
         } catch (e: Exception) {
-            emitStatus("Payment failed: ${e.message}")
+            emitStatus(sparkStatusLine(e))
             Result.failure(e)
         }
     }
@@ -972,15 +977,19 @@ class SparkRepository(
             val instance = sdk ?: return@withContext Result.failure(Exception("Not connected"))
             val prepareResponse = prepareData as breez_sdk_spark.PrepareSendPaymentResponse
             val options = SendPaymentOptions.BitcoinAddress(confirmationSpeed = speed)
-            val sendResponse = instance.sendPayment(SendPaymentRequest(prepareResponse, options))
+            val sendResponse = try {
+                instance.sendPayment(SendPaymentRequest(prepareResponse, options))
+            } catch (e: Exception) {
+                throw sparkSendError(e)
+            }
             // Prefer the on-chain txid (correct for mempool links); fall back to payment.id
-            val paymentId = (sendResponse.payment.details as? PaymentDetails.Withdraw)?.txId
-                ?: sendResponse.payment.id
+            val id = sendResponse.payment.let { sparkPaymentId(it.id, it.status) }
+            val paymentId = (sendResponse.payment.details as? PaymentDetails.Withdraw)?.txId ?: id
             emitStatus("On-chain payment sent")
             refreshBalanceInternal()
             Result.success(paymentId)
         } catch (e: Exception) {
-            emitStatus("On-chain send failed: ${e.message}")
+            emitStatus(sparkStatusLine(e))
             Log.e(TAG, "sendOnchain failed", e)
             Result.failure(e)
         }
@@ -1116,3 +1125,23 @@ private fun breez_sdk_spark.ConversionSide.toAssetSide() = ConversionAssetSide(
     decimals = asset.decimals.toInt(),
     baseUnits = amount.toString()
 )
+
+/**
+ * The wallet waits a while for a payment and then gives it back, also when it failed: it doesn't
+ * throw. One that is still pending counts as sent.
+ */
+internal fun sparkPaymentId(id: String, status: PaymentStatus): String =
+    if (status == PaymentStatus.FAILED) throw Exception("Your wallet couldn't send this payment. Nothing was paid.") else id
+
+/**
+ * What an [error] while the wallet was sending means for the payment. Only "not enough money" is a
+ * clear no. One that was cancelled stays as it is: callers know that one.
+ */
+internal fun sparkSendError(error: Exception): Exception = when (error) {
+    is SdkException.InsufficientFunds, is kotlinx.coroutines.CancellationException -> error
+    else -> PaymentUnconfirmedException(error)
+}
+
+/** For the wallet's status lines, which the member can see. */
+internal fun sparkStatusLine(error: Exception) =
+    if (paymentProblem(error) == PaymentProblem.UNCONFIRMED) "Payment not confirmed" else "Payment failed"

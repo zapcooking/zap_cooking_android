@@ -89,17 +89,24 @@ class FeedSubscriptionManager(
         private const val HASHTAG_BATCH_SIZE = 10
         /** Longer than [EventRepository] takes to put posts it was given on screen. */
         private const val RELAY_FEED_SETTLE_MS = 300L
+
+        private const val RELAY_LOAD_MORE = "relay-loadmore"
+
+        /** Whether [subId] asks for an older page of OnlyFood, a relay or a relay set. */
+        fun isRelayLoadMore(subId: String): Boolean = subId.startsWith("$RELAY_LOAD_MORE-")
     }
 
     init {
         // Relay feed subs bypass RelayPool's seen-event dedup so events already
         // received by the main feed subscription can still appear in relay feeds.
         relayPool.registerDedupBypass("relay-feed-")
-        relayPool.registerDedupBypass("relay-loadmore")
+        relayPool.registerDedupBypass("$RELAY_LOAD_MORE-")
         relayPool.registerDedupBypass("trending-feed-")
     }
 
-    private val _feedType = MutableStateFlow(FeedType.FOR_YOU)
+    // Until [subscribeFeed] knows where the account lands. Fresh, because no request for
+    // posts goes out while it is selected and its own socket opens only at the landing.
+    private val _feedType = MutableStateFlow(FeedChoiceStore.fallback())
     val feedType: StateFlow<FeedType> = _feedType
 
     private val _selectedRelay = MutableStateFlow<String?>(null)
@@ -158,6 +165,9 @@ class FeedSubscriptionManager(
     /** How far back OnlyFood has been read. Cleared together with the posts on screen. */
     private val onlyFoodPages = SavedPostPages()
     private var loadMoreJob: Job? = null
+    private var relayPage = 0
+    /** The older page being read now. */
+    private var relayLoadMoreSubId = RELAY_LOAD_MORE
 
     // Batched engagement state (Steps 2-4)
     private var engagementGeneration = 0
@@ -165,12 +175,18 @@ class FeedSubscriptionManager(
     private var viewportEngagementJob: Job? = null
     private var hasResolvedInitialFeed = false
 
+    /** Whether [feedType] is this account's feed yet, not the starting value. */
+    val landed: Boolean get() = hasResolvedInitialFeed
+
     // For You supplementary fetches (trending + hashtags)
     private var forYouSupplementaryJob: Job? = null
     private var forYouGeneration = 0L
 
     /** Fresh's controller, bound by FeedViewModel. Null: Fresh can't be shown. */
     var freshHooks: FreshFeedHooks? = null
+
+    /** For an account whose saved feed was OnlyFood or Trending. */
+    val movedToFreshLine = MovedToFreshLine(feedChoice)
 
     /**
      * The author feed has no live subscription: closed for Fresh, or never
@@ -262,7 +278,7 @@ class FeedSubscriptionManager(
         type == FeedType.RELAY || type == FeedType.TRENDING || type == FeedType.ONLY_FOOD
 
     fun setFeedType(type: FeedType) {
-        if (!FreshFeedSwitch.selectable(type, FeatureFlags.FRESH_FEED_ENABLED)) return
+        if (!FreshFeedSwitch.selectable(type)) return
         val prev = _feedType.value
         Log.d("RLC", "[FeedSub] setFeedType $prev → $type feedSize=${eventRepo.feed.value.size}")
         _feedType.value = type
@@ -382,8 +398,8 @@ class FeedSubscriptionManager(
     fun subscribeFeed() {
         // On the very first subscribe, resolve the landing feed (explicit saved
         // choice, else the default) BEFORE any REQ fires, then subscribe to
-        // it directly — no FOR_YOU bootstrap that gets swapped out post-hoc. This
-        // kills the cold-start flash, the wasted/leaked FOR_YOU subscription, and the
+        // it directly — no other feed that gets swapped out post-hoc. This
+        // kills the cold-start flash, the wasted/leaked subscription, and the
         // scroll reset, and lets the landing feed own the loading-Done handoff.
         if (!hasResolvedInitialFeed) {
             hasResolvedInitialFeed = true
@@ -445,10 +461,10 @@ class FeedSubscriptionManager(
 
     /**
      * Resolve the landing feed ONCE, before the first subscription fires, so we can
-     * subscribe directly to the right feed instead of booting FOR_YOU and swapping.
+     * subscribe directly to the right feed instead of booting another one and swapping.
      *
      * An explicit saved choice wins, for the account signed in now; an account that
-     * never picked one gets [FeedChoiceStore]'s default (Fresh for a new sign-in).
+     * never picked one, or whose relay or list is gone, gets [FeedChoiceStore.fallback].
      * Landing on the default saves no choice, so "never chose" stays distinct from
      * "chose it"; only [setFeedType] → [persistFeedSelection] saves one. Sets
      * [_feedType] (plus relay / list state) directly, without persisting or triggering
@@ -456,7 +472,8 @@ class FeedSubscriptionManager(
      */
     private fun resolveInitialFeedType(): FeedType {
         val choice = feedChoice.landing(keyRepo.getPubkeyHex())
-        var landing = choice.type
+        movedToFreshLine.landed(keyRepo.getPubkeyHex())
+        val landing = FeedChoiceStore.opens(choice) { pubkey, dTag -> listRepo.getList(pubkey, dTag) != null }
 
         when (landing) {
             FeedType.RELAY -> {
@@ -465,16 +482,11 @@ class FeedSubscriptionManager(
                 } else if (choice.relaySetName == null) {
                     _selectedRelay.value = choice.relayUrl
                 }
-                // No restorable relay target → fall back.
-                if (_selectedRelaySet.value == null && _selectedRelay.value == null) {
-                    landing = FeedChoiceStore.LEGACY_DEFAULT
-                }
             }
             FeedType.LIST -> {
-                val list = if (choice.listPubkey != null && choice.listDTag != null) {
-                    listRepo.getList(choice.listPubkey, choice.listDTag)
-                } else null
-                if (list != null) listRepo.selectList(list) else landing = FeedChoiceStore.LEGACY_DEFAULT
+                if (choice.listPubkey != null && choice.listDTag != null) {
+                    listRepo.getList(choice.listPubkey, choice.listDTag)?.let(listRepo::selectList)
+                }
             }
             else -> {}
         }
@@ -698,7 +710,10 @@ class FeedSubscriptionManager(
             Log.d("RLC", "[FeedSub] EOSE received, feed loaded")
             eventRepo.getNewestFeedEventTimestamp()?.let { ts ->
                 val now = System.currentTimeMillis() / 1000
-                val safeTsVal = minOf(ts, now)
+                // The next start asks from here on. Posts that aren't saved have to come again.
+                val unsaved = eventRepo.eventPersistence?.unsaved
+                    ?.oldest(since = sinceTimestamp, authors = contactRepo.getFollowList().mapTo(HashSet()) { it.pubkey })
+                val safeTsVal = minOf(ts, now, unsaved ?: now)
                 prefs.edit().putLong("latest_follows_feed_ts", safeTsVal).apply()
                 Log.d("RLC", "[FeedSub] saved latest_follows_feed_ts=$safeTsVal (raw=$ts, now=$now)")
             }
@@ -756,9 +771,10 @@ class FeedSubscriptionManager(
             FeedType.RELAY -> {
                 val oldest = eventRepo.getOldestRelayFeedTimestamp() ?: run { isLoadingMore = false; return }
                 val relaySet = _selectedRelaySet.value
+                val subId = nextRelayLoadMoreSubId()
                 if (relaySet != null) {
                     val filter = Filter(kinds = FEED_KINDS, until = oldest - 1, limit = 50)
-                    val msg = ClientMessage.req("relay-loadmore", filter)
+                    val msg = ClientMessage.req(subId, filter)
                     for (setUrl in relaySet.relays) {
                         relayPool.sendToRelayOrEphemeral(setUrl, msg, skipBadCheck = true)
                     }
@@ -766,7 +782,7 @@ class FeedSubscriptionManager(
                     val url = _selectedRelay.value
                     if (url != null) {
                         val filter = Filter(kinds = FEED_KINDS, until = oldest - 1, limit = 50)
-                        relayPool.sendToRelayOrEphemeral(url, ClientMessage.req("relay-loadmore", filter), skipBadCheck = true)
+                        relayPool.sendToRelayOrEphemeral(url, ClientMessage.req(subId, filter), skipBadCheck = true)
                     } else { isLoadingMore = false; return }
                 }
             }
@@ -818,8 +834,9 @@ class FeedSubscriptionManager(
             FeedType.LIVE_VIDEO -> return  // paged by live discovery, not notes
         }
 
-        // RELAY pages the isolated relay feed via "relay-loadmore", as ONLY_FOOD does in loadMoreOnlyFood.
-        val loadMoreSubId = if (_feedType.value == FeedType.RELAY) "relay-loadmore" else "loadmore"
+        // RELAY pages the isolated relay feed, as ONLY_FOOD does in loadMoreOnlyFood.
+        val pagesRelay = _feedType.value == FeedType.RELAY
+        val loadMoreSubId = if (pagesRelay) relayLoadMoreSubId else "loadmore"
         val job = scope.launch {
             val feedBefore = if (isRelayBackedFeed()) {
                 eventRepo.relayFeed.value.toList()
@@ -846,7 +863,7 @@ class FeedSubscriptionManager(
 
             isLoadingMore = false
         }
-        if (loadMoreSubId == "relay-loadmore") loadMoreJob = job
+        if (pagesRelay) loadMoreJob = job
     }
 
     private fun loadMoreOnlyFood() {
@@ -856,10 +873,12 @@ class FeedSubscriptionManager(
             val before = eventRepo.relayFeed.value.map { it.id }.toSet()
             val answered = onlyFoodPages.loadOlder(eventRepo::getOldestRelayFeedTimestamp) { until, since ->
                 val filter = Filter(kinds = ONLY_FOOD_KINDS, tTags = FoodHashtags.ALL, since = since, until = until, limit = 100)
-                postReader.read("relay-loadmore", ONLY_FOOD_RELAYS, listOf(filter))
-                    .also { delay(RELAY_FEED_SETTLE_MS) }
+                val subId = nextRelayLoadMoreSubId()
+                postReader.read(subId, ONLY_FOOD_RELAYS, listOf(filter)).also {
+                    delay(RELAY_FEED_SETTLE_MS)
+                    subManager.closeSubscription(subId)
+                }
             }
-            subManager.closeSubscription("relay-loadmore")
             val new = eventRepo.relayFeed.value.filter { it.id !in before }
             if (new.isNotEmpty()) subscribeEngagementForEvents(new)
             if (!answered) delay(3_000) // don't hammer relays that are down
@@ -867,13 +886,20 @@ class FeedSubscriptionManager(
         }
     }
 
+    /**
+     * Every page gets its own name. A relay can answer a page twice, and with one name for all
+     * of them a late second answer would end the next page early.
+     */
+    private fun nextRelayLoadMoreSubId(): String =
+        "$RELAY_LOAD_MORE-${++relayPage}".also { relayLoadMoreSubId = it }
+
     /** The feed on screen changes: an older page still on its way must not land in the next one. */
     private fun stopRelayLoadMore() {
         val job = loadMoreJob ?: return
         loadMoreJob = null
         if (!job.isActive) return
         job.cancel()
-        relayPool.closeOnAllRelays("relay-loadmore")
+        relayPool.closeOnAllRelays(relayLoadMoreSubId)
         isLoadingMore = false
     }
 
@@ -1387,31 +1413,31 @@ class FeedSubscriptionManager(
 
     private fun subscribeNotifEngagementInner(eventIds: List<String>) {
         val eventsByAuthor = mutableMapOf<String, MutableList<String>>()
-        for (id in eventIds) {
+        // Only the message relays, at the end, may be asked about a private reply.
+        val publicIds = eventRepo.withoutPrivate(eventIds)
+        for (id in publicIds) {
             val event = eventRepo.getEvent(id)
             val author = event?.pubkey ?: "fallback"
             eventsByAuthor.getOrPut(author) { mutableListOf() }.add(id)
         }
         val safetyNet = relayScoreBoard.getScoredRelays().take(5).map { it.url }
         val since = notifRepo.getLatestNotifTimestamp()?.let { it - 5 * 60 }
-        outboxRouter.subscribeEngagementByAuthors("engage-notif", eventsByAuthor, activeEngagementSubIds, safetyNet, since)
-
-        val zapSubId = "engage-notif-zap"
-        activeEngagementSubIds.add(zapSubId)
-        val zapFilters = eventIds.chunked(OutboxRouter.MAX_ETAGS_PER_FILTER).map { chunk ->
+        fun zapFilters(ids: List<String>) = ids.chunked(OutboxRouter.MAX_ETAGS_PER_FILTER).map { chunk ->
             Filter(kinds = listOf(9735), eTags = chunk, since = since)
         }
-        val zapMsg = if (zapFilters.size == 1) ClientMessage.req(zapSubId, zapFilters[0])
-        else ClientMessage.req(zapSubId, zapFilters)
-        relayPool.sendToReadRelays(zapMsg)
+        if (publicIds.isNotEmpty()) {
+            outboxRouter.subscribeEngagementByAuthors("engage-notif", eventsByAuthor, activeEngagementSubIds, safetyNet, since)
+
+            val zapSubId = "engage-notif-zap"
+            activeEngagementSubIds.add(zapSubId)
+            relayPool.sendToReadRelays(ClientMessage.req(zapSubId, zapFilters(publicIds)))
+        }
 
         // Also fetch private zap receipts from DM relays
         if (relayPool.hasDmRelays()) {
             val dmZapSubId = "engage-notif-zap-dm"
             activeEngagementSubIds.add(dmZapSubId)
-            val dmZapMsg = if (zapFilters.size == 1) ClientMessage.req(dmZapSubId, zapFilters[0])
-            else ClientMessage.req(dmZapSubId, zapFilters)
-            relayPool.sendToDmRelays(dmZapMsg)
+            relayPool.sendToDmRelays(ClientMessage.req(dmZapSubId, zapFilters(eventIds)))
         }
     }
 
@@ -1420,6 +1446,8 @@ class FeedSubscriptionManager(
         feedEoseJob?.cancel()
         viewportEngagementJob?.cancel()
         freshHooks?.reset()
+        movedToFreshLine.landed(null)
+        _feedType.value = FeedChoiceStore.fallback()
         mainFeedSuspended = false
         unsubscribeRelayFeed()
         relayPool.closeOnAllRelays(feedSubId)

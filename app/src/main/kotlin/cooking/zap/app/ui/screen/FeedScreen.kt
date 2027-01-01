@@ -88,6 +88,9 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import cooking.zap.app.ui.component.ReportedNotice
+import cooking.zap.app.ui.component.LocalReporter
+import cooking.zap.app.report.isIn
 import cooking.zap.app.nostr.FollowSet
 import cooking.zap.app.nostr.toNpub
 import cooking.zap.app.nostr.Nip10
@@ -296,7 +299,7 @@ fun FeedScreen(
     var showFeedTypeDropdown by remember { mutableStateOf(false) }
     var showSocialGraphDialog by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val userProfile = engagementVersions.profile.value.let { userPubkey?.let { pk -> viewModel.eventRepo.getProfileData(pk) } }
+    val userProfile = engagementVersions.profile.value.let { userPubkey?.let { pk -> viewModel.eventRepo.getProfileToShow(pk) } }
 
     val newNoteCount by viewModel.newNoteCount.collectAsState()
     val newNotesButtonHidden by viewModel.newNotesButtonHidden.collectAsState()
@@ -315,7 +318,7 @@ fun FeedScreen(
     var zapTargetEvent by remember { mutableStateOf<NostrEvent?>(null) }
     var zapPollTarget by remember { mutableStateOf<Pair<NostrEvent, Int>?>(null) }
     var zapAnimatingIds by remember { mutableStateOf(emptySet<String>()) }
-    var zapErrorMessage by remember { mutableStateOf<String?>(null) }
+    var voteLimitMessage by remember { mutableStateOf<String?>(null) }
     var showEmojiLibrary by remember { mutableStateOf(false) }
 
     val isWalletConnected = viewModel.activeWalletProvider.hasConnection()
@@ -390,14 +393,6 @@ fun FeedScreen(
             zapAnimatingIds = zapAnimatingIds - eventId
         }
     }
-
-    // Collect zap errors
-    LaunchedEffect(Unit) {
-        viewModel.zapError.collect { error ->
-            zapErrorMessage = error
-        }
-    }
-
 
     val isAtTop by remember(activeListState) {
         derivedStateOf {
@@ -578,7 +573,8 @@ fun FeedScreen(
                 viewModel.sendZap(event, amountMsats, message, isAnonymous, isPrivate)
             },
             onGoToWallet = onWallet,
-            canPrivateZap = userHasDmRelays && recipientHasDmRelays
+            canPrivateZap = userHasDmRelays && recipientHasDmRelays,
+            forcePrivate = zapTargetEvent?.let { viewModel.eventRepo.isPrivate(it) } == true
         )
     }
 
@@ -596,11 +592,11 @@ fun FeedScreen(
             onZap = { amountMsats, message, isAnonymous, _ ->
                 val sats = amountMsats / 1000
                 if (minSats != null && sats < minSats) {
-                    zapErrorMessage = "Minimum vote is $minSats sats"
+                    voteLimitMessage = "Minimum vote is $minSats sats"
                     return@ZapDialog
                 }
                 if (maxSats != null && sats > maxSats) {
-                    zapErrorMessage = "Maximum vote is $maxSats sats"
+                    voteLimitMessage = "Maximum vote is $maxSats sats"
                     return@ZapDialog
                 }
                 zapPollTarget = null
@@ -610,14 +606,15 @@ fun FeedScreen(
         )
     }
 
-    if (zapErrorMessage != null) {
+    // The amount is outside the poll's limits, so nothing was sent. A zap that failed is told by ZapFailureDialog.
+    if (voteLimitMessage != null) {
         AlertDialog(
-            onDismissRequest = { zapErrorMessage = null },
+            onDismissRequest = { voteLimitMessage = null },
             containerColor = MaterialTheme.colorScheme.surface,
             title = { Text(stringResource(R.string.zap_failed)) },
-            text = { Text(zapErrorMessage ?: "") },
+            text = { Text(voteLimitMessage ?: "") },
             confirmButton = {
-                TextButton(onClick = { zapErrorMessage = null }) { Text(stringResource(R.string.btn_ok)) }
+                TextButton(onClick = { voteLimitMessage = null }) { Text(stringResource(R.string.btn_ok)) }
             }
         )
     }
@@ -756,22 +753,24 @@ fun FeedScreen(
                                     onDismissRequest = { showFeedTypeDropdown = false },
                                     containerColor = MaterialTheme.colorScheme.surface
                                 ) {
-                                    DropdownMenuItem(
-                                        text = { Text(stringResource(R.string.tab_onlyfood)) },
-                                        onClick = {
-                                            showFeedTypeDropdown = false
-                                            viewModel.setFeedType(FeedType.ONLY_FOOD)
-                                            // WoT is on but the graph isn't ready (missing OR stale) → nudge
-                                            // the user to (re)compute it. WoT no-ops until then, so the feed
-                                            // still works; this matches the no-op condition (isNetworkReady).
-                                            if (onlyFoodWotEnabled && !viewModel.extendedNetworkRepo.isNetworkReady()) {
-                                                showSocialGraphDialog = true
-                                            }
-                                        },
-                                        trailingIcon = if (feedType == FeedType.ONLY_FOOD) {{
-                                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        }} else null
-                                    )
+                                    if (cooking.zap.app.FeatureFlags.ONLY_FOOD_ENABLED) {
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.tab_onlyfood)) },
+                                            onClick = {
+                                                showFeedTypeDropdown = false
+                                                viewModel.setFeedType(FeedType.ONLY_FOOD)
+                                                // WoT is on but the graph isn't ready (missing OR stale) → nudge
+                                                // the user to (re)compute it. WoT no-ops until then, so the feed
+                                                // still works; this matches the no-op condition (isNetworkReady).
+                                                if (onlyFoodWotEnabled && !viewModel.extendedNetworkRepo.isNetworkReady()) {
+                                                    showSocialGraphDialog = true
+                                                }
+                                            },
+                                            trailingIcon = if (feedType == FeedType.ONLY_FOOD) {{
+                                                Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            }} else null
+                                        )
+                                    }
                                     if (cooking.zap.app.FeatureFlags.FRESH_FEED_ENABLED) {
                                         DropdownMenuItem(
                                             text = { Text(stringResource(R.string.tab_fresh)) },
@@ -784,16 +783,18 @@ fun FeedScreen(
                                             }} else null
                                         )
                                     }
-                                    DropdownMenuItem(
-                                        text = { Text(stringResource(R.string.tab_for_you)) },
-                                        onClick = {
-                                            showFeedTypeDropdown = false
-                                            viewModel.setFeedType(FeedType.FOR_YOU)
-                                        },
-                                        trailingIcon = if (feedType == FeedType.FOR_YOU) {{
-                                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        }} else null
-                                    )
+                                    if (cooking.zap.app.FeatureFlags.FOR_YOU_FEED_ENABLED) {
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.tab_for_you)) },
+                                            onClick = {
+                                                showFeedTypeDropdown = false
+                                                viewModel.setFeedType(FeedType.FOR_YOU)
+                                            },
+                                            trailingIcon = if (feedType == FeedType.FOR_YOU) {{
+                                                Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            }} else null
+                                        )
+                                    }
                                     DropdownMenuItem(
                                         text = { Text(stringResource(R.string.tab_follows)) },
                                         onClick = {
@@ -832,16 +833,18 @@ fun FeedScreen(
                                             }} else null
                                         )
                                     }
-                                    DropdownMenuItem(
-                                        text = { Text(stringResource(R.string.tab_trending)) },
-                                        onClick = {
-                                            showFeedTypeDropdown = false
-                                            viewModel.setFeedType(FeedType.TRENDING)
-                                        },
-                                        trailingIcon = if (feedType == FeedType.TRENDING) {{
-                                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        }} else null
-                                    )
+                                    if (cooking.zap.app.FeatureFlags.TRENDING_FEED_ENABLED) {
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.tab_trending)) },
+                                            onClick = {
+                                                showFeedTypeDropdown = false
+                                                viewModel.setFeedType(FeedType.TRENDING)
+                                            },
+                                            trailingIcon = if (feedType == FeedType.TRENDING) {{
+                                                Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            }} else null
+                                        )
+                                    }
                                     DropdownMenuItem(
                                         text = { Text(stringResource(R.string.tab_relay)) },
                                         onClick = {
@@ -1090,6 +1093,8 @@ fun FeedScreen(
                     // Fresh draws its own states and list (FreshFeed.kt). Its state
                     // is collected only here, so no other feed observes it.
                     val freshState by viewModel.freshState.collectAsState()
+                    val movedLine = viewModel.feedSub.movedToFreshLine
+                    val movedFrom by movedLine.from.collectAsState()
                     FreshFeedBody(
                         state = freshState,
                         listState = freshListState,
@@ -1112,6 +1117,9 @@ fun FeedScreen(
                                 )
                             }
                         } else null,
+                        movedLine = movedFrom?.let { from ->
+                            { FreshMovedLine(from, onShown = movedLine::onScreen, onClose = movedLine::close) }
+                        },
                         post = feedRow,
                     )
                 } else if (feed.isEmpty()) {
@@ -1614,6 +1622,12 @@ private fun FeedArticleItem(
     onOpenEmojiLibrary: (() -> Unit)? = null,
     versions: EngagementVersions
 ) {
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    if (event.isIn(hiddenHere)) {
+        ReportedNotice()
+        return
+    }
+
     val title = remember(event) { event.tags.firstOrNull { it.size >= 2 && it[0] == "title" }?.get(1) }
     val summary = remember(event) { event.tags.firstOrNull { it.size >= 2 && it[0] == "summary" }?.get(1) }
     val image = remember(event) { event.tags.firstOrNull { it.size >= 2 && it[0] == "image" }?.get(1) }
@@ -1739,6 +1753,7 @@ private fun FeedArticleItem(
             // Action bar
             cooking.zap.app.ui.component.ActionBar(
                 onReply = onReply,
+                mayRepost = { !eventRepo.staysInPantry(event) },
                 onReact = onReact,
                 userReactionEmojis = userEmojis,
                 onRepost = onRepost,

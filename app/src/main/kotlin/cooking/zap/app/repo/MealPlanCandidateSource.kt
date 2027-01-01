@@ -6,6 +6,7 @@ import cooking.zap.app.mealplan.MealPlanGeneration
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Nip23RecipeFormat
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.nostr.RecipeDiscoveryHoldOut
 import cooking.zap.app.nostr.RecipeFormats
 import cooking.zap.app.nostr.RecipeParser
 import cooking.zap.app.relay.RelayConfig
@@ -39,6 +40,7 @@ class MealPlanCandidateSource(
     private val scope: CoroutineScope,
     private val processingContext: CoroutineContext = Dispatchers.Default,
     private val userReadRelaysProvider: () -> List<String> = { emptyList() },
+    private val isHeldOut: (String) -> Boolean = RecipeDiscoveryHoldOut::contains,
 ) {
     companion object {
         private const val TAG = "CheffyPlan"
@@ -75,7 +77,7 @@ class MealPlanCandidateSource(
                 ),
             )
         }
-        return found.copy(candidates = found.candidates.take(limit))
+        return found.take(limit)
     }
 
     /**
@@ -103,26 +105,30 @@ class MealPlanCandidateSource(
     }
 
     /**
-     * Dedicated explore query ([Nip23RecipeFormat.feedFilter], limit 150).
+     * Dedicated explore query ([Nip23RecipeFormat.feedFilter]): the newest 150 by
+     * accounts that aren't held out of discovery. Their recipes are still offered
+     * to someone who saved or wrote them.
      * Does **not** read [RecipeRepository.recipes] — that corpus is the live
      * feed window plus paging, not a stable Cheffy set.
      */
     private suspend fun loadExplore(): MealPlanCandidates.Discovery = loadWindow(
         cache = {
             eventRepo.eventPersistence
-                ?.getEventsByKind(RecipeParser.RECIPE_KIND, MealPlanCandidates.EXPLORE_LIMIT)
+                ?.getEventsByKind(RecipeParser.RECIPE_KIND, MealPlanCandidates.EXPLORE_FETCH_LIMIT)
                 .orEmpty()
         },
-        filters = listOf(Nip23RecipeFormat.feedFilter(MealPlanCandidates.EXPLORE_LIMIT)),
+        filters = listOf(Nip23RecipeFormat.feedFilter(MealPlanCandidates.EXPLORE_FETCH_LIMIT)),
         subPrefix = "cheffy-explore",
         cap = MealPlanCandidates.EXPLORE_LIMIT,
         authorGuard = null,
+        skipAuthor = isHeldOut,
     )
 
     /**
      * Saved lists currently in memory. With none there, asks
      * [RecipeBookmarkRepository.listsKnown] whether that's true, which never
-     * cancels an in-flight cookbook tab query. Login already paints them.
+     * cancels an in-flight cookbook tab query. Login already paints them, from the phone, so
+     * until a relay has answered too, the result can ask for them ([MealPlanCandidates.Discovery.askRelays]).
      *
      * Cache lookup is [RecipeRepository.findRecipeEventByCoordinate]: the
      * in-memory path already applies [RecipeFormats.forEvent] AND the deleted
@@ -130,11 +136,27 @@ class MealPlanCandidateSource(
      * We re-apply format + deleted + [HiddenRecipes] on every hit.
      */
     private suspend fun loadSaved(userPubkey: String): MealPlanCandidates.Discovery {
-        if (!bookmarkRepo.listsKnown(userPubkey.trim())) {
+        val author = userPubkey.trim()
+        if (!bookmarkRepo.listsKnown(author)) {
             return MealPlanCandidates.Discovery(emptyList(), incomplete = true)
         }
-        return MealPlanCandidates.resolveSaved(
-            lists = bookmarkRepo.lists.value,
+        val onlyFromPhone = !bookmarkRepo.haveListsAnswer(author)
+        val lists = bookmarkRepo.lists.value
+        val found = resolveSaved(lists)
+        if (!onlyFromPhone) return found
+        return found.copy(
+            askRelays = {
+                val answered = bookmarkRepo.listsAnswered(author)
+                val newest = bookmarkRepo.lists.value
+                val again = if (newest == lists) found else resolveSaved(newest)
+                again.copy(incomplete = again.incomplete || !answered)
+            },
+        )
+    }
+
+    private suspend fun resolveSaved(lists: List<RecipeBookmarkRepository.CookbookList>): MealPlanCandidates.Discovery =
+        MealPlanCandidates.resolveSaved(
+            lists = lists,
             cacheLookup = { kind, author, dTag ->
                 recipeRepo.findRecipeEventByCoordinate(kind, author, dTag)
             },
@@ -145,7 +167,6 @@ class MealPlanCandidateSource(
             timeoutMs = SAVED_TIMEOUT_MS,
             onDrop = { a -> Log.w(TAG, "Dropped unresolved saved coordinate $a") },
         )
-    }
 
     private suspend fun loadWindow(
         cache: () -> List<NostrEvent>,
@@ -153,10 +174,12 @@ class MealPlanCandidateSource(
         subPrefix: String,
         cap: Int,
         authorGuard: String?,
+        skipAuthor: (String) -> Boolean = { false },
     ): MealPlanCandidates.Discovery = withContext(processingContext) {
         val byA = LinkedHashMap<String, NostrEvent>()
         fun consider(event: NostrEvent) {
             if (authorGuard != null && event.pubkey != authorGuard) return
+            if (skipAuthor(event.pubkey)) return
             if (!isUsable(event)) return
             val key = MealPlanCandidates.coordinateFromEvent(event) ?: return
             val current = byA[key]
@@ -173,7 +196,7 @@ class MealPlanCandidateSource(
             relayPool.relayEvents.collect { relayEvent ->
                 if (relayEvent.subscriptionId != subId) return@collect
                 val event = relayEvent.event
-                if (!isUsable(event)) return@collect
+                if (!isUsable(event) || !event.verifySignature()) return@collect
                 eventRepo.cacheEvent(event)
                 consider(event)
             }

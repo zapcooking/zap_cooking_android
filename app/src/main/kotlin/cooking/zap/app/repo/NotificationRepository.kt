@@ -241,6 +241,10 @@ class NotificationRepository(
             }
         }
 
+        // Checked here, last, as it takes the longest. One without a signature is a private one the
+        // app opened itself.
+        if (event.sig.isNotEmpty() && seenEvents.get(event.id) == null && !event.verifySignature()) return
+
         synchronized(lock) {
             // Atomic check-then-put inside lock to prevent race when the same
             // event arrives from multiple relays concurrently (e.g. user-engage
@@ -585,7 +589,7 @@ class NotificationRepository(
                 timestamp = event.created_at,
                 emoji = emoji,
                 emojiUrl = flatEmojiUrl,
-                isPrivateReaction = eventRepo?.isPrivate(event.id) == true,
+                isPrivateReaction = eventRepo?.isPrivate(event) == true,
                 groupChatId = groupChatId
             ))
         }
@@ -739,7 +743,7 @@ class NotificationRepository(
                 referencedEventId = replyTarget,
                 timestamp = event.created_at,
                 replyEventId = event.id,
-                isPrivateReply = eventRepo?.isPrivate(event.id) == true,
+                isPrivateReply = eventRepo?.isPrivate(event) == true,
                 groupChatId = groupChatId
             ))
         }

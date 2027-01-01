@@ -97,6 +97,16 @@ class FreshCopyTest {
     }
 
     @Test
+    fun `the lines for a feed that is gone, the first approved word for word by Seth`() {
+        assertEquals("OnlyFood is now Fresh. Food posts from cooks our community knows.", string("feed_onlyfood_moved"))
+        assertEquals("Trending is no longer in the app, so we opened Fresh for you.", string("feed_trending_moved"))
+        // No tag text promises that a post will show in Fresh.
+        assertEquals("Add a food tag to help people find your post.", string("tag_row_hint"))
+        assertEquals("No food tag matches “%1\$s”. You can still type it in your post.", string("tag_picker_empty"))
+        assertEquals("Fresh leaves out posts with more than 5 tags.", string("tag_over_limit").replace("%1\$d", "5"))
+    }
+
+    @Test
     fun `the two strings iOS has no words for are the app's existing ones`() {
         // The pill's Close button and the failure's Retry button.
         assertEquals("Close", string("cd_close"))
@@ -119,6 +129,7 @@ class FreshCopyTest {
                 "fresh_new_since_last_visit", "fresh_new_posts", "fresh_caught_up_title", "fresh_caught_up_subtitle",
                 "fresh_recipes_heading", "fresh_empty_title", "fresh_empty_detail", "fresh_failure_title",
                 "fresh_failure_detail", "fresh_loading", "cd_close", "btn_retry",
+                "feed_onlyfood_moved", "feed_trending_moved",
             ),
             used,
         )

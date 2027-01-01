@@ -1,5 +1,6 @@
 package cooking.zap.app.nostr
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -147,6 +148,15 @@ object Nip17 {
     /** The seal is the only signed layer that names the sender, so its id and signature have to hold. */
     private fun isSoundSeal(seal: NostrEvent): Boolean = seal.kind == 13 && seal.verifySignature()
 
+    /** A private reply under a post, and one under a comment. This app only sends the first. */
+    val PRIVATE_REPLY_KINDS = setOf(1, Nip22.KIND_COMMENT)
+
+    /**
+     * Private items that are saved among the posts: those replies, and reactions to them. Every
+     * check for whether something saved is private uses this list.
+     */
+    val PRIVATE_POST_KINDS = PRIVATE_REPLY_KINDS + 7
+
     /**
      * Reads the rumor inside [seal]. The rumor isn't signed, so its author has to be the
      * seal's author (NIP-17). Null otherwise, and for kinds the app doesn't take.
@@ -154,8 +164,8 @@ object Nip17 {
     private fun openRumor(seal: NostrEvent, rumorJson: String): Rumor? {
         val rumorObj = json.parseToJsonElement(rumorJson).jsonObject
         if (rumorObj["pubkey"]?.jsonPrimitive?.content != seal.pubkey) return null
-        val kind = rumorObj["kind"]?.jsonPrimitive?.content?.toIntOrNull()
-        if (kind != 14 && kind != 7 && kind != 15 && kind != 1) return null
+        val kind = rumorObj["kind"]?.jsonPrimitive?.content?.toIntOrNull() ?: return null
+        if (kind != 14 && kind != 15 && kind !in PRIVATE_POST_KINDS) return null
 
         val tags = rumorObj["tags"]?.jsonArray?.map { tagArr ->
             tagArr.jsonArray.map { it.jsonPrimitive.content }
@@ -260,28 +270,65 @@ object Nip17 {
         return giftWrap
     }
 
+    /** How opening a gift wrap with a signer app went. */
+    sealed interface Opened {
+        data class Item(val rumor: Rumor) : Opened
+
+        /** It will never open: it's damaged, or fails the rules of [unwrapGiftWrap]. */
+        data object Unusable : Opened
+
+        /** The signer didn't open it, so it can be tried again. [sealJson] if it did open the first layer. */
+        data class NotAllowed(val sealJson: String?) : Opened
+
+        /** The signer tried and couldn't, perhaps only this time. Amber then answers with a sentence. */
+        data object Failed : Opened
+    }
+
     /**
-     * Unwrap a received gift wrap using a NostrSigner (for remote signer support).
-     * Uses signer.nip44Decrypt for both decrypt layers. Same rules as [unwrapGiftWrap].
+     * Open a received gift wrap with a signer app. Same rules as [unwrapGiftWrap].
+     *
+     * @param ask whether the signer may show its own screen. @param openedSeal from an earlier
+     * [Opened.NotAllowed], so the signer isn't asked for the first layer again.
      */
-    suspend fun unwrapGiftWrapRemote(signer: NostrSigner, giftWrap: NostrEvent): Rumor? {
-        if (giftWrap.kind != 1059) return null
+    suspend fun openWithSigner(signer: NostrSigner, giftWrap: NostrEvent, ask: Boolean, openedSeal: String? = null): Opened {
+        if (giftWrap.kind != 1059) return Opened.Unusable
 
+        suspend fun decrypt(text: String, peer: String): String? = try {
+            (if (ask) signer.nip44Decrypt(text, peer) else signer.nip44DecryptSilently(text, peer))?.takeIf { it.isNotBlank() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null // Refused, closed, or the signer app failed
+        }
+
+        val sealJson = openedSeal ?: decrypt(giftWrap.content, giftWrap.pubkey) ?: return Opened.NotAllowed(null)
+        if (!sealJson.trimStart().startsWith("{")) return Opened.Failed
+        val seal = try {
+            NostrEvent.fromJson(sealJson).takeIf { isSoundSeal(it) }
+        } catch (_: Exception) {
+            null
+        } ?: return Opened.Unusable
+        val rumorJson = decrypt(seal.content, seal.pubkey) ?: return Opened.NotAllowed(sealJson)
+        if (!rumorJson.trimStart().startsWith("{")) return Opened.Failed
         return try {
-            // Decrypt gift wrap → seal JSON
-            val sealJson = signer.nip44Decrypt(giftWrap.content, giftWrap.pubkey)
-
-            // Parse seal
-            val seal = NostrEvent.fromJson(sealJson)
-            if (!isSoundSeal(seal)) return null
-
-            // Decrypt seal → rumor JSON
-            val rumorJson = signer.nip44Decrypt(seal.content, seal.pubkey)
-
             openRumor(seal, rumorJson)
         } catch (_: Exception) {
             null
-        }
+        }?.let { Opened.Item(it) } ?: Opened.Unusable
+    }
+
+    /** Reads what [rumorToJson] wrote. */
+    fun rumorFromJson(text: String): Rumor? = try {
+        val saved = json.parseToJsonElement(text).jsonObject
+        Rumor(
+            pubkey = saved.getValue("pubkey").jsonPrimitive.content,
+            createdAt = saved.getValue("created_at").jsonPrimitive.content.toLong(),
+            kind = saved.getValue("kind").jsonPrimitive.content.toInt(),
+            content = saved.getValue("content").jsonPrimitive.content,
+            tags = saved.getValue("tags").jsonArray.map { tag -> tag.jsonArray.map { it.jsonPrimitive.content } },
+        )
+    } catch (_: Exception) {
+        null
     }
 
     /**
@@ -329,6 +376,10 @@ object Nip17 {
      * A reaction has an e-tag pointing to the target message and short emoji content.
      */
     fun isReaction(rumor: Rumor): Boolean = rumor.kind == 7
+
+    /** To a private reply under a post, and not to a message. */
+    fun isReactionToReply(rumor: Rumor): Boolean = isReaction(rumor) &&
+        rumor.tags.firstOrNull { it.size >= 2 && it[0] == "k" }?.get(1)?.toIntOrNull() in PRIVATE_REPLY_KINDS
 
     fun isFileMessage(rumor: Rumor): Boolean = rumor.kind == 15
 

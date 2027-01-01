@@ -1,5 +1,7 @@
 # Runs the hermetic JVM unit suite for both store flavors on every pull request.
-# No secrets, no signing, nothing is published. Live-network tests stay skipped
+# No secrets, no signing, no release. When tests fail, their reports can be
+# downloaded from the run for 7 days by anyone signed in to GitHub. Live-network
+# tests stay skipped
 # (they need ZAPCOOKING_SCHEDULE_LIVE / FRESH_RELAY_LIVE), and emulator tests
 # (app/src/androidTest) are not run here.
 name: Unit tests
@@ -39,9 +41,20 @@ jobs:
           java-version: '21'
           cache: gradle
       - name: Run the tests
+        id: tests
         run: ./gradlew --no-daemon --console=plain test${{ matrix.flavor }}DebugUnitTest
       - name: Count the tests
         # Also fails the job when there are no results, which Gradle can
         # report as a success.
         if: ${{ !cancelled() }}
         run: python3 .github/scripts/unit_test_summary.py test${{ matrix.flavor }}DebugUnitTest
+      # The XML names errors that the log leaves out, such as one that an earlier
+      # test left behind (#350). The attempt keeps a rerun from clashing with the
+      # first try.
+      - name: Keep the reports of failed tests
+        if: ${{ !cancelled() && steps.tests.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-${{ matrix.flavor }}-attempt-${{ github.run_attempt }}
+          path: app/build/test-results/test${{ matrix.flavor }}DebugUnitTest
+          retention-days: 7

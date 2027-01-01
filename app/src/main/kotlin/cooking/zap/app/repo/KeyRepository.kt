@@ -6,6 +6,9 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.Nip19
+import cooking.zap.app.nostr.Nip51
+import cooking.zap.app.nostr.Nip65
+import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.hexToByteArray
 import cooking.zap.app.nostr.toHex
 import cooking.zap.app.relay.RelayConfig
@@ -38,35 +41,25 @@ enum class SignUpExit {
     KEPT
 }
 
-/** Where the active account came from. See [KeyRepository.accountOrigin]. */
-enum class AccountOrigin {
-    /** Sign-up made its key a moment ago, and the app hasn't closed since. */
-    MADE_JUST_NOW,
-
-    /** Sign-up made its key on this phone, but it may have been used since. */
-    MADE_EARLIER,
-
-    /** Signed in, already set up, or no longer known to come from a sign-up. */
-    NOT_FROM_SIGN_UP
-}
-
 /**
  * Every account's private key lives in [encPrefs]. Nothing here clears that store as a whole:
  * a key is only ever removed by account, in [removeAccount].
  */
 class KeyRepository internal constructor(
     private val encPrefs: SharedPreferences,
-    /** Different each time the app starts. */
-    private val appRun: String = APP_RUN,
-    private val now: () -> Long = System::currentTimeMillis,
+    /** Names of the settings files on this phone, or null when they can't be listed. */
+    private val savedFiles: () -> List<String>? = { emptyList() },
     private val openPrefs: (String) -> SharedPreferences
 ) {
     constructor(context: Context) : this(
         openKeyStore(context),
-        openPrefs = { name -> context.getSharedPreferences(name, Context.MODE_PRIVATE) }
+        { java.io.File(context.applicationInfo.dataDir, "shared_prefs").list()?.toList() },
+        { name -> context.getSharedPreferences(name, Context.MODE_PRIVATE) }
     )
 
-    private var prefs: SharedPreferences = openPrefs(prefsName(getPubkeyHex()))
+    /** Whose settings [prefs] has. */
+    private var prefsOwner: String? = getPubkeyHex()
+    private var prefs: SharedPreferences = openPrefs(prefsName(prefsOwner))
 
     /** Removed with the account, so an account added again starts as a new sign-in. */
     private val feedChoice = FeedChoiceStore(openPrefs(FeedChoiceStore.PREFS_NAME))
@@ -131,6 +124,23 @@ class KeyRepository internal constructor(
     }
 
     fun getAccountList(): List<AccountInfo> = _accounts.value
+
+    /**
+     * Every other account that was ever used on this phone: the ones that are signed in, and the
+     * ones that left settings behind when they were removed. Null when that can't be told.
+     */
+    fun otherAccountsUsed(pubkeyHex: String): Set<String>? {
+        val left = savedFiles()?.mapNotNull { ACCOUNT_FILE.matchEntire(it)?.groupValues?.get(1) } ?: return null
+        return (loadAccountList().map { it.pubkeyHex } + left).toSet() - pubkeyHex
+    }
+
+    /** Whether what was saved for [pubkeyHex] before 1.10.2 has to be confirmed by their relays. */
+    fun mayBeAnothers(pubkeyHex: String): Boolean = otherAccountsUsed(pubkeyHex)?.isNotEmpty() ?: true
+
+    fun setAsideFile(pubkeyHex: String?): SharedPreferences = openPrefs(SetAsideFile.name(pubkeyHex))
+
+    /** Whether [pubkeyHex] is signed in on this phone, open or not. Read afresh: another instance may have logged it out. */
+    fun hasAccount(pubkeyHex: String): Boolean = loadAccountList().any { it.pubkeyHex == pubkeyHex }
 
     fun getAccountCount(): Int = _accounts.value.size
 
@@ -215,6 +225,7 @@ class KeyRepository internal constructor(
         editor.apply()
         _accounts.value = accounts
         feedChoice.forget(pubkeyHex)
+        MuteRepository.forget(pubkeyHex, openPrefs)
     }
 
     /**
@@ -242,23 +253,11 @@ class KeyRepository internal constructor(
             .forgetSignUp()
             .putString(SIGN_UP_PUBKEY, keypair.pubkey.toHex())
             .putString(SIGN_UP_PREVIOUS, previous)
-            .putString(SIGN_UP_RUN, appRun)
-            .putLong(SIGN_UP_AT, now())
             .apply()
     }
 
-    /**
-     * Whether [pubkeyHex] is the account of the sign-up in progress, and if so, how sure it is
-     * that nobody has used its key yet. Without a sign-up record it counts as someone's account.
-     */
-    fun accountOrigin(pubkeyHex: String): AccountOrigin {
-        if (encPrefs.getString(SIGN_UP_PUBKEY, null) != pubkeyHex || hasFinishedOnboarding(pubkeyHex)) {
-            return AccountOrigin.NOT_FROM_SIGN_UP
-        }
-        val age = now() - encPrefs.getLong(SIGN_UP_AT, 0L)
-        val justNow = encPrefs.getString(SIGN_UP_RUN, null) == appRun && age in 0..JUST_NOW_MS
-        return if (justNow) AccountOrigin.MADE_JUST_NOW else AccountOrigin.MADE_EARLIER
-    }
+    /** This app generated the active key, so nothing was published with it before its sign-up. */
+    fun isFromSignUp(): Boolean = getPubkeyHex().let { it != null && encPrefs.getString(SIGN_UP_PUBKEY, null) == it }
 
     /**
      * Keep the active key from now on, even if its onboarding is never finished. Called before
@@ -298,7 +297,6 @@ class KeyRepository internal constructor(
 
     private fun SharedPreferences.Editor.forgetSignUp(): SharedPreferences.Editor =
         remove(SIGN_UP_PUBKEY).remove(SIGN_UP_PREVIOUS).remove(SIGN_UP_KEPT)
-            .remove(SIGN_UP_RUN).remove(SIGN_UP_AT)
 
     fun updateAccountMetadata(pubkeyHex: String, displayName: String?, picture: String?) {
         val accounts = loadAccountList().toMutableList()
@@ -438,6 +436,7 @@ class KeyRepository internal constructor(
 
     fun reloadPrefs(pubkeyHex: String?) {
         prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
+        prefsOwner = pubkeyHex
         prefs = openPrefs(prefsName(pubkeyHex))
         prefs.registerOnSharedPreferenceChangeListener(prefsListener)
         _relays.value = loadRelays()
@@ -447,8 +446,89 @@ class KeyRepository internal constructor(
         prefs.edit().remove("local_relay").apply()
     }
 
+    /**
+     * Whether each saved relay list came from a checked event, and its date. Versions before
+     * this check saved the lists without a date, so only [OwnLists] may replace those.
+     */
+    private val relayListDates = mapOf(
+        10002 to "relays", Nip51.KIND_DM_RELAYS to "dm_relays",
+        Nip51.KIND_SEARCH_RELAYS to "search_relays", Nip51.KIND_BLOCKED_RELAYS to "blocked_relays",
+    ).mapValues { (_, key) -> CheckedDate({ prefs }, "${key}_updated", listOf(key)) { setAsideFile(prefsOwner) } }
+
+    fun relayListDate(kind: Int): CheckedDate = relayListDates.getValue(kind)
+
+    /**
+     * The member's saved inbox list is there and empty. That's a choice, not a missing list,
+     * also when an older version saved it without a check.
+     */
+    fun hasEmptiedInboxes(): Boolean = prefs.getString("dm_relays", null) == "[]"
+
+    /**
+     * Save one of the member's relay lists.
+     * @param event checked by the caller. @param certain see [CheckedDate.accepts].
+     * @return false when it isn't used.
+     */
+    @Synchronized
+    fun saveRelayList(event: NostrEvent, certain: Boolean = false): Boolean {
+        val date = relayListDates[event.kind] ?: return false
+        if (!date.accepts(event.created_at, certain)) return false
+        if (event.kind == 10002) {
+            // A list without relays would leave the app with none, so it's never used.
+            val relays = Nip65.parseRelayList(event).ifEmpty {
+                // A list saved before 1.10.2 isn't used instead of this one: the defaults are.
+                val owner = prefsOwner
+                if (certain && date.isOld && owner != null && mayBeAnothers(owner)) {
+                    if (setRelayListAside(10002) == SetAside.FAILED) return false
+                    saveRelays(RelayConfig.DEFAULTS)
+                }
+                if (certain) date.save(prefs.edit(), event.created_at).apply()
+                return false
+            }
+            // Whether to log in to a relay is set here and isn't in the list.
+            val before = loadRelays().associateBy { it.url }
+            val kept = relays.map { relay -> before[relay.url]?.let { relay.copy(auth = it.auth) } ?: relay }
+            date.save(prefs.edit(), event.created_at).putString("relays", json.encodeToString(kept)).apply()
+            _relays.value = kept
+            return true
+        }
+        val urls = Nip51.parseRelaySet(event)
+        val editor = date.save(prefs.edit(), event.created_at)
+        when (event.kind) {
+            Nip51.KIND_DM_RELAYS -> editor.putString("dm_relays", json.encodeToString(urls))
+            Nip51.KIND_SEARCH_RELAYS -> editor.putString("search_relays", json.encodeToString(urls))
+            else -> editor.putString("blocked_relays", json.encodeToString(urls))
+        }
+        editor.apply()
+        when (event.kind) {
+            Nip51.KIND_DM_RELAYS -> _dmRelays.value = urls
+            Nip51.KIND_SEARCH_RELAYS -> _searchRelays.value = urls
+            else -> _blockedRelays.value = urls
+        }
+        return true
+    }
+
+    /** Stop using a relay list saved before 1.10.2, and keep it apart. */
+    @Synchronized
+    fun setRelayListAside(kind: Int): SetAside {
+        val date = relayListDates.getValue(kind)
+        val hadSome = when (kind) {
+            10002 -> _relays.value.map { it.url }.toSet() != RelayConfig.DEFAULTS.map { it.url }.toSet()
+            Nip51.KIND_DM_RELAYS -> _dmRelays.value.isNotEmpty()
+            Nip51.KIND_SEARCH_RELAYS -> _searchRelays.value.isNotEmpty()
+            else -> _blockedRelays.value.isNotEmpty()
+        }
+        if (!date.setAside()) return SetAside.FAILED
+        when (kind) {
+            10002 -> _relays.value = loadRelays()
+            Nip51.KIND_DM_RELAYS -> _dmRelays.value = emptyList()
+            Nip51.KIND_SEARCH_RELAYS -> _searchRelays.value = emptyList()
+            else -> _blockedRelays.value = emptyList()
+        }
+        return if (hadSome) SetAside.KEPT else SetAside.EMPTY
+    }
+
     fun saveRelays(relays: List<RelayConfig>) {
-        prefs.edit().putString("relays", json.encodeToString(relays)).apply()
+        relayListDate(10002).note(prefs.edit()).putString("relays", json.encodeToString(relays)).apply()
         _relays.value = relays
     }
 
@@ -464,7 +544,7 @@ class KeyRepository internal constructor(
     }
 
     fun saveDmRelays(urls: List<String>) {
-        prefs.edit().putString("dm_relays", json.encodeToString(urls)).apply()
+        relayListDate(Nip51.KIND_DM_RELAYS).note(prefs.edit()).putString("dm_relays", json.encodeToString(urls)).apply()
         _dmRelays.value = urls
     }
 
@@ -476,7 +556,7 @@ class KeyRepository internal constructor(
     }
 
     fun saveSearchRelays(urls: List<String>) {
-        prefs.edit().putString("search_relays", json.encodeToString(urls)).apply()
+        relayListDate(Nip51.KIND_SEARCH_RELAYS).note(prefs.edit()).putString("search_relays", json.encodeToString(urls)).apply()
         _searchRelays.value = urls
     }
 
@@ -488,7 +568,7 @@ class KeyRepository internal constructor(
     }
 
     fun saveBlockedRelays(urls: List<String>) {
-        prefs.edit().putString("blocked_relays", json.encodeToString(urls)).apply()
+        relayListDate(Nip51.KIND_BLOCKED_RELAYS).note(prefs.edit()).putString("blocked_relays", json.encodeToString(urls)).apply()
         _blockedRelays.value = urls
     }
 
@@ -524,14 +604,9 @@ class KeyRepository internal constructor(
     companion object {
         private const val SIGN_UP_PUBKEY = "sign_up_pubkey"
         private const val SIGN_UP_PREVIOUS = "sign_up_previous_pubkey"
+        /** A file an account leaves behind. Nothing deletes these when the account is removed. */
+        private val ACCOUNT_FILE = Regex("(?:wisp_prefs|group_rooms)_([0-9a-f]{64})\\.xml")
         private const val SIGN_UP_KEPT = "sign_up_key_kept"
-        private const val SIGN_UP_RUN = "sign_up_app_run"
-        private const val SIGN_UP_AT = "sign_up_at"
-
-        private val APP_RUN = java.util.UUID.randomUUID().toString()
-
-        /** Long enough to back up a key and fill in a profile. */
-        private const val JUST_NOW_MS = 60 * 60 * 1000L
 
         private fun openKeyStore(context: Context): SharedPreferences = EncryptedSharedPreferences.create(
             context,

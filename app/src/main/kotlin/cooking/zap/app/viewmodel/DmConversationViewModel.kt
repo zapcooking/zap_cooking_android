@@ -20,7 +20,6 @@ import cooking.zap.app.nostr.Nip17
 import cooking.zap.app.nostr.Nip19
 import cooking.zap.app.nostr.Nip51
 import cooking.zap.app.nostr.NostrSigner
-import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.nostr.hexToByteArray
 import cooking.zap.app.nostr.toHex
 import cooking.zap.app.relay.RelayConfig
@@ -52,6 +51,23 @@ data class PeerDeliveryRelays(
     val source: DeliveryRelaySource = DeliveryRelaySource.DM_RELAYS
 )
 
+/** A name for a request about private things. It holds no part of an id or a pubkey. */
+internal fun privateSubId(): String = "zap-rcpt-dm-" + java.util.UUID.randomUUID().toString().take(12)
+
+/**
+ * Asks for the zap receipts (kind 9735) of [messages], to show them again after a restart. Only
+ * our inbox relays are asked.
+ */
+internal suspend fun RelayPool.askForDmZapReceipts(messages: List<DmMessage>, openMs: Long = 8000) {
+    val rumorIds = messages.mapNotNull { it.rumorId.ifEmpty { null } }
+    if (rumorIds.isEmpty() || !hasDmRelays()) return
+    val subId = privateSubId()
+    sendToDmRelays(ClientMessage.req(subId, Filter(kinds = listOf(9735), eTags = rumorIds)))
+    // Close after a short window: results arrive via EventRouter's zap-rcpt-* handler
+    delay(openMs)
+    closeOnAllRelays(subId)
+}
+
 class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
     private val keyRepo = KeyRepository(app)
     private val blossomRepo = BlossomRepository(app, keyRepo.getPubkeyHex())
@@ -80,12 +96,6 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _userDmRelays = MutableStateFlow<List<String>>(emptyList())
     val userDmRelays: StateFlow<List<String>> = _userDmRelays
-
-    private val _decrypting = MutableStateFlow(false)
-    val decrypting: StateFlow<Boolean> = _decrypting
-
-    private val _pendingDecryptCount = MutableStateFlow(0)
-    val pendingDecryptCount: StateFlow<Int> = _pendingDecryptCount
 
     private val _miningStatus = MutableStateFlow<PowStatus>(PowStatus.Idle)
     val miningStatus: StateFlow<PowStatus> = _miningStatus
@@ -189,103 +199,10 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        // Mirror the repo's decrypting/pending state for the UI
-        viewModelScope.launch {
-            dmRepository.decrypting.collect { _decrypting.value = it }
-        }
-        viewModelScope.launch {
-            dmRepository.pendingDecryptCount.collect { _pendingDecryptCount.value = it }
-        }
-
         // Fetch historical zap receipts for messages already in this conversation
         if (relayPool != null) {
             viewModelScope.launch {
-                fetchDmZapReceipts(relayPool)
-            }
-        }
-    }
-
-    /**
-     * Query relays for 9735 zap receipts targeting any known rumorId in this conversation.
-     * Runs once on open to restore badges from previous sessions.
-     */
-    private suspend fun fetchDmZapReceipts(relayPool: RelayPool) {
-        val rumorIds = _messages.value.mapNotNull { it.rumorId.ifEmpty { null } }
-        if (rumorIds.isEmpty()) return
-        val subId = "zap-rcpt-dm-${conversationKey.take(16)}"
-        val filter = Filter(kinds = listOf(9735), eTags = rumorIds)
-        val msg = ClientMessage.req(subId, filter)
-        relayPool.sendToReadRelays(msg)
-        if (relayPool.hasDmRelays()) relayPool.sendToDmRelays(msg)
-        // Close after a short window — results arrive via EventRouter's zap-rcpt-* handler
-        delay(8000)
-        relayPool.closeOnAllRelays(subId)
-    }
-
-    /**
-     * Decrypt pending gift wraps using the remote signer.
-     * Shares the same pending queue as DmListViewModel — both screens can drive
-     * decryption and progress is visible from either.
-     */
-    fun decryptPending(signer: NostrSigner, muteRepo: MuteRepository? = null) {
-        val repo = dmRepo ?: return
-        val myPubkey = signer.pubkeyHex
-
-        viewModelScope.launch(Dispatchers.Default) {
-            if (repo.pendingDecryptCount.value == 0) return@launch
-
-            repo.markDecryptingStart()
-            try {
-                while (true) {
-                    val wrap = repo.takeNextPendingGiftWrap() ?: break
-                    try {
-                        val rumor = Nip17.unwrapGiftWrapRemote(signer, wrap.event) ?: continue
-
-                        if (Nip17.isReaction(rumor)) {
-                            val targetId = rumor.tags.firstOrNull { it.size >= 2 && it[0] == "e" }?.get(1)
-                                ?: continue
-                            val pList = Nip17.getConversationParticipants(rumor, myPubkey)
-                            val convKey = DmRepository.conversationKey(pList + myPubkey)
-                            val emojiContent = rumor.content.trim()
-                            val emojiUrl = if (emojiContent.startsWith(":") && emojiContent.endsWith(":")) {
-                                cooking.zap.app.nostr.Nip30.parseEmojiTags(rumor.tags)[emojiContent.removeSurrounding(":")]
-                            } else null
-                            repo.addReaction(convKey, targetId, DmReaction(rumor.pubkey, emojiContent, rumor.createdAt, emojiUrl))
-                            continue
-                        }
-
-                        val pList = Nip17.getConversationParticipants(rumor, myPubkey)
-                        if (pList.any { muteRepo?.isBlocked(it) == true }) continue
-
-                        val convKey = DmRepository.conversationKey(pList + myPubkey)
-                        val replyToId = rumor.tags.firstOrNull { it.size >= 2 && it[0] == "e" && it.any { v -> v == "reply" } }?.get(1)
-                        val rumorId = Nip17.computeRumorId(rumor)
-                        val emojiMap = cooking.zap.app.nostr.Nip30.parseEmojiTags(rumor.tags)
-                        val fileMetadata = if (Nip17.isFileMessage(rumor)) {
-                            cooking.zap.app.nostr.EncryptedMedia.parseKind15Tags(rumor.tags, rumor.content)
-                        } else null
-                        val msg = DmMessage(
-                            id = "${wrap.event.id}:${rumor.createdAt}",
-                            senderPubkey = rumor.pubkey,
-                            content = rumor.content,
-                            createdAt = rumor.createdAt,
-                            giftWrapId = wrap.event.id,
-                            relayUrls = if (wrap.relayUrl.isNotEmpty()) setOf(wrap.relayUrl) else emptySet(),
-                            rumorId = rumorId,
-                            replyToId = replyToId,
-                            participants = pList,
-                            emojiMap = emojiMap,
-                            encryptedFileMetadata = fileMetadata,
-                            debugGiftWrapJson = wrap.event.toJson(),
-                            debugRumorJson = Nip17.rumorToJson(rumor)
-                        )
-                        repo.addMessage(msg, convKey)
-                    } catch (_: Exception) {
-                        // Individual wrap failed, continue with the rest
-                    }
-                }
-            } finally {
-                repo.markDecryptingEnd()
+                relayPool.askForDmZapReceipts(_messages.value)
             }
         }
     }

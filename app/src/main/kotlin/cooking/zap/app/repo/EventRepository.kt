@@ -6,6 +6,7 @@ import cooking.zap.app.fresh.FeedRelay
 import cooking.zap.app.nostr.FoodHashtags
 import cooking.zap.app.nostr.Nip09
 import cooking.zap.app.nostr.Nip10
+import cooking.zap.app.nostr.Nip17
 import cooking.zap.app.nostr.Nip22
 import cooking.zap.app.nostr.Nip30
 import cooking.zap.app.nostr.Bolt11
@@ -13,9 +14,9 @@ import cooking.zap.app.nostr.Nip57
 import cooking.zap.app.nostr.Nip69
 import cooking.zap.app.nostr.Nip88
 import cooking.zap.app.nostr.NostrEvent
-import cooking.zap.app.nostr.NostrEvent.Companion.fromJson
 import cooking.zap.app.nostr.ProfileData
 import cooking.zap.app.nostr.RecipeDeletion
+import cooking.zap.app.nostr.RepostedPost
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -28,6 +29,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import cooking.zap.app.db.EventPersistence
+import cooking.zap.app.db.isReplacedBy
 import java.util.concurrent.ConcurrentHashMap
 
 data class ZapDetail(
@@ -37,6 +39,23 @@ data class ZapDetail(
     val isPrivate: Boolean = false,
     val receiptEventId: String? = null
 )
+
+/** One day: how far ahead of this phone's clock an event's date can still be a wrong clock. */
+internal const val MAX_AHEAD_SECONDS = 24L * 60 * 60
+
+/**
+ * A note, comment or reaction without a signature. Only what this app takes out of a gift wrap is kept
+ * like that: [cooking.zap.app.relay.EventCopies] drops unsigned events from relays, and everything
+ * the app publishes, schedules or saves as a draft is signed first.
+ */
+internal fun NostrEvent.isUnsignedPrivate(): Boolean = sig.isEmpty() && kind in Nip17.PRIVATE_POST_KINDS
+
+/** [EventRepository.isPrivate] for places that may have no repository. */
+internal fun EventRepository?.holdsPrivately(event: NostrEvent): Boolean =
+    this?.isPrivate(event) ?: event.isUnsignedPrivate()
+
+/** Notes, photos and videos, polls and articles. */
+private val FEED_POST_KINDS = setOf(1, 20, 21, 22, Nip88.KIND_POLL, Nip69.KIND_ZAP_POLL, 30023)
 
 class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: MuteRepository? = null, val relayHintStore: RelayHintStore? = null) {
     var metadataFetcher: MetadataFetcher? = null
@@ -52,12 +71,70 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     private val seenEventIds = ConcurrentHashMap.newKeySet<String>()  // thread-safe dedup that doesn't evict
 
     // NIP-17 private events: event IDs (= rumor IDs) of any rumor we materialised from a gift wrap
-    // (kind 1 private replies and kind 7 private reactions today). Screens read this to show a lock
+    // (see [Nip17.PRIVATE_POST_KINDS]). Screens read this to show a lock
     // indicator and to route follow-on actions (e.g. zaps) through the private pipeline.
     private val privateEventIds = ConcurrentHashMap.newKeySet<String>()
 
-    fun markPrivate(eventId: String) { privateEventIds.add(eventId) }
-    fun isPrivate(eventId: String): Boolean = eventId in privateEventIds
+    /** Set by the app. Without it, as in a test of something else, every account sees all. */
+    var privatePosts: PrivatePostAccounts? = null
+
+    /** @param account who sent or received it. */
+    fun markPrivate(eventId: String, account: String) {
+        privateEventIds.add(eventId)
+        privatePosts?.add(eventId, account)
+    }
+
+    /** A private reply or reaction of another account on this phone. */
+    private fun isOfAnotherAccount(event: NostrEvent): Boolean = privatePosts?.mayShow(event) == false
+
+    /**
+     * Whether [event] came out of a gift wrap. Then it, and what names it, stays private.
+     *
+     * The event itself says it too, also after a restart and under another account: see
+     * [isUnsignedPrivate].
+     * The target of a restored draft is only a stand-in with an id (no date, never signed, public
+     * or not), so what is saved under that id decides.
+     */
+    fun isPrivate(event: NostrEvent): Boolean =
+        event.id in privateEventIds ||
+            if (event.created_at == 0L) isPrivate(event.id) else event.isUnsignedPrivate()
+
+    /** For when there is only an id. May read the saved events: prefer the one above. */
+    fun isPrivate(eventId: String): Boolean = eventId in privateEventIds ||
+        isDeletedHere(eventId) ||
+        // Not getEvent: it doesn't give the private posts of another account.
+        (eventCache[eventId]?.isUnsignedPrivate() ?: eventPersistence?.isUnsignedPrivate(eventId)) == true
+
+    /** Told by the relay pool where each post came from. */
+    val pantryPosts = PantryPosts()
+
+    /** [event] was only seen in the Pantry, so it isn't reposted or broadcast. */
+    fun staysInPantry(event: NostrEvent): Boolean = pantryPosts.holds(event.id)
+
+    /** For a post that wasn't saved when it came: whether it was deleted or muted since. */
+    fun mayBeSavedLater(event: NostrEvent): Boolean =
+        deletedEventsRepo?.isEventDeleted(event) != true &&
+            muteRepo?.isBlocked(event.pubkey) != true &&
+            muteRepo?.containsMutedWord(event.content) != true &&
+            muteRepo?.isThreadMuted(Nip22.rootEventId(event) ?: Nip10.getRootId(event) ?: Nip10.getReplyTarget(event) ?: event.id) != true &&
+            event.created_at <= System.currentTimeMillis() / 1000 + 30
+
+    /** The [ids] that may be in a request to a public relay. */
+    fun withoutPrivate(ids: Collection<String>): List<String> = ids.filterNot { isPrivate(it) }
+
+    /** A private reply the member removed from this phone, see [deleteFromPhone]. */
+    private fun isDeletedHere(eventId: String): Boolean = deletedEventsRepo?.isDeletedHere(eventId) == true
+
+    /**
+     * Remove a private reply from this phone, and tell nobody: a public deletion would name it.
+     * It stays away after a restart and when the message relay sends it again. That relay still
+     * has it, and so does the other person.
+     */
+    fun deleteFromPhone(eventId: String) {
+        deletedEventsRepo?.markDeletedHere(eventId)
+        removeEvent(eventId)
+        eventPersistence?.removeEvent(eventId)
+    }
 
     /** Emits event IDs that were removed (e.g. via NIP-09 deletion). Screens like ThreadScreen
      *  observe this to prune their local state when a deletion arrives on any subscription. */
@@ -184,6 +261,9 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     // of an endless loading spinner (the event is never cached, so getEvent stays
     // null forever). Bounded LRU; cleared on reset().
     private val blockedQuoteAuthors = LruCache<String, String>(500)
+    /** Copies that failed the signature check, as id and signature. One can still be on its way here
+     *  after [removeBadCopy]. The genuine event can have both too, so [isKnownBad] checks what matches. */
+    private val badCopies = LruCache<String, Boolean>(4_096)
     // Quote ids actively being fetched — only bump quotedEventVersion for these
     // so blocked events from the general feed don't trigger quote recompositions.
     private val pendingQuoteRequests = LruCache<String, Boolean>(500)
@@ -394,8 +474,17 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         if (event.kind in intArrayOf(20, 21, 22)) {
             Log.d("GALLERY", "[EventRepo] addEvent kind=${event.kind} id=${event.id.take(12)} pubkey=${event.pubkey.take(8)} alreadySeen=${event.id in seenEventIds}")
         }
+        if (isKnownBad(event)) return
+        // Sent just before the member opened another account.
+        if (isOfAnotherAccount(event)) {
+            eventPersistence?.persistEvent(event)
+            return
+        }
+        replaceBadCopy(event)
+        // Reject future-dated notes (30s grace for clock skew). Not marked as seen: it's fine later.
+        if (event.created_at > System.currentTimeMillis() / 1000 + 30) return
         if (!seenEventIds.add(event.id)) return  // atomic dedup across all relay threads
-        if (event.created_at > System.currentTimeMillis() / 1000 + 30) return  // reject future-dated notes (30s grace for clock skew)
+        if (isHeldPrivately(event)) return
         if (muteRepo?.isBlocked(event.pubkey) == true) {
             // Record id→author so quoted-note UI can show a "muted user" placeholder
             // rather than spin forever on an event we'll never cache. Only bump the
@@ -411,7 +500,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
             val threadRoot = Nip22.rootEventId(event) ?: Nip10.getRootId(event) ?: Nip10.getReplyTarget(event) ?: event.id
             if (muteRepo?.isThreadMuted(threadRoot) == true) return
         }
-        if (deletedEventsRepo?.isDeleted(event.id) == true) return
+        if (deletedEventsRepo?.isDeletedOrReported(event) == true) return
         if (isWotFiltered(event.pubkey, event.kind)) return
         // Track liveness: only count followed authors with recent active-content kinds,
         // so historical fetches, profile metadata, and strangers don't inflate the online count.
@@ -430,7 +519,8 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         if (event.kind != 7 && event.kind != 6 && event.kind != Nip88.KIND_POLL_RESPONSE) {
             eventCache[event.id] = event
         }
-        eventPersistence?.persistEvent(event)
+        if (isKnownBad(event)) return removeBadCopy(event) // the check failed just now
+        save(event)
         relayHintStore?.extractHintsFromTags(event)
 
         when (event.kind) {
@@ -468,64 +558,56 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
                 binaryInsert(event, fromFeed = true)
             }
             6 -> {
-                // Repost: parse embedded event from content and insert it into the feed
-                if (event.content.isNotBlank()) {
-                    try {
-                        val inner = fromJson(event.content)
-                        if (muteRepo?.isBlocked(inner.pubkey) == true) return
-                        if (muteRepo?.containsMutedWord(inner.content) == true) return
-                        if (isWotFiltered(event.pubkey, 6) && isWotFiltered(inner.pubkey, 1)) return
-                        val authors = repostAuthors.get(inner.id)
-                            ?: ConcurrentHashMap.newKeySet<String>().also { repostAuthors.put(inner.id, it) }
-                        authors.add(event.pubkey)
-                        // Auto-mark if this is the current user's repost
-                        if (event.pubkey == currentUserPubkey) {
-                            userReposts.put(inner.id, true)
+                // Repost: insert the post it's about into the feed
+                val inner = repostedPost(event) ?: return
+                if (!mayShow(inner)) return
+                if (isWotFiltered(event.pubkey, 6) && isWotFiltered(inner.pubkey, 1)) return
+                countRepost(event, inner)
+                if (!isFeedPost(inner)) return
+                val isReply = Nip10.isReply(inner)
+                // Only bump feed sort time if the reposter is a followed author.
+                // Engagement subscriptions bring in reposts from anyone — non-followed
+                // reposters should update counts but not re-sort the feed.
+                val filter = _authorFilter.value
+                val reposterIsFollowed = filter == null || event.pubkey in filter
+                val bringsIn = reposterIsFollowed && event.pubkey != currentUserPubkey
+                if (!bringsIn && inner.id !in seenEventIds && isOnPhone(inner.id)) {
+                    // Another screen read it, and the feed hasn't had it. At its own date it could
+                    // be far below the rest, and "load more" would go on from there. The feed can
+                    // still get the post itself, so it isn't marked as seen.
+                } else if (seenEventIds.add(inner.id)) {
+                    eventCache[inner.id] = inner
+                    if (!isReply) {
+                        if (reposterIsFollowed) {
+                            feedSortTime.put(inner.id, event.created_at)
                         }
-                        repostDirty = true
-                        markVersionDirty()
-                        val isReply = Nip10.isReply(inner)
-                        // Only bump feed sort time if the reposter is a followed author.
-                        // Engagement subscriptions bring in reposts from anyone — non-followed
-                        // reposters should update counts but not re-sort the feed.
-                        val filter = _authorFilter.value
-                        val reposterIsFollowed = filter == null || event.pubkey in filter
-                        if (seenEventIds.add(inner.id)) {
-                            eventCache[inner.id] = inner
-                            if (!isReply) {
-                                if (reposterIsFollowed) {
-                                    feedSortTime.put(inner.id, event.created_at)
-                                }
-                                val sortTime = if (reposterIsFollowed) event.created_at else inner.created_at
-                                binaryInsert(inner, sortTime = sortTime, fromFeed = true)
-                            }
-                        } else if (!isReply && reposterIsFollowed && event.pubkey != currentUserPubkey) {
-                            // Already seen — update sort time if repost is newer so it surfaces to top
-                            // Skip re-sort for the user's own reposts to avoid jarring viewport jumps
-                            val prevTime = feedSortTime.get(inner.id) ?: inner.created_at
-                            if (event.created_at > prevTime) {
-                                feedSortTime.put(inner.id, event.created_at)
-                                synchronized(feedList) {
-                                    val idx = feedList.indexOfFirst { it.id == inner.id }
-                                    if (idx >= 0) {
-                                        feedList.removeAt(idx)
-                                        feedIds.remove(inner.id)
-                                    }
-                                }
-                                binaryInsert(inner, sortTime = event.created_at, fromFeed = true)
+                        val sortTime = if (reposterIsFollowed) event.created_at else inner.created_at
+                        binaryInsert(inner, sortTime = sortTime, fromFeed = true)
+                    }
+                } else if (!isReply && bringsIn) {
+                    // Already seen — update sort time if repost is newer so it surfaces to top
+                    // Skip re-sort for the user's own reposts to avoid jarring viewport jumps
+                    val prevTime = feedSortTime.get(inner.id) ?: inner.created_at
+                    if (event.created_at > prevTime) {
+                        feedSortTime.put(inner.id, event.created_at)
+                        synchronized(feedList) {
+                            val idx = feedList.indexOfFirst { it.id == inner.id }
+                            if (idx >= 0) {
+                                feedList.removeAt(idx)
+                                feedIds.remove(inner.id)
                             }
                         }
-                    } catch (_: Exception) {}
+                        binaryInsert(inner, sortTime = event.created_at, fromFeed = true)
+                    }
                 }
             }
             5 -> {
+                // Kept with the signer, also for a post that isn't here yet: only its author
+                // can delete it, and that is asked when the post is looked up.
                 val deletedIds = Nip09.getDeletedEventIds(event)
+                deletedEventsRepo?.markDeleted(deletedIds, event.pubkey)
                 for (id in deletedIds) {
-                    val target = eventCache[id]
-                    if (target == null || target.pubkey == event.pubkey) {
-                        deletedEventsRepo?.markDeleted(id)
-                        removeEvent(id)
-                    }
+                    if (eventCache[id]?.pubkey == event.pubkey) removeEvent(id)
                 }
                 // NIP-09 also allows deleting addressable events via "a" tags. Only honor
                 // coords whose embedded pubkey matches the deletion event author.
@@ -587,6 +669,60 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
                 }
             }
         }
+    }
+
+    // ---- reposts ----
+
+    /**
+     * The post that [repost] is about: the copy inside when its author signed it, or else the
+     * one already on this phone, checked the same way. Null when there is neither, and then the
+     * repost isn't shown and doesn't count. Null too for one this phone holds as private: that
+     * stays as it is, and out of every feed.
+     */
+    fun repostedPost(repost: NostrEvent): NostrEvent? {
+        val copy = RepostedPost.copy(repost)
+        val id = copy?.id ?: RepostedPost.namedId(repost) ?: return null
+        copy?.let(::replaceBadCopy)
+        if (isPrivate(id)) return null
+        return copy ?: (eventCache[id] ?: eventPersistence?.getEvent(id))?.takeIf { it.verifySignature() }
+    }
+
+    /**
+     * Whether [event] is a signed copy of a private reply or reaction this phone holds. That stays as
+     * it came, and out of every feed. Doesn't look at the saved ones, as this is asked for every post.
+     */
+    private fun isHeldPrivately(event: NostrEvent): Boolean = event.sig.isNotEmpty() &&
+        (event.id in privateEventIds || eventCache[event.id]?.isUnsignedPrivate() == true)
+
+    private fun isOnPhone(id: String) = eventCache.containsKey(id) || eventPersistence?.hasEvent(id) == true
+
+    /** Whether [post] isn't dated ahead, or deleted by its author. */
+    fun isCurrent(post: NostrEvent): Boolean =
+        post.created_at <= System.currentTimeMillis() / 1000 + 30 &&
+            deletedEventsRepo?.isEventDeleted(post) != true && !RecipeDeletion.isBlankedReplacement(post)
+
+    /**
+     * Whether a reposted [post] may be shown to the member. It didn't come from a relay by itself,
+     * so nothing has asked this before.
+     */
+    fun mayShow(post: NostrEvent): Boolean {
+        if (!isCurrent(post)) return false
+        val mutes = muteRepo ?: return true
+        val threadRoot = Nip22.rootEventId(post) ?: Nip10.getRootId(post) ?: Nip10.getReplyTarget(post) ?: post.id
+        return !mutes.isBlocked(post.pubkey) && !mutes.containsMutedWord(post.content) && !mutes.isThreadMuted(threadRoot)
+    }
+
+    /** Whether [post] is of a kind that feeds show. A repost of anything else is only counted. */
+    fun isFeedPost(post: NostrEvent): Boolean = post.kind in FEED_POST_KINDS
+
+    /** For the badge that says who reposted [post], and for whether the member did. */
+    private fun countRepost(repost: NostrEvent, post: NostrEvent) {
+        val authors = repostAuthors.get(post.id)
+            ?: ConcurrentHashMap.newKeySet<String>().also { repostAuthors.put(post.id, it) }
+        authors.add(repost.pubkey)
+        if (repost.pubkey == currentUserPubkey) userReposts.put(post.id, true)
+        repostDirty = true
+        markVersionDirty()
     }
 
     private fun addReaction(event: NostrEvent) {
@@ -840,13 +976,25 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     }
 
     fun cacheEvent(event: NostrEvent) {
+        if (isKnownBad(event)) return
+        replaceBadCopy(event)
         if (eventCache.containsKey(event.id)) return
-        seenEventIds.add(event.id)
+        // Far enough ahead that no wrong clock explains it. Kept out, or it would stay the newest forever.
+        if (event.pubkey != currentUserPubkey && event.created_at > System.currentTimeMillis() / 1000 + MAX_AHEAD_SECONDS) return
+        // Sent just before the member opened another account.
+        if (isOfAnotherAccount(event)) {
+            eventPersistence?.persistEvent(event)
+            return
+        }
+        // Not marked as seen: only a screen has read it, and the feed may still ask for it. What came
+        // out of a gift wrap (unsigned) never goes to the feed, also when a signed copy turns up.
+        if (event.sig.isEmpty()) seenEventIds.add(event.id)
         eventCache[event.id] = event
+        if (isKnownBad(event)) return removeBadCopy(event) // the check failed just now
         // Don't persist future-dated notes — they would poison the ObjectBox cache and the
         // feed's since filter on next boot.
         if (event.created_at <= System.currentTimeMillis() / 1000 + 30) {
-            eventPersistence?.persistEvent(event)
+            save(event)
         }
         relayHintStore?.extractHintsFromTags(event)
         if (event.kind == 0) {
@@ -860,6 +1008,36 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         // NIP-38: process user status in cacheEvent path too (addEvent dedup may skip it)
         if (event.kind == 30315) processUserStatus(event)
         _quotedEventVersion.value++
+    }
+
+    /** An event without a signature is only saved when it came inside a sealed message ([markPrivate]). */
+    private fun save(event: NostrEvent) {
+        if (event.sig.isEmpty() && event.id !in privateEventIds) return
+        eventPersistence?.persistEvent(event)
+    }
+
+    /** A copy with other words can carry the genuine signature, so a match is checked itself. That's rare. */
+    private fun isKnownBad(event: NostrEvent) =
+        event.sig.isNotEmpty() && badCopies.get("${event.id}:${event.sig}") != null && !event.verifySignature()
+
+    /** Remove [event], which failed the signature check, unless a genuine copy took its place. It's not taken in again. */
+    fun removeBadCopy(event: NostrEvent) {
+        // Before it's removed, so that a copy on its way in either sees this or is removed here.
+        // Private messages are unsigned here.
+        if (event.sig.isNotEmpty()) badCopies.put("${event.id}:${event.sig}", true)
+        eventPersistence?.unsaved?.let { if (it[event.id] == event) it.remove(event.id) }
+        if (eventCache[event.id] != event) return
+        removeEvent(event.id)
+        seenEventIds.remove(event.id) // a genuine copy may still come
+    }
+
+    /** Makes room for the genuine copy of an event when the one kept here has a bad signature. */
+    private fun replaceBadCopy(event: NostrEvent) {
+        val held = eventCache[event.id] ?: return
+        if (held == event || event.id in privateEventIds) return
+        // Private messages are unsigned here, and stay.
+        val isBad = if (held.sig.isEmpty()) isReplacedBy(held, event) else !held.verifySignature() && event.verifySignature()
+        if (isBad) removeBadCopy(held)
     }
 
     fun removeEvent(eventId: String) {
@@ -926,12 +1104,18 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
      * This is NIP-01's own rule for replaceable events, applied at the one
      * lookup that skipped it rather than at any single caller.
      */
-    fun findAddressableEvent(kind: Int, author: String, dTag: String): NostrEvent? {
+    fun findAddressableEvent(
+        kind: Int, author: String, dTag: String, accept: (NostrEvent) -> Boolean = { true },
+    ): NostrEvent? {
         if (muteRepo?.isBlocked(author) == true) return null
-        return newestAddressable(eventCache.values, kind, author, dTag)
+        val reported = deletedEventsRepo?.reported
+        if (reported?.isHidden(DeletedEventsRepository.addressCoord(kind, author, dTag)) == true) return null
+        return newestAddressable(eventCache.values, kind, author, dTag, accept)
     }
 
     fun getEvent(id: String): NostrEvent? {
+        // Another account on this phone may have saved it again.
+        if (isDeletedHere(id)) return null
         val event = eventCache[id] ?: eventPersistence?.getEvent(id)?.also { eventCache[id] = it }
         if (event != null && muteRepo?.isBlocked(event.pubkey) == true) return null
         return event
@@ -946,13 +1130,15 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
      *
      * Returns (senderPubkey, message). senderPubkey is null only if the
      * embedded request is missing/malformed.
+     *
+     * @param knownTarget what was zapped, if the caller has it. A private message isn't kept here.
      */
-    fun resolveZapSender(receipt: NostrEvent): Pair<String?, String> {
+    fun resolveZapSender(receipt: NostrEvent, knownTarget: NostrEvent? = null): Pair<String?, String> {
         val priv = keyRepo?.getKeypair()?.privkey
         if (priv != null) {
             Nip57.decryptPrivateZap(receipt, priv)?.let { return it.senderPubkey to it.message }
             val targetId = receipt.tags.firstOrNull { it.size >= 2 && it[0] == "e" }?.get(1)
-            val target = targetId?.let { getEvent(it) }
+            val target = knownTarget?.takeIf { it.id == targetId } ?: targetId?.let { getEvent(it) }
             if (target != null) {
                 Nip57.decryptOwnOutgoingPrivateZap(receipt, priv, target)
                     ?.let { return it.senderPubkey to it.message }
@@ -976,6 +1162,9 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         for (event in events) {
             if (event.kind != 0 && event.kind != 1 && event.kind != Nip22.KIND_COMMENT && event.kind != 20 && event.kind != 21 && event.kind != 22 && event.kind != 1068 && event.kind != 6969 && event.kind != 30023) continue
             if (muteRepo?.isBlocked(event.pubkey) == true) continue
+            if (isDeletedHere(event.id) || isOfAnotherAccount(event)) continue
+            // Earlier versions saved profiles without checking them.
+            if (event.kind == 0 && !event.verifySignature()) continue
             if (!seenEventIds.add(event.id)) continue
             eventCache[event.id] = event
             if (event.kind == 0) {
@@ -990,6 +1179,21 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     fun bumpEventCacheVersion() { _eventCacheVersion.value++ }
 
     fun getProfileData(pubkey: String): ProfileData? = profileRepo?.get(pubkey)
+
+    /** The member's own profile for showing on screen, see [ProfileRepository.getToShow]. */
+    fun getProfileToShow(pubkey: String): ProfileData? = profileRepo?.getToShow(pubkey)
+
+    /** The member's own profile as they signed it, see [ProfileRepository.signed]. */
+    fun getSignedProfile(pubkey: String): NostrEvent? = profileRepo?.signed(pubkey)
+
+    /** Use the member's own profile. @param event checked by the caller. @param certain it's surely the newest one. */
+    fun useOwnProfile(event: NostrEvent, certain: Boolean) {
+        val updated = profileRepo?.updateFromEvent(event, certain) ?: return
+        profileDirty = true
+        markVersionDirty()
+        updateAccountRegistryIfKnownAccount(event.pubkey, updated)
+        cacheEvent(event)
+    }
 
     /**
      * Keep the drawer's account switcher in sync with the newest kind 0 for
@@ -1180,15 +1384,18 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         val queue = ArrayDeque<String>()
         queue.add(rootId)
         visited.add(rootId)
-        eventCache[rootId]?.let { if (deletedEventsRepo?.isDeleted(it.id) != true) result.add(it) }
+        eventCache[rootId]?.let { if (deletedEventsRepo?.isDeleted(it) != true) result.add(it) }
         while (queue.isNotEmpty()) {
             val parentId = queue.removeFirst()
             val childIds = rootReplyIds[parentId] ?: continue
             for (id in childIds) {
                 if (id in visited) continue
                 visited.add(id)
-                if (deletedEventsRepo?.isDeleted(id) == true) continue
-                eventCache[id]?.let { result.add(it) }
+                val reply = eventCache[id]
+                if (reply != null) {
+                    if (deletedEventsRepo?.isDeleted(reply) == true) continue
+                    result.add(reply)
+                }
                 queue.add(id)
             }
         }
@@ -1407,7 +1614,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         // Merge with ObjectBox results for cross-session search
         val dbResults = eventPersistence?.searchNotes(query, limit) ?: emptyList()
         val seenIds = cacheResults.mapTo(HashSet()) { it.id }
-        val merged = cacheResults + dbResults.filter { it.id !in seenIds }
+        val merged = cacheResults + dbResults.filter { it.id !in seenIds && !isDeletedHere(it.id) }
         return merged.sortedByDescending { it.created_at }.take(limit)
     }
 
@@ -1446,12 +1653,13 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
             if (event.created_at < sinceTimestamp) continue
             if (event.created_at > System.currentTimeMillis() / 1000 + 30) continue  // skip future-dated (scheduled) notes
             if (muteRepo?.isBlocked(event.pubkey) == true) continue
-            if (deletedEventsRepo?.isDeleted(event.id) == true) continue
+            if (deletedEventsRepo?.isDeletedOrReported(event) == true) continue
             if (isWotFiltered(event.pubkey, event.kind)) continue
             val threadRoot = Nip10.getRootId(event) ?: Nip10.getReplyTarget(event) ?: event.id
             if (muteRepo?.isThreadMuted(threadRoot) == true) continue
             val isReply = Nip10.isReply(event)
-            if (isReply) continue
+            // A private one isn't always an answer. It stays out of feeds.
+            if (isReply || event.isUnsignedPrivate()) continue
             val sortTime = feedSortTime.get(event.id) ?: event.created_at
             binaryInsert(event, sortTime = sortTime)
             inserted++
@@ -1481,9 +1689,11 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     // -- Isolated relay feed methods --
 
     fun addRelayFeedEvent(event: NostrEvent) {
+        if (isKnownBad(event)) return
         if (event.created_at > System.currentTimeMillis() / 1000 + 30) return
+        if (isHeldPrivately(event)) return
         if (muteRepo?.isBlocked(event.pubkey) == true) return
-        if (deletedEventsRepo?.isDeleted(event.id) == true) return
+        if (deletedEventsRepo?.isDeletedOrReported(event) == true) return
 
         // NIP-22 comments (kind 1111) are deliberately NOT admitted to feed
         // surfaces here: a comment on a blog post is conversation about that
@@ -1516,38 +1726,25 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
                 relayFeedBinaryInsert(event)
             }
             6 -> {
-                if (event.content.isNotBlank()) {
-                    try {
-                        val inner = NostrEvent.fromJson(event.content)
-                        if (muteRepo?.isBlocked(inner.pubkey) == true) return
-                        if (muteRepo?.containsMutedWord(inner.content) == true) return
-                        // Track repost metadata for badges
-                        val authors = repostAuthors.get(inner.id)
-                            ?: ConcurrentHashMap.newKeySet<String>().also { repostAuthors.put(inner.id, it) }
-                        authors.add(event.pubkey)
-                        if (event.pubkey == currentUserPubkey) {
-                            userReposts.put(inner.id, true)
-                        }
-                        repostDirty = true
-                        markVersionDirty()
-                        val isReply = Nip10.isReply(inner)
-                        if (!isReply) {
-                            eventCache[inner.id] = inner
-                            relayHintStore?.extractHintsFromTags(inner)
-                            feedSortTime.put(inner.id, event.created_at)
-                            relayFeedBinaryInsert(inner, sortTime = event.created_at)
-                        }
-                    } catch (_: Exception) {}
-                }
+                val inner = repostedPost(event) ?: return
+                if (!mayShow(inner)) return
+                countRepost(event, inner)
+                if (!isFeedPost(inner) || Nip10.isReply(inner)) return
+                eventCache[inner.id] = inner
+                relayHintStore?.extractHintsFromTags(inner)
+                feedSortTime.put(inner.id, event.created_at)
+                relayFeedBinaryInsert(inner, sortTime = event.created_at)
             }
         }
     }
 
     fun addTrendingFeedEvent(event: NostrEvent) {
+        if (isKnownBad(event)) return
         if (event.created_at > System.currentTimeMillis() / 1000 + 30) return
+        if (isHeldPrivately(event)) return
         if (muteRepo?.isBlocked(event.pubkey) == true) return
         if (muteRepo?.containsMutedWord(event.content) == true) return
-        if (deletedEventsRepo?.isDeleted(event.id) == true) return
+        if (deletedEventsRepo?.isDeletedOrReported(event) == true) return
 
         when (event.kind) {
             1 -> {
@@ -1576,28 +1773,14 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
                 trendingFeedAppend(event)
             }
             6 -> {
-                if (event.content.isNotBlank()) {
-                    try {
-                        val inner = NostrEvent.fromJson(event.content)
-                        if (muteRepo?.isBlocked(inner.pubkey) == true) return
-                        if (muteRepo?.containsMutedWord(inner.content) == true) return
-                        val authors = repostAuthors.get(inner.id)
-                            ?: ConcurrentHashMap.newKeySet<String>().also { repostAuthors.put(inner.id, it) }
-                        authors.add(event.pubkey)
-                        if (event.pubkey == currentUserPubkey) {
-                            userReposts.put(inner.id, true)
-                        }
-                        repostDirty = true
-                        markVersionDirty()
-                        val isReply = Nip10.isReply(inner)
-                        if (!isReply) {
-                            eventCache[inner.id] = inner
-                            relayHintStore?.extractHintsFromTags(inner)
-                            feedSortTime.put(inner.id, event.created_at)
-                            trendingFeedAppend(inner)
-                        }
-                    } catch (_: Exception) {}
-                }
+                val inner = repostedPost(event) ?: return
+                if (!mayShow(inner)) return
+                countRepost(event, inner)
+                if (!isFeedPost(inner) || Nip10.isReply(inner)) return
+                eventCache[inner.id] = inner
+                relayHintStore?.extractHintsFromTags(inner)
+                feedSortTime.put(inner.id, event.created_at)
+                trendingFeedAppend(inner)
             }
         }
     }
@@ -1626,10 +1809,13 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         // the relayEvents collector, so the only real contention is the paint overlap.
         // Bare `return`s below are non-local returns from this function (synchronized
         // is inline), so the monitor is always released on exit.
+        if (isKnownBad(event)) return
         if (event.created_at > System.currentTimeMillis() / 1000 + 30) return
+        replaceBadCopy(event)
+        if (isHeldPrivately(event)) return
         if (event.pubkey.lowercase() in ONLY_FOOD_BLOCKED_PUBKEYS) return  // app-level OnlyFood curation
         if (muteRepo?.isBlocked(event.pubkey) == true) return
-        if (deletedEventsRepo?.isDeleted(event.id) == true) return
+        if (deletedEventsRepo?.isDeletedOrReported(event) == true) return
 
         when (event.kind) {
             1 -> {
@@ -1660,36 +1846,22 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
                 relayFeedBinaryInsert(event)
             }
             6 -> {
-                if (event.content.isNotBlank()) {
-                    try {
-                        val inner = NostrEvent.fromJson(event.content)
-                        if (inner.pubkey.lowercase() in ONLY_FOOD_BLOCKED_PUBKEYS) return  // drop reposts of blocked author
-                        if (muteRepo?.isBlocked(inner.pubkey) == true) return
-                        if (muteRepo?.containsMutedWord(inner.content) == true) return
-                        if (isStructuralSpam(inner)) return          // structural caps on reposted note
-                        // Drop only if BOTH the reposter and the inner author fail WoT —
-                        // a trusted reposter surfacing a stranger's food note is allowed.
-                        if (isOnlyFoodWotFiltered(event.pubkey) && isOnlyFoodWotFiltered(inner.pubkey)) {
-                            _onlyFoodWotDropped.update { it + 1 }
-                            return
-                        }
-                        val authors = repostAuthors.get(inner.id)
-                            ?: ConcurrentHashMap.newKeySet<String>().also { repostAuthors.put(inner.id, it) }
-                        authors.add(event.pubkey)
-                        if (event.pubkey == currentUserPubkey) {
-                            userReposts.put(inner.id, true)
-                        }
-                        repostDirty = true
-                        markVersionDirty()
-                        val isReply = Nip10.isReply(inner)
-                        if (!isReply) {
-                            eventCache[inner.id] = inner
-                            relayHintStore?.extractHintsFromTags(inner)
-                            feedSortTime.put(inner.id, event.created_at)
-                            relayFeedBinaryInsert(inner, sortTime = event.created_at)
-                        }
-                    } catch (_: Exception) {}
+                val inner = repostedPost(event) ?: return
+                if (inner.pubkey.lowercase() in ONLY_FOOD_BLOCKED_PUBKEYS) return  // drop reposts of blocked author
+                if (!mayShow(inner)) return
+                if (isStructuralSpam(inner)) return          // structural caps on reposted note
+                // Drop only if BOTH the reposter and the inner author fail WoT —
+                // a trusted reposter surfacing a stranger's food note is allowed.
+                if (isOnlyFoodWotFiltered(event.pubkey) && isOnlyFoodWotFiltered(inner.pubkey)) {
+                    _onlyFoodWotDropped.update { it + 1 }
+                    return
                 }
+                countRepost(event, inner)
+                if (!isFeedPost(inner) || Nip10.isReply(inner)) return
+                eventCache[inner.id] = inner
+                relayHintStore?.extractHintsFromTags(inner)
+                feedSortTime.put(inner.id, event.created_at)
+                relayFeedBinaryInsert(inner, sortTime = event.created_at)
             }
         }
     }
@@ -1794,7 +1966,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
             for ((_, event) in snapshot) {
                 if (relayFeedGeneration != gen) return@launch
                 if (event.kind != 1 && event.kind != 6 && event.kind != Nip88.KIND_POLL) continue
-                if (FoodHashtags.hasFoodTag(event)) addHashtagFeedEvent(event)
+                if (FoodHashtags.hasFoodTag(event) && !event.isUnsignedPrivate()) addHashtagFeedEvent(event)
             }
             // Cold-start fallback: the cache produced nothing that survived the
             // addHashtagFeedEvent filters, so the relay feed is still empty. Measuring
@@ -1807,7 +1979,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
                 val cached = persistence.getEventsByKinds(intArrayOf(1, 6, Nip88.KIND_POLL), fallbackLimit)
                 for (event in cached) {
                     if (relayFeedGeneration != gen) return@launch
-                    if (FoodHashtags.hasFoodTag(event)) addHashtagFeedEvent(event)
+                    if (FoodHashtags.hasFoodTag(event) && !event.isUnsignedPrivate()) addHashtagFeedEvent(event)
                 }
             }
         }
@@ -1828,7 +2000,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     fun cachedFoodNotes(limit: Int = 200): List<NostrEvent> {
         return try {
             val fromCache = eventCache.values.asSequence()
-                .filter { it.kind == 1 && FoodHashtags.hasFoodTag(it) }
+                .filter { it.kind == 1 && FoodHashtags.hasFoodTag(it) && !it.isUnsignedPrivate() }
                 .sortedByDescending { it.created_at }
                 .take(limit)
                 .toList()
@@ -1836,7 +2008,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
             val persistence = eventPersistence ?: return emptyList()
             persistence.getEventsByKind(1, limit = 5000)
                 .asSequence()
-                .filter { FoodHashtags.hasFoodTag(it) }
+                .filter { FoodHashtags.hasFoodTag(it) && !it.isUnsignedPrivate() }
                 .sortedByDescending { it.created_at }
                 .take(limit)
                 .toList()
@@ -1906,12 +2078,13 @@ internal fun newestAddressable(
     kind: Int,
     author: String,
     dTag: String,
+    accept: (NostrEvent) -> Boolean = { true },
 ): NostrEvent? {
     var newest: NostrEvent? = null
     for (event in events) {
         val matches = event.kind == kind && event.pubkey == author &&
             event.tags.any { it.size >= 2 && it[0] == "d" && it[1] == dTag }
-        if (!matches) continue
+        if (!matches || !accept(event)) continue
         newest = if (newest == null) event else preferNewer(newest, event)
     }
     return newest

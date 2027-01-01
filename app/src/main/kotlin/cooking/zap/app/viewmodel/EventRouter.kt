@@ -1,7 +1,7 @@
 package cooking.zap.app.viewmodel
 
 import android.util.Log
-import cooking.zap.app.nostr.Blossom
+import cooking.zap.app.bites.PoolBiteRelays
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.DmMessage
 import cooking.zap.app.nostr.DmReaction
@@ -16,17 +16,12 @@ import cooking.zap.app.nostr.Nip30
 import cooking.zap.app.nostr.Nip51
 import cooking.zap.app.nostr.Nip57
 import cooking.zap.app.nostr.Nip88
-import cooking.zap.app.nostr.Nip65
 import cooking.zap.app.nostr.NostrEvent
-import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.toHex
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.relay.RelayScoreBoard
-import cooking.zap.app.repo.BlossomRepository
-import cooking.zap.app.repo.BookmarkRepository
 import cooking.zap.app.repo.BookmarkSetRepository
-import cooking.zap.app.repo.ContactRepository
 import cooking.zap.app.repo.CustomEmojiRepository
 import cooking.zap.app.repo.DmRepository
 import cooking.zap.app.repo.EventRepository
@@ -37,8 +32,7 @@ import cooking.zap.app.repo.ListRepository
 import cooking.zap.app.repo.MetadataFetcher
 import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.NotificationRepository
-import cooking.zap.app.repo.PinRepository
-import cooking.zap.app.repo.RecipeBookmarkRepository
+import cooking.zap.app.repo.OwnLists
 import cooking.zap.app.repo.DiagnosticLogger
 import cooking.zap.app.repo.GroupRepository
 import cooking.zap.app.repo.LiveStreamRepository
@@ -56,15 +50,10 @@ import cooking.zap.app.nostr.Nip22
 class EventRouter(
     private val relayPool: RelayPool,
     private val eventRepo: EventRepository,
-    private val contactRepo: ContactRepository,
     private val muteRepo: MuteRepository,
     private val notifRepo: NotificationRepository,
     private val listRepo: ListRepository,
-    private val bookmarkRepo: BookmarkRepository,
-    private val recipeBookmarkRepo: RecipeBookmarkRepository,
     private val bookmarkSetRepo: BookmarkSetRepository,
-    private val pinRepo: PinRepository,
-    private val blossomRepo: BlossomRepository,
     private val customEmojiRepo: CustomEmojiRepository,
     private val relayListRepo: RelayListRepository,
     private val interestRepo: InterestRepository,
@@ -77,8 +66,8 @@ class EventRouter(
     private val groupRepo: GroupRepository?,
     private val liveStreamRepo: LiveStreamRepository?,
     private val metadataFetcher: MetadataFetcher,
+    private val ownLists: OwnLists,
     private val getUserPubkey: () -> String?,
-    private val getSigner: () -> NostrSigner?,
     private val getFeedSubId: () -> String,
     private val getRelayFeedSubId: () -> String,
     private val getIsTrendingFeed: () -> Boolean,
@@ -105,27 +94,27 @@ class EventRouter(
         return true
     }
 
-    /** Use [list], the newest inbox list (kind 10050) of the signed-in cook. */
-    fun useInboxList(list: NostrEvent) {
-        if (isOlderInboxList(list)) return
-        isNewestSelfData(list) // an older copy arriving later is ignored
-        relayListRepo.updateDmRelaysFromEvent(list)
-        useInboxes(Nip51.parseRelaySet(list), list.pubkey)
-    }
-
-    /** The phone keeps the newest list it has seen, also from before a restart. */
-    private fun isOlderInboxList(list: NostrEvent): Boolean {
-        val seenAt = maxOf(
-            relayListRepo.getDmUpdatedAt(list.pubkey) ?: 0L,
-            selfDataTimestamps["${list.pubkey}:${list.kind}"] ?: 0L,
-        )
-        return list.created_at < seenAt
+    /**
+     * Use [list], an inbox list (kind 10050) of the signed-in cook. An older one than the phone
+     * has seen is ignored, also when it saw the newer one before a restart, or in another account.
+     *
+     * @param list checked by the caller. @param certain it's surely the newest one.
+     */
+    fun useInboxList(list: NostrEvent, certain: Boolean = true) {
+        val seenAt = if (relayListRepo.isDmListChecked(list.pubkey)) relayListRepo.getDmUpdatedAt(list.pubkey) ?: 0L else 0L
+        if (list.created_at < seenAt || !keyRepo.saveRelayList(list, certain)) return
+        relayListRepo.updateDmRelaysFromEvent(list, certain)
+        readFrom(Nip51.parseRelaySet(list), list.pubkey)
     }
 
     /** Read the signed-in cook's messages from [urls]. */
     fun useInboxes(urls: List<String>, pubkey: String? = getUserPubkey()) {
         if (pubkey == null) return
         keyRepo.saveDmRelays(urls)
+        readFrom(urls, pubkey)
+    }
+
+    private fun readFrom(urls: List<String>, pubkey: String) {
         val before = relayPool.getDmRelayUrls().toSet()
         relayPool.updateDmRelays(urls)
         // The list can arrive after messages were asked for, so ask the new ones too. An
@@ -148,14 +137,16 @@ class EventRouter(
     /**
      * Kind 1 notes replying to a 1111 comment are main-feed notes, not comment
      * replies — they must not bump the comment's reply count (thread views hide
-     * them). Private rumor replies are exempt: private comment publishing is not
-     * implemented yet, so those rumors are still kind 1. Ports barrydeen/wisp#667.
+     * them). Private rumor replies are exempt: this app sends an answer to a
+     * comment as kind 1 as well. Ports barrydeen/wisp#667.
      */
     private fun isStrayKind1OnComment(event: NostrEvent): Boolean =
-        event.kind == 1 && !eventRepo.isPrivate(event.id) &&
+        event.kind == 1 && !eventRepo.isPrivate(event) &&
             Nip22.isStrayKind1OnComment(event) { id -> eventRepo.getEvent(id)?.kind }
 
     suspend fun processRelayEvent(event: NostrEvent, relayUrl: String, subscriptionId: String) {
+        // Bites keeps its own clips. Here they would count as already shown in the other feeds.
+        if (subscriptionId.startsWith(PoolBiteRelays.SUB_PREFIX)) return
         if (event.kind == Nip88.KIND_POLL_RESPONSE) {
             Log.d("POLL", "[EventRouter] received kind 1018 id=${event.id.take(12)} sub=$subscriptionId relay=$relayUrl")
         }
@@ -274,12 +265,12 @@ class EventRouter(
             if (event.kind == 9735) {
                 eventRepo.addEvent(event)
                 eventRepo.addEventRelay(event.id, relayUrl)
-                val zapperPubkey = eventRepo.resolveZapSender(event).first
+                val eTagId = event.tags.firstOrNull { it.size >= 2 && it[0] == "e" }?.get(1)
+                val zapperPubkey = eventRepo.resolveZapSender(event, eTagId?.let(dmRepo::zapTarget)).first
                 if (zapperPubkey != null && eventRepo.getProfileData(zapperPubkey) == null) {
                     metadataFetcher.addToPendingProfiles(zapperPubkey)
                 }
                 // Associate with a DM message if the e-tag points to a known rumorId
-                val eTagId = event.tags.firstOrNull { it.size >= 2 && it[0] == "e" }?.get(1)
                 if (eTagId != null) {
                     val found = dmRepo.findByRumorId(eTagId)
                     if (found != null) {
@@ -292,12 +283,15 @@ class EventRouter(
                 }
             }
         } else if (subscriptionId.startsWith("foryou-")) {
-            // FeedSubscriptionManager adds these to the feed itself. Caching one here first
-            // would mark it as seen, and the feed would then drop it.
+            // FeedSubscriptionManager adds these to the feed itself.
             return
         } else if (subscriptionId == "thread-root" || subscriptionId == "thread-replies" ||
                    subscriptionId.startsWith("thread-reactions")) {
             // ThreadViewModel handles these via its own RelayPool collector — skip entirely
+            return
+        } else if (subscriptionId.startsWith(RecipeCommentsViewModel.SUB_PREFIX)) {
+            // RecipeCommentsViewModel reads these itself. Cached here first, a like, repost or
+            // zap would count as seen already and never be added up.
             return
         } else if (subscriptionId.startsWith("engage") || subscriptionId.startsWith("user-engage")) {
             when (event.kind) {
@@ -430,82 +424,22 @@ class EventRouter(
             }
             return
         } else {
-            if (event.kind == 10002) {
-                relayListRepo.updateFromEvent(event)
-                val myPubkey = getUserPubkey()
-                if (DiagnosticLogger.isEnabled && event.kind in SELF_DATA_KINDS) {
-                    val isMine = myPubkey != null && event.pubkey == myPubkey
-                    DiagnosticLogger.log("SELF_DATA", "kind=${event.kind} pubkey=${event.pubkey.take(8)} " +
-                        "myPubkey=${myPubkey?.take(8)} isMine=$isMine sub=$subscriptionId relay=$relayUrl")
-                }
-                if (myPubkey != null && event.pubkey == myPubkey && isNewestSelfData(event)) {
-                    val relays = Nip65.parseRelayList(event)
-                    if (relays.isNotEmpty()) {
-                        keyRepo.saveRelays(relays)
-                        // Don't call relayPool.updateRelays() here — it would replace
-                        // the full pool (pinned+scored+extended ~150 relays) with just
-                        // the user's ~5-10 NIP-65 relays, destroying active subscriptions.
-                        // The saved list is picked up on next startup by rebuildRelayPool().
-                    }
-                }
+            val isMine = event.pubkey == getUserPubkey()
+            if (event.kind == 10002 && DiagnosticLogger.isEnabled) {
+                DiagnosticLogger.log("SELF_DATA", "kind=${event.kind} pubkey=${event.pubkey.take(8)} " +
+                    "myPubkey=${getUserPubkey()?.take(8)} isMine=$isMine sub=$subscriptionId relay=$relayUrl")
             }
-            if (event.kind == Nip51.KIND_DM_RELAYS) {
-                relayListRepo.updateDmRelaysFromEvent(event)
-                val myPubkey = getUserPubkey()
-                if (myPubkey != null && event.pubkey == myPubkey && !isOlderInboxList(event) && isNewestSelfData(event)) {
-                    useInboxes(Nip51.parseRelaySet(event), myPubkey)
-                }
-            }
-            if (event.kind == Nip51.KIND_SEARCH_RELAYS) {
-                val myPubkey = getUserPubkey()
-                if (myPubkey != null && event.pubkey == myPubkey && isNewestSelfData(event)) {
-                    keyRepo.saveSearchRelays(Nip51.parseRelaySet(event))
-                }
-            }
-            if (event.kind == Nip51.KIND_BLOCKED_RELAYS) {
-                val myPubkey = getUserPubkey()
-                if (myPubkey != null && event.pubkey == myPubkey && isNewestSelfData(event)) {
-                    val urls = Nip51.parseRelaySet(event)
-                    keyRepo.saveBlockedRelays(urls)
-                    relayPool.updateBlockedUrls(urls)
-                }
-            }
-            if (event.kind == Nip51.KIND_MUTE_LIST) {
-                val myPubkey = getUserPubkey()
-                val s = getSigner()
-                if (myPubkey != null && event.pubkey == myPubkey) {
-                    if (s != null) muteRepo.loadFromEvent(event, s)
-                    else muteRepo.loadFromEvent(event)
-                }
-            }
-            if (event.kind == Nip51.KIND_BOOKMARK_LIST) {
-                val myPubkey = getUserPubkey()
-                if (myPubkey != null && event.pubkey == myPubkey) bookmarkRepo.loadFromEvent(event)
-            }
-            if (event.kind == RecipeBookmarkRepository.LIST_KIND) {
-                val myPubkey = getUserPubkey()
-                if (myPubkey != null && event.pubkey == myPubkey) recipeBookmarkRepo.applyEvent(event)
-            }
-            if (event.kind == Nip51.KIND_PIN_LIST) {
-                val myPubkey = getUserPubkey()
-                if (myPubkey != null && event.pubkey == myPubkey) pinRepo.loadFromEvent(event)
-            }
-            if (event.kind == Blossom.KIND_SERVER_LIST) {
-                val myPubkey = getUserPubkey()
-                if (myPubkey != null && event.pubkey == myPubkey && isNewestSelfData(event)) blossomRepo.updateFromEvent(event)
-            }
-            if (event.kind == Nip51.KIND_FOLLOW_SET) {
-                val myPubkey = getUserPubkey()
-                val s = getSigner()
-                val decrypted = if (myPubkey != null && s != null && event.pubkey == myPubkey && event.content.isNotBlank()) {
-                    try { s.nip44Decrypt(event.content, myPubkey) } catch (_: Exception) { null }
-                } else null
-                listRepo.updateFromEvent(event, decrypted)
-            }
-            if (event.kind == Nip51.KIND_INTEREST_SET) {
-                val myPubkey = getUserPubkey()
-                if (myPubkey != null && event.pubkey == myPubkey) {
-                    interestRepo.updateFromEvent(event)
+            if (isMine) {
+                // The member's own lists. The relay pool has checked who signed them.
+                ownLists.take(event)
+            } else {
+                when (event.kind) {
+                    10002 -> relayListRepo.updateFromEvent(event)
+                    Nip51.KIND_DM_RELAYS -> relayListRepo.updateDmRelaysFromEvent(event)
+                    Nip51.KIND_FOLLOW_SET -> listRepo.updateFromEvent(event)
+                    Nip51.KIND_BOOKMARK_SET -> bookmarkSetRepo.updateFromEvent(event)
+                    Nip51.KIND_RELAY_SET -> relaySetRepo.updateRelaySetFromEvent(event)
+                    Nip30.KIND_EMOJI_SET -> customEmojiRepo.updateFromEvent(event)
                 }
             }
             if (event.kind == 5) {
@@ -525,23 +459,6 @@ class EventRouter(
                     }
                 }
             }
-            if (event.kind == Nip51.KIND_BOOKMARK_SET) {
-                val myPubkey = getUserPubkey()
-                val s = getSigner()
-                val decrypted = if (myPubkey != null && s != null && event.pubkey == myPubkey && event.content.isNotBlank()) {
-                    try { s.nip44Decrypt(event.content, myPubkey) } catch (_: Exception) { null }
-                } else null
-                bookmarkSetRepo.updateFromEvent(event, decrypted)
-            }
-            if (event.kind == Nip51.KIND_RELAY_SET) {
-                relaySetRepo.updateRelaySetFromEvent(event)
-            }
-            if (event.kind == Nip51.KIND_FAVORITE_RELAYS) {
-                val myPubkey = getUserPubkey()
-                if (myPubkey != null && event.pubkey == myPubkey) {
-                    relaySetRepo.updateFavoriteRelaysFromEvent(event)
-                }
-            }
             if (event.kind == Nip51.KIND_SIMPLE_GROUPS) {
                 val myPubkey = getUserPubkey()
                 if (myPubkey != null && event.pubkey == myPubkey && isNewestSelfData(event)) {
@@ -552,17 +469,12 @@ class EventRouter(
                         for (entry in groups) {
                             val key = Pair(entry.relayUrl, entry.groupId)
                             if (key !in existing) {
-                                repo.addGroup(entry.relayUrl, entry.groupId, localName = entry.name)
+                                repo.addFromList(entry.relayUrl, entry.groupId, entry.name)
                             }
                         }
                     }
                 }
             }
-            if (event.kind == Nip30.KIND_USER_EMOJI_LIST) {
-                val myPubkey = getUserPubkey()
-                if (myPubkey != null && event.pubkey == myPubkey) customEmojiRepo.updateFromEvent(event)
-            }
-            if (event.kind == Nip30.KIND_EMOJI_SET) customEmojiRepo.updateFromEvent(event)
 
             // Only add to feed for feed-related subscriptions;
             // other subs (user profile, bookmarks, threads) just cache
@@ -586,14 +498,12 @@ class EventRouter(
                 subscriptionId == "loadmore" ||
                 subscriptionId == "feed-backfill"
             val isRelayFeedSub = subscriptionId == relayFeedSubId ||
-                subscriptionId == "relay-loadmore"
+                FeedSubscriptionManager.isRelayLoadMore(subscriptionId)
             if (isRelayFeedSub) {
                 if (getIsHashtagFeed()) {
-                    // OnlyFood: skip cacheEvent() — it marks the global seenEventIds,
-                    // which would block the same event from later entering the
-                    // author-based main feed via addEvent(). addHashtagFeedEvent()
-                    // caches into eventCache itself without touching seenEventIds,
-                    // so a followed author's food note can appear in both feeds.
+                    // OnlyFood keeps only the notes it shows, and addHashtagFeedEvent() does that
+                    // itself. It doesn't mark them as seen, so a followed author's food note
+                    // can appear in both feeds.
                     eventRepo.addHashtagFeedEvent(event)
                 } else {
                     eventRepo.cacheEvent(event)
@@ -611,15 +521,7 @@ class EventRouter(
                         metadataFetcher.addToPendingProfiles(event.pubkey)
                     }
                 }
-                if (event.kind == 6 && event.content.isNotBlank()) {
-                    try {
-                        val inner = NostrEvent.fromJson(event.content)
-                        if (eventRepo.getProfileData(inner.pubkey) == null) {
-                            metadataFetcher.addToPendingProfiles(inner.pubkey)
-                        }
-                        metadataFetcher.fetchQuotedEvents(inner)
-                    } catch (_: Exception) {}
-                }
+                if (event.kind == 6) fetchForReposted(event)
             } else if (isFeedSub) {
                 if (event.kind in intArrayOf(20, 21, 22)) {
                     android.util.Log.d("GALLERY", "[EventRouter] feed sub gallery event kind=${event.kind} id=${event.id.take(12)} pubkey=${event.pubkey.take(8)} sub=$subscriptionId relay=$relayUrl")
@@ -632,42 +534,25 @@ class EventRouter(
                         metadataFetcher.addToPendingProfiles(event.pubkey)
                     }
                 }
-                if (event.kind == 6 && event.content.isNotBlank()) {
-                    try {
-                        val inner = NostrEvent.fromJson(event.content)
-                        if (eventRepo.getProfileData(inner.pubkey) == null) {
-                            metadataFetcher.addToPendingProfiles(inner.pubkey)
-                        }
-                        metadataFetcher.fetchQuotedEvents(inner)
-                    } catch (_: Exception) {}
-                }
+                if (event.kind == 6) fetchForReposted(event)
             } else {
                 eventRepo.cacheEvent(event)
                 // NIP-38: route user status events to addEvent so they get processed
                 if (event.kind == 30315) eventRepo.addEvent(event)
             }
-            // Always handle follow list updates (from self-data subscription)
-            if (event.kind == 3) {
-                val myPubkey = getUserPubkey()
-                if (myPubkey != null && event.pubkey == myPubkey) contactRepo.updateFromEvent(event)
-            }
         }
     }
 
-    companion object {
-        private val SELF_DATA_KINDS = intArrayOf(
-            0, 3, 5, 10002, 10050, 10007, 10006,
-            Nip51.KIND_MUTE_LIST, Nip51.KIND_SIMPLE_GROUPS, Nip51.KIND_BOOKMARK_LIST,
-            Nip51.KIND_PIN_LIST, Blossom.KIND_SERVER_LIST, Nip51.KIND_FOLLOW_SET,
-            Nip51.KIND_INTEREST_SET, Nip51.KIND_BOOKMARK_SET, Nip51.KIND_RELAY_SET,
-            Nip51.KIND_FAVORITE_RELAYS, Nip30.KIND_USER_EMOJI_LIST, Nip30.KIND_EMOJI_SET
-        )
+    /** The author's profile and the quotes of a reposted post, when it's shown. */
+    private fun fetchForReposted(repost: NostrEvent) {
+        val post = eventRepo.repostedPost(repost)?.takeIf(eventRepo::mayShow) ?: return
+        if (eventRepo.getProfileData(post.pubkey) == null) metadataFetcher.addToPendingProfiles(post.pubkey)
+        metadataFetcher.fetchQuotedEvents(post)
     }
 
     private fun processGiftWrap(event: NostrEvent, relayUrl: String) {
         dmRepo.updateLatestGiftWrapTimestamp(event.created_at)
-        val keypair = keyRepo.getKeypair() ?: return
-        val myPubkey = keypair.pubkey.toHex()
+        val keypair = keyRepo.getKeypair() ?: return processForSigner(event, relayUrl)
 
         val rumor = try {
             Nip17.unwrapGiftWrap(keypair.privkey, event)
@@ -675,15 +560,48 @@ class EventRouter(
             Log.w("EventRouter", "Failed to unwrap gift wrap ${event.id}: ${e.message}")
             null
         } ?: return
+        showPrivateItem(rumor, event, relayUrl, keypair.pubkey.toHex())
+    }
 
+    /** A signer app has to open it, unless it did that before. */
+    private fun processForSigner(event: NostrEvent, relayUrl: String) {
+        if (keyRepo.getSigningMode() != SigningMode.REMOTE) return
+        // One for the account that was here before can still arrive after a switch.
+        val myPubkey = keyRepo.getPubkeyHex() ?: return
+        if (event.tags.none { it.size >= 2 && it[0] == "p" && it[1] == myPubkey }) return
+        val opened = dmRepo.openedBefore(event.id) ?: return dmRepo.addPendingGiftWrap(event, relayUrl)
+        val rumor = Nip17.rumorFromJson(opened) ?: return
+        showOpenedBySigner(rumor, event, relayUrl)
+    }
+
+    fun showOpenedBySigner(rumor: Nip17.Rumor, event: NostrEvent, relayUrl: String) {
+        showPrivateItem(rumor, event, relayUrl, keyRepo.getPubkeyHex() ?: return)
+    }
+
+    /**
+     * Private replies a signer app opened before, and reactions to them. They are saved on the
+     * phone, and the message relay may not have them any more.
+     */
+    fun showSavedPrivateReplies() {
+        if (keyRepo.getSigningMode() != SigningMode.REMOTE) return
+        val myPubkey = keyRepo.getPubkeyHex() ?: return
+        val session = dmRepo.session
+        for (rumor in dmRepo.openedReplies()) {
+            val current = dmRepo.ifStill(myPubkey, session) {
+                if (rumor.kind in Nip17.PRIVATE_REPLY_KINDS) handlePrivateReply(rumor, myPubkey) else handlePrivateReplyReaction(rumor, myPubkey)
+            }
+            if (!current) return
+        }
+    }
+
+    private fun showPrivateItem(rumor: Nip17.Rumor, event: NostrEvent, relayUrl: String, myPubkey: String) {
         // Private reaction (kind 7 rumor). The "k" tag carries the kind of the message
         // being reacted to: k=1 → reaction on a NIP-17 private reply, route through the
         // note repository so thread/notification rendering picks it up the same way as
         // public reactions; k=14 (or absent for back-compat) → DM reaction, route into
         // the DM conversation entry.
         if (Nip17.isReaction(rumor)) {
-            val kTag = rumor.tags.firstOrNull { it.size >= 2 && it[0] == "k" }?.get(1)
-            if (kTag == "1") {
+            if (Nip17.isReactionToReply(rumor)) {
                 handlePrivateReplyReaction(rumor, myPubkey)
                 return
             }
@@ -699,10 +617,10 @@ class EventRouter(
             return
         }
 
-        // NIP-17 private reply — kind 1 rumor with NIP-10 reply tags.
+        // NIP-17 private reply — kind 1 rumor with NIP-10 reply tags, or a NIP-22 comment.
         // Surface as a normal reply in threads + notifications, flagged as private.
-        if (rumor.kind == 1) {
-            handlePrivateReply(event, rumor, myPubkey)
+        if (rumor.kind in Nip17.PRIVATE_REPLY_KINDS) {
+            handlePrivateReply(rumor, myPubkey)
             return
         }
 
@@ -754,7 +672,7 @@ class EventRouter(
             content = rumor.content,
             sig = ""
         )
-        eventRepo.markPrivate(rumorId)
+        eventRepo.markPrivate(rumorId, myPubkey)
         eventRepo.addEvent(synthetic)
         if (rumor.pubkey == myPubkey) return
         notifRepo.addEvent(synthetic, myPubkey, source = "gift-wrap-private-reaction")
@@ -763,20 +681,22 @@ class EventRouter(
         }
     }
 
-    private fun handlePrivateReply(wrap: NostrEvent, rumor: Nip17.Rumor, myPubkey: String) {
+    private fun handlePrivateReply(rumor: Nip17.Rumor, myPubkey: String) {
         if (muteRepo.isBlocked(rumor.pubkey)) return
 
         val rumorId = Nip17.computeRumorId(rumor)
+        // The message relay keeps it, and sends it again.
+        if (eventRepo.deletedEventsRepo?.isDeletedHere(rumorId) == true) return
         val synthetic = NostrEvent(
             id = rumorId,
             pubkey = rumor.pubkey,
             created_at = rumor.createdAt,
-            kind = 1,
+            kind = rumor.kind,
             tags = rumor.tags,
             content = rumor.content,
             sig = ""
         )
-        eventRepo.markPrivate(rumorId)
+        eventRepo.markPrivate(rumorId, myPubkey)
         eventRepo.cacheEvent(synthetic)
         if (!Nip10.isStandaloneQuote(synthetic)) {
             val parentId = Nip10.getReplyTarget(synthetic)

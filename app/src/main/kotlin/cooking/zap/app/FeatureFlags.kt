@@ -48,7 +48,51 @@ object FeatureFlags {
      * relay"): the feed picker entry, the landing feed for new sign-ins
      * (`FeedChoiceStore`) and everything behind them. Off: the picker has no
      * Fresh entry, a stored Fresh choice and an account that never picked a
-     * feed land on OnlyFood, and no socket to the feed relay is ever opened.
+     * feed land on Follows, and no socket to the feed relay is ever opened.
      */
     const val FRESH_FEED_ENABLED = true
+
+    /**
+     * The OnlyFood feed: every post with a food tag, from anyone. Off since
+     * Dec 2026 because it can show spam, and Fresh is the food feed now. Off:
+     * no menu entry, no `onlyfood` route, no trust filter setting, and an
+     * account with OnlyFood saved opens Fresh (`FeedChoiceStore`), which tells
+     * it once. Kept one release as the way back; then the code goes.
+     */
+    const val ONLY_FOOD_ENABLED = false
+
+    /**
+     * The Trending feed: the most popular posts of a relay we don't run. Off
+     * with OnlyFood, for the same reason and in the same way. Hashtag feeds,
+     * search and a relay the member chose stay.
+     */
+    const val TRENDING_FEED_ENABLED = false
+
+    /**
+     * The For You feed: Follows and Extended Network with trending and hashtag
+     * posts mixed in. Off with the two above; an account with it saved opens
+     * Follows, the closest match, and is told nothing.
+     */
+    const val FOR_YOU_FEED_ENABLED = false
+
+    /**
+     * Step-by-step cooking: the recipe page's Start cooking button and the
+     * screen behind it. Off: no button. Kept after release as the kill switch.
+     */
+    const val STEP_BY_STEP_COOKING_ENABLED = false
+
+    /**
+     * Recipe comments (#291): the comment thread on the recipe screen AND replies to
+     * recipes going out as comments (kind 1111) instead of ordinary posts. One switch
+     * for both, so no version sends comments it can't show. Off until Auditor has
+     * passed both parts and Seth has said yes.
+     */
+    const val RECIPE_COMMENTS_ENABLED = false
+
+    /**
+     * Bites, short cooking clips: the side menu entry, the screen, and "View recipe" and
+     * "More Bites" on a clip's own page. Off until Report, Delete, the camera and posting
+     * are in (PLANS: Bites in the iPhone and Android apps).
+     */
+    const val BITES_ENABLED = false
 }

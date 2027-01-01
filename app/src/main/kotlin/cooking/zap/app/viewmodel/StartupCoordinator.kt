@@ -29,6 +29,7 @@ import cooking.zap.app.repo.KeyRepository
 import cooking.zap.app.repo.ListRepository
 import cooking.zap.app.repo.MetadataFetcher
 import cooking.zap.app.repo.MuteRepository
+import cooking.zap.app.repo.OwnLists
 import cooking.zap.app.repo.Nip05Repository
 import cooking.zap.app.repo.NotificationRepository
 import cooking.zap.app.repo.NwcRepository
@@ -47,6 +48,7 @@ import cooking.zap.app.repo.ZapPreferences
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.repo.InboxMover
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
@@ -108,6 +110,9 @@ class StartupCoordinator(
     private val fetchEmojiSets: () -> Unit,
     private val getSigner: () -> NostrSigner?,
     private val inboxMover: InboxMover,
+    private val ownLists: OwnLists,
+    /** Publish blocks and unblocks that waited for the published list. */
+    private val publishWaitingMutes: suspend () -> Unit = {},
     private val migrateRecipeBookmarks: () -> Unit = {},
     private val isLiveContentHidden: () -> Boolean = { false }
 ) {
@@ -140,6 +145,7 @@ class StartupCoordinator(
         notifSeedJob?.cancel()
         inboxJob?.cancel()
         inboxMover.reset()
+        ownLists.hideSetAsideNotice()
         feedSub.reset()
 
         // Stop lifecycle manager and disconnect relays
@@ -180,6 +186,7 @@ class StartupCoordinator(
 
         // Clear stale data from previous account and re-key to new pubkey
         notifRepo.reload(newPubkey)
+        eventRepo.privatePosts?.reload(newPubkey) // before anything is read for the new account
         eventRepo.clearAll()
         if (newPubkey != null) dmRepo.reload(newPubkey) else dmRepo.clear()
 
@@ -215,6 +222,13 @@ class StartupCoordinator(
         // Prune old events from ObjectBox in background
         eventPersistence?.let { persistence ->
             scope.launch(processingContext) { persistence.prune() }
+        }
+
+        // Before any list arrives, or the member's own would be taken for someone else's.
+        getUserPubkey()?.let {
+            listRepo.setOwner(it)
+            bookmarkSetRepo.setOwner(it)
+            relaySetRepo.setOwner(it)
         }
 
         relayPool.healthTracker = healthTracker
@@ -256,9 +270,7 @@ class StartupCoordinator(
 
         // Remove events that fail async signature verification
         scope.launch(processingContext) {
-            relayPool.invalidEvents.collect { eventId ->
-                eventRepo.removeEvent(eventId)
-            }
+            relayPool.invalidEvents.collect { eventRepo.removeBadCopy(it) }
         }
 
         // Profile sweep — eager burst at startup for fast profile coverage,
@@ -345,7 +357,8 @@ class StartupCoordinator(
                 }
 
                 if ((added.isNotEmpty() || removed.isNotEmpty()) &&
-                    (feedSub.feedType.value == FeedType.FOR_YOU ||
+                    (!feedSub.landed ||
+                     feedSub.feedType.value == FeedType.FOR_YOU ||
                      feedSub.feedType.value == FeedType.FOLLOWS ||
                      feedSub.feedType.value == FeedType.EXTENDED_FOLLOWS)) {
                     rebuildRelayPool()
@@ -374,12 +387,6 @@ class StartupCoordinator(
         // and works regardless of which screen is active.
         lifecycleManager.start()
 
-        getUserPubkey()?.let {
-            listRepo.setOwner(it)
-            bookmarkSetRepo.setOwner(it)
-            relaySetRepo.setOwner(it)
-        }
-
         // Unified startup: cold start shows profile discovery UI, warm start skips to feed.
         // Cold start = first login or cache invalidated; warm start = returning with valid cache.
         startupJob = scope.launch {
@@ -394,7 +401,7 @@ class StartupCoordinator(
 
                 // Show cached profile immediately if available (e.g. re-login same account)
                 val myPubkey = getUserPubkey()
-                val cachedProfile = myPubkey?.let { profileRepo.get(it) }
+                val cachedProfile = myPubkey?.let { profileRepo.getToShow(it) }
                 if (cachedProfile != null) {
                     feedSub._initLoadingState.value = InitLoadingState.FoundProfile(cachedProfile.displayString, cachedProfile.picture)
                 } else {
@@ -409,7 +416,7 @@ class StartupCoordinator(
 
                 // Show profile if we didn't have it cached but now have it from self-data
                 if (cachedProfile == null) {
-                    val profile = myPubkey?.let { profileRepo.get(it) }
+                    val profile = myPubkey?.let { profileRepo.getToShow(it) }
                     if (profile != null) {
                         feedSub._initLoadingState.value = InitLoadingState.FoundProfile(profile.displayString, profile.picture)
                         delay(400)
@@ -473,12 +480,16 @@ class StartupCoordinator(
             // starts, before the relay response arrives. The relay subscription only needs
             // to top up with events newer than the saved since timestamp.
             eventPersistence?.let { persistence ->
-                val cached = withContext(processingContext) { persistence.seedCache(limit = 2000) }
+                val cached = withContext(processingContext) {
+                    deletedEventsRepo.removeOldOnce(persistence::removePosts)
+                    persistence.seedCache(limit = 2000)
+                }
                 if (cached.isNotEmpty()) {
                     eventRepo.seedFromObjectBox(cached)
                     eventRepo.rebuildFeedFromCache()
                     Log.d("StartupCoord", "Seeded ${cached.size} events from ObjectBox into feed cache")
                 }
+                launch(Dispatchers.IO) { persistence.checkSaved() }
             }
 
             feedSub._initLoadingState.value = InitLoadingState.Subscribing
@@ -614,7 +625,7 @@ class StartupCoordinator(
         }
 
         // Update account registry with display info for the drawer account picker
-        val profile = profileRepo.get(myPubkey)
+        val profile = profileRepo.getToShow(myPubkey)
         if (profile != null) {
             keyRepo.updateAccountMetadata(myPubkey, profile.displayString, profile.picture)
         }
@@ -658,17 +669,41 @@ class StartupCoordinator(
             }
         }
 
+        scope.launch(processingContext) { eventRouter.showSavedPrivateReplies() }
+
         // DMs and notifications are not feed-blocking — fire and forget
         subscribeDmsAndNotifications(myPubkey)
 
-        // Give the cook a private message inbox if they have none, or move it off the one
-        // that shut down. In the background: it asks several relays, and may try again later.
-        if (inboxJob?.isActive != true) inboxJob = scope.launch { inboxMover.check(getSigner()) }
+        // In the background: these ask several relays, and may try again later.
+        if (inboxJob?.isActive != true) inboxJob = scope.launch {
+            // First, because the inbox depends on the member's own lists being checked.
+            checkSavedLists()
+            // What stayed open, because a relay didn't answer, is asked again.
+            launch {
+                for (wait in RETRY_MS) {
+                    if (!ownLists.hasUnchecked()) break
+                    delay(wait)
+                    checkSavedLists()
+                }
+            }
+            // Give the cook a private message inbox if they have none, or move it off the one
+            // that shut down.
+            inboxMover.check(getSigner())
+        }
 
         // A14 PR 2: one-shot background migration of legacy recipe bookmarks into
         // the canonical kind-30001 list. Self-guarded by a persisted flag, so it's
         // safe to invoke on every self-data pass (cold start + refresh).
         migrateRecipeBookmarks()
+    }
+
+    /** Check the lists an earlier version saved, and publish the blocks that waited for that. */
+    private suspend fun checkSavedLists() {
+        val blocked = relayPool.getBlockedUrls()
+        ownLists.checkSaved()
+        // A false list no longer keeps these out.
+        if (!relayPool.getBlockedUrls().containsAll(blocked)) rebuildRelayPool()
+        publishWaitingMutes()
     }
 
     /**
@@ -816,8 +851,11 @@ class StartupCoordinator(
         eventRouter.myOwnEventIds = myEventIdSet
         notifRepo.myOwnEventIds = myEventIdSet
 
+        // What comes back for a private reply is private too, and arrives on the message relays.
+        val publicIds = eventRepo.withoutPrivate(myEventIds)
+        if (publicIds.isEmpty()) return
         val since = notifRepo.getLatestNotifTimestamp()?.let { it - 5 * 60 }
-        val filters = myEventIds.chunked(OutboxRouter.MAX_ETAGS_PER_FILTER).map { chunk ->
+        val filters = publicIds.chunked(OutboxRouter.MAX_ETAGS_PER_FILTER).map { chunk ->
             Filter(kinds = listOf(1, Nip22.KIND_COMMENT), eTags = chunk, limit = 200, since = since)
         }
         val replyReqMsg = if (filters.size == 1) ClientMessage.req("notif-replies-etag", filters[0])
@@ -838,7 +876,7 @@ class StartupCoordinator(
             relayPool.sendToRelay(url, replyReqMsg)
         }
         // Also subscribe for quotes of our posts via #q tags
-        val quoteFilters = myEventIds.chunked(OutboxRouter.MAX_ETAGS_PER_FILTER).map { chunk ->
+        val quoteFilters = publicIds.chunked(OutboxRouter.MAX_ETAGS_PER_FILTER).map { chunk ->
             Filter(kinds = listOf(1), qTags = chunk, limit = 200, since = since)
         }
         val quoteReqMsg = if (quoteFilters.size == 1) ClientMessage.req("notif-quotes-qtag", quoteFilters[0])
@@ -877,8 +915,10 @@ class StartupCoordinator(
         relayPool.getBlockedUrls() + healthTracker.getBadRelays()
 
     fun recomputeAndMergeRelays() {
+        val markEnded = healthTracker.takeEndedMark()
         relayScoreBoard.recompute(excludeRelays = getExcludedRelayUrls())
-        if (!relayScoreBoard.hasScoredRelays()) return
+        // Without scored relays there is only a rebuild to do when a pinned relay can come back.
+        if (!relayScoreBoard.hasScoredRelays() && !markEnded) return
         rebuildRelayPool()
     }
 
@@ -929,6 +969,8 @@ class StartupCoordinator(
         Log.d("RLC", "[Startup] onAppResume — paused ${pausedMs/1000}s, feedType=${feedSub.feedType.value} connectedCount=${relayPool.connectedCount.value}")
         notifRepo.appIsActive = true
         dmRepo.appIsActive = true
+        // Before the reconnect, so a relay whose mark ran out is part of it.
+        if (healthTracker.hasEndedMark()) recomputeAndMergeRelays()
         lifecycleManager.onAppResume(pausedMs)
     }
 
@@ -962,6 +1004,9 @@ class StartupCoordinator(
         feedSub.subscribeFeed()
     }
 }
+
+/** When to ask again for lists that relays didn't answer about at the start, as [InboxMover] does. */
+private val RETRY_MS = listOf(30_000L, 120_000L, 600_000L)
 
 /** Relays known to carry live-stream activity beyond the generic indexers. */
 private val LIVE_COVERAGE_RELAYS = listOf(

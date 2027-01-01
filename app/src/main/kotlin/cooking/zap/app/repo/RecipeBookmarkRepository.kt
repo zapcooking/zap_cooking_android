@@ -20,8 +20,6 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
@@ -65,6 +63,8 @@ class RecipeBookmarkRepository(
     private val userReadRelaysProvider: () -> List<String> = { emptyList() },
     private val userPubkeyProvider: () -> String? = { null },
     private val signerProvider: () -> NostrSigner? = { null },
+    /** Signs every new version of a list, once it's certain what the newest one is. */
+    private val ownLists: () -> OwnLists? = { null },
 ) {
     companion object {
         /** The web's canonical recipe-list kind (NIP-51 generic list). */
@@ -82,13 +82,7 @@ class RecipeBookmarkRepository(
         private const val EOSE_GRACE_MS = 2_000L
         private const val CACHE_LIMIT = 2_000
         private const val QUERY_LIMIT = 256
-        /** First-write relay confirmation: EOSE wait bound (same as [queryRecipeLists]). */
-        private const val CONFIRM_TIMEOUT_MS = 8_000L
-        /**
-         * After an [RelayListCheck.Unconfirmed] verdict, fail fast for this long
-         * instead of re-fetching — queued taps while offline would otherwise each
-         * burn the full [CONFIRM_TIMEOUT_MS] serialized behind the write mutex.
-         */
+        /** After relays couldn't be reached, a list that isn't here fails at once for this long. */
         private const val CONFIRM_RETRY_COOLDOWN_MS = 15_000L
         /** User-facing message for a rejected cold-cache write (see [writeErrors]). */
         internal const val WRITE_UNCONFIRMED_MESSAGE =
@@ -181,39 +175,18 @@ class RecipeBookmarkRepository(
         }
 
         /**
-         * Classify a first-write relay check: a streamed [newest] event wins
-         * regardless of EOSE (data is data, even from a relay that never got to
-         * EOSE); absence is only *confirmed* when at least one targeted relay
-         * EOSE'd — the same "fair shot at the network" bar as
-         * [resolveEventsByIds]. No event and no EOSE means the network never
-         * answered, and a replaceable-event create MUST NOT proceed on that.
-         */
-        internal fun classifyRelayListCheck(newest: NostrEvent?, eoseCount: Int): RelayListCheck = when {
-            newest != null -> RelayListCheck.Found(newest)
-            eoseCount > 0 -> RelayListCheck.ConfirmedAbsent
-            else -> RelayListCheck.Unconfirmed
-        }
-
-        /**
          * Pure planner for a list mutation (the testable core of [mutateList]).
          *
-         * [base] is the resolved carry-forward event (memory, cache, or a
-         * relay-fetched copy). When [base] is null, [absenceConfirmed] says
-         * whether that null is relay-confirmed (create allowed) or merely
-         * unfetched — in which case the plan is [MutationPlan.RejectedUnconfirmed]
-         * and nothing may be signed or published: publishing a fresh replaceable
-         * kind-30001 over an unfetched copy is how a one-item list supersedes the
-         * user's real Saved list (the cold-cache overwrite hazard).
+         * [base] is the newest version of the list, or null when relays confirmed there is
+         * none. [OwnLists] makes sure of that before anything is planned.
          */
         internal fun planMutation(
             base: NostrEvent?,
-            absenceConfirmed: Boolean,
             dTag: String,
             coord: String,
             desired: Boolean?,
             seedTitleIfNew: String?,
         ): MutationPlan {
-            if (base == null && !absenceConfirmed) return MutationPlan.RejectedUnconfirmed
             val nextCoords = LinkedHashSet(base?.let { parseCoordinates(it) } ?: emptySet())
             val add = desired ?: !nextCoords.contains(coord)
             val changed = if (add) nextCoords.add(coord) else nextCoords.remove(coord)
@@ -222,16 +195,6 @@ class RecipeBookmarkRepository(
             val tags = buildListTags(base, dTag, isDefault, seedTitleIfNew, nextCoords)
             return MutationPlan.Publish(tags = tags, content = base?.content.orEmpty(), membership = add)
         }
-    }
-
-    /** Outcome of the first-write relay confirmation (see [confirmListOnRelays]). */
-    internal sealed interface RelayListCheck {
-        /** The newest kind-30001 for the d-tag found on relays — the carry-forward base. */
-        data class Found(val event: NostrEvent) : RelayListCheck
-        /** At least one relay answered (EOSE) and none had the list — safe to create. */
-        data object ConfirmedAbsent : RelayListCheck
-        /** No relay answered — creating could overwrite an unfetched copy; must fail. */
-        data object Unconfirmed : RelayListCheck
     }
 
     /** What [planMutation] decided (see there for the rules). */
@@ -244,8 +207,6 @@ class RecipeBookmarkRepository(
         ) : MutationPlan
         /** The list already holds the desired state — publish nothing. */
         data class NoOp(val membership: Boolean) : MutationPlan
-        /** Cold cache and the relay check was inconclusive — publish nothing, surface an error. */
-        data object RejectedUnconfirmed : MutationPlan
     }
 
     /**
@@ -277,24 +238,23 @@ class RecipeBookmarkRepository(
 
     private val _writeErrors = MutableSharedFlow<String>(extraBufferCapacity = 8)
     /**
-     * User-visible write rejections. Emitted when a cold-cache mutation is
-     * refused because the relay check for the list's existence was inconclusive
-     * ([RelayListCheck.Unconfirmed]) — nothing was signed or published.
+     * User-visible write rejections: relays couldn't say for certain what the newest
+     * version of the list is, so nothing was signed or published.
      */
     val writeErrors: SharedFlow<String> = _writeErrors
 
     // Newest known event per list `d`-tag — the carry-forward source on republish.
     private val listsLock = Any()
     private val listsByDTag = HashMap<String, NostrEvent>()
+    /** Lists of another kind that have the name of a recipe list. Kept in what's signed next. */
+    private val otherLists = HashMap<String, NostrEvent>()
 
     private val subCounter = AtomicInteger(0)
     @Volatile private var loadJob: Job? = null
     /** Whose lists a relay has answered about. Until then, having none proves nothing. */
     @Volatile private var answeredFor: String? = null
-    private val writeMutex = Mutex()
 
-    // Per-d-tag timestamp of the last Unconfirmed relay check (fail-fast window;
-    // written only under [writeMutex], cleared by [reset] without it).
+    // Per-d-tag timestamp of the last relay check that failed (fail-fast window).
     private val lastUnconfirmedCheckMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /**
@@ -345,16 +305,27 @@ class RecipeBookmarkRepository(
         }
     }
 
+    /** The same as [listsKnown], without asking for them. */
+    fun areListsKnown(pubkey: String): Boolean = _lists.value.isNotEmpty() || answeredFor == pubkey
+
     /**
      * Whether [lists] can be trusted for [pubkey]: some are here, or a relay said there
      * are none. Waits for a load that's running, and starts one if none is.
      */
     suspend fun listsKnown(pubkey: String): Boolean {
-        fun known() = _lists.value.isNotEmpty() || answeredFor == pubkey
-        if (known()) return true
+        if (_lists.value.isNotEmpty()) return true
+        return listsAnswered(pubkey) || _lists.value.isNotEmpty()
+    }
+
+    /** Whether a relay has answered about [pubkey]'s lists, so [lists] isn't only what the phone had. */
+    fun haveListsAnswer(pubkey: String): Boolean = answeredFor == pubkey
+
+    /** Like [haveListsAnswer], but asks relays first if none has answered yet. */
+    suspend fun listsAnswered(pubkey: String): Boolean {
+        if (haveListsAnswer(pubkey)) return true
         if (loadJob?.isActive != true) load(pubkey)
         while (true) (loadJob?.takeIf { it.isActive } ?: break).join()
-        return known()
+        return haveListsAnswer(pubkey)
     }
 
     /**
@@ -421,8 +392,8 @@ class RecipeBookmarkRepository(
      * forward the existing list's title/summary/image/cover and ALL unknown tags
      * so web-set cookbook metadata is never clobbered. Returns the new bookmarked
      * state (true = now saved), or the current state unchanged when the event
-     * isn't a recipe, there's no signing key, or a cold-cache relay check was
-     * inconclusive (rejected write — see [mutateList] and [writeErrors]).
+     * isn't a recipe, there's no signing key, or the newest version of the list
+     * couldn't be found (see [mutateList] and [writeErrors]).
      */
     suspend fun toggle(event: NostrEvent): Boolean {
         val coord = coordinateForEvent(event) ?: return isRecipeBookmarked(event)
@@ -465,47 +436,34 @@ class RecipeBookmarkRepository(
         val dTag = slugify(trimmed)
         // Never collide with the default list; the default is single-tap territory.
         if (dTag.isBlank() || dTag == DEFAULT_LIST_DTAG) return null
-        return writeMutex.withLock {
-            val author = signer.pubkeyHex
-            val base = listEventFor(dTag) ?: cachedListEvent(author, dTag)
+        val result = edit(signer, dTag) { base ->
             val nextCoords = LinkedHashSet(base?.let { parseCoordinates(it) } ?: emptySet())
             seedEvent?.let { ev -> coordinateForEvent(ev)?.let { nextCoords.add(it) } }
-            val tags = buildListTags(base, dTag, isDefault = false, seedTitleIfNew = trimmed, nextCoords = nextCoords)
-            val content = base?.content.orEmpty()
-            val signed = signer.signEvent(kind = LIST_KIND, content = content, tags = tags)
-            applyLocal(signed)
-            relayPool.sendToWriteRelays(ClientMessage.event(signed))
-            dTag
+            buildListTags(base, dTag, isDefault = false, seedTitleIfNew = trimmed, nextCoords = nextCoords)
         }
+        return dTag.takeIf { result == OwnLists.Result.DONE }
     }
 
     /**
      * Batch-add recipe coordinates to the **default** list in a **single**
      * republish (used by the one-time legacy migration — never republish per
      * bookmark). Carries forward title/summary/image/cover + unknown tags like
-     * [toggle]. Returns the coordinates that were newly added; empty for a
-     * read-only account or when every coordinate is already saved.
+     * [toggle]. Returns the coordinates that were newly added, empty when every
+     * coordinate is already saved, or null when nothing could be saved now.
+     * @param automatic the member didn't ask for it, so nothing is said when it can't be saved.
      */
-    suspend fun addCoordinates(coordinates: Collection<String>): Set<String> {
+    suspend fun addCoordinates(coordinates: Collection<String>, automatic: Boolean): Set<String>? {
         if (coordinates.isEmpty()) return emptySet()
-        val signer = signerProvider() ?: return emptySet()
-        return writeMutex.withLock {
-            val author = signer.pubkeyHex
-            val base = listEventFor(DEFAULT_LIST_DTAG) ?: cachedListEvent(author, DEFAULT_LIST_DTAG)
-            val currentCoords = base?.let { parseCoordinates(it) } ?: _bookmarkedCoordinates.value
-            val nextCoords = LinkedHashSet(currentCoords)
-            val added = coordinates.asSequence()
-                .map { it.trim() }
-                .filter { it.isNotBlank() && nextCoords.add(it) }
-                .toCollection(LinkedHashSet())
-            if (added.isEmpty()) return@withLock emptySet()
-            val tags = buildListTags(base, DEFAULT_LIST_DTAG, isDefault = true, seedTitleIfNew = DEFAULT_LIST_TITLE, nextCoords = nextCoords)
-            val content = base?.content.orEmpty()
-            val signed = signer.signEvent(kind = LIST_KIND, content = content, tags = tags)
-            applyLocal(signed)
-            relayPool.sendToWriteRelays(ClientMessage.event(signed))
-            added
+        val signer = signerProvider() ?: return null
+        var added: Set<String>? = null
+        val result = edit(signer, DEFAULT_LIST_DTAG, automatic) { base ->
+            val nextCoords = LinkedHashSet(base?.let { parseCoordinates(it) } ?: emptySet())
+            val new = coordinates.map { it.trim() }.filterTo(LinkedHashSet()) { it.isNotBlank() && nextCoords.add(it) }
+            added = new
+            if (new.isEmpty()) null
+            else buildListTags(base, DEFAULT_LIST_DTAG, isDefault = true, seedTitleIfNew = DEFAULT_LIST_TITLE, nextCoords = nextCoords)
         }
+        return added?.takeIf { it.isEmpty() || result == OwnLists.Result.DONE }
     }
 
     // ---- Collection management (PR 3b-iii) --------------------------------
@@ -568,14 +526,15 @@ class RecipeBookmarkRepository(
     suspend fun deleteList(dTag: String): Boolean {
         if (dTag == DEFAULT_LIST_DTAG) return false
         val signer = signerProvider() ?: return false
-        return writeMutex.withLock {
-            val author = signer.pubkeyHex
-            val base = listEventFor(dTag) ?: cachedListEvent(author, dTag) ?: return@withLock false
+        val author = signer.pubkeyHex
+        val base = newestOf(author, dTag) ?: return false
+        run {
             val deleteTags = listOf(
                 listOf("e", base.id),
                 listOf("a", "$LIST_KIND:$author:$dTag"),
             )
             val signed = signer.signEvent(kind = DELETE_KIND, content = "", tags = deleteTags)
+            ownLists()?.deleted(signed, LIST_KIND, dTag)
             // Persist a NIP-09 tombstone locally so the collection can't be
             // resurrected from the in-memory cache or a relay that never honored
             // the kind-5: the deletion may never echo back to us, and
@@ -583,42 +542,84 @@ class RecipeBookmarkRepository(
             // deletion's created_at is recorded so a strictly newer republish
             // (web/other device) still revives the address.
             eventRepo.deletedEventsRepo?.let {
-                it.markDeleted(base.id)
+                it.markDeleted(listOf(base.id), author)
                 it.markDeletedAddress(LIST_KIND, author, dTag, signed.created_at)
             }
             // Optimistic local removal so the Saved grid updates immediately.
             removeListLocally(dTag)
             relayPool.sendToWriteRelays(ClientMessage.event(signed))
-            true
         }
+        return true
     }
 
     /**
-     * Shared metadata-edit republish: load the newest known list event for
-     * [dTag] (cache included), let [buildTags] produce the new tag set (returning
-     * null to abort, e.g. a non-member cover), then sign + apply + publish to the
-     * user's write relays. Returns false when read-only, the list is unknown, or
-     * [buildTags] aborts.
+     * Shared metadata-edit republish: [buildTags] produces the new tag set from the newest
+     * version of the list, or null to abort (e.g. a non-member cover). Returns false when
+     * read-only, the list is unknown, or nothing was signed.
      */
     private suspend fun editListMetadata(
         dTag: String,
         buildTags: (base: NostrEvent, coords: Set<String>) -> List<List<String>>?,
     ): Boolean {
         val signer = signerProvider() ?: return false
-        return writeMutex.withLock {
-            val author = signer.pubkeyHex
-            val base = listEventFor(dTag) ?: cachedListEvent(author, dTag) ?: return@withLock false
-            val tags = buildTags(base, parseCoordinates(base)) ?: return@withLock false
-            val signed = signer.signEvent(kind = LIST_KIND, content = base.content, tags = tags)
-            applyLocal(signed)
-            relayPool.sendToWriteRelays(ClientMessage.event(signed))
-            true
+        return edit(signer, dTag) { base -> base?.let { buildTags(it, parseCoordinates(it)) } } == OwnLists.Result.DONE
+    }
+
+    /**
+     * Sign and publish a new version of list [dTag]. [buildTags] gets the newest version, or
+     * null once relays confirmed there is none: a fresh list would replace the one the member
+     * has. When that can't be made sure, nothing is signed and [writeErrors] says so.
+     */
+    private suspend fun edit(
+        signer: NostrSigner,
+        dTag: String,
+        automatic: Boolean = false,
+        buildTags: (base: NostrEvent?) -> List<List<String>>?,
+    ): OwnLists.Result {
+        val lists = ownLists() ?: return OwnLists.Result.STOPPED
+        val author = signer.pubkeyHex
+        eventRepo.deletedEventsRepo?.deletionTimeForAddress(LIST_KIND, author, dTag)?.let {
+            lists.deleted(author, LIST_KIND, dTag, if (it == Long.MAX_VALUE) System.currentTimeMillis() / 1000 else it)
         }
+        // Taps that queue up while offline shouldn't each wait out the whole relay check.
+        val failedAt = lastUnconfirmedCheckMs[dTag] ?: 0L
+        val result = if (newestOf(author, dTag) == null && System.currentTimeMillis() - failedAt < CONFIRM_RETRY_COOLDOWN_MS) {
+            OwnLists.Result.NOT_LOADED
+        } else {
+            lists.edit(signer, LIST_KIND, dTag, automatic, quiet = true) {
+                val base = newestOf(author, dTag)
+                buildTags(base)?.let { OwnLists.Draft(it, base?.content.orEmpty(), saved = ::applyLocal) }
+            }.also { if (it == OwnLists.Result.NOT_LOADED) lastUnconfirmedCheckMs[dTag] = System.currentTimeMillis() }
+        }
+        if (result == OwnLists.Result.DONE) lastUnconfirmedCheckMs.remove(dTag)
+        if (!automatic && (result == OwnLists.Result.NOT_LOADED || result == OwnLists.Result.CANT_REPLACE)) {
+            _writeErrors.tryEmit(WRITE_UNCONFIRMED_MESSAGE)
+        }
+        return result
+    }
+
+    /** How [OwnLists] sees these lists. They aren't saved on the phone, so none is unchecked. */
+    fun ownRecord() = OwnRecord(
+        savedAt = { dTag -> userPubkeyProvider()?.let { newestOf(it, dTag) }?.created_at },
+        isChecked = { true },
+        unchecked = { emptyList() },
+        use = { event, certain ->
+            applyEvent(event)
+            if (certain && !isRecipeList(event)) dTagOf(event)?.let { synchronized(listsLock) { otherLists[it] = event } }
+        },
+        confirmNone = {},
+    )
+
+    /** The newest version of a list this app has, whatever it's used for. */
+    private fun newestOf(author: String, dTag: String): NostrEvent? {
+        val other = synchronized(listsLock) { otherLists[dTag] }
+        return listOfNotNull(listEventFor(dTag), other).filter { it.pubkey == author }.maxByOrNull { it.created_at }
+            ?: cachedListEvent(author, dTag)
     }
 
     /** Drop [dTag] from the in-memory list set and republish state (optimistic delete). */
     private fun removeListLocally(dTag: String) {
-        synchronized(listsLock) { listsByDTag.remove(dTag) }
+        synchronized(listsLock) { listsByDTag.remove(dTag); otherLists.remove(dTag) }
         publishListsState()
     }
 
@@ -646,10 +647,10 @@ class RecipeBookmarkRepository(
             .mapNotNull { coordinateForEvent(it) }
             .toCollection(LinkedHashSet())
         // Publish whatever we could resolve now (idempotent); if relays were
-        // unreachable for the still-missing ids, complete=false so the caller
+        // unreachable for the still-missing ids or the list itself, complete=false so the caller
         // leaves the flag unset and retries on a later launch.
-        val added = if (coords.isEmpty()) emptySet() else addCoordinates(coords)
-        return MigrationOutcome(added = added, complete = resolution.complete)
+        val added = if (coords.isEmpty()) emptySet() else addCoordinates(coords, automatic = true)
+        return MigrationOutcome(added = added.orEmpty(), complete = resolution.complete && added != null)
     }
 
     fun reset() {
@@ -658,7 +659,7 @@ class RecipeBookmarkRepository(
         loadJob?.cancel()
         loadJob = null
         answeredFor = null
-        synchronized(listsLock) { listsByDTag.clear() }
+        synchronized(listsLock) { listsByDTag.clear(); otherLists.clear() }
         lastUnconfirmedCheckMs.clear()
         _isLoading.value = false
         _lists.value = emptyList()
@@ -670,16 +671,8 @@ class RecipeBookmarkRepository(
      * presence (true) / absence (false); null toggles based on the current
      * (cache-refreshed) membership. Returns the resulting membership.
      *
-     * **Cold-cache guard**: when the list is unknown locally (memory AND the
-     * on-device cache), the user's real list may still exist on relays — a
-     * fresh install / new login hits exactly this. Publishing a fresh
-     * replaceable event here would supersede that unfetched copy everywhere
-     * (newest-wins), so the mutation first runs a bounded relay check
-     * ([confirmListOnRelays]): found → that event is the carry-forward base;
-     * confirmed absent → create; inconclusive → the mutation is REJECTED
-     * (nothing signed or published) and [writeErrors] gets a message. Same
-     * class of guard as SocialActionManager's first-follow check and the web's
-     * ensureDefaultList fix.
+     * When the list isn't here, it may still exist on relays: a fresh install or new login
+     * hits exactly this, and a new list would replace that one everywhere. See [edit].
      */
     private suspend fun mutateList(
         dTag: String,
@@ -687,101 +680,15 @@ class RecipeBookmarkRepository(
         desired: Boolean?,
         seedTitleIfNew: String?,
     ): Boolean {
-        val signer = signerProvider()
-        if (signer == null) return isCoordInList(dTag, coord)
-        return writeMutex.withLock {
-            val author = signer.pubkeyHex
-            // Refresh the carry-forward base from the newest we know (cache included).
-            var base = listEventFor(dTag) ?: cachedListEvent(author, dTag)
-            var absenceConfirmed = false
-            if (base == null) {
-                when (val check = confirmListOnRelays(author, dTag)) {
-                    is RelayListCheck.Found -> base = check.event
-                    RelayListCheck.ConfirmedAbsent -> absenceConfirmed = true
-                    RelayListCheck.Unconfirmed -> Unit // planMutation rejects below
-                }
-            }
-            when (val plan = planMutation(base, absenceConfirmed, dTag, coord, desired, seedTitleIfNew)) {
-                is MutationPlan.NoOp -> plan.membership
-                MutationPlan.RejectedUnconfirmed -> {
-                    _writeErrors.tryEmit(WRITE_UNCONFIRMED_MESSAGE)
-                    isCoordInList(dTag, coord)
-                }
-                is MutationPlan.Publish -> {
-                    val signed = signer.signEvent(kind = LIST_KIND, content = plan.content, tags = plan.tags)
-                    // Optimistic local apply (created_at is now, so it wins).
-                    applyLocal(signed)
-                    relayPool.sendToWriteRelays(ClientMessage.event(signed))
-                    plan.membership
-                }
+        val signer = signerProvider() ?: return isCoordInList(dTag, coord)
+        var membership: Boolean? = null
+        edit(signer, dTag) { base ->
+            when (val plan = planMutation(base, dTag, coord, desired, seedTitleIfNew)) {
+                is MutationPlan.NoOp -> null.also { membership = plan.membership }
+                is MutationPlan.Publish -> plan.tags
             }
         }
-    }
-
-    /**
-     * Bounded relay lookup of the newest kind-30001 at ([author], [dTag]) — the
-     * first-write guard behind [mutateList]'s cold-cache path. Sends one exact
-     * `#d` REQ to the broadened read union + the user's write relays (the same
-     * targets [queryRecipeLists] trusts), applies streamed recipe lists into
-     * local state, and classifies via [classifyRelayListCheck].
-     *
-     * The newest matching event is tracked even when it isn't a recognized
-     * recipe list: carrying a foreign kind-30001's tags forward preserves them,
-     * where treating it as absent would clobber the event outright. Locally
-     * tombstoned (NIP-09-deleted) versions are skipped so a deleted list isn't
-     * resurrected as a carry-forward base.
-     *
-     * After an Unconfirmed verdict, re-checks within [CONFIRM_RETRY_COOLDOWN_MS]
-     * fail fast — taps queued behind the write mutex while offline shouldn't
-     * each wait out the full timeout.
-     */
-    private suspend fun confirmListOnRelays(author: String, dTag: String): RelayListCheck = withContext(processingContext) {
-        lastUnconfirmedCheckMs[dTag]?.let { last ->
-            if (System.currentTimeMillis() - last < CONFIRM_RETRY_COOLDOWN_MS) {
-                return@withContext RelayListCheck.Unconfirmed
-            }
-        }
-        val subId = "recipe-bm-confirm-${subCounter.getAndIncrement()}"
-        var newest: NostrEvent? = null
-        val collector = scope.launch(processingContext) {
-            relayPool.relayEvents.collect { relayEvent ->
-                if (relayEvent.subscriptionId != subId) return@collect
-                val event = relayEvent.event
-                if (event.kind != LIST_KIND || event.pubkey != author) return@collect
-                if (!hasDTag(event, dTag)) return@collect
-                if (isTombstoned(author, dTag, event.created_at)) return@collect
-                val current = newest
-                if (current == null || event.created_at > current.created_at) newest = event
-                applyEvent(event)
-            }
-        }
-        val filter = Filter(kinds = listOf(LIST_KIND), authors = listOf(author), dTags = listOf(dTag))
-        val req = ClientMessage.req(subId, filter)
-        val targetedRelays = mutableSetOf<String>()
-        for (url in readRelays()) {
-            if (relayPool.sendToRelayOrEphemeral(url, req)) targetedRelays.add(url)
-        }
-        targetedRelays.addAll(outboxRouter.subscribeToUserWriteRelays(subId, author, filter))
-        val expectedEose = targetedRelays.count { relayPool.healthTracker?.isBad(it) != true }
-        var eoseCount = 0
-        try {
-            if (expectedEose > 0) {
-                eoseCount = subManager.awaitEoseCount(subId, expectedCount = expectedEose, timeoutMs = CONFIRM_TIMEOUT_MS)
-                // Grace only after a real EOSE — with none, the timeout already
-                // waited out; more delay can't make the verdict trustworthy.
-                if (eoseCount > 0) delay(EOSE_GRACE_MS)
-            }
-        } finally {
-            collector.cancelAndJoin()
-            subManager.closeSubscription(subId)
-        }
-        val check = classifyRelayListCheck(newest, eoseCount)
-        if (check is RelayListCheck.Unconfirmed) {
-            lastUnconfirmedCheckMs[dTag] = System.currentTimeMillis()
-        } else {
-            lastUnconfirmedCheckMs.remove(dTag)
-        }
-        check
+        return membership ?: isCoordInList(dTag, coord)
     }
 
     /** Result of [migrateLegacyBookmarks]: coordinates added + whether the run was exhaustive. */
@@ -799,7 +706,7 @@ class RecipeBookmarkRepository(
         if (ids.isEmpty()) return@withContext ResolveResult(events = emptyList(), complete = true)
         val resolved = LinkedHashMap<String, NostrEvent>()
         ids.forEach { id -> eventRepo.getEvent(id)?.let { resolved[id] = it } }
-        val missing = ids.filterNot { it in resolved }.toSet()
+        val missing = eventRepo.withoutPrivate(ids.filterNot { it in resolved }).toSet()
         if (missing.isEmpty()) return@withContext ResolveResult(events = resolved.values.toList(), complete = true)
 
         val subId = "recipe-bm-migrate-${subCounter.getAndIncrement()}"
@@ -907,7 +814,7 @@ class RecipeBookmarkRepository(
         val byDTag = LinkedHashMap<String, NostrEvent>()
         fun consider(event: NostrEvent) {
             if (event.kind != LIST_KIND || event.pubkey != author) return
-            if (!isRecipeList(event)) return
+            if (!isRecipeList(event) || !event.verifySignature()) return
             val dTag = dTagOf(event) ?: return
             if (isTombstoned(author, dTag, event.created_at)) return
             val current = byDTag[dTag]
@@ -924,9 +831,10 @@ class RecipeBookmarkRepository(
         val candidate = eventRepo.findAddressableEvent(LIST_KIND, author, dTag)
             ?: eventRepo.eventPersistence
                 ?.getEventsByAuthorAndKind(author, LIST_KIND, limit = CACHE_LIMIT)
-                ?.filter { hasDTag(it, dTag) }
+                ?.filter { it.pubkey == author && hasDTag(it, dTag) }
                 ?.maxByOrNull { it.created_at }
             ?: return null
+        if (!candidate.verifySignature()) return null
         // Don't serve a cached event the deletion already voided; a newer
         // republish (created_at > deletion) is fine and revives the list.
         return if (isTombstoned(author, dTag, candidate.created_at)) null else candidate

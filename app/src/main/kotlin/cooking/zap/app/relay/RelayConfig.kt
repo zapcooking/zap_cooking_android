@@ -43,6 +43,12 @@ data class RelayConfig(
         /** Our relay for private messages (NIP-17). Only the recipient can read them from it. */
         const val INBOX_RELAY = "wss://inbox.zap.cooking"
 
+        private val OWN_HOSTS = setOf(MEMBERS_RELAY, INBOX_RELAY).map { it.removePrefix("wss://") }
+
+        /** True for the Pantry and our inbox relay, however the address is written. */
+        fun isOwn(url: String): Boolean =
+            normalizeForCompare(url).removePrefix("wss://").takeWhile { it !in "/:?#" }.trimEnd('.') in OWN_HOSTS
+
         /** Shut down in December 2026. This app gave it to every new account until then. */
         const val CLOSED_INBOX_RELAY = "wss://auth.nostr1.com"
 

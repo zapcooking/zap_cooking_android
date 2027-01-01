@@ -66,6 +66,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.Image
@@ -75,7 +76,6 @@ import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Tag
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.Warning
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -226,6 +226,8 @@ fun ComposeScreen(
     quoteTo: NostrEvent? = null,
     onBack: () -> Unit,
     onSaveDraft: () -> Unit = {},
+    /** The restored text was discarded. */
+    onDiscardRestored: () -> Unit = {},
     outboxRouter: cooking.zap.app.relay.OutboxRouter? = null,
     eventRepo: EventRepository? = null,
     profileRepo: ProfileRepository? = null,
@@ -240,7 +242,6 @@ fun ComposeScreen(
     val publishing by viewModel.publishing.collectAsState()
     val foodTagSuggestions by viewModel.foodTagSuggestions.collectAsState()
     var showFoodTagPicker by remember { mutableStateOf(false) }
-    var showFoodTagConfirm by remember { mutableStateOf(false) }
     val restoredDraft by viewModel.restoredDraft.collectAsState()
     val error by viewModel.error.collectAsState()
     val uploadedUrls by viewModel.uploadedUrls.collectAsState()
@@ -305,61 +306,9 @@ fun ComposeScreen(
         )
     }
 
-    // OnlyFood publish confirm: "Add #foodstr" is a tap, so nothing is
-    // added on its own. At the cap the tag can't be added (the toggle is a
-    // no-op), so the one-tap fix is not offered; the user has to free a slot.
-    if (showFoodTagConfirm) {
-        AlertDialog(
-            onDismissRequest = { showFoodTagConfirm = false },
-            title = { Text(stringResource(R.string.tag_confirm_title)) },
-            text = { Text(OnlyFoodCompose.noFoodTagMessage(content.text, hashtags)) },
-            dismissButton = {
-                if (!viewModel.foodTagsAtCap) {
-                    TextButton(onClick = {
-                        showFoodTagConfirm = false
-                        if (viewModel.toggleFoodTag(OnlyFoodCompose.DEFAULT_TAG)) {
-                            viewModel.publish(
-                                relayPool = relayPool,
-                                replyTo = replyTo,
-                                quoteTo = quoteTo,
-                                onSuccess = { onBack() },
-                                outboxRouter = outboxRouter,
-                                signer = signer,
-                                onNotePublished = onNotePublished,
-                                powManager = powManager,
-                                powPrefs = powPrefs,
-                                resolvedEmojis = resolvedEmojis
-                            )
-                        }
-                    }) {
-                        Text(stringResource(R.string.tag_confirm_add_default))
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    showFoodTagConfirm = false
-                    viewModel.publish(
-                        relayPool = relayPool,
-                        replyTo = replyTo,
-                        quoteTo = quoteTo,
-                        onSuccess = { onBack() },
-                        outboxRouter = outboxRouter,
-                        signer = signer,
-                        onNotePublished = onNotePublished,
-                        powManager = powManager,
-                        powPrefs = powPrefs,
-                        resolvedEmojis = resolvedEmojis
-                    )
-                }) {
-                    Text(stringResource(R.string.tag_confirm_post_anyway))
-                }
-            }
-        )
-    }
-
     LaunchedEffect(replyTo) {
         viewModel.configureForReply(replyTo)
+        viewModel.refusesWithoutPost(replyTo, quoteTo)
     }
     val powStatus = powManager?.status?.collectAsState()?.value ?: PowStatus.Idle
     val isMiningBusy = powStatus is PowStatus.Mining
@@ -716,15 +665,6 @@ fun ComposeScreen(
                             }
                         }
                     }
-
-                    error?.let {
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = it,
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
                 }
             } else {
                 // ---- Regular note mode: existing compose flow ----
@@ -747,7 +687,11 @@ fun ComposeScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.weight(1f)
                             )
-                            TextButton(onClick = { viewModel.discardRestoredDraft(relayPool, signer) }) {
+                            TextButton(onClick = {
+                                viewModel.discardRestoredDraft(relayPool, signer)
+                                viewModel.configureForReply(replyTo)
+                                onDiscardRestored()
+                            }) {
                                 Text(stringResource(R.string.compose_restored_draft_discard))
                             }
                         }
@@ -857,11 +801,15 @@ fun ComposeScreen(
                     val enabled = !publishing && countdownSeconds == null
 
                     // Sync ViewModel -> TextFieldState (for programmatic updates: mention select, draft restore)
+                    // What was typed must not come back: by then the field may hold newer letters,
+                    // and copying the older text over it loses them.
+                    val typed = remember { arrayOfNulls<TextFieldValue>(1) }
                     LaunchedEffect(content) {
-                        if (textFieldState.text.toString() != content.text) {
+                        val latest = viewModel.content.value
+                        if (latest !== typed[0] && textFieldState.text.toString() != latest.text) {
                             textFieldState.edit {
-                                replace(0, length, content.text)
-                                selection = content.selection
+                                replace(0, length, latest.text)
+                                selection = latest.selection
                             }
                         }
                     }
@@ -871,8 +819,10 @@ fun ComposeScreen(
                         snapshotFlow {
                             textFieldState.text.toString() to textFieldState.selection
                         }.collect { (text, selection) ->
-                            if (text != content.text) {
+                            if (text != viewModel.content.value.text) {
                                 viewModel.updateContent(TextFieldValue(text, selection))
+                                // Not when it was changed on the way, as a pasted npub is: the field needs that.
+                                typed[0] = viewModel.content.value.takeIf { it.text == text }
                             }
                         }
                     }
@@ -926,10 +876,9 @@ fun ComposeScreen(
                         }
                     )
 
-                    // OnlyFood tag pills (iOS parity, wisp #83/#92/#98): shown
-                    // when the composer was opened from the OnlyFood feed, so
-                    // the author can tag the note into the feed they're
-                    // writing from. The body text stays the source of truth —
+                    // Food tag pills (iOS parity, wisp #83/#92/#98): shown when
+                    // the composer was opened from Fresh. The body text stays
+                    // the source of truth —
                     // a pill toggle appends/removes the `#tag` token.
                     if (!galleryMode && foodTagSuggestions) {
                         FoodTagSuggestionRow(
@@ -1476,7 +1425,7 @@ fun ComposeScreen(
                                 )
                         ) {
                             Column(modifier = Modifier.padding(12.dp)) {
-                                val userProfile = userPubkey?.let { profileRepo?.get(it) }
+                                val userProfile = userPubkey?.let { profileRepo?.getToShow(it) }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
@@ -1557,15 +1506,6 @@ fun ComposeScreen(
                             }
                         }
                     }
-
-                    error?.let {
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = it,
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
                 }
             }
 
@@ -1578,6 +1518,41 @@ fun ComposeScreen(
                     .padding(horizontal = 16.dp)
                     .padding(top = 12.dp, bottom = if (imeVisible) 0.dp else 28.dp)
             ) {
+                    // Here and not under the text: with a long text it would be off screen, and
+                    // Publish would seem to do nothing. The height limit keeps Publish in view.
+                    error?.let {
+                        Text(
+                            text = it,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp)
+                                .heightIn(max = 160.dp)
+                                .verticalScroll(rememberScrollState())
+                        )
+                    }
+                    // The switch itself is in the "more" sheet, and a draft can open with it on.
+                    if (privateReply) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Outlined.Lock,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(R.string.compose_more_private_reply),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                     if (countdownSeconds != null) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1621,25 +1596,18 @@ fun ComposeScreen(
                 } else {
                     Button(
                         onClick = {
-                            // OnlyFood parity: composing from that feed with
-                            // no food tag would post a note that never shows
-                            // up there — ask first (one tap adds #foodstr).
-                            if (viewModel.needsFoodTagConfirm) {
-                                showFoodTagConfirm = true
-                            } else {
-                                viewModel.publish(
-                                    relayPool = relayPool,
-                                    replyTo = replyTo,
-                                    quoteTo = quoteTo,
-                                    onSuccess = { onBack() },
-                                    outboxRouter = outboxRouter,
-                                    signer = signer,
-                                    onNotePublished = onNotePublished,
-                                    powManager = powManager,
-                                    powPrefs = powPrefs,
-                                    resolvedEmojis = resolvedEmojis
-                                )
-                            }
+                            viewModel.publish(
+                                relayPool = relayPool,
+                                replyTo = replyTo,
+                                quoteTo = quoteTo,
+                                onSuccess = { onBack() },
+                                outboxRouter = outboxRouter,
+                                signer = signer,
+                                onNotePublished = onNotePublished,
+                                powManager = powManager,
+                                powPrefs = powPrefs,
+                                resolvedEmojis = resolvedEmojis
+                            )
                         },
                         // Publish gating (iOS parity, wisp #567): mirrors publish()'s
                         // validation — gallery posts need an upload (caption optional),
@@ -2392,12 +2360,12 @@ private fun AttachmentSummaryDrawer(urls: List<String>) {
 }
 
 /**
- * The OnlyFood composer's tag pills (iOS parity, wisp #83/#92/#98): a hint
+ * The composer's food tag pills (iOS parity, wisp #83/#92/#98): a hint
  * line with the structural tag count, then one scrollable row of chips —
  * selected food tags pinned first (so a tag from the picker or the keyboard
  * is never hidden), then the fixed suggested set, then a trailing "+" that
- * opens the full food-tag picker. Selected chips read filled; at the cap
- * the unselected chips disable.
+ * opens the full food-tag picker. Selected chips read filled; at the limit
+ * the unselected chips disable, and over it a line says what that means.
  */
 @Composable
 private fun FoodTagSuggestionRow(
@@ -2451,6 +2419,13 @@ private fun FoodTagSuggestionRow(
                 selected = false,
                 onClick = onOpenPicker,
                 label = { Text(stringResource(R.string.tag_picker_more)) }
+            )
+        }
+        if (overCap) {
+            Text(
+                text = stringResource(R.string.tag_over_limit, OnlyFoodCompose.MAX_TAGS),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
             )
         }
     }

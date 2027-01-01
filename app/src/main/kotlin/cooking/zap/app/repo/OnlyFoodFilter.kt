@@ -1,5 +1,6 @@
 package cooking.zap.app.repo
 
+import cooking.zap.app.fresh.FreshPosts
 import cooking.zap.app.nostr.Nip10
 import cooking.zap.app.nostr.NostrEvent
 
@@ -26,7 +27,7 @@ import cooking.zap.app.nostr.NostrEvent
  * @param isUserBlocked the viewer's personal mute/block check (mute repo).
  * @param containsMutedWord the viewer's muted-word check (mute repo).
  * @param isThreadMuted the viewer's thread-mute check (mute repo).
- * @param isDeleted NIP-09 deletion check.
+ * @param isDeleted whether the author deleted the post (NIP-09).
  * @param isWotFiltered web-of-trust gate. MUST already encapsulate the
  *   "no-op when the social graph isn't ready" guard (returns false until ready) —
  *   that is the drawer-goes-blank failure mode this filter must never trigger.
@@ -37,7 +38,7 @@ class OnlyFoodFilter(
     private val isUserBlocked: (String) -> Boolean,
     private val containsMutedWord: (String) -> Boolean,
     private val isThreadMuted: (String) -> Boolean,
-    private val isDeleted: (String) -> Boolean,
+    private val isDeleted: (NostrEvent) -> Boolean,
     private val isWotFiltered: (String) -> Boolean,
 ) {
     /**
@@ -58,7 +59,7 @@ class OnlyFoodFilter(
         if (event.created_at > nowSeconds() + FUTURE_SKEW_SECONDS) return Decision.FUTURE_DATED
         if (event.pubkey.lowercase() in blockedPubkeys) return Decision.BLOCKED_PUBKEY
         if (isUserBlocked(event.pubkey)) return Decision.USER_BLOCKED
-        if (isDeleted(event.id)) return Decision.DELETED
+        if (isDeleted(event)) return Decision.DELETED
         if (containsMutedWord(event.content)) return Decision.MUTED_WORD
         val threadRoot = Nip10.getRootId(event) ?: Nip10.getReplyTarget(event) ?: event.id
         if (isThreadMuted(threadRoot)) return Decision.THREAD_MUTED
@@ -79,15 +80,9 @@ class OnlyFoodFilter(
 
         /**
          * App-level OnlyFood blocklist (curation). Applies to ALL users' OnlyFood feed and
-         * is SEPARATE from each user's personal mute list. Add a future spammer's hex
-         * pubkey as a one-line entry, commented with its npub for readability.
+         * is SEPARATE from each user's personal mute list.
          */
-        val BLOCKED_PUBKEYS: Set<String> = setOf(
-            // npub1m354es2t3hpx0wslegv7qrrpt4dmjyzh6feazktpuze0vnqw6jcqx5ps3x
-            "dc695cc14b8dc267ba1fca19e00c615d5bb91057d273d15961e0b2f64c0ed4b0",
-            // npub1qvv7xqpkeugn4qsa9lqjuypjttpx6gewk3gzz80mew07lgpw57sq2u5jtf
-            "0319e30036cf113a821d2fc12e10325ac26d232eb450211dfbcb9fefa02ea7a0",
-        ) + MuteRepository.APP_BLOCKED_PUBKEYS
+        val BLOCKED_PUBKEYS: Set<String> = FreshPosts.FOOD_FEED_BLOCKED_PUBKEYS + MuteRepository.APP_BLOCKED_PUBKEYS
 
         /** Count inline #hashtags in note content, mirroring the web's countContentHashtags. */
         private fun countContentHashtags(content: String): Int =

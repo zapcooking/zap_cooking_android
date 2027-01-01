@@ -191,12 +191,31 @@ before relying on a number. Rules that hold on Android (Seth, 2026-11-25):
      no choice, only the marker `fresh_default_applied_<pubkey>`.
    - One-time write at first launch, before any sign-in: the active account
      keeps the device's saved choice; every other account on the device, and
-     an active one with no saved choice, gets `ONLY_FOOD`.
+     an active one with no saved choice, gets `ONLY_FOOD`: the feed it was on
+     (since OnlyFood left the app, that opens Fresh; see below).
    - A saved choice that can't be honoured (unknown name, a relay or list
-     that is gone) falls back to OnlyFood, not Fresh.
+     that is gone) opens Fresh, or Follows while Fresh is switched off.
    - Removing an account forgets its choice, so adding it again is a new
      sign-in.
 7. Specials (recipe box, topic spotlights).
+8. Fresh is the main feed: OnlyFood, Trending and For You leave the app, behind
+   `FeatureFlags.ONLY_FOOD_ENABLED`, `TRENDING_FEED_ENABLED` and
+   `FOR_YOU_FEED_ENABLED`, all **off**.
+   Their code goes a release later.
+   - Off: not in the feed menu, no `onlyfood` route, no trust filter in Safety.
+   - A saved OnlyFood or Trending opens Fresh (Follows with Fresh off). The
+     saved name stays, so switching one on again brings the choice back.
+   - A saved For You opens Follows, with no message. Its trending and hashtag
+     requests are only made while it is selected, so they stop.
+   - Until an account has landed, `feedType` is Fresh, which asks the pool for
+     no posts. An account switch goes back to that.
+   - OnlyFood and Trending accounts get one line at the top of Fresh, once
+     (`MovedToFreshLine`): it waits until Fresh has loaded, and goes when
+     closed or when the app is next opened.
+   - A post written from Fresh gets the food tag row. The tag limit is
+     Fresh's own five, counted as the relay counts; typing more is allowed.
+   - "Active in the kitchen" at sign-up lists recent Fresh authors
+     (`FreshActiveCooks`), and is left out when Fresh doesn't answer.
 
 **Device checks** (2026-12-19, emulator, Android debug build of `74c5e4a`;
 the three marked † used a local-only build of the same commit with Fresh
@@ -247,7 +266,7 @@ iOS has the same rule.
   to Fresh: its button is hidden and a stored filter is ignored
   (`FreshFeedSwitch.appliesContentFilter`). No live-now row, as on iOS.
 - Fresh's strings are translated in all 10 locales (#329). The feed's name stays
-  "Fresh" in each, as OnlyFood does. iOS is English only.
+  "Fresh" in each. iOS is English only.
 - `FreshRelayClient.foregrounded()` is called by the controller
   (`FreshFeedController.foregrounded()`, from `FeedViewModel.onAppResume`).
   The client has no lifecycle dependency and does not observe the app's state

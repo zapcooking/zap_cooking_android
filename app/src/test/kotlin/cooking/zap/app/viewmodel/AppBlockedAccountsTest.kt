@@ -3,10 +3,10 @@ package cooking.zap.app.viewmodel
 import android.app.Application
 import android.content.SharedPreferences
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
 import cooking.zap.app.db.EventEntity
 import cooking.zap.app.db.toNostrEvent
 import cooking.zap.app.fresh.FreshFeedWiring
+import cooking.zap.app.fresh.FreshPosts
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.DmMessage
 import cooking.zap.app.nostr.DmReaction
@@ -27,6 +27,8 @@ import cooking.zap.app.repo.LiveStreamRepository
 import cooking.zap.app.repo.MetadataFetcher
 import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.OnlyFoodFilter
+import cooking.zap.app.repo.OwnLists
+import cooking.zap.app.repo.OwnRecord
 import cooking.zap.app.repo.ProfileRepository
 import cooking.zap.app.repo.RelayListRepository
 import cooking.zap.app.viewmodel.thread.ThreadItem
@@ -39,7 +41,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -59,6 +60,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class AppBlockedAccountsTest {
+    private val ownWork = OwnWork(this)
     private val spam = MuteRepository.APP_BLOCKED_PUBKEYS.first()
     private val cook = "c".repeat(64)
     private val now = System.currentTimeMillis() / 1000 - 1000
@@ -80,22 +82,25 @@ class AppBlockedAccountsTest {
     @Before fun up() = Dispatchers.setMain(Dispatchers.Unconfined)
 
     /** Closed after each test, so a screen's timers can't go off during a later one. */
-    private val screens = mutableListOf<ViewModel>()
-    private fun <T : ViewModel> opened(screen: T) = screen.also { screens += it }
+    private fun <T : ViewModel> opened(screen: T) = ownWork.of(screen)
 
     @After fun down() {
-        screens.forEach { it.viewModelScope.cancel() }
-        scope.cancel()
+        ownWork.of("scope", scope)
+        ownWork.cancel()
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private var made = 0
     private fun ev(
         by: String, kind: Int = 1, content: String = "made-up food post",
-        tags: List<List<String>> = emptyList(), at: Long = now + made,
-    ) = NostrEvent((++made).toString(16).padStart(64, '0'), by, at, kind, tags, content, "0".repeat(128))
+        tags: List<List<String>> = emptyList(), at: Long = now + ++made,
+    ) = NostrEvent.createUnsigned(by, kind, content, tags, at).withSignature("0".repeat(128))
+
+    /** Signed, because a repost of anything else shows nothing. The blocked accounts' keys aren't here. */
+    private fun signed(by: Keys.Keypair = Keys.generate()) =
+        NostrEvent.create(by.privkey, by.pubkey, 1, "made-up food post", emptyList(), now + ++made)
 
     private fun json(event: NostrEvent) = ClientMessage.event(event).removePrefix("[\"EVENT\",").removeSuffix("]")
     private fun repostOf(event: NostrEvent) = ev(cook, 6, json(event), listOf(listOf("e", event.id), listOf("p", event.pubkey)))
@@ -109,12 +114,13 @@ class AppBlockedAccountsTest {
 
     // ---- lists that ask about mutes ------------------------------------------
 
-    @Test fun `all three are blocked, and the two OnlyFood-only accounts are not`() {
+    @Test fun `all three are blocked, and the two kept out of the food feed are not`() {
         assertEquals(3, MuteRepository.APP_BLOCKED_PUBKEYS.size)
         assertTrue(MuteRepository.APP_BLOCKED_PUBKEYS.all(mutes::isBlocked))
-        val onlyFoodOnly = OnlyFoodFilter.BLOCKED_PUBKEYS - MuteRepository.APP_BLOCKED_PUBKEYS
-        assertEquals(2, onlyFoodOnly.size)
-        assertTrue(onlyFoodOnly.none(mutes::isBlocked))
+        val foodFeedOnly = FreshPosts.FOOD_FEED_BLOCKED_PUBKEYS
+        assertEquals(2, foodFeedOnly.size)
+        assertTrue(foodFeedOnly.none(mutes::isBlocked))
+        assertTrue(foodFeedOnly.none(MuteRepository::isAppBlocked))
         assertFalse(mutes.isBlocked(cook))
         assertTrue(FreshFeedWiring.readerRules(mutes).isUserBlocked(spam))
     }
@@ -157,8 +163,10 @@ class AppBlockedAccountsTest {
         for (add in feeds) {
             val feed = EventRepository(null, mutes)
             val kept = listOf(ev(cook), poll(cook))
-            val reposted = ev(cook)
-            (listOf(ev(spam), poll(spam), repostOf(ev(spam))) + kept + repostOf(reposted)).forEach { feed.add(it) }
+            val reposted = signed()
+            // The same question as for the blocked accounts, with a post that would be shown otherwise.
+            val muted = signed().also { mutes.blockUser(it.pubkey) }
+            (listOf(ev(spam), poll(spam), repostOf(ev(spam)), repostOf(muted)) + kept + repostOf(reposted)).forEach { feed.add(it) }
             val shown = runBlocking { withTimeout(5_000) { feed.relayFeed.first { it.size >= 3 } } }
             assertEquals((kept + reposted).map { it.id }.toSet(), shown.map { it.id }.toSet())
         }
@@ -181,10 +189,21 @@ class AppBlockedAccountsTest {
         assertTrue(vm.rootNotes.value.isEmpty())
     }
 
+    @Test fun `the two kept out of the food feed are dropped in Fresh and still show on a profile`() {
+        for (key in FreshPosts.FOOD_FEED_BLOCKED_PUBKEYS) {
+            val post = ev(key)
+            assertFalse(FreshPosts.passesFreshFilters(post, FreshFeedWiring.readerRules(mutes), now + 10_000))
+            val vm = opened(UserProfileViewModel(app))
+            vm.loadProfile(key, repo, ContactRepository(app), pool)
+            arrive("userposts", post)
+            assertEquals(listOf(post), vm.rootNotes.value)
+        }
+    }
+
     @Test fun `someone else's profile doesn't show a repost of them`() {
         val vm = opened(UserProfileViewModel(app))
         vm.loadProfile(cook, repo, ContactRepository(app), pool)
-        val ok = ev("d".repeat(64))
+        val ok = signed()
         arrive("userposts", repostOf(ev(spam)), repostOf(ok))
         assertEquals(listOf(ok), vm.rootNotes.value)
     }
@@ -214,7 +233,7 @@ class AppBlockedAccountsTest {
     }
 
     @Test fun `nothing of theirs gets past the relay connection`() = runBlocking {
-        val ok = ev(cook, 0, """{"name":"a cook"}""")
+        val ok = Keys.generate().let { LocalSigner(it.privkey, it.pubkey).signEvent(0, """{"name":"a cook"}""", emptyList(), now) }
         MuteRepository.APP_BLOCKED_PUBKEYS.forEach { relays.events += "*" to ev(it, 0, """{"name":"made-up"}""") }
         MuteRepository.APP_BLOCKED_PUBKEYS.forEach { relays.events += "*" to ev(it) }
         relays.events += "*" to ok
@@ -245,7 +264,7 @@ class AppBlockedAccountsTest {
         // Posts, reposts and polls, for these three and the two blocked only in OnlyFood.
         val feed = EventRepository(null, mutes)
         val kept = ev(cook)
-        val reposted = ev(cook)
+        val reposted = signed()
         for (key in OnlyFoodFilter.BLOCKED_PUBKEYS) {
             feed.addHashtagFeedEvent(ev(key.uppercase()))
             feed.addHashtagFeedEvent(repostOf(ev(key.uppercase())))
@@ -524,6 +543,13 @@ class AppBlockedAccountsTest {
         set("relayPool", pool)
         set("scope", scope)
         set("getSigner", { me })
+        // Its published list is looked for on relays, which have none.
+        val record = OwnRecord(
+            savedAt = { mutes.date.savedAt }, isChecked = { mutes.date.isChecked && mutes.isCompared },
+            unchecked = { emptyList() }, use = { _, _ -> }, confirmNone = { mutes.confirmNone() },
+        )
+        set("ownLists", OwnLists(pool, relays.outboxRouter(me.pubkeyHex), { emptyList() }, { me.pubkeyHex }, mapOf(Nip51.KIND_MUTE_LIST to record),
+            mayBeAnothers = { false }, asideFile = { app.getSharedPreferences("aside", 0) }, oldRooms = null))
 
         mutes.blockUser(cook)
         actions.updateMutedWords() // publishes the whole list
@@ -533,7 +559,7 @@ class AppBlockedAccountsTest {
         }
         assertEquals(Nip51.KIND_MUTE_LIST, sent.kind)
         assertEquals(emptyList<List<String>>(), sent.tags)
-        assertEquals(setOf(cook), Nip51.parsePrivateTags(me.nip44Decrypt(sent.content, me.pubkeyHex)).pubkeys)
+        assertEquals(listOf(listOf("p", cook)), Nip51.parsePrivateTagsGeneric(me.nip44Decrypt(sent.content, me.pubkeyHex)))
 
         // Reading a list back, and a restart, don't add them either.
         mutes.loadFromEvent(sent.copy(created_at = now + 9_999), me)

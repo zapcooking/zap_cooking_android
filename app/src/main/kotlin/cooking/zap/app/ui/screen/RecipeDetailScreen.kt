@@ -53,11 +53,18 @@ import cooking.zap.app.nostr.toNpub
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.viewmodel.RecipeDetailViewModel
 import cooking.zap.app.ui.component.ActionBar
+import cooking.zap.app.ui.component.LocalReporter
+import cooking.zap.app.ui.component.ReportMenuItem
+import cooking.zap.app.ui.component.ReportedNotice
+import cooking.zap.app.report.ReportTarget
 import cooking.zap.app.ui.component.NourishCard
 import cooking.zap.app.ui.component.NourishComputePanel
 import cooking.zap.app.ui.component.NourishMessagePanel
 import cooking.zap.app.ui.component.ProfilePicture
+import cooking.zap.app.ui.component.RecipeCommentsSection
 import cooking.zap.app.ui.component.recipeBody
+import cooking.zap.app.ui.component.recipeComments
+import cooking.zap.app.ui.util.LocalCanSign
 import cooking.zap.app.ui.util.noteZapOfferable
 
 /**
@@ -68,15 +75,18 @@ import cooking.zap.app.ui.util.noteZapOfferable
  * appended below the body — zapping a recipe is the core on-brand action. The
  * byline and "Start cooking" button are passed as [recipeBody] header slots.
  *
- * Scope (concern 1.3): the comment THREAD is deferred; cook mode is wired in
- * 1.4 via [onStartCooking] (when null, no button renders).
+ * [onStartCooking] opens step-by-step cooking (when null, no button renders).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RecipeDetailScreen(
     viewModel: cooking.zap.app.viewmodel.RecipeDetailViewModel,
+    /** "kind:author:name". Known before the recipe loads, and when it's hidden and never does. */
+    address: String,
     eventRepo: EventRepository,
     onBack: () -> Unit,
+    multiplier: Double,
+    onMultiplierChange: (Double) -> Unit,
     onShare: (() -> Unit)? = null,
     onProfileClick: (String) -> Unit = {},
     onHashtagClick: ((String) -> Unit)? = null,
@@ -111,6 +121,8 @@ fun RecipeDetailScreen(
      * that silently opted out.
      */
     onEdit: (() -> Unit)? = null,
+    /** The comment thread. Null while [cooking.zap.app.FeatureFlags.RECIPE_COMMENTS_ENABLED] is off. */
+    comments: RecipeCommentsSection? = null,
 ) {
     val recipe by viewModel.recipe.collectAsState()
     val event by viewModel.event.collectAsState()
@@ -130,11 +142,14 @@ fun RecipeDetailScreen(
     val zapVersion by eventRepo.zapVersion.collectAsState()
     val repostVersion by eventRepo.repostVersion.collectAsState()
     val profileVersion by eventRepo.profileVersion.collectAsState()
+    val reporter = LocalReporter.current
+    val hiddenHere by reporter.reported.hidden.collectAsState()
+    val isReported = address in hiddenHere
 
     val authorPubkey = recipe?.author
     val profile = remember(authorPubkey, profileVersion) { authorPubkey?.let { eventRepo.getProfileData(it) } }
 
-    var multiplier by remember { mutableStateOf(1.0) }
+    val canSign = LocalCanSign.current
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -142,7 +157,7 @@ fun RecipeDetailScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = recipe?.title ?: "Recipe",
+                        text = recipe?.title?.takeUnless { isReported } ?: "Recipe",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -173,13 +188,12 @@ fun RecipeDetailScreen(
                         }
                     }
                     // Overflow menu. Rendered only when it would hold something:
-                    // Edit or Delete today (author + signing key). Report
-                    // (§4.7 UGC) is the other item this menu exists for — it
-                    // drops in here as a sibling DropdownMenuItem, and its own
-                    // gate goes in the condition below. Each item's gate is
-                    // OR-ed here, never AND-ed: a state where one is available
-                    // and the other isn't must still open the menu.
-                    if (onDelete != null || onEdit != null) {
+                    // Edit or Delete (author + signing key), or Report (anyone
+                    // else's recipe). Each item's gate is OR-ed here, never
+                    // AND-ed: a state where one is available and the other
+                    // isn't must still open the menu.
+                    val reportable = event?.takeIf { reporter.canReport(it.pubkey) }
+                    if (onDelete != null || onEdit != null || reportable != null) {
                         Box {
                             IconButton(onClick = { menuExpanded = true }) {
                                 Icon(
@@ -191,6 +205,9 @@ fun RecipeDetailScreen(
                                 expanded = menuExpanded,
                                 onDismissRequest = { menuExpanded = false },
                             ) {
+                                reportable?.let {
+                                    ReportMenuItem(ReportTarget.of(it), closeMenu = { menuExpanded = false })
+                                }
                                 // Edit before Delete: the reversible action goes
                                 // above the one with no undo.
                                 onEdit?.let { edit ->
@@ -229,6 +246,7 @@ fun RecipeDetailScreen(
     ) { padding ->
         val current = recipe
         when {
+            isReported -> ReportedNotice(Modifier.padding(padding))
             isLoading && current == null -> {
                 Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
@@ -259,7 +277,7 @@ fun RecipeDetailScreen(
                     recipeBody(
                         recipe = current,
                         multiplier = multiplier,
-                        onMultiplierChange = { multiplier = it },
+                        onMultiplierChange = onMultiplierChange,
                         onHashtagClick = onHashtagClick,
                         heroAlt = heroAlt,
                         headerAuthorSlot = {
@@ -281,7 +299,7 @@ fun RecipeDetailScreen(
                             }
                         },
                         headerTrailingSlot = {
-                            if (onStartCooking != null && current.content.directions.isNotEmpty()) {
+                            if (onStartCooking != null && hasSteps(current)) {
                                 Spacer(Modifier.height(12.dp))
                                 androidx.compose.material3.Button(onClick = { onStartCooking(current) }) {
                                     Text("Start cooking")
@@ -308,7 +326,8 @@ fun RecipeDetailScreen(
                     }
 
                     val recipeEvent = event
-                    if (recipeEvent != null) {
+                    // Someone who can't sign gets no way to write, as on posts.
+                    if (recipeEvent != null && (comments == null || canSign)) {
                         item(key = "action-bar") {
                             val likeCount = remember(reactionVersion, recipeEvent.id) { eventRepo.getReactionCount(recipeEvent.id) }
                             val zapSats = remember(zapVersion, recipeEvent.id) { eventRepo.getZapSats(recipeEvent.id) }
@@ -323,6 +342,7 @@ fun RecipeDetailScreen(
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                             ActionBar(
                                 onReply = { onReply(recipeEvent) },
+                                mayRepost = { !eventRepo.staysInPantry(recipeEvent) },
                                 onReact = { emoji -> onReact(recipeEvent, emoji) },
                                 userReactionEmojis = userEmojis,
                                 onRepost = { onRepost(recipeEvent) },
@@ -335,6 +355,7 @@ fun RecipeDetailScreen(
                                 isInList = recipeEvent.id in listedIds,
                                 likeCount = likeCount,
                                 repostCount = repostCount,
+                                replyCount = comments?.count ?: 0,
                                 zapSats = zapSats,
                                 isZapAnimating = recipeEvent.id in zapAnimatingIds,
                                 isZapInProgress = recipeEvent.id in zapInProgressIds,
@@ -347,6 +368,8 @@ fun RecipeDetailScreen(
                             )
                         }
                     }
+
+                    comments?.let { recipeComments(it, onWrite = if (canSign && recipeEvent != null) ({ onReply(recipeEvent) }) else null) }
 
                     item(key = "footer") { Spacer(Modifier.height(32.dp)) }
                 }
@@ -398,3 +421,5 @@ fun RecipeDetailScreen(
     }
 }
 
+/** Start cooking shows only for a recipe with at least one direction. */
+internal fun hasSteps(recipe: RecipeParser.Recipe): Boolean = recipe.content.directions.isNotEmpty()

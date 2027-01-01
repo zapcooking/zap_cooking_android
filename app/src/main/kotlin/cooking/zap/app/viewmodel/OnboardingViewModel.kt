@@ -7,7 +7,7 @@ import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import cooking.zap.app.R
+import cooking.zap.app.fresh.FreshActiveCooks
 import cooking.zap.app.media.uploadErrorText
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
@@ -17,20 +17,23 @@ import cooking.zap.app.nostr.Nip65
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
-import cooking.zap.app.nostr.FoodHashtags
 import cooking.zap.app.nostr.ProfileData
 import cooking.zap.app.nostr.toHex
 import cooking.zap.app.relay.OnboardingPhase
+import cooking.zap.app.relay.PostRelays
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.relay.RelayProber
+import cooking.zap.app.nostr.Nip78
+import cooking.zap.app.nostr.RecipeDiscoveryHoldOut
 import cooking.zap.app.repo.BlossomRepository
 import cooking.zap.app.repo.ContactRepository
 import cooking.zap.app.repo.ExtendedNetworkRepository
-import cooking.zap.app.repo.AccountOrigin
+import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.KeyRepository
-import cooking.zap.app.repo.NewAccount
-import cooking.zap.app.repo.NewAccountCheck
+import cooking.zap.app.repo.MuteRepository
+import cooking.zap.app.repo.OwnLists
+import cooking.zap.app.repo.ProfileContent
 import cooking.zap.app.repo.SparkRepository
 import cooking.zap.app.repo.WalletMode
 import cooking.zap.app.repo.WalletModeRepository
@@ -51,17 +54,6 @@ data class SuggestionSection(
     val profiles: List<ProfileData> = emptyList(),
     val isLoading: Boolean = true
 )
-
-/** What Continue on the profile step did. */
-enum class FinishedProfile {
-    PUBLISHED,
-
-    /** The account wasn't new, so nothing was published and nothing it has was changed. */
-    ALREADY_AN_ACCOUNT,
-
-    /** Nothing was finished. [OnboardingViewModel.error] says why. */
-    FAILED
-}
 
 enum class SectionType { ACTIVE_NOW, CREATORS }
 
@@ -142,7 +134,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
         /** Cap on curated creators shown so "Meet the creators" stays browsable. */
         private const val MAX_CREATORS = 24
 
-        /** Cap on "Active in the kitchen" food posters shown. */
+        /** Cap on "Active in the kitchen" cooks shown. */
         private const val MAX_ACTIVE = 20
 
         private val COLORS = listOf(
@@ -196,10 +188,6 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
-
-    /** False when the active account isn't from the sign-up in progress: the profile step isn't for it. */
-    fun isForActiveAccount(): Boolean =
-        keyRepo.getPubkeyHex()?.let { keyRepo.accountOrigin(it) != AccountOrigin.NOT_FROM_SIGN_UP } ?: false
 
     fun startDiscovery(sparkRepo: SparkRepository? = null, walletModeRepo: WalletModeRepository? = null) {
         // Reset state from any previous onboarding run (ViewModel survives logout)
@@ -282,17 +270,20 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Finish profile step: save relays, init relay pool, set up wallet, publish kind 0.
-     * Only for an account this phone just made: any other keeps what it has.
+     * Returns true if successful.
      */
     suspend fun finishProfile(
         relayPool: RelayPool,
         sparkRepo: SparkRepository? = null,
         walletModeRepo: WalletModeRepository? = null,
-        signer: NostrSigner? = null
-    ): FinishedProfile {
-        val s = signer ?: keyRepo.getKeypair()?.let { LocalSigner(it.privkey, it.pubkey) }
-            ?: return FinishedProfile.FAILED
-        val origin = keyRepo.accountOrigin(s.pubkeyHex)
+        signer: NostrSigner? = null,
+        ownLists: OwnLists,
+        eventRepo: EventRepository
+    ): Boolean {
+        val s = signer ?: keyRepo.getKeypair()?.let { LocalSigner(it.privkey, it.pubkey) } ?: return false
+        // Any other account that ends up here may have a relay list and a profile already.
+        val isNew = keyRepo.isFromSignUp()
+        if (isNew) ownLists.startedNew(s.pubkeyHex)
         val discovered = _discoveredRelays.value ?: RelayConfig.DEFAULTS
         // Always include The Pantry (zap.cooking's members relay) in the new
         // account's NIP-65 list. Read+write so the user publishes to and reads
@@ -305,21 +296,11 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
 
         return try {
             _publishing.value = true
-            _error.value = null
-
-            val isNew = NewAccountCheck(relayPool)
-                .check(origin, s.pubkeyHex, savedRelays = keyRepo.getRelays().map { it.url })
-            if (isNew != NewAccount.YES) {
-                _publishing.value = false
-                if (isNew == NewAccount.NO) return FinishedProfile.ALREADY_AN_ACCOUNT
-                _error.value = getApplication<Application>().getString(R.string.planner_load_failed_body)
-                return FinishedProfile.FAILED
-            }
 
             // From here on the account exists outside this phone (a lightning address, a relay
             // list, a profile), so Back must no longer remove its key.
             keyRepo.keepSignUpKey()
-            keyRepo.saveRelays(relays)
+            if (isNew) keyRepo.saveRelays(relays)
             relayPool.updateRelays(relays)
 
             // Wait for Spark wallet and register lightning address
@@ -331,12 +312,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                         sparkRepo.isConnected.first { it }
                     }
                     if (connected != null) {
-                        // An address the wallet already has may be one the cook chose.
-                        val existing: Result<String?> = if (origin == AccountOrigin.MADE_JUST_NOW) Result.success(null)
-                        else sparkRepo.readLightningAddress()
-                        lightningAddress = existing.getOrNull()
                         for (attempt in 1..3) {
-                            if (existing.isFailure || lightningAddress != null) break
                             val username = generateUsername()
                             val available = sparkRepo.checkLightningAddressAvailable(username)
                                 .getOrNull() ?: false
@@ -363,7 +339,25 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
             _phase.value = OnboardingPhase.BROADCASTING
 
             val relayTags = Nip65.buildRelayTags(relays)
+            if (!isNew) {
+                val known = ownLists.edit(s, 10002, alsoTo = RelayConfig.DEFAULT_INDEXER_RELAYS, quiet = true) {
+                    // Theirs stays.
+                    if (keyRepo.relayListDate(10002).savedAt != null) null else OwnLists.Draft(relayTags)
+                }
+                val fields = listOf("name" to _name.value, "about" to _about.value, "picture" to _picture.value, "lud16" to lightningAddress)
+                val saved = ownLists.edit(s, 0, alsoTo = RelayConfig.DEFAULT_INDEXER_RELAYS, quiet = true) {
+                    val new = fields.filter { !it.second.isNullOrBlank() }
+                    if (new.isEmpty()) null
+                    else ProfileContent.edited(eventRepo.getSignedProfile(s.pubkeyHex), eventRepo.getProfileToShow(s.pubkeyHex), new.toMap())
+                }
+                val failed = listOf(known, saved).firstOrNull { it == OwnLists.Result.NOT_LOADED || it == OwnLists.Result.CANT_REPLACE }
+                _publishing.value = false
+                if (failed != null) _error.value = OwnLists.messageFor(if (failed == saved) 0 else 10002, failed)
+                return failed == null
+            }
+
             val relayListEvent = s.signEvent(kind = 10002, content = "", tags = relayTags)
+            keyRepo.saveRelayList(relayListEvent, certain = true)
             val relayListMsg = ClientMessage.event(relayListEvent)
             relayPool.sendToWriteRelays(relayListMsg)
             for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
@@ -386,21 +380,41 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
 
+            // NIP-78 relay backup is only useful for non-default wallets — the
+            // default wallet's mnemonic is derived from the nsec, and Breez
+            // remembers its lightning address registration server-side, so
+            // there's nothing extra to persist on relays.
+            val privkey = keyRepo.getKeypair()?.privkey
+            if (sparkRepo != null && privkey != null && !sparkRepo.isDefaultWallet(privkey)) {
+                val mnemonic = sparkRepo.getMnemonic()
+                if (mnemonic != null) {
+                    viewModelScope.launch {
+                        try {
+                            val backupEvent = Nip78.createBackupEvent(s, mnemonic)
+                            val backupMsg = ClientMessage.event(backupEvent)
+                            relayPool.sendToWriteRelays(backupMsg)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Mnemonic backup failed: ${e.message}")
+                        }
+                    }
+                }
+            }
+
             _publishing.value = false
-            FinishedProfile.PUBLISHED
+            true
         } catch (e: CancellationException) {
             _publishing.value = false
             throw e
         } catch (e: Exception) {
             _error.value = "Failed: ${e.message}"
             _publishing.value = false
-            FinishedProfile.FAILED
+            false
         }
     }
 
     /**
      * Load food-first follow suggestions in two parallel sections: curated creators
-     * (the ZC curator's food seed) and recent #foodstr posters. Zap Cooking is
+     * (the ZC curator's food seed) and recent Fresh authors. Zap Cooking is
      * pre-selected so a new user follows it by default.
      */
     fun loadSuggestions(relayPool: RelayPool, extendedNetworkRepo: ExtendedNetworkRepository) {
@@ -450,36 +464,18 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * "Active in the kitchen": recent #foodstr posters from the OnlyFood relays.
-     * Mirrors the OnlyFood feed query (notes/reposts/polls tagged with the food
-     * hashtags) and dedups by author. No `since` floor — the food stream is lower
-     * volume, so we take the newest window to avoid an empty section.
+     * "Active in the kitchen": authors of the newest posts in Fresh. Not anyone who used a
+     * food tag, which could suggest a spam account to someone brand-new. Nothing from Fresh:
+     * the section is left out.
      */
     private suspend fun loadActiveNow(relayPool: RelayPool) {
         try {
-            val subId = "onb-active"
-            val filter = Filter(
-                kinds = FeedSubscriptionManager.ONLY_FOOD_KINDS,
-                tTags = FoodHashtags.ALL,
-                limit = 200,
-            )
-            val reqMsg = ClientMessage.req(subId, filter)
-            val relays = FeedSubscriptionManager.ONLY_FOOD_RELAYS
-            for (url in relays) relayPool.sendToRelayOrEphemeral(url, reqMsg)
-
-            val authors = mutableSetOf<String>()
-            collectUntilEose(relayPool, subId, relays.size, 8_000) { event ->
-                authors.add(event.pubkey)
-            }
-
-            if (authors.isEmpty()) {
-                _activeNow.value = SuggestionSection(isLoading = false)
-                return
-            }
-
-            val selected = authors.shuffled().take(MAX_ACTIVE)
-            val profiles = fetchProfiles(relayPool, selected, "onb-active-p", relays)
+            val authors = FreshActiveCooks.authors(MAX_ACTIVE)
+                .filterNot(MuteRepository::isAppBlocked)
+            val profiles = fetchProfiles(relayPool, authors, "onb-active-p", PostRelays.HASHTAGS)
             _activeNow.value = SuggestionSection(profiles = profiles, isLoading = false)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "loadActiveNow failed: ${e.message}")
             _activeNow.value = SuggestionSection(isLoading = false)
@@ -494,8 +490,9 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
         try {
             extendedNetworkRepo.ensureFoodSeedLoaded()
             val seed = extendedNetworkRepo.getFoodSeedPubkeys()
-            val pubkeys = (listOf(ZC_PUBKEY) + seed).distinct().take(MAX_CREATORS)
-            val profiles = fetchProfiles(relayPool, pubkeys, "onb-creators", FeedSubscriptionManager.ONLY_FOOD_RELAYS)
+            val pubkeys = (listOf(ZC_PUBKEY) + seed).distinct()
+                .filterNot(RecipeDiscoveryHoldOut::contains).take(MAX_CREATORS)
+            val profiles = fetchProfiles(relayPool, pubkeys, "onb-creators", PostRelays.HASHTAGS)
             // Always keep a Zap Cooking card (it's pre-selected) — fall back to a
             // placeholder if its kind-0 didn't load, so the follow stays visible and
             // toggleable. Zap Cooking first; remaining creators follow.
@@ -577,7 +574,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
      * Suspend so contactRepo is updated before Navigation proceeds to feed.
      */
     suspend fun finishOnboarding(
-        relayPool: RelayPool,
+        ownLists: OwnLists,
         contactRepo: ContactRepository,
         selectedPubkeys: Set<String>,
         signer: NostrSigner? = null
@@ -587,22 +584,12 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
 
         val allFollows = selectedPubkeys + myPubkey
 
-        var follows = contactRepo.getFollowList()
-        for (pubkey in allFollows) {
-            follows = Nip02.addFollow(follows, pubkey)
+        if (keyRepo.isFromSignUp()) ownLists.startedNew(myPubkey)
+        ownLists.edit(s, 3, alsoTo = RelayConfig.DEFAULT_INDEXER_RELAYS) {
+            val now = contactRepo.getFollowList()
+            val follows = allFollows.fold(now) { list, pubkey -> Nip02.addFollow(list, pubkey) }
+            if (follows == now) null else OwnLists.Draft(Nip02.buildFollowTags(follows))
         }
-        val tags = Nip02.buildFollowTags(follows)
-        val event = s.signEvent(kind = 3, content = "", tags = tags)
-        contactRepo.updateFromEvent(event)
         keyRepo.markOnboardingComplete()
-
-        // Fire-and-forget relay publishing
-        viewModelScope.launch {
-            val msg = ClientMessage.event(event)
-            relayPool.sendToWriteRelays(msg)
-            for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-                relayPool.sendToRelayOrEphemeral(url, msg)
-            }
-        }
     }
 }

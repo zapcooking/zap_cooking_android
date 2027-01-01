@@ -76,8 +76,13 @@ class FreshFeedSwitchTest {
         val router = File(mainDir, "viewmodel/EventRouter.kt").readText()
         val isFeedSub = router.substring(router.indexOf("val isFeedSub ="), router.indexOf("if (isRelayFeedSub) {"))
         val fixed = Regex("""subscriptionId == "([^"]+)"""").findAll(isFeedSub).map { it.groupValues[1] }.toList()
-        assertEquals(listOf("loadmore", "feed-backfill", "relay-loadmore"), fixed)
+        assertEquals(listOf("loadmore", "feed-backfill"), fixed)
         assertTrue(FreshFeedSwitch.FIXED_FEED_SUB_IDS.containsAll(fixed))
+        // An older page of a relay-backed feed is stopped before anything else is closed.
+        assertTrue(isFeedSub.contains("FeedSubscriptionManager.isRelayLoadMore(subscriptionId)"))
+        val suspend = body("private fun suspendPoolFeedsForFresh()")
+        assertTrue(suspend.indexOf("stopRelayLoadMore()") in 0 until suspend.indexOf("relayPool.closeOnAllRelays"))
+        assertTrue(body("private fun stopRelayLoadMore()").contains("relayPool.closeOnAllRelays(relayLoadMoreSubId)"))
         // The other two are the current feed ids, which the switch moves on.
         assertEquals(1, Regex("""subscriptionId == feedSubId""").findAll(isFeedSub).count())
         assertEquals(1, Regex("""subscriptionId == relayFeedSubId""").findAll(isFeedSub).count())
@@ -158,13 +163,16 @@ class FreshFeedSwitchTest {
 
     @Test
     fun `Fresh cannot be selected while the flag is off`() {
-        assertFalse(FreshFeedSwitch.selectable(FeedType.FRESH, freshEnabled = false))
-        assertTrue(FreshFeedSwitch.selectable(FeedType.FRESH, freshEnabled = true))
-        for (type in FeedType.entries - FeedType.FRESH) assertTrue(FreshFeedSwitch.selectable(type, freshEnabled = false))
+        fun selectable(type: FeedType, on: Boolean) = FreshFeedSwitch.selectable(type, freshEnabled = on, onlyFoodEnabled = on, trendingEnabled = on, forYouEnabled = on)
+        val switched = setOf(FeedType.FRESH, FeedType.ONLY_FOOD, FeedType.TRENDING, FeedType.FOR_YOU)
+        for (type in FeedType.entries) {
+            assertTrue(selectable(type, on = true))
+            assertEquals("$type", type !in switched, selectable(type, on = false))
+        }
         val setFeedType = body("fun setFeedType(type: FeedType)")
         assertTrue(
             "the check is the first thing setFeedType does",
-            setFeedType.indexOf("if (!FreshFeedSwitch.selectable(type, FeatureFlags.FRESH_FEED_ENABLED)) return") in
+            setFeedType.indexOf("if (!FreshFeedSwitch.selectable(type)) return") in
                 0 until setFeedType.indexOf("val prev"),
         )
         // The picker entry is behind the same flag.
@@ -225,9 +233,33 @@ class FreshFeedSwitchTest {
     }
 
     @Test
-    fun `OnlyFood stays in the picker`() {
+    fun `OnlyFood, Trending and For You are out of the picker, the routes and Safety while switched off`() {
         val screen = File(mainDir, "ui/screen/FeedScreen.kt").readText()
         val menu = screen.substring(screen.indexOf("expanded = showFeedTypeDropdown"))
-        assertTrue(menu.indexOf("viewModel.setFeedType(FeedType.ONLY_FOOD)") in 1 until menu.indexOf("viewModel.setFeedType(FeedType.FRESH)"))
+        for ((flag, type) in listOf("ONLY_FOOD_ENABLED" to "ONLY_FOOD", "TRENDING_FEED_ENABLED" to "TRENDING", "FOR_YOU_FEED_ENABLED" to "FOR_YOU")) {
+            val guarded = Regex("""if \(cooking\.zap\.app\.FeatureFlags\.$flag\) \{\s*DropdownMenuItem\(\s*text = [^\n]*\n\s*onClick = \{\s*showFeedTypeDropdown = false\s*viewModel\.setFeedType\(FeedType\.$type\)""")
+            assertEquals(type, 1, guarded.findAll(menu).count())
+        }
+        val order = Regex("""setFeedType\(FeedType\.(\w+)\)""").findAll(menu.substringBefore("showRelayPicker = true")).map { it.groupValues[1] }
+        assertEquals(
+            "what is left, Fresh first", listOf("FRESH", "FOLLOWS", "EXTENDED_FOLLOWS", "LIVE_VIDEO"),
+            order.filter { FreshFeedSwitch.selectable(FeedType.valueOf(it)) }.toList(),
+        )
+        val nav = File(mainDir, "Navigation.kt").readText()
+        assertTrue(nav.contains("if (FeatureFlags.ONLY_FOOD_ENABLED) composable(Routes.ONLY_FOOD) {"))
+        assertEquals("nothing opens the route", 1, Regex("""Routes\.ONLY_FOOD\b""").findAll(nav).count())
+        val safety = File(mainDir, "ui/screen/SafetyFiltersTab.kt").readText()
+        assertTrue(safety.indexOf("if (FeatureFlags.ONLY_FOOD_ENABLED) {") in 1 until safety.indexOf("R.string.safety_onlyfood_wot_title"))
+    }
+
+    @Test
+    fun `a line about a feed that is gone never shows over Fresh's own error`() {
+        val fresh = File(mainDir, "ui/screen/FreshFeed.kt").readText()
+        val failure = fresh.substring(fresh.indexOf("Screen.FAILURE ->"), fresh.indexOf("Screen.EMPTY ->"))
+        assertTrue(failure.contains("movedLine = null"))
+        assertTrue(File(mainDir, "viewmodel/FeedViewModel.kt").readText().contains("feedSub.movedToFreshLine.reopened(pausedMs)"))
+        val resolve = body("private fun resolveInitialFeedType()")
+        assertTrue(resolve.indexOf("feedChoice.landing(") in 0 until resolve.indexOf("movedToFreshLine.landed(keyRepo.getPubkeyHex())"))
+        assertTrue(resolve.contains("FeedChoiceStore.opens(choice)"))
     }
 }

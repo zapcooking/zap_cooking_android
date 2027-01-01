@@ -82,4 +82,28 @@ class WalletBackupDeletionTest {
         delete(gone, *others.toTypedArray())
         assertEquals(emptyList<Any>(), relays.published)
     }
+
+    @Test
+    fun anotherAccountsBackup_isLeftAlone() {
+        relays.ignoresAuthors = true
+        val other = Keys.generate().let { LocalSigner(it.privkey, it.pubkey) }
+        val theirs = runBlocking { other.signEvent(Nip78.KIND, "encrypted", listOf(listOf("d", "spark-wallet-backup:theirs"))) }
+        assertEquals(WalletBackupDeletion(backups = 0, sent = 0), delete(theirs))
+        assertEquals(emptyList<Any>(), relays.published)
+    }
+
+    @Test
+    fun aBackupWithABrokenSignature_isLeftAlone() {
+        val broken = record("spark-wallet-backup:broken").let { it.copy(sig = it.sig.reversed()) }
+        assertEquals(WalletBackupDeletion(backups = 0, sent = 0), delete(broken))
+        assertEquals(emptyList<Any>(), relays.published)
+    }
+
+    @Test
+    fun aBrokenCopy_doesntKeepTheRealBackup() {
+        val real = backup()
+        relays.events += "*" to real.copy(sig = real.sig.reversed())
+        assertEquals(WalletBackupDeletion(backups = 1, sent = 3), delete(real))
+        assertEquals(setOf(backupDTag), relays.published.map { Nip78.extractDTag(it.second) }.toSet())
+    }
 }

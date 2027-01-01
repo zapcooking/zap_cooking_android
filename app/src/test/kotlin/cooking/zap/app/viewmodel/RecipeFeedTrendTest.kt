@@ -5,7 +5,6 @@ import cooking.zap.app.repo.RecipeTrendCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
@@ -29,6 +28,7 @@ import java.util.concurrent.TimeUnit
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RecipeFeedTrendTest {
+    private val ownWork = OwnWork(this)
 
     private val dispatcher = UnconfinedTestDispatcher()
     private lateinit var server: MockWebServer
@@ -47,8 +47,9 @@ class RecipeFeedTrendTest {
 
     @After
     fun tearDown() {
+        ownWork.cancel()
         server.shutdown()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private var now = NOW
@@ -98,7 +99,7 @@ class RecipeFeedTrendTest {
     @Test
     fun successfulFetch_becomesVisibleWithTheRollingSum() {
         enqueueOk()
-        val vm = RecipeFeedViewModel()
+        val vm = ownWork.of(RecipeFeedViewModel())
 
         vm.loadTrend(api, cache())
 
@@ -111,7 +112,7 @@ class RecipeFeedTrendTest {
     @Test
     fun failedFetch_isHidden_andLeavesEveryFeedFlowUntouched() {
         enqueueFailure()
-        val vm = RecipeFeedViewModel()
+        val vm = ownWork.of(RecipeFeedViewModel())
 
         vm.loadTrend(api, cache())
 
@@ -127,7 +128,7 @@ class RecipeFeedTrendTest {
     @Test
     fun successfulFetch_alsoLeavesEveryFeedFlowUntouched() {
         enqueueOk()
-        val vm = RecipeFeedViewModel()
+        val vm = ownWork.of(RecipeFeedViewModel())
 
         vm.loadTrend(api, cache())
 
@@ -142,7 +143,7 @@ class RecipeFeedTrendTest {
     fun loadTrend_isIdempotent() {
         enqueueOk()
         server.enqueue(MockResponse().setBody("""{"weeks":[]}""")) // must go unused
-        val vm = RecipeFeedViewModel()
+        val vm = ownWork.of(RecipeFeedViewModel())
         val cache = cache()
 
         vm.loadTrend(api, cache)
@@ -157,7 +158,7 @@ class RecipeFeedTrendTest {
     fun refresh_bypassesTheTtl_andRefetches() {
         enqueueOk()
         enqueueOk()
-        val vm = RecipeFeedViewModel()
+        val vm = ownWork.of(RecipeFeedViewModel())
 
         vm.loadTrend(api, cache())
         awaitSettled(vm)
@@ -176,11 +177,11 @@ class RecipeFeedTrendTest {
         // pill must be on screen from the first frame — no reserve-then-fill.
         enqueueOk()
         val cache = cache()
-        val first = RecipeFeedViewModel()
+        val first = ownWork.of(RecipeFeedViewModel())
         first.loadTrend(api, cache)
         awaitSettled(first)
 
-        val reEntered = RecipeFeedViewModel()
+        val reEntered = ownWork.of(RecipeFeedViewModel())
         reEntered.loadTrend(api, cache)
 
         // Asserted synchronously — no awaitSettled, because waiting would hide
@@ -195,7 +196,7 @@ class RecipeFeedTrendTest {
         // refresh() reaches the feed repo and the trend independently; with no
         // repo bound the feed half is a no-op and the trend half still runs.
         enqueueOk()
-        val vm = RecipeFeedViewModel()
+        val vm = ownWork.of(RecipeFeedViewModel())
 
         vm.loadTrend(api, cache())
         awaitSettled(vm)
@@ -210,7 +211,7 @@ class RecipeFeedTrendTest {
         // once something has been shown.
         enqueueOk()
         enqueueFailure()
-        val vm = RecipeFeedViewModel()
+        val vm = ownWork.of(RecipeFeedViewModel())
 
         vm.loadTrend(api, cache())
         val first = awaitSettled(vm) as RecipeTrendState.Visible
@@ -224,7 +225,7 @@ class RecipeFeedTrendTest {
 
     @Test
     fun refreshBeforeLoadTrend_issuesNoRequest() {
-        val vm = RecipeFeedViewModel()
+        val vm = ownWork.of(RecipeFeedViewModel())
 
         vm.refresh()
 

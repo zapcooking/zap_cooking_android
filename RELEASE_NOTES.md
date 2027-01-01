@@ -1,5 +1,67 @@
 # Changelog
 
+## [1.11.0]
+
+🌱 Fresh is the main feed — Food posts from cooks our community knows. Fresh replaces OnlyFood, Trending and For You.
+
+🍳 More recipes — The Recipes tab and category pages now load older recipes they used to skip.
+
+📖 Recipe parts — Names such as "For the sauce" now show in the recipe, and stay there when you edit it.
+
+✏️ Safer recipe edits — If you saved a newer version somewhere else, the app asks before yours replaces it.
+
+🚩 Better reports — Report posts, recipes, comments and people with clearer reasons, and block the person right after. What you report is hidden on your phone.
+
+⚡ Clearer zaps and payments — If something goes wrong, the app tells you whether nothing was paid or you should check your wallet first.
+
+📝 Drafts — Drafts are kept when you're offline, and deleted drafts stay deleted. Article and recipe drafts from the website are no longer opened as notes.
+
+🛒 Grocery lists and meal plan — Fixes for rare cases where a change could get lost.
+
+📶 Better connections — The app reconnects by itself after the connection drops.
+
+💬 Signer apps — With a signer app such as Amber, private replies and reactions now show under the post they belong to.
+
+🛠️ Security and stability — Security fixes and many smaller improvements.
+
+## [1.10.3]
+
+🛒 Grocery lists and meal plan — The app now makes sure it has your newest version before it saves a change.
+
+## [1.10.2]
+
+📬 Messages with a signer app — If you sign in with a signer app such as Amber, the private messages you receive now show up in Messages. If your signer wants to approve them first, tap "Open with signer app".
+
+💰 Your wallet stays yours — Setting up another wallet no longer deletes the recovery phrase already saved on your phone. The app can't show you that older phrase yet, so write it down before you switch. If your wallet can't connect, the app now says so and lets you try again.
+
+⚡ Clearer payments — For zaps, Lightning addresses and offers, the app checks that the invoice matches the amount you agreed to before it pays. If you leave the wallet while a payment is sending, a message tells you how it ended.
+
+✍️ Your text stays — If a post isn't published, the app keeps your text.
+
+🍳 More cooks in Recipes — At most 4 recipes from the same cook in every 20 cards, as long as there are enough others to show.
+
+👩‍🍳 Member badge: a chef hat on profiles shows who's a Cook+ member, in gold for Founders.
+
+🛒 Grocery lists — Details saved on the website are kept when you change a list on your phone.
+
+💬 Live chat — Older messages keep loading as you scroll back.
+
+🛠️ Plus: Closing the Cheffy review page before its payment starts now cancels it, and we made security fixes across the app.
+
+## [1.9.2]
+
+#️⃣ Hashtags, OnlyFood and Trending are back — The service they used stopped working, so pages stayed empty. They now load from two other relays, and tell you when nothing could be reached instead of showing an empty page.
+
+🔥 Trending has two views — Hot shows what is rising now. Top shows the most popular posts of the day, week, month, year or all time.
+
+👋 Gone for now — Trending accounts, sorting on profiles, the Followers tab and the total number of people online came from the same service, and we have no replacement yet.
+
+🚪 No more stuck start — If Trending was the last thing you had open, the app could stay on "Subscribing to feed…". It now opens.
+
+📬 Your message inbox — auth.nostr1.com, the private message inbox many accounts used, is closing. If it was your only inbox, the app moves you to the Zap Cooking inbox. If you have other inboxes or use a signer app, open Messages to move. Old messages left on auth.nostr1.com can't be copied.
+
+🛠️ Plus: Some recipes that closed the app or said "not found" when you opened them now open.
+
 ## [1.9.1]
 
 📬 Your message inbox — auth.nostr1.com, the private message inbox many accounts used, has shut down. If it was your only inbox, the app moves you to the Zap Cooking inbox. If you have other inboxes or use a signer app, open Messages to move. Old messages left on auth.nostr1.com can't be copied.

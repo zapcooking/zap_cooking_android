@@ -8,6 +8,8 @@ import java.security.SecureRandom
 
 object Nip44 {
     private const val VERSION: Byte = 0x02
+    private const val MIN_PAYLOAD_BYTES = 99 // 1 + 32 + 32(min padded) + 2(len prefix) + 32
+    private val BASE64 = Regex("[A-Za-z0-9+/]+={0,2}")
     private val random = SecureRandom()
     private val chachaLocal = ThreadLocal.withInitial { ChaCha7539Engine() }
 
@@ -20,6 +22,18 @@ object Nip44 {
         val sharedSecret = Keys.ecdh(privkey, compressed)
         // HKDF-Extract(salt="nip44-v2", ikm=sharedSecret) -> conversation key
         return Hkdf.extract("nip44-v2".toByteArray(Charsets.UTF_8), sharedSecret)
+    }
+
+    /** Whether [text] has the form of what [encrypt] returns. Says nothing about the key it's for. */
+    fun isPayload(text: String): Boolean {
+        val value = text.trim()
+        if (!BASE64.matches(value)) return false
+        val data = try {
+            Base64.decode(value, Base64.DEFAULT)
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        return data.size >= MIN_PAYLOAD_BYTES && data[0] == VERSION
     }
 
     /**
@@ -61,7 +75,7 @@ object Nip44 {
      */
     fun decrypt(payload: String, conversationKey: ByteArray): String {
         val data = Base64.decode(payload, Base64.DEFAULT)
-        require(data.size >= 99) { "Payload too short" } // 1 + 32 + 32(min padded) + 2(len prefix) + 32
+        require(data.size >= MIN_PAYLOAD_BYTES) { "Payload too short" }
 
         val version = data[0]
         require(version == VERSION) { "Unsupported NIP-44 version: $version" }

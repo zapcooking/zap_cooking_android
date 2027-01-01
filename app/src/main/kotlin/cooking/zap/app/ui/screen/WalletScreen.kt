@@ -64,6 +64,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.annotation.StringRes
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Bolt
@@ -499,6 +500,7 @@ isSyncing = viewModel.isSyncing.collectAsState().value,
                             invoice = page.invoice,
                             amountSats = page.amountSats,
                             description = page.description,
+                            amountNote = page.amountNote,
                             feeState = feeState,
                             networkName = when (walletMode) {
                                 WalletMode.SPARK -> "Spark"
@@ -517,8 +519,7 @@ isSyncing = viewModel.isSyncing.collectAsState().value,
                     is WalletPage.SendResult -> {
                         val page = currentPage as WalletPage.SendResult
                         SendResultContent(
-                            success = page.success,
-                            message = page.message,
+                            problem = page.problem,
                             onDone = { viewModel.navigateHome() },
                             modifier = Modifier.padding(padding)
                         )
@@ -713,7 +714,7 @@ isSyncing = viewModel.isSyncing.collectAsState().value,
                             amountSats = page.amountSats,
                             feeQuote = page.feeQuote,
                             isLoading = sending,
-                            onConfirm = { viewModel.sendOnchain(page.prepareData) },
+                            onConfirm = { viewModel.sendOnchain(page.address, page.amountSats) },
                             onBack = { viewModel.navigateBack() },
                             modifier = Modifier.padding(padding)
                         )
@@ -721,9 +722,8 @@ isSyncing = viewModel.isSyncing.collectAsState().value,
                     is WalletPage.OnchainSendResult -> {
                         val page = currentPage as WalletPage.OnchainSendResult
                         OnchainSendResultContent(
-                            success = page.success,
                             paymentId = page.paymentId,
-                            message = page.message,
+                            problem = page.problem,
                             onDone = { viewModel.navigateTo(WalletPage.Home) },
                             modifier = Modifier.padding(padding)
                         )
@@ -2007,6 +2007,7 @@ private fun SendConfirmContent(
     invoice: String,
     amountSats: Long?,
     description: String?,
+    amountNote: String?,
     feeState: FeeState,
     networkName: String,
     onPay: () -> Unit,
@@ -2141,6 +2142,17 @@ private fun SendConfirmContent(
             )
         }
 
+        if (amountNote != null) {
+            Spacer(Modifier.height(16.dp))
+            Text(
+                amountNote,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
         Spacer(Modifier.height(24.dp))
 
         Button(
@@ -2251,11 +2263,12 @@ private fun SendingContent(modifier: Modifier = Modifier) {
 
 @Composable
 private fun SendResultContent(
-    success: Boolean,
-    message: String,
+    @StringRes problem: Int?,
     onDone: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val success = problem == null
+    val unconfirmed = problem == R.string.payment_unconfirmed
     Column(
         modifier = modifier.fillMaxSize(),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -2265,13 +2278,21 @@ private fun SendResultContent(
             modifier = Modifier
                 .size(80.dp)
                 .background(
-                    if (success) Color(0xFF2E7D32) else MaterialTheme.colorScheme.error,
+                    when {
+                        success -> Color(0xFF2E7D32)
+                        unconfirmed -> MaterialTheme.colorScheme.outline
+                        else -> MaterialTheme.colorScheme.error
+                    },
                     CircleShape
                 ),
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                if (success) Icons.Default.Check else Icons.Default.Close,
+                when {
+                    success -> Icons.Default.Check
+                    unconfirmed -> Icons.Outlined.Info
+                    else -> Icons.Default.Close
+                },
                 contentDescription = null,
                 modifier = Modifier.size(48.dp),
                 tint = Color.White
@@ -2279,7 +2300,7 @@ private fun SendResultContent(
         }
         Spacer(Modifier.height(24.dp))
         Text(
-            message,
+            stringResource(problem ?: R.string.wallet_onchain_payment_sent),
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSurface,
             textAlign = TextAlign.Center,
@@ -6167,7 +6188,7 @@ private fun OnchainSendAmountContent(
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = accent,
-                modifier = Modifier.clickable(onClick = onUseAll)
+                modifier = Modifier.clickable(enabled = !isLoading, onClick = onUseAll)
             )
         }
         Spacer(Modifier.height(8.dp))
@@ -6181,6 +6202,8 @@ private fun OnchainSendAmountContent(
             BasicTextField(
                 value = amount,
                 onValueChange = { input -> onAmountChange(input.filter { it.isDigit() }) },
+                // The amount stays as it was asked for while its fee loads.
+                enabled = !isLoading,
                 textStyle = amountStyle,
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(
@@ -6411,12 +6434,13 @@ private fun OnchainSendConfirmContent(
 
 @Composable
 private fun OnchainSendResultContent(
-    success: Boolean,
     paymentId: String?,
-    message: String,
+    @StringRes problem: Int?,
     onDone: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val success = problem == null
+    val unconfirmed = problem == R.string.payment_unconfirmed
     val context = LocalContext.current
 
     Column(
@@ -6425,20 +6449,36 @@ private fun OnchainSendResultContent(
         verticalArrangement = Arrangement.Center
     ) {
         Icon(
-            if (success) Icons.Default.Check else Icons.Default.Close,
+            when {
+                success -> Icons.Default.Check
+                unconfirmed -> Icons.Outlined.Info
+                else -> Icons.Default.Close
+            },
             contentDescription = null,
             modifier = Modifier.size(72.dp),
-            tint = if (success) WispThemeColors.zapColor else MaterialTheme.colorScheme.error
+            tint = when {
+                success -> WispThemeColors.zapColor
+                unconfirmed -> MaterialTheme.colorScheme.onSurfaceVariant
+                else -> MaterialTheme.colorScheme.error
+            }
         )
         Spacer(Modifier.height(16.dp))
         Text(
-            stringResource(if (success) R.string.wallet_onchain_payment_sent else R.string.wallet_onchain_payment_failed),
+            stringResource(
+                when {
+                    success -> R.string.wallet_onchain_payment_sent
+                    unconfirmed -> R.string.payment_unconfirmed_title
+                    else -> R.string.wallet_onchain_payment_failed
+                }
+            ),
+            textAlign = TextAlign.Center,
             style = MaterialTheme.typography.headlineMedium,
             color = MaterialTheme.colorScheme.onSurface
         )
         Spacer(Modifier.height(8.dp))
-        Text(
-            message,
+        if (problem != null) Text(
+            // The title already says the first part of the sentence.
+            stringResource(if (unconfirmed) R.string.payment_unconfirmed_hint else problem),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center

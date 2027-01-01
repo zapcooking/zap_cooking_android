@@ -3,17 +3,22 @@ package cooking.zap.app
 import android.content.Intent
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.ime
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import cooking.zap.app.media.MediaNotCleanException
 import cooking.zap.app.media.uploadErrorText
 import cooking.zap.app.ui.component.UploadProblemDialog
@@ -22,18 +27,23 @@ import androidx.activity.ComponentActivity
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalDensity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavController
 import androidx.navigation.NavType
@@ -51,6 +61,10 @@ import cooking.zap.app.nostr.Nip71
 import cooking.zap.app.nostr.NostrUriData
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.ProfileData
+import cooking.zap.app.nostr.RelayHints
+import cooking.zap.app.bites.BitePage
+import cooking.zap.app.bites.BiteRules
+import cooking.zap.app.bites.BitesWiring
 import android.app.Activity
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.RemoteSigner
@@ -84,6 +98,7 @@ import cooking.zap.app.ui.screen.LazarusScreen
 import cooking.zap.app.ui.screen.ContactPickerScreen
 import cooking.zap.app.ui.screen.DmConversationScreen
 import cooking.zap.app.ui.screen.DmListScreen
+import cooking.zap.app.ui.screen.WaitingItems
 import cooking.zap.app.ui.screen.DraftsScreen
 import cooking.zap.app.ui.screen.FeedScreen
 import cooking.zap.app.ui.screen.ProfileEditScreen
@@ -101,6 +116,8 @@ import cooking.zap.app.ui.screen.SocialGraphScreen
 import cooking.zap.app.ui.screen.BookmarkSetScreen
 import cooking.zap.app.ui.screen.ArticleScreen
 import cooking.zap.app.ui.screen.VideoScreen
+import cooking.zap.app.ui.screen.COOKING_CONTROLS_HEIGHT
+import cooking.zap.app.ui.screen.CookingScreen
 import cooking.zap.app.ui.screen.RecipeDetailScreen
 import cooking.zap.app.ui.screen.RecipeComposeScreen
 import cooking.zap.app.ui.screen.GroceryListDetailScreen
@@ -178,14 +195,16 @@ import cooking.zap.app.viewmodel.LazarusViewModel
 import cooking.zap.app.lazarus.LazarusLocalStores
 import cooking.zap.app.viewmodel.SearchViewModel
 import cooking.zap.app.viewmodel.HashtagFeedViewModel
-import cooking.zap.app.viewmodel.FinishedProfile
 import cooking.zap.app.viewmodel.OnboardingViewModel
 import cooking.zap.app.viewmodel.PowStatus
 import cooking.zap.app.viewmodel.SplashViewModel
 import cooking.zap.app.viewmodel.LiveStreamViewModel
 import cooking.zap.app.viewmodel.WalletViewModel
+import cooking.zap.app.viewmodel.underWay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.CompositionLocalProvider
 import cooking.zap.app.ui.util.LocalCanSign
@@ -194,6 +213,7 @@ import cooking.zap.app.ui.component.FloatingTimerBar
 import cooking.zap.app.ui.component.TimerCompletionOverlay
 import cooking.zap.app.ui.component.groceryProblemText
 import cooking.zap.app.viewmodel.CookingTimerViewModel
+import cooking.zap.app.viewmodel.CookingViewModel
 import android.widget.Toast
 
 object Routes {
@@ -205,7 +225,7 @@ object Routes {
     const val RELAYS = "relays"
     const val PROFILE_EDIT = "profile/edit"
     const val USER_PROFILE = "profile/{pubkey}"
-    const val THREAD = "thread/{eventId}"
+    const val THREAD = "thread/{eventId}?relays={relays}"
     const val DM_LIST = "dms"
     const val DM_CONVERSATION = "dm/{pubkey}"
     const val DM_CONVERSATION_GROUP = "dm/group/{conversationKey}"
@@ -254,10 +274,12 @@ object Routes {
     const val POW_SETTINGS = "pow_settings"
     const val INTERFACE_SETTINGS = "interface_settings"
     const val RELAY_HEALTH = "relay_health"
-    const val ARTICLE = "article/{kind}/{author}/{dTag}"
+    const val ARTICLE = "article/{kind}/{author}/{dTag}?relayHint={relayHint}"
     const val VIDEO = "video/{kind}/{author}/{dTag}?relayHint={relayHint}"
     const val LIVE_STREAM = "live_stream/{hostPubkey}/{dTag}?relayHint={relayHint}"
     const val RECIPE_DETAIL = "recipe/{author}/{dTag}"
+    /** Only ever opened from [RECIPE_DETAIL], whose page holds the session. */
+    const val COOKING = "cooking"
     const val RECIPE_PACK_DETAIL = "recipe_pack/{author}/{dTag}"
     const val RECIPE_COLLECTION = "recipe_collection/{dTag}"
     const val GROCERY_LIST = "grocery_list/{listId}"
@@ -266,6 +288,7 @@ object Routes {
     const val NOURISH = "nourish"
     const val ONLY_FOOD = "onlyfood"
     const val MEMORIES = "memories"
+    const val BITES = "bites"
     const val SOUS_CHEF = "souschef"
     const val RECIPE_COMPOSE = "recipe_compose"
 
@@ -297,6 +320,11 @@ object Routes {
     fun recipe(author: String, dTag: String): String =
         "recipe/$author/${encodePathArg(dTag)}"
 
+    /** A post opened by its link, with the relays the link names. */
+    fun thread(eventId: String, relays: List<String>): String =
+        if (relays.isEmpty()) "thread/$eventId"
+        else "thread/$eventId?relays=${encodePathArg(relays.joinToString(","))}"
+
     /**
      * Encode a value for one path segment. Navigation decodes path arguments
      * itself (`Uri.decode`), so the destination must use the argument as is:
@@ -322,9 +350,16 @@ object Routes {
     fun recipeTag(tag: String): String =
         "recipe_tag/${java.net.URLEncoder.encode(tag.trim().lowercase(), "UTF-8")}"
 
-    /** The plain article route (kind 30023 long-form that isn't a recipe). */
-    fun article(kind: Int, author: String, dTag: String): String =
-        "article/$kind/$author/${encodePathArg(dTag)}"
+    /**
+     * The article route (kind 30023 long-form). A link doesn't say whether it
+     * leads to a recipe, so this screen loads the event and hands a recipe over
+     * to [recipe]. `relayHint` is the relay the link names, where the event may
+     * be when ours don't have it.
+     */
+    fun article(kind: Int, author: String, dTag: String, relayHint: String? = null): String {
+        val route = "article/$kind/$author/${encodePathArg(dTag)}"
+        return if (relayHint != null) "$route?relayHint=${encodePathArg(relayHint)}" else route
+    }
 
     /**
      * Build the video reader route (NIP-71, kinds 21/22/34235/34236), URL-encoding
@@ -384,10 +419,11 @@ private fun zapRecipientHasLud16(vm: cooking.zap.app.viewmodel.FeedViewModel, pu
  */
 fun NostrUriData.toRoute(): String? = when (this) {
     is NostrUriData.ProfileRef -> "profile/$pubkey"
-    is NostrUriData.NoteRef -> "thread/$eventId"
+    is NostrUriData.NoteRef -> Routes.thread(eventId, relays)
     is NostrUriData.AddressRef ->
         when {
-            kind == 30023 && author != null -> Routes.article(kind, author, dTag)
+            kind == 30023 && author != null ->
+                Routes.article(kind, author, dTag, relays.firstNotNullOfOrNull { RelayHints.sanitizeOrNull(it) })
             kind != null && Nip71.isVideoKind(kind) && author != null ->
                 Routes.video(kind, author, dTag, relays.firstOrNull())
             else -> null
@@ -404,6 +440,10 @@ fun startupLandingRoute(context: Context): String =
         InterfacePreferences.StartupTab.RECIPES -> Routes.RECIPES
         InterfacePreferences.StartupTab.FEED -> Routes.FEED
     }
+
+/** Whether a link may be opened on top of [currentRoute]. Until the app has [loaded], it's about to go to the loading screen. */
+internal fun canOpenLink(currentRoute: String?, nonAppRoutes: Set<String>, loaded: Boolean): Boolean =
+    loaded && currentRoute != null && currentRoute !in nonAppRoutes
 
 @Composable
 fun WispNavHost(
@@ -437,6 +477,7 @@ fun WispNavHost(
                     feedViewModel.relayPool,
                     feedViewModel.keyRepo,
                     contentResolver = appContentResolver,
+                    ownLists = feedViewModel.ownLists,
                 ) as T
             }
         }
@@ -453,6 +494,9 @@ fun WispNavHost(
     val cookingTimerViewModel: CookingTimerViewModel = viewModel()
 
     relayViewModel.relayPool = feedViewModel.relayPool
+    relayViewModel.ownLists = feedViewModel.ownLists
+    blossomServersViewModel.ownLists = feedViewModel.ownLists
+    profileViewModel.ownLists = feedViewModel.ownLists
 
     // Signer for the active account — reactive on login/logout/account-switch.
     val context = LocalContext.current
@@ -475,27 +519,41 @@ fun WispNavHost(
     }
 
     // NIP-55 intent-based signing fallback — launches signer UI when ContentResolver fails
-    val signerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { activityResult ->
-        if (activityResult.resultCode == Activity.RESULT_OK) {
-            val data = activityResult.data
-            val signature = data?.getStringExtra("signature") ?: data?.getStringExtra("result") ?: ""
-            val event = data?.getStringExtra("event")
-            if (signature.isNotEmpty() || !event.isNullOrBlank()) {
-                SignerIntentBridge.deliverResult(SignResult.Success(signature, event))
-            } else {
-                SignerIntentBridge.deliverResult(SignResult.Rejected)
-            }
-        } else {
-            SignerIntentBridge.deliverResult(SignResult.Cancelled)
-        }
-    }
-
     val pendingSignRequest by SignerIntentBridge.pendingRequest.collectAsState()
-    LaunchedEffect(pendingSignRequest) {
-        pendingSignRequest?.let { request ->
-            signerLauncher.launch(request.intent)
+    pendingSignRequest?.let { request ->
+        // Every question has a launcher of its own.
+        key(request.id) {
+            val signerLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.StartActivityForResult()
+            ) { activityResult ->
+                if (activityResult.resultCode == Activity.RESULT_OK) {
+                    val data = activityResult.data
+                    val signature = data?.getStringExtra("signature") ?: data?.getStringExtra("result") ?: ""
+                    val event = data?.getStringExtra("event")
+                    if (signature.isNotEmpty() || !event.isNullOrBlank()) {
+                        request.answer(SignResult.Success(signature, event))
+                    } else {
+                        request.answer(SignResult.Rejected)
+                    }
+                } else {
+                    request.answer(SignResult.Cancelled)
+                }
+            }
+            val lifecycle = LocalLifecycleOwner.current.lifecycle
+            LaunchedEffect(lifecycle) {
+                val inFront = lifecycle.currentStateFlow.map { it == Lifecycle.State.RESUMED }
+                inFront.first { it }
+                // Once per question: a new copy of this screen gets the answer of the page that's open.
+                val openedHere = request.open()
+                if (openedHere) {
+                    try {
+                        signerLauncher.launch(request.intent)
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        request.answer(SignResult.Cancelled) // The signer app was removed
+                    }
+                }
+                request.cancelWhenPageIsGone(inFront, openedHere)
+            }
         }
     }
 
@@ -504,8 +562,9 @@ fun WispNavHost(
         activeSigner?.let { feedViewModel.setSigner(it) }
     }
 
-    var replyTarget by remember { mutableStateOf<NostrEvent?>(null) }
-    var quoteTarget by remember { mutableStateOf<NostrEvent?>(null) }
+    // With the composer's text, not in this screen, which Android may rebuild.
+    var replyTarget by composeViewModel.answered::replyTo
+    var quoteTarget by composeViewModel.answered::quoteTo
     var scrollToTopTrigger by remember { mutableStateOf(0) }
     var addToListEventId by remember { mutableStateOf<String?>(null) }
 
@@ -521,25 +580,32 @@ fun WispNavHost(
     var noteReviewTarget by remember { mutableStateOf<NostrEvent?>(null) }
     val noteReviewViewModel: cooking.zap.app.viewmodel.NoteReviewViewModel = viewModel()
 
+    // Every way into an account ends here. The groups start again for that account, once its list is loaded.
+    val reloadForNewAccount: () -> Unit = {
+        feedViewModel.reloadForNewAccount()
+        groupListViewModel.reset()
+        groupListInitKey++
+    }
+
     // Everything that has to stop before the active account changes…
     val beforeAccountChange: () -> Unit = {
         // End any note-review session BEFORE identity changes — no
         // mixed-identity poll/payment/draft may survive (audit S1).
         noteReviewViewModel.onSheetClosed()
         noteReviewTarget = null
+        // First: a change to a room that is under way must not end up in the next account's rooms.
+        groupListViewModel.reset()
         feedViewModel.clearSigner()
         feedViewModel.resetForAccountSwitch()
         walletViewModel.suspendForAccountSwitch()  // disconnect only, preserve credentials
-        groupListViewModel.reset()
     }
     // …and everything that has to load once it has.
     val afterAccountChange: () -> Unit = {
-        feedViewModel.reloadForNewAccount()
+        reloadForNewAccount()
         relayViewModel.reload()
         blossomServersViewModel.reload()
         composeViewModel.reloadBlossomRepo()
         walletViewModel.refreshState()
-        groupListInitKey++
         // initRelays() is called by the LOADING composable's LaunchedEffect
         navController.navigate(Routes.LOADING) {
             popUpTo(0) { inclusive = true }
@@ -567,6 +633,8 @@ fun WispNavHost(
         noteReviewTarget = null
         authViewModel.previousAccountPubkey = authViewModel.keyRepo.getPubkeyHex()
         authViewModel.isAddingAccount = true
+        // First, as in beforeAccountChange.
+        groupListViewModel.reset()
         feedViewModel.resetForAccountSwitch()
         walletViewModel.suspendForAccountSwitch()  // disconnect only, preserve credentials
         navController.navigate(Routes.SPLASH) {
@@ -630,14 +698,14 @@ fun WispNavHost(
 
     // Initialize DM list viewmodel with shared repo
     LaunchedEffect(Unit) {
-        dmListViewModel.init(feedViewModel.dmRepo, feedViewModel.muteRepo)
+        dmListViewModel.init(feedViewModel.dmRepo)
     }
 
     // Initialize group list viewmodel with shared repo; key changes on account switch to re-init
     LaunchedEffect(groupListInitKey) {
         feedViewModel.onGroupReconnect = { groupListViewModel.resubscribeNotifiedGroups() }
         groupListViewModel.init(feedViewModel.groupRepo, feedViewModel.relayPool, feedViewModel.eventRepo,
-            feedViewModel.notifRepo, feedViewModel.getUserPubkey())
+            feedViewModel.notifRepo, feedViewModel.getUserPubkey(), feedViewModel.ownLists)
     }
 
     // Initialize notifications viewmodel with shared repos
@@ -655,20 +723,10 @@ fun WispNavHost(
         Nip19.decodeNostrUri(uri)?.toRoute()
     }
 
-    // Handle deep links when app is already past loading (onNewIntent)
-    LaunchedEffect(deepLinkUri) {
-        val route = deepLinkRoute ?: return@LaunchedEffect
-        if (!authViewModel.isLoggedIn) return@LaunchedEffect
-        val currentDest = navController.currentDestination?.route
-        // Only navigate directly if we're past the loading/auth screens
-        if (currentDest != null && currentDest !in setOf(Routes.LOADING, Routes.AUTH, Routes.SPLASH, Routes.ONBOARDING_PROFILE)) {
-            onDeepLinkConsumed()
-            navController.navigate(route)
-        }
-    }
-
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
+    // From the route, not the wallet's own screen: that stays a moment longer, while it moves away.
+    SideEffect { walletViewModel.isOnScreen = currentRoute == Routes.WALLET }
 
     // Active key-backup re-prompt: once per process, when we first land on the feed and
     // the deferred reminder is due (1st skip → next launch, then backing off), re-show
@@ -684,7 +742,7 @@ fun WispNavHost(
     }
 
     val nonAppRoutes = setOf(Routes.SPLASH, Routes.AUTH, Routes.GOOGLE_AUTH, Routes.LOADING, Routes.BACKUP_KEY, Routes.ONBOARDING_PROFILE, Routes.ONBOARDING_SUGGESTIONS, Routes.ONBOARDING_TOPICS, Routes.ONBOARDING_SAVE_RECIPES, Routes.ONBOARDING_FIRST_POST, Routes.EXISTING_USER_ONBOARDING, Routes.WATCH_ONLY_ONBOARDING)
-    val hideBottomBarRoutes = nonAppRoutes + Routes.DM_CONVERSATION + Routes.DM_CONVERSATION_GROUP + Routes.CONTACT_PICKER + Routes.GROUP_ROOM + Routes.GROUP_DETAIL + Routes.REPORTS + Routes.LIVE_STREAM
+    val hideBottomBarRoutes = nonAppRoutes + Routes.DM_CONVERSATION + Routes.DM_CONVERSATION_GROUP + Routes.CONTACT_PICKER + Routes.GROUP_ROOM + Routes.GROUP_DETAIL + Routes.REPORTS + Routes.LIVE_STREAM + Routes.COOKING
     val socialGraphDiscoveryState by feedViewModel.extendedNetworkRepo.discoveryState.collectAsState()
     val socialGraphComputing = currentRoute == Routes.SOCIAL_GRAPH && (
         socialGraphDiscoveryState is cooking.zap.app.repo.DiscoveryState.FetchingFollowLists ||
@@ -711,6 +769,14 @@ fun WispNavHost(
     // After process death, Navigation restores the last screen but the ViewModel
     // is fresh (no relay connections, empty feed). Redirect to LOADING to re-fetch.
     val loadingComplete by feedViewModel.loadingScreenComplete.collectAsState()
+    // A link that arrives while the app is open. During sign-in, loading and key backup it waits for the first app screen.
+    val linkCanOpen = canOpenLink(currentRoute, nonAppRoutes, loadingComplete)
+    LaunchedEffect(deepLinkUri, linkCanOpen) {
+        val route = deepLinkRoute ?: return@LaunchedEffect
+        if (!linkCanOpen || !authViewModel.isLoggedIn) return@LaunchedEffect
+        onDeepLinkConsumed()
+        navController.navigate(route)
+    }
     if (currentRoute != null && currentRoute !in nonAppRoutes && !loadingComplete) {
         LaunchedEffect(Unit) {
             feedViewModel.initRelays()
@@ -796,16 +862,23 @@ fun WispNavHost(
             }
         }
     }
-    // Background decryption of pending DM gift wraps (remote signer mode)
-    val pendingDmCount by dmListViewModel.pendingDecryptCount.collectAsState()
+    // Open private items the signer app allows without asking
+    val pendingDmCount by feedViewModel.dmRepo.pendingDecryptCount.collectAsState()
     LaunchedEffect(pendingDmCount, activeSigner) {
         if (pendingDmCount > 0) {
-            activeSigner?.let { dmListViewModel.decryptPending(it) }
+            activeSigner?.let { feedViewModel.openPrivateItems(it) }
         }
     }
     LaunchedEffect(Unit) {
         feedViewModel.reactionSent.collect { HapticHelper.blip() }
     }
+    // A payment that ended after its own wallet page was left.
+    LaunchedEffect(Unit) {
+        walletViewModel.resultsElsewhere.collect { message ->
+            Toast.makeText(context, context.getString(message), Toast.LENGTH_LONG).show()
+        }
+    }
+
     LaunchedEffect(Unit) {
         feedViewModel.zapSuccess.collect { HapticHelper.zapBuzz() }
     }
@@ -821,6 +894,21 @@ fun WispNavHost(
                 context.getString(R.string.broadcast_failed)
             }
             Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
+        }
+    }
+    LaunchedEffect(Unit) {
+        feedViewModel.privateReactionNotSent.collect {
+            Toast.makeText(context, context.getString(R.string.msg_private_reaction_not_sent), Toast.LENGTH_LONG).show()
+        }
+    }
+    LaunchedEffect(Unit) {
+        feedViewModel.stayedInPantry.collect {
+            Toast.makeText(context, context.getString(R.string.msg_pantry_post_stays), Toast.LENGTH_LONG).show()
+        }
+    }
+    LaunchedEffect(Unit) {
+        feedViewModel.deletedOnPhone.collect {
+            Toast.makeText(context, context.getString(R.string.msg_deleted_on_phone), Toast.LENGTH_LONG).show()
         }
     }
     LaunchedEffect(Unit) {
@@ -865,18 +953,37 @@ fun WispNavHost(
         )
     }
 
+    // Deleting a Bite: one dialog for every place that offers it.
+    val biteDeletion = remember(feedViewModel) { if (FeatureFlags.BITES_ENABLED) BitesWiring.deletion(feedViewModel) else null }
+    val deleteBite: ((NostrEvent, List<String>) -> Unit)? = if (FeatureFlags.BITES_ENABLED) {
+        val biteDeleteViewModel: cooking.zap.app.viewmodel.BiteDeleteViewModel = viewModel()
+        val sources = remember(feedViewModel) { BitesWiring.deleteSources(feedViewModel) }
+        cooking.zap.app.ui.component.BiteDeleteDialog(biteDeleteViewModel, activeSigner?.pubkeyHex)
+        remember(biteDeleteViewModel, sources) {
+            { clip: NostrEvent, seenOn: List<String> -> biteDeleteViewModel.open(clip, seenOn, sources) }
+        }
+    } else null
+    LaunchedEffect(deleteBite) {
+        feedViewModel.onDeleteBite = deleteBite?.let { delete ->
+            { clip: NostrEvent -> delete(clip, BitesWiring.seenOn(feedViewModel, clip)) }
+        }
+    }
+    val canDeleteBites = signingMode != SigningMode.READ_ONLY
+
     // Add Note to List dialog — shared across all screens
     if (addToListEventId != null) {
         val ownSets by feedViewModel.bookmarkSetRepo.ownSets.collectAsState()
         val bookmarkedIds by feedViewModel.bookmarkRepo.bookmarkedIds.collectAsState()
+        val isPrivate = remember(addToListEventId) { feedViewModel.eventRepo.isPrivate(addToListEventId!!) }
         AddNoteToListDialog(
             eventId = addToListEventId!!,
             bookmarkSets = ownSets,
             isBookmarked = addToListEventId!! in bookmarkedIds,
+            isPrivate = isPrivate,
             onToggleBookmark = { eventId -> feedViewModel.toggleBookmark(eventId) },
             onAddToSet = { dTag, eventId -> feedViewModel.addNoteToBookmarkSet(dTag, eventId) },
             onRemoveFromSet = { dTag, eventId -> feedViewModel.removeNoteFromBookmarkSet(dTag, eventId) },
-            onCreateSet = { name -> feedViewModel.createBookmarkSet(name) },
+            onCreateSet = { name -> feedViewModel.createBookmarkSet(name, isPrivate = isPrivate) },
             onDismiss = { addToListEventId = null }
         )
     }
@@ -941,7 +1048,7 @@ fun WispNavHost(
     val drawerPubkey = feedViewModel.getUserPubkey()
     val drawerProfileVersion by feedViewModel.eventRepo.profileVersion.collectAsState()
     val drawerProfile = drawerProfileVersion.let {
-        drawerPubkey?.let { pk -> feedViewModel.eventRepo.getProfileData(pk) }
+        drawerPubkey?.let { pk -> feedViewModel.eventRepo.getProfileToShow(pk) }
     }
     val drawerStatusVersion by feedViewModel.eventRepo.statusVersion.collectAsState()
     val drawerHasEmbeddedWallet =
@@ -963,6 +1070,7 @@ fun WispNavHost(
     val drawerOnlinePubkeys by feedViewModel.eventRepo.onlinePubkeys.collectAsState()
     var showOnlineNowSheet by remember { mutableStateOf(false) }
     var showCookingUtilitiesSheet by remember { mutableStateOf(false) }
+    var utilitiesOpenOnTimers by remember { mutableStateOf(false) }
 
     // Active account still needs to back up its key — drives the drawer dot + feed banner.
     val keyBackupNudge by authViewModel.keyBackupNudge.collectAsState()
@@ -976,7 +1084,10 @@ fun WispNavHost(
             // true — so a watch-only account would see the signing UI (the
             // mini-wallet included). Scope the same provider over the
             // drawer's content explicitly.
-            CompositionLocalProvider(LocalCanSign provides (signingMode != SigningMode.READ_ONLY)) {
+            CompositionLocalProvider(
+                LocalCanSign provides (signingMode != SigningMode.READ_ONLY),
+                cooking.zap.app.ui.component.LocalReporter provides feedViewModel.reporter,
+            ) {
             WispDrawerContent(
                 profile = drawerProfile,
                 pubkey = drawerPubkey,
@@ -1034,8 +1145,8 @@ fun WispNavHost(
                 },
                 onSousChef = { closeDrawerAndNavigate(Routes.SOUS_CHEF) },
                 onCheffy = { closeDrawerAndNavigate(Routes.CHEFFY) },
-                onOnlyFood = { closeDrawerAndNavigate(Routes.ONLY_FOOD) },
                 onMemories = { closeDrawerAndNavigate(Routes.MEMORIES) },
+                onBites = if (FeatureFlags.BITES_ENABLED) ({ closeDrawerAndNavigate(Routes.BITES) }) else null,
                 onLists = { closeDrawerAndNavigate(Routes.LISTS_HUB) },
                 onDrafts = { closeDrawerAndNavigate(Routes.DRAFTS) },
                 onGadgets = {
@@ -1073,6 +1184,7 @@ fun WispNavHost(
                     // Capture the account being removed BEFORE clearSigner()/logOut() switch away,
                     // so we can drop exactly its draft cache (and never a remaining account's).
                     val removedPubkey = feedViewModel.getUserPubkey()
+                    groupListViewModel.reset()
                     feedViewModel.clearSigner()
                     feedViewModel.resetForAccountSwitch()
                     walletViewModel.disconnectWallet()  // full clear — intentional logout
@@ -1080,15 +1192,22 @@ fun WispNavHost(
                     // Clear the compose "continue where you left off" cache so a logged-out account's
                     // draft can't resurrect on next login (it's pubkey-keyed and survives logout).
                     val lastDraftCache = cooking.zap.app.repo.LastDraftCache(context)
+                    val waitingDrafts = cooking.zap.app.repo.WaitingDrafts(context, authViewModel.keyRepo)
                     when (cooking.zap.app.repo.LastDraftCache.logoutCacheAction(hasRemaining)) {
                         cooking.zap.app.repo.LastDraftCache.LogoutCacheAction.CLEAR_REMOVED_ACCOUNT ->
-                            removedPubkey?.let { lastDraftCache.clear(it) }
-                        cooking.zap.app.repo.LastDraftCache.LogoutCacheAction.CLEAR_ALL ->
+                            removedPubkey?.let {
+                                lastDraftCache.clear(it)
+                                waitingDrafts.clear(it)
+                            }
+                        cooking.zap.app.repo.LastDraftCache.LogoutCacheAction.CLEAR_ALL -> {
                             lastDraftCache.clearAll()
+                            waitingDrafts.clearAll()
+                        }
                     }
+                    removedPubkey?.let { composeViewModel.keptPosts.forget(it) }
                     if (hasRemaining) {
                         // logOut() already switched to the first remaining account
-                        feedViewModel.reloadForNewAccount()
+                        reloadForNewAccount()
                         relayViewModel.reload()
                         blossomServersViewModel.reload()
                         composeViewModel.reloadBlossomRepo()
@@ -1140,8 +1259,10 @@ fun WispNavHost(
         CookingUtilitiesSheet(
             timerViewModel = cookingTimerViewModel,
             onMinimize = { showCookingUtilitiesSheet = false },
-            onDismiss = { showCookingUtilitiesSheet = false }
+            onDismiss = { showCookingUtilitiesSheet = false },
+            openOnTimers = utilitiesOpenOnTimers,
         )
+        DisposableEffect(Unit) { onDispose { utilitiesOpenOnTimers = false } }
     }
 
     // Global surface for rejected recipe-bookmark writes (cold-cache relay check
@@ -1153,6 +1274,53 @@ fun WispNavHost(
             android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
         }
     }
+
+    // The same for the member's own profile, follows and lists. The words are longer than a toast shows.
+    var ownListMessage by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(feedViewModel) {
+        feedViewModel.ownListMessages.collect { ownListMessage = it }
+    }
+    // Lists that were set aside after an update, told once. After any other message, not over it.
+    val setAsideNotice by feedViewModel.ownLists.setAsideNotice.collectAsState()
+    setAsideNotice?.takeIf { ownListMessage == null }?.let { message ->
+        AlertDialog(
+            onDismissRequest = { feedViewModel.ownLists.setAsideNoticeSeen() },
+            text = { Text(message) },
+            confirmButton = {
+                TextButton(onClick = { feedViewModel.ownLists.setAsideNoticeSeen() }) { Text(stringResource(R.string.btn_ok)) }
+            },
+        )
+    }
+    // A post that wasn't published, or that no relay confirmed. It stays until OK is tapped, also after a restart.
+    LaunchedEffect(activeSigner) {
+        composeViewModel.showKeptPosts(activeSigner, feedViewModel.relayPool, feedViewModel.deletedEventsRepo)
+    }
+    val keptPost by composeViewModel.keptPosts.notice.collectAsState()
+    keptPost?.takeIf { ownListMessage == null && setAsideNotice == null }?.let { post ->
+        AlertDialog(
+            onDismissRequest = {},
+            text = {
+                Text(stringResource(cooking.zap.app.viewmodel.keptPostText(post)))
+            },
+            confirmButton = {
+                TextButton(onClick = { activeSigner?.let { composeViewModel.keptPosts.noticeSeen(it.pubkeyHex, post) } }) {
+                    Text(stringResource(R.string.btn_ok))
+                }
+            },
+        )
+    }
+    ownListMessage?.let { message ->
+        AlertDialog(
+            onDismissRequest = { ownListMessage = null },
+            text = { Text(cooking.zap.app.ui.screen.withSupportLink(message)) },
+            confirmButton = {
+                TextButton(onClick = { ownListMessage = null }) { Text(stringResource(R.string.btn_ok)) }
+            },
+        )
+    }
+
+    // A zap can be sent from almost every screen, and can fail after that screen was left.
+    cooking.zap.app.ui.component.ZapFailureDialog(feedViewModel.socialActions)
 
     // Global surface for grocery publish failures (arc discipline: "sent to 0
     // relays" is a visible state, never silence). Global because the debounced
@@ -1242,7 +1410,8 @@ fun WispNavHost(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
             Column {
-                FloatingTimerBar(
+                // The cooking screen has its own row for it.
+                if (currentRoute != Routes.COOKING) FloatingTimerBar(
                     viewModel = cookingTimerViewModel,
                     isSheetVisible = showCookingUtilitiesSheet,
                     onExpand = { showCookingUtilitiesSheet = true }
@@ -1293,7 +1462,10 @@ fun WispNavHost(
     DraftSavedPill(trigger = composeViewModel.draftSaved)
     // Set by the backup PIN help, read by the splash screen: open its key and signer choices.
     val signInChoicesRequested = remember { booleanArrayOf(false) }
-    CompositionLocalProvider(LocalCanSign provides (signingMode != SigningMode.READ_ONLY)) {
+    CompositionLocalProvider(
+        LocalCanSign provides (signingMode != SigningMode.READ_ONLY),
+        cooking.zap.app.ui.component.LocalReporter provides feedViewModel.reporter,
+    ) {
     NavHost(
         navController = navController,
         startDestination = startDestination
@@ -1313,7 +1485,7 @@ fun WispNavHost(
                     }
                 },
                 onLoggedIn = {
-                    feedViewModel.reloadForNewAccount()
+                    reloadForNewAccount()
                     relayViewModel.reload()
                     blossomServersViewModel.reload()
                     composeViewModel.reloadBlossomRepo()
@@ -1340,7 +1512,7 @@ fun WispNavHost(
                         if (prev != null) {
                             authViewModel.switchAccount(prev)
                         }
-                        feedViewModel.reloadForNewAccount()
+                        reloadForNewAccount()
                         relayViewModel.reload()
                         blossomServersViewModel.reload()
                         composeViewModel.reloadBlossomRepo()
@@ -1378,7 +1550,7 @@ fun WispNavHost(
                             popUpTo(Routes.SPLASH) { inclusive = true }
                         }
                     } else if (wasAddingAccount && authViewModel.keyRepo.isOnboardingComplete()) {
-                        feedViewModel.reloadForNewAccount()
+                        reloadForNewAccount()
                         relayViewModel.reload()
                         blossomServersViewModel.reload()
                         composeViewModel.reloadBlossomRepo()
@@ -1388,7 +1560,7 @@ fun WispNavHost(
                             popUpTo(Routes.GOOGLE_AUTH) { inclusive = true }
                         }
                     } else {
-                        feedViewModel.reloadForNewAccount()
+                        reloadForNewAccount()
                         relayViewModel.reload()
                         blossomServersViewModel.reload()
                         composeViewModel.reloadBlossomRepo()
@@ -1417,7 +1589,7 @@ fun WispNavHost(
                         navController.navigate(Routes.backupKey(reprompt = false))
                     } else if (wasAddingAccount && authViewModel.keyRepo.isOnboardingComplete()) {
                         // Adding an existing account that already completed onboarding — skip straight to loading
-                        feedViewModel.reloadForNewAccount()
+                        reloadForNewAccount()
                         relayViewModel.reload()
                         blossomServersViewModel.reload()
                         composeViewModel.reloadBlossomRepo()
@@ -1427,7 +1599,7 @@ fun WispNavHost(
                             popUpTo(Routes.AUTH) { inclusive = true }
                         }
                     } else if (authViewModel.keyRepo.isReadOnly()) {
-                        feedViewModel.reloadForNewAccount()
+                        reloadForNewAccount()
                         relayViewModel.reload()
                         feedViewModel.initRelays()
                         authViewModel.keyRepo.markOnboardingComplete()
@@ -1435,7 +1607,7 @@ fun WispNavHost(
                             popUpTo(Routes.AUTH) { inclusive = true }
                         }
                     } else {
-                        feedViewModel.reloadForNewAccount()
+                        reloadForNewAccount()
                         relayViewModel.reload()
                         blossomServersViewModel.reload()
                         composeViewModel.reloadBlossomRepo()
@@ -1520,11 +1692,10 @@ fun WispNavHost(
                         replyTarget = null
                         quoteTarget = null
                         composeViewModel.clear()
-                        // OnlyFood compose context (iOS parity): the composer
-                        // offers food-tag pills so the note reaches the feed
-                        // it was written from. Other feeds: plain composer.
+                        // From Fresh the composer offers food tags, so people
+                        // find the post (iOS parity). Other feeds: plain composer.
                         composeViewModel.setFoodTagSuggestions(
-                            feedViewModel.feedType.value == FeedType.ONLY_FOOD
+                            feedViewModel.feedType.value == FeedType.FRESH
                         )
                         navController.navigate(Routes.COMPOSE)
                     }
@@ -1614,12 +1785,22 @@ fun WispNavHost(
         }
 
         composable(Routes.COMPOSE) { composeEntry ->
+            // A new post, which showed a kept answer or quote instead.
+            var openedAsNew by remember { mutableStateOf(false) }
             // Initialize PoW toggle from persisted preferences
             LaunchedEffect(Unit) {
                 composeViewModel.initPowState(feedViewModel.powPrefs.isNotePowEnabled())
                 // Publishing a draft tombstones its coordinate locally, so a failed/raced empty
                 // replacement on relays can't bring the published text back as a draft.
                 composeViewModel.attachDeletedEventsRepo(feedViewModel.deletedEventsRepo)
+                // A post that wasn't published comes first, with what it answers or quotes.
+                val kept = composeViewModel.restoreKept(activeSigner, replyTarget, quoteTarget)
+                if (kept != null) {
+                    openedAsNew = replyTarget == null && quoteTarget == null
+                    replyTarget = kept.replyEvent()
+                    quoteTarget = kept.quoteEvent()
+                    return@LaunchedEffect
+                }
                 // iOS-parity: a fresh top-level composer restores the most recent draft so the
                 // user can continue where they left off. Replies/quotes stay context-specific.
                 if (replyTarget == null && quoteTarget == null) {
@@ -1664,6 +1845,12 @@ fun WispNavHost(
                 // Same path as the back button: popping triggers the onDispose auto-save above,
                 // so the explicit save icon and back gesture persist the draft identically.
                 onSaveDraft = { navController.popBackStack() },
+                onDiscardRestored = {
+                    if (openedAsNew) {
+                        replyTarget = null
+                        quoteTarget = null
+                    }
+                },
                 outboxRouter = feedViewModel.outboxRouter,
                 eventRepo = feedViewModel.eventRepo,
                 profileRepo = feedViewModel.profileRepo,
@@ -1721,18 +1908,19 @@ fun WispNavHost(
             val profileVersion by feedViewModel.eventRepo.profileVersion.collectAsState()
             val userPubkey = feedViewModel.getUserPubkey()
             val userProfile = remember(userPubkey, profileVersion) {
-                userPubkey?.let { feedViewModel.eventRepo.getProfileData(it) }
+                userPubkey?.let { feedViewModel.eventRepo.getProfileToShow(it) }
             }
             DraftsScreen(
                 viewModel = draftsViewModel,
                 onBack = { navController.popBackStack() },
-                onDraftClick = { draft ->
+                onDraftClick = onDraftClick@{ draft ->
                     val replyCtx = cooking.zap.app.nostr.Nip37.extractReplyTargetContext(draft)
-                    replyTarget = if (replyCtx != null) {
-                        feedViewModel.eventRepo.getEvent(replyCtx.eventId) ?: replyCtx.stubEvent
-                    } else {
-                        null
+                    val answered = replyCtx?.let { feedViewModel.eventRepo.getEvent(it.eventId) ?: it.stubEvent }
+                    if (!draft.isEditable() || !cooking.zap.app.viewmodel.staysComment(draft, answered)) {
+                        Toast.makeText(context, R.string.draft_not_editable, Toast.LENGTH_LONG).show()
+                        return@onDraftClick
                     }
+                    replyTarget = answered
                     quoteTarget = null
                     composeViewModel.loadDraft(draft)
                     navController.navigate(Routes.COMPOSE)
@@ -1782,7 +1970,7 @@ fun WispNavHost(
         composable(Routes.PROFILE_EDIT) {
             ProfileEditScreen(
                 viewModel = profileViewModel,
-                relayPool = feedViewModel.relayPool,
+                eventRepo = feedViewModel.eventRepo,
                 onBack = { navController.popBackStack() },
                 signer = activeSigner
             )
@@ -1795,6 +1983,7 @@ fun WispNavHost(
             val pubkey = backStackEntry.arguments?.getString("pubkey") ?: return@composable
             val isOwnProfile = pubkey == feedViewModel.getUserPubkey()
             val userProfileViewModel: UserProfileViewModel = viewModel()
+            userProfileViewModel.ownLists = feedViewModel.ownLists
             LaunchedEffect(pubkey) {
                 userProfileViewModel.loadProfile(
                     pubkey = pubkey,
@@ -1862,7 +2051,7 @@ fun WispNavHost(
                 isWalletConnected = feedViewModel.activeWalletProvider.hasConnection(),
                 onWallet = { navController.navigate(Routes.WALLET) },
                 zapSuccess = feedViewModel.zapSuccess,
-                zapError = feedViewModel.zapError,
+                zapFailures = feedViewModel.zapFailures,
                 zapInProgressIds = profileZapInProgress,
                 canPrivateZap = feedViewModel.hasLocalKeypair && feedViewModel.relayPool.hasDmRelays() && feedViewModel.relayListRepo.hasDmRelays(pubkey),
                 fetchDmRelays = { pk -> feedViewModel.fetchDmRelaysIfMissing(pk) && feedViewModel.relayPool.hasDmRelays() },
@@ -1873,6 +2062,7 @@ fun WispNavHost(
                 profilePubkey = pubkey,
                 relayInfoRepo = feedViewModel.relayInfoRepo,
                 nip05Repo = feedViewModel.nip05Repo,
+                memberBadgeRepo = feedViewModel.memberBadgeRepo,
                 listedIds = profileListedIds,
                 pinnedIds = profilePinnedIds,
                 onTogglePin = { eventId -> feedViewModel.togglePin(eventId) },
@@ -1979,6 +2169,7 @@ fun WispNavHost(
                 ZapDialog(
                     isWalletConnected = feedViewModel.activeWalletProvider.hasConnection(),
                     onDismiss = { searchZapTarget = null },
+                    forcePrivate = searchZapTarget?.let { feedViewModel.eventRepo.isPrivate(it) } == true,
                     onZap = { amountMsats, message, isAnonymous, isPrivate ->
                         val event = searchZapTarget ?: return@ZapDialog
                         searchZapTarget = null
@@ -2076,8 +2267,8 @@ fun WispNavHost(
         composable(Routes.DM_LIST) {
             LaunchedEffect(Unit) {
                 refreshInboxSubscriptionsIfStale()
-                // Decrypt pending gift wraps when signer is available
-                activeSigner?.let { dmListViewModel.decryptPending(it) }
+                // The member may have changed what the signer app allows
+                activeSigner?.let { feedViewModel.openPrivateItems(it) }
                 dmListViewModel.markDmsRead()
                 // Fetch profile metadata for all DM peers
                 val allParticipants = dmListViewModel.conversationList.value.flatMap { it.participants }
@@ -2086,6 +2277,8 @@ fun WispNavHost(
                 }
             }
             val inboxNotice by feedViewModel.inboxMover.notice.collectAsState()
+            val needsApproval by feedViewModel.dmRepo.needsApproval.collectAsState()
+            val openingItems by feedViewModel.giftWrapOpener.opening.collectAsState()
             DmListScreen(
                 viewModel = dmListViewModel,
                 groupListViewModel = groupListViewModel,
@@ -2106,6 +2299,13 @@ fun WispNavHost(
                 inboxNotice = inboxNotice,
                 onMoveInbox = feedViewModel::moveInbox,
                 onHideInboxNotice = feedViewModel.inboxMover::dismiss,
+                waiting = when {
+                    pendingDmCount == 0 -> WaitingItems.NONE
+                    needsApproval -> WaitingItems.NEED_APPROVAL
+                    else -> WaitingItems.OPENING
+                },
+                canOpenWaiting = !openingItems,
+                onOpenWaiting = { activeSigner?.let { feedViewModel.openPrivateItems(it, ask = true) } },
                 onGroupRoom = { relayUrl, groupId ->
                     val encoded = android.util.Base64.encodeToString(
                         relayUrl.toByteArray(Charsets.UTF_8),
@@ -2147,10 +2347,10 @@ fun WispNavHost(
                     powPreferences = feedViewModel.powPrefs,
                     myPubkeyHex = userPubkey
                 )
-                activeSigner?.let { dmConvoViewModel.decryptPending(it, feedViewModel.muteRepo) }
+                activeSigner?.let { feedViewModel.openPrivateItems(it) }
             }
             val peerProfile = feedViewModel.eventRepo.getProfileData(pubkey)
-            val userProfile = userPubkey?.let { feedViewModel.eventRepo.getProfileData(it) }
+            val userProfile = userPubkey?.let { feedViewModel.eventRepo.getProfileToShow(it) }
             val dmResolvedEmojis by feedViewModel.customEmojiRepo.resolvedEmojis.collectAsState()
             val dmUnicodeEmojis by feedViewModel.customEmojiRepo.sortedUnicodeEmojis.collectAsState()
             var showDmEmojiLibrary by remember { mutableStateOf(false) }
@@ -2230,13 +2430,13 @@ fun WispNavHost(
                     myPubkeyHex = userPubkey,
                     participantPubkeys = participantList
                 )
-                activeSigner?.let { dmConvoViewModel.decryptPending(it, feedViewModel.muteRepo) }
+                activeSigner?.let { feedViewModel.openPrivateItems(it) }
                 for (pubkey in participantList) {
                     feedViewModel.metadataFetcher.queueProfileFetch(pubkey)
                 }
             }
             val peerProfile = participantList.firstOrNull()?.let { feedViewModel.eventRepo.getProfileData(it) }
-            val userProfile = userPubkey?.let { feedViewModel.eventRepo.getProfileData(it) }
+            val userProfile = userPubkey?.let { feedViewModel.eventRepo.getProfileToShow(it) }
             val dmGroupResolvedEmojis by feedViewModel.customEmojiRepo.resolvedEmojis.collectAsState()
             val dmGroupUnicodeEmojis by feedViewModel.customEmojiRepo.sortedUnicodeEmojis.collectAsState()
             var showDmGroupEmojiLibrary by remember { mutableStateOf(false) }
@@ -2413,6 +2613,23 @@ fun WispNavHost(
                     }
                 }
             }
+            val groupRoomChanges by groupListViewModel.roomChanges.collectAsState()
+            val groupRoomJoined by groupListViewModel.groups.collectAsState()
+            cooking.zap.app.ui.component.CloseWhenRoomIsGone(
+                isHere = groupRoomJoined.any { it.relayUrl == relayUrl && it.groupId == groupId },
+                onGone = {
+                    // Not while another page is opening, such as after switching accounts.
+                    if (navController.currentBackStackEntry == backStackEntry) navController.navigate(Routes.DM_LIST) {
+                        popUpTo(Routes.DM_LIST) { inclusive = false }
+                    }
+                }
+            )
+            cooking.zap.app.ui.component.RoomChangeProblem(
+                groupListViewModel,
+                nameOf = { feedViewModel.eventRepo.getProfileData(it)?.displayString ?: (it.take(10) + "…") },
+                relayUrl = relayUrl,
+                groupId = groupId
+            )
             cooking.zap.app.ui.screen.GroupRoomScreen(
                 viewModel = groupRoomViewModel,
                 initialRoom = initialRoom,
@@ -2425,6 +2642,9 @@ fun WispNavHost(
                 onNoteClick = { eventId -> navController.navigate("thread/$eventId") },
                 onGroupDetail = { navController.navigate("group_detail/$encodedRelay/${android.net.Uri.encode(groupId)}") },
                 onJoin = { groupListViewModel.joinGroup(relayUrl, groupId, activeSigner) },
+                joining = groupRoomChanges.underWay(
+                    relayUrl.lowercase().trimEnd('/'), groupId, cooking.zap.app.viewmodel.RoomChange.Action.JOIN,
+                ),
                 onAlreadyMember = { groupListViewModel.silentJoin(relayUrl, groupId, activeSigner) },
                 fetchGroupPreview = { rUrl, gId -> groupListViewModel.fetchGroupPreview(rUrl, gId) },
                 onPickMedia = {
@@ -2522,6 +2742,11 @@ fun WispNavHost(
                 onEmojiUsed = { feedViewModel.customEmojiRepo.recordEmojiUsage(it) },
                 onRemoveUser = { pubkey ->
                     groupListViewModel.removeUser(relayUrl, groupId, pubkey, activeSigner)
+                },
+                isRemoving = groupRoomChanges.any {
+                    it.relayUrl == relayUrl && it.groupId == groupId &&
+                        it.action == cooking.zap.app.viewmodel.RoomChange.Action.REMOVE &&
+                        it.state == cooking.zap.app.viewmodel.RoomChange.State.UnderWay
                 }
             )
             if (showGroupRoomEmojiLibrary) {
@@ -2607,13 +2832,9 @@ fun WispNavHost(
                 signer = activeSigner,
                 relayPool = feedViewModel.relayPool,
                 onBack = { navController.popBackStack() },
-                onLeave = {
-                    navController.navigate(Routes.DM_LIST) {
-                        popUpTo(Routes.DM_LIST) { inclusive = false }
-                    }
-                },
-                onDelete = {
-                    navController.navigate(Routes.DM_LIST) {
+                onGone = {
+                    // Not while another page is opening, such as after switching accounts.
+                    if (navController.currentBackStackEntry == backStackEntry) navController.navigate(Routes.DM_LIST) {
                         popUpTo(Routes.DM_LIST) { inclusive = false }
                     }
                 },
@@ -2682,12 +2903,21 @@ fun WispNavHost(
 
         composable(
             Routes.THREAD,
-            arguments = listOf(navArgument("eventId") { type = NavType.StringType })
+            arguments = listOf(
+                navArgument("eventId") { type = NavType.StringType },
+                navArgument("relays") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                },
+            )
         ) { backStackEntry ->
             val eventId = backStackEntry.arguments?.getString("eventId") ?: return@composable
+            val linkRelays = backStackEntry.arguments?.getString("relays")?.split(",").orEmpty()
             val threadViewModel: ThreadViewModel = viewModel()
             LaunchedEffect(eventId) {
                 feedViewModel.pauseEngagement()
+                if (biteDeletion != null) BitesWiring.openedByLink(eventId, linkRelays)
                 threadViewModel.loadThread(
                     eventId = eventId,
                     eventRepo = feedViewModel.eventRepo,
@@ -2702,7 +2932,10 @@ fun WispNavHost(
                     spamClassifier = feedViewModel.nspamClassifier,
                     spamAuthorCache = feedViewModel.spamAuthorCache,
                     safetyPrefs = feedViewModel.safetyPrefs,
-                    contactRepo = feedViewModel.contactRepo
+                    contactRepo = feedViewModel.contactRepo,
+                    findClip = biteDeletion?.let { deletion ->
+                        { id -> BitesWiring.findClip(feedViewModel, deletion, id, linkRelays) }
+                    },
                 )
                 // Returning from the reply composer: scroll to the reply we just
                 // published, since chronological ordering can put it below the fold.
@@ -2749,7 +2982,7 @@ fun WispNavHost(
                     onGoToWallet = { navController.navigate(Routes.WALLET) },
                     zapPrefsRepo = feedViewModel.zapPrefs,
                     canPrivateZap = feedViewModel.hasLocalKeypair && threadUserHasDmRelays && threadRecipientHasDmRelays,
-                    forcePrivate = threadZapTarget?.id?.let { feedViewModel.eventRepo.isPrivate(it) } == true,
+                    forcePrivate = threadZapTarget?.let { feedViewModel.eventRepo.isPrivate(it) } == true,
                     recipientPubkey = threadZapTarget?.pubkey,
                     recipientHasLud16 = threadZapTarget?.pubkey?.let { zapRecipientHasLud16(feedViewModel, it) } ?: true,
                     profileLookup = { feedViewModel.profileRepo.get(it) }
@@ -2761,6 +2994,24 @@ fun WispNavHost(
             val threadPinnedIds by feedViewModel.pinRepo.pinnedIds.collectAsState()
             val threadResolvedEmojis by feedViewModel.customEmojiRepo.resolvedEmojis.collectAsState()
             val threadUnicodeEmojis by feedViewModel.customEmojiRepo.sortedUnicodeEmojis.collectAsState()
+            // A kind 22 Bite has no page of its own, so its link opens here. It's kept once found,
+            // because deleting it takes it out of the thread.
+            if (biteDeletion != null) {
+                val threadRoot by threadViewModel.rootEvent.collectAsState()
+                val clip = remember(eventId) { arrayOfNulls<NostrEvent>(1) }
+                threadRoot?.takeIf { it.id == eventId && BiteRules.isClipKind(it.kind) }?.let { clip[0] = it }
+                val bitePage = cooking.zap.app.ui.screen.rememberBitePage(
+                    clip[0], { BitesWiring.seenOn(feedViewModel, it) }, biteDeletion, BitesWiring.deleted, eventId,
+                )
+                if (bitePage.page != BitePage.SHOWN) {
+                    cooking.zap.app.ui.screen.BitePageScreen(
+                        bitePage,
+                        onBack = { navController.popBackStack() },
+                        onMoreBites = { navController.navigate(Routes.BITES) { launchSingleTop = true } },
+                    )
+                    return@composable
+                }
+            }
             ThreadScreen(
                 viewModel = threadViewModel,
                 eventRepo = feedViewModel.eventRepo,
@@ -2931,6 +3182,7 @@ fun WispNavHost(
                 ZapDialog(
                     isWalletConnected = isHashtagNwcConnected,
                     onDismiss = { hashtagZapTarget = null },
+                    forcePrivate = hashtagZapTarget?.let { feedViewModel.eventRepo.isPrivate(it) } == true,
                     onZap = { amountMsats, message, isAnonymous, isPrivate ->
                         val event = hashtagZapTarget ?: return@ZapDialog
                         hashtagZapTarget = null
@@ -3101,6 +3353,7 @@ fun WispNavHost(
                 ZapDialog(
                     isWalletConnected = isSetFeedNwcConnected,
                     onDismiss = { setFeedZapTarget = null },
+                    forcePrivate = setFeedZapTarget?.let { feedViewModel.eventRepo.isPrivate(it) } == true,
                     onZap = { amountMsats, message, isAnonymous, isPrivate ->
                         val event = setFeedZapTarget ?: return@ZapDialog
                         setFeedZapTarget = null
@@ -3224,16 +3477,38 @@ fun WispNavHost(
             arguments = listOf(
                 navArgument("kind") { type = NavType.IntType },
                 navArgument("author") { type = NavType.StringType },
-                navArgument("dTag") { type = NavType.StringType }
+                navArgument("dTag") { type = NavType.StringType },
+                navArgument("relayHint") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                }
             )
         ) { backStackEntry ->
             val kind = backStackEntry.arguments?.getInt("kind") ?: return@composable
             val author = backStackEntry.arguments?.getString("author") ?: return@composable
             // Navigation has already decoded it (see Routes.encodePathArg).
             val dTag = backStackEntry.arguments?.getString("dTag") ?: return@composable
+            val relayHint = backStackEntry.arguments?.getString("relayHint")
             val articleViewModel: ArticleViewModel = viewModel()
+            val isRecipe by articleViewModel.isRecipe.collectAsState()
+            if (isRecipe) {
+                // Replaces this screen, so Back doesn't return to it. Only while it's
+                // on top: a recipe can still arrive while the screen is closing.
+                LaunchedEffect(Unit) {
+                    if (navController.currentBackStackEntry?.id == backStackEntry.id) {
+                        navController.navigate(Routes.recipe(author, dTag)) {
+                            popUpTo(Routes.ARTICLE) { inclusive = true }
+                        }
+                    }
+                }
+                return@composable
+            }
             LaunchedEffect(kind, author, dTag) {
-                articleViewModel.loadArticle(kind, author, dTag, feedViewModel.eventRepo)
+                articleViewModel.loadArticle(
+                    kind, author, dTag, feedViewModel.eventRepo, feedViewModel.recipeRepo, feedViewModel.relayPool,
+                    listOfNotNull(relayHint)
+                )
                 val articleEvent = feedViewModel.eventRepo.findAddressableEvent(kind, author, dTag)
                 articleViewModel.loadComments(
                     author = author,
@@ -3283,6 +3558,7 @@ fun WispNavHost(
                 ZapDialog(
                     isWalletConnected = isNwcConnected,
                     onDismiss = { articleZapTarget = null },
+                    forcePrivate = articleZapTarget?.let { feedViewModel.eventRepo.isPrivate(it) } == true,
                     onZap = { amountMsats, message, isAnonymous, isPrivate ->
                         val event = articleZapTarget ?: return@ZapDialog
                         articleZapTarget = null
@@ -3368,6 +3644,7 @@ fun WispNavHost(
 
             ArticleScreen(
                 viewModel = articleViewModel,
+                address = cooking.zap.app.repo.DeletedEventsRepository.addressCoord(kind, author, dTag),
                 eventRepo = feedViewModel.eventRepo,
                 onBack = { navController.popBackStack() },
                 onProfileClick = { pubkey -> navController.navigate("profile/$pubkey") },
@@ -3500,6 +3777,7 @@ fun WispNavHost(
                 ZapDialog(
                     isWalletConnected = feedViewModel.activeWalletProvider.hasConnection(),
                     onDismiss = { videoZapTarget = null },
+                    forcePrivate = videoZapTarget?.let { feedViewModel.eventRepo.isPrivate(it) } == true,
                     onZap = { amountMsats, message, isAnonymous, isPrivate ->
                         val event = videoZapTarget ?: return@ZapDialog
                         videoZapTarget = null
@@ -3582,8 +3860,34 @@ fun WispNavHost(
                 )
             }
 
+            val linkedBite by videoViewModel.video.collectAsState()
+            val isBite = FeatureFlags.BITES_ENABLED && BiteRules.isClipKind(linkedBite?.kind)
+            if (biteDeletion != null) {
+                val bitePage = cooking.zap.app.ui.screen.rememberBitePage(
+                    linkedBite?.takeIf { isBite }, { BitesWiring.seenOn(feedViewModel, it, relayHint) },
+                    biteDeletion, BitesWiring.deleted, link = "$kind:$author:$dTag",
+                )
+                if (bitePage.page != BitePage.SHOWN) {
+                    cooking.zap.app.ui.screen.BitePageScreen(
+                        bitePage,
+                        onBack = { navController.popBackStack() },
+                        onMoreBites = { navController.navigate(Routes.BITES) { launchSingleTop = true } },
+                    )
+                    return@composable
+                }
+            }
+            val biteRecipe by produceState<Nip71.Coordinate?>(null, linkedBite?.id) {
+                value = if (isBite) linkedBite?.let(cooking.zap.app.bites.BiteRules::linkedRecipe)
+                    ?.takeIf { cooking.zap.app.bites.BitesWiring.hasRecipe(feedViewModel.recipeRepo, it) } else null
+            }
             VideoScreen(
                 viewModel = videoViewModel,
+                onViewRecipe = biteRecipe?.let { { navController.navigate(Routes.recipe(it.pubkey, it.dTag)) } },
+                onMoreBites = if (isBite) ({ navController.navigate(Routes.BITES) { launchSingleTop = true } }) else null,
+                onDelete = deleteBite?.let { delete ->
+                    linkedBite?.takeIf { isBite && canDeleteBites && it.pubkey == feedViewModel.getUserPubkey() }
+                        ?.let { clip -> { delete(clip, BitesWiring.seenOn(feedViewModel, clip, relayHint)) } }
+                },
                 eventRepo = feedViewModel.eventRepo,
                 onBack = { navController.popBackStack() },
                 onProfileClick = { pubkey -> navController.navigate("profile/$pubkey") },
@@ -3644,6 +3948,45 @@ fun WispNavHost(
             }
         }
 
+        composable(Routes.COOKING) { entry ->
+            // The recipe page underneath holds the session, so it outlives this
+            // screen and a rebuilt activity. Looked up once: it can be gone
+            // from the stack while this screen animates out.
+            val recipeEntry = remember(entry) {
+                runCatching { navController.getBackStackEntry(Routes.RECIPE_DETAIL) }.getOrNull()
+            }
+            val cookingViewModel: CookingViewModel? = recipeEntry?.let { viewModel(viewModelStoreOwner = it) }
+            val session = cookingViewModel?.session?.collectAsState()?.value
+            // By name, so a second tap can't also close the recipe page.
+            val leave: () -> Unit = { navController.popBackStack(Routes.COOKING, inclusive = true) }
+            if (cookingViewModel == null || session == null) {
+                LaunchedEffect(Unit) { leave() }
+                return@composable
+            }
+            CookingScreen(
+                session = session,
+                onExit = leave,
+                onBack = { cookingViewModel.back() },
+                onNext = { cookingViewModel.next() },
+                onDone = {
+                    cookingViewModel.finish()
+                    leave()
+                },
+                onToggleIngredients = { cookingViewModel.toggleIngredients() },
+                onAddTimer = {
+                    utilitiesOpenOnTimers = true
+                    showCookingUtilitiesSheet = true
+                },
+                timerBar = {
+                    FloatingTimerBar(
+                        viewModel = cookingTimerViewModel,
+                        isSheetVisible = showCookingUtilitiesSheet,
+                        onExpand = { showCookingUtilitiesSheet = true },
+                    )
+                },
+            )
+        }
+
         composable(
             Routes.RECIPE_DETAIL,
             arguments = listOf(
@@ -3655,6 +3998,8 @@ fun WispNavHost(
             // Navigation has already decoded it (see Routes.encodePathArg).
             val dTag = backStackEntry.arguments?.getString("dTag") ?: return@composable
             val recipeDetailViewModel: RecipeDetailViewModel = viewModel()
+            val cookingViewModel: CookingViewModel = viewModel()
+            val recipeMultiplier by cookingViewModel.multiplier.collectAsState()
             LaunchedEffect(author, dTag) {
                 recipeDetailViewModel.load(
                     author, dTag, feedViewModel.recipeRepo,
@@ -3742,10 +4087,38 @@ fun WispNavHost(
                 )
             }
 
+            val recipeCommentsSection = if (cooking.zap.app.FeatureFlags.RECIPE_COMMENTS_ENABLED) {
+                cooking.zap.app.ui.component.rememberRecipeCommentsSection(
+                    feedViewModel = feedViewModel,
+                    author = author,
+                    dTag = dTag,
+                    zapAnimatingIds = recipeZapAnimatingIds,
+                    onReply = { event ->
+                        replyTarget = event
+                        quoteTarget = null
+                        composeViewModel.clear()
+                        navController.navigate(Routes.COMPOSE)
+                    },
+                    onQuote = { event ->
+                        quoteTarget = event
+                        replyTarget = null
+                        composeViewModel.clear()
+                        navController.navigate(Routes.COMPOSE)
+                    },
+                    onZap = { event -> recipeZapTarget = event },
+                    onAddToList = { eventId -> addToListEventId = eventId },
+                    onArticleClick = { k, a, d -> navController.openArticleOrRecipe(feedViewModel.eventRepo, k, a, d) },
+                    navigate = { route -> navController.navigate(route) },
+                )
+            } else null
+
             val recipeShareContext = LocalContext.current
 
             RecipeDetailScreen(
                 viewModel = recipeDetailViewModel,
+                address = cooking.zap.app.repo.DeletedEventsRepository.addressCoord(
+                    cooking.zap.app.nostr.RecipeParser.RECIPE_KIND, author, dTag,
+                ),
                 eventRepo = feedViewModel.eventRepo,
                 onComputeNourish = {
                     recipeDetailViewModel.computeNourish(feedViewModel.zapCookingApi, feedViewModel.signer)
@@ -3810,8 +4183,14 @@ fun WispNavHost(
                 userPubkey = feedViewModel.getUserPubkey(),
                 resolvedEmojis = recipeResolvedEmojis,
                 unicodeEmojis = recipeUnicodeEmojis,
-                // Cook mode (onStartCooking) lands in 1.4 — null here, so no button renders.
-                onStartCooking = null,
+                multiplier = recipeMultiplier,
+                onMultiplierChange = cookingViewModel::setMultiplier,
+                onStartCooking = if (FeatureFlags.STEP_BY_STEP_COOKING_ENABLED) {
+                    { recipe ->
+                        cookingViewModel.start(recipe)
+                        navController.navigate(Routes.COOKING) { launchSingleTop = true }
+                    }
+                } else null,
                 // PR 10: hidden for signed-out / READ_ONLY (no signer — the
                 // requiresAccount posture, same gate as grocery canWrite) and
                 // until the recipe event resolves.
@@ -3841,8 +4220,8 @@ fun WispNavHost(
                 // is not signed by the author replaces nothing. The publisher
                 // re-checks authorship before signing, exactly as delete does.
                 //
-                // Routed by the event's id, so the editor opens the version this
-                // screen is showing.
+                // Routed by the event's id, so the editor starts from the version this
+                // screen is showing. It opens a newer one if the relays have it.
                 onEdit = if (
                     feedViewModel.signer != null &&
                     recipeDetailEvent != null &&
@@ -3852,6 +4231,7 @@ fun WispNavHost(
                         recipeDetailEvent?.let { navController.navigate(Routes.recipeEdit(it.id)) }
                     }
                 } else null,
+                comments = recipeCommentsSection,
             )
 
             if (showAddToGrocery) {
@@ -3991,7 +4371,7 @@ fun WispNavHost(
             // Avatar for the nav icon — mirrors the Feed tab's avatar→drawer button.
             val recipesProfileVersion by feedViewModel.eventRepo.profileVersion.collectAsState()
             val recipesAvatarUrl = recipesProfileVersion.let {
-                feedViewModel.getUserPubkey()?.let { pk -> feedViewModel.eventRepo.getProfileData(pk)?.picture }
+                feedViewModel.getUserPubkey()?.let { pk -> feedViewModel.eventRepo.getProfileToShow(pk)?.picture }
             }
             val openMyKitchen by feedViewModel.openMyKitchenRequest.collectAsState()
             RecipeFeedScreen(
@@ -4176,11 +4556,10 @@ fun WispNavHost(
             LaunchedEffect(Unit) {
                 if (editEventId != null) {
                     feedViewModel.pendingComposeMarkdown = null
-                    val original = feedViewModel.eventRepo.getEvent(editEventId)
-                    if (original == null || !recipeComposeViewModel.prefillFromEvent(original)) {
-                        // Blocked, not blank — see markEditUnavailable.
-                        recipeComposeViewModel.markEditUnavailable()
-                    }
+                    recipeComposeViewModel.openForEdit(
+                        feedViewModel.eventRepo.getEvent(editEventId),
+                        feedViewModel.recipeVersions,
+                    )
                 } else {
                     feedViewModel.pendingComposeMarkdown?.let { md ->
                         feedViewModel.pendingComposeMarkdown = null
@@ -4202,6 +4581,13 @@ fun WispNavHost(
                 },
                 onPublish = {
                     recipeComposeViewModel.publish(
+                        publisher = feedViewModel.recipePublisher,
+                        signer = feedViewModel.signer,
+                        clientTagEnabled = feedViewModel.interfacePrefs.isClientTagEnabled(),
+                    )
+                },
+                onPublishAfterStop = {
+                    recipeComposeViewModel.publishAfterStop(
                         publisher = feedViewModel.recipePublisher,
                         signer = feedViewModel.signer,
                         clientTagEnabled = feedViewModel.interfacePrefs.isClientTagEnabled(),
@@ -4327,7 +4713,7 @@ fun WispNavHost(
             )
         }
 
-        composable(Routes.ONLY_FOOD) {
+        if (FeatureFlags.ONLY_FOOD_ENABLED) composable(Routes.ONLY_FOOD) {
             val onlyFoodViewModel: OnlyFoodFeedViewModel = viewModel()
             LaunchedEffect(Unit) {
                 onlyFoodViewModel.init(
@@ -4365,6 +4751,7 @@ fun WispNavHost(
                 ZapDialog(
                     isWalletConnected = isOnlyFoodNwcConnected,
                     onDismiss = { onlyFoodZapTarget = null },
+                    forcePrivate = onlyFoodZapTarget?.let { feedViewModel.eventRepo.isPrivate(it) } == true,
                     onZap = { amountMsats, message, isAnonymous, isPrivate ->
                         val event = onlyFoodZapTarget ?: return@ZapDialog
                         onlyFoodZapTarget = null
@@ -4442,6 +4829,25 @@ fun WispNavHost(
             )
         }
 
+        if (FeatureFlags.BITES_ENABLED) composable(Routes.BITES) {
+            val bitesViewModel: cooking.zap.app.viewmodel.BitesViewModel = viewModel()
+            LaunchedEffect(Unit) {
+                bitesViewModel.open(cooking.zap.app.bites.BitesWiring.sources(context, feedViewModel))
+            }
+            cooking.zap.app.ui.screen.BitesScreen(
+                viewModel = bitesViewModel,
+                eventRepo = feedViewModel.eventRepo,
+                userPubkey = feedViewModel.getUserPubkey(),
+                onBack = { navController.popBackStack() },
+                onProfileClick = { pubkey -> navController.navigate("profile/$pubkey") },
+                onRecipeClick = { navController.navigate(Routes.recipe(it.pubkey, it.dTag)) },
+                onBlock = { pubkey -> feedViewModel.blockUser(pubkey) },
+                onDelete = deleteBite?.takeIf { canDeleteBites }?.let { delete ->
+                    { bite: cooking.zap.app.bites.Bite -> delete(bite.event, bite.relays) }
+                },
+            )
+        }
+
         composable(Routes.MEMORIES) {
             val memoriesViewModel: cooking.zap.app.viewmodel.MemoriesViewModel = viewModel()
             // Key by the active pubkey so init re-runs on an account switch while this
@@ -4478,6 +4884,7 @@ fun WispNavHost(
                 ZapDialog(
                     isWalletConnected = isMemoriesNwcConnected,
                     onDismiss = { memoriesZapTarget = null },
+                    forcePrivate = memoriesZapTarget?.let { feedViewModel.eventRepo.isPrivate(it) } == true,
                     onZap = { amountMsats, message, isAnonymous, isPrivate ->
                         val event = memoriesZapTarget ?: return@ZapDialog
                         memoriesZapTarget = null
@@ -4592,7 +4999,6 @@ fun WispNavHost(
             var liveZapTarget by remember { mutableStateOf<NostrEvent?>(null) }
             var liveZapRecipientOverride by remember { mutableStateOf<String?>(null) }
             var liveZapATag by remember { mutableStateOf<String?>(null) }
-            var liveZapError by remember { mutableStateOf<String?>(null) }
             val isNwcConnected = feedViewModel.activeWalletProvider.hasConnection()
             LaunchedEffect(Unit) {
                 feedViewModel.zapSuccess.collect { eventId ->
@@ -4600,23 +5006,6 @@ fun WispNavHost(
                     kotlinx.coroutines.delay(1500)
                     liveZapAnimatingIds = liveZapAnimatingIds - eventId
                 }
-            }
-            LaunchedEffect(Unit) {
-                feedViewModel.zapError.collect { error ->
-                    liveZapError = error
-                }
-            }
-            if (liveZapError != null) {
-                androidx.compose.material3.AlertDialog(
-                    onDismissRequest = { liveZapError = null },
-                    title = { androidx.compose.material3.Text("Zap Failed") },
-                    text = { androidx.compose.material3.Text(liveZapError ?: "") },
-                    confirmButton = {
-                        androidx.compose.material3.TextButton(onClick = { liveZapError = null }) {
-                            androidx.compose.material3.Text("OK")
-                        }
-                    }
-                )
             }
             if (liveZapTarget != null) {
                 val zapRecipient = liveZapRecipientOverride ?: liveZapTarget!!.pubkey
@@ -4872,7 +5261,7 @@ fun WispNavHost(
 
         composable(Routes.KEYS) {
             val pubkeyHex = authViewModel.keyRepo.getPubkeyHex()
-            val avatarUrl = pubkeyHex?.let { feedViewModel.eventRepo.getProfileData(it)?.picture }
+            val avatarUrl = pubkeyHex?.let { feedViewModel.eventRepo.getProfileToShow(it)?.picture }
             KeysScreen(
                 keyRepository = authViewModel.keyRepo,
                 onBack = { navController.popBackStack() },
@@ -5042,7 +5431,7 @@ fun WispNavHost(
         ) { backStackEntry ->
             val reprompt = backStackEntry.arguments?.getBoolean("reprompt") ?: false
             val backupPubkey = authViewModel.keyRepo.getPubkeyHex()
-            val backupAvatar = backupPubkey?.let { feedViewModel.eventRepo.getProfileData(it)?.picture }
+            val backupAvatar = backupPubkey?.let { feedViewModel.eventRepo.getProfileToShow(it)?.picture }
             // Creation flow → advance into onboarding. Re-prompt (banner / cold launch)
             // sits on top of the feed → pop back to it.
             val proceed: () -> Unit = {
@@ -5104,39 +5493,10 @@ fun WispNavHost(
                         // The key stays, so offer sign-in over it: Cancel there returns to it.
                         SignUpExit.KEPT -> {
                             activeSigner?.let { feedViewModel.setSigner(it) }
-                            groupListInitKey++
                             onAddAccount()
                         }
                     }
                 }
-            }
-            // An account that isn't new goes where signing in goes, and keeps all it has.
-            val continueAsExisting: () -> Unit = {
-                if (!leaving) {
-                    leaving = true
-                    onboardingViewModel.cancelDiscovery()
-                    feedViewModel.sparkRepo.disconnect()
-                    authViewModel.isAddingAccount = false
-                    authViewModel.previousAccountPubkey = null
-                    feedViewModel.reloadForNewAccount()
-                    relayViewModel.reload()
-                    blossomServersViewModel.reload()
-                    composeViewModel.reloadBlossomRepo()
-                    feedViewModel.initRelays()
-                    walletViewModel.refreshState()
-                    authViewModel.keyRepo.markOnboardingComplete()
-                    navController.navigate(
-                        if (authViewModel.keyRepo.isReadOnly()) Routes.WATCH_ONLY_ONBOARDING
-                        else Routes.EXISTING_USER_ONBOARDING
-                    ) {
-                        popUpTo(Routes.ONBOARDING_PROFILE) { inclusive = true }
-                    }
-                }
-            }
-            val forThisAccount = remember { onboardingViewModel.isForActiveAccount() }
-            if (!forThisAccount) {
-                LaunchedEffect(Unit) { continueAsExisting() }
-                return@composable
             }
             val scope = rememberCoroutineScope()
             BackHandler(onBack = onBack)
@@ -5147,20 +5507,20 @@ fun WispNavHost(
                 viewModel = onboardingViewModel,
                 onContinue = {
                     finishJob = scope.launch {
-                        val finished = onboardingViewModel.finishProfile(
-                            feedViewModel.relayPool,
-                            sparkRepo = feedViewModel.sparkRepo,
-                            walletModeRepo = feedViewModel.walletModeRepo,
-                            signer = activeSigner
-                        )
-                        if (finished == FinishedProfile.ALREADY_AN_ACCOUNT) continueAsExisting()
-                        if (finished == FinishedProfile.PUBLISHED && !leaving) {
+                        if (onboardingViewModel.finishProfile(
+                                feedViewModel.relayPool,
+                                sparkRepo = feedViewModel.sparkRepo,
+                                walletModeRepo = feedViewModel.walletModeRepo,
+                                signer = activeSigner,
+                                ownLists = feedViewModel.ownLists,
+                                eventRepo = feedViewModel.eventRepo
+                            ) && !leaving) {
                             // Re-key all per-account state to the new pubkey now, BEFORE
                             // the Topics step publishes its interest set. reloadForNewAccount()
                             // runs clearAll() + switches contactRepo/interestRepo to the
                             // pubkey-scoped prefs; if it ran later, the topic/follow writes
                             // would land in the null-keyed prefs and be wiped on reload.
-                            feedViewModel.reloadForNewAccount()
+                            reloadForNewAccount()
                             relayViewModel.reload()
                             blossomServersViewModel.reload()
                             composeViewModel.reloadBlossomRepo()
@@ -5200,7 +5560,7 @@ fun WispNavHost(
                         // onboarding complete — keeping markOnboardingComplete() at the
                         // Creators step means a drop-off after this still completes.
                         onboardingViewModel.finishOnboarding(
-                            relayPool = feedViewModel.relayPool,
+                            ownLists = feedViewModel.ownLists,
                             contactRepo = feedViewModel.contactRepo,
                             selectedPubkeys = selectedPubkeys,
                             signer = activeSigner
@@ -5214,7 +5574,7 @@ fun WispNavHost(
                         // their own posts land in their feed — finishOnboarding also
                         // marks onboarding complete.
                         onboardingViewModel.finishOnboarding(
-                            relayPool = feedViewModel.relayPool,
+                            ownLists = feedViewModel.ownLists,
                             contactRepo = feedViewModel.contactRepo,
                             selectedPubkeys = emptySet(),
                             signer = activeSigner
@@ -5289,6 +5649,12 @@ fun WispNavHost(
 
         composable(Routes.ONBOARDING_FIRST_POST) {
             LaunchedEffect(Unit) {
+                // An answer left open earlier has nothing to do with a new account's first post.
+                if (!composeViewModel.answered.isEmpty) {
+                    replyTarget = null
+                    quoteTarget = null
+                    composeViewModel.clear()
+                }
                 // Kick off the feed subscription while the user composes their intro.
                 feedViewModel.initRelays()
             }
@@ -5373,29 +5739,29 @@ fun WispNavHost(
                     onGoToWallet = { navController.navigate(Routes.WALLET) },
                     zapPrefsRepo = feedViewModel.zapPrefs,
                     canPrivateZap = feedViewModel.hasLocalKeypair && notifUserHasDmRelays && notifRecipientHasDmRelays,
-                    forcePrivate = notifZapTarget?.id?.let { feedViewModel.eventRepo.isPrivate(it) } == true,
+                    forcePrivate = notifZapTarget?.let { feedViewModel.eventRepo.isPrivate(it) } == true,
                     recipientPubkey = notifZapTarget?.pubkey,
                     recipientHasLud16 = notifZapTarget?.pubkey?.let { zapRecipientHasLud16(feedViewModel, it) } ?: true,
                     profileLookup = { feedViewModel.profileRepo.get(it) }
                 )
             }
 
-            if (notifDmZapTarget != null) {
+            notifDmZapTarget?.let { dmZapTarget ->
+                val dmZapsPrivately = cooking.zap.app.ui.screen.rememberCanZapPrivately(feedViewModel.socialActions, dmZapTarget.senderPubkey, dmZapTarget.rumorId)
                 ZapDialog(
                     isWalletConnected = isNwcConnected,
                     onDismiss = { notifDmZapTarget = null },
-                    onZap = { amountMsats, message, isAnonymous, _ ->
+                    onZap = { amountMsats, message, isAnonymous, isPrivate ->
                         val target = notifDmZapTarget ?: return@ZapDialog
                         notifDmZapTarget = null
                         notifDmZapPendingSats = amountMsats / 1000
                         lastNotifDmZapSenderPubkey = target.senderPubkey
-                        feedViewModel.socialActions.sendZapToPubkey(
-                            target.senderPubkey, amountMsats, message, isAnonymous,
-                            rumorId = target.rumorId.ifEmpty { null }
-                        )
+                        feedViewModel.socialActions.sendDmZap(target.senderPubkey, target.rumorId, amountMsats, message, isAnonymous, isPrivate)
                     },
                     onGoToWallet = { navController.navigate(Routes.WALLET) },
                     zapPrefsRepo = feedViewModel.zapPrefs,
+                    canPrivateZap = dmZapsPrivately,
+                    preferPrivate = dmZapsPrivately,
                     recipientPubkey = notifDmZapTarget?.senderPubkey,
                     recipientHasLud16 = notifDmZapTarget?.senderPubkey?.let { zapRecipientHasLud16(feedViewModel, it) } ?: true,
                     profileLookup = { feedViewModel.profileRepo.get(it) }
@@ -5473,7 +5839,6 @@ fun WispNavHost(
                 resolvedEmojis = notifResolvedEmojis,
                 unicodeEmojis = notifUnicodeEmojis,
                 onOpenEmojiLibrary = { showNotifEmojiLibrary = true },
-                zapError = feedViewModel.zapError,
                 translationRepo = feedViewModel.translationRepo,
                 autoTranslate = feedViewModel.interfacePrefs.isAutoTranslate(),
                 onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
@@ -5573,7 +5938,10 @@ fun WispNavHost(
             pipFullScreenVideoUrl = url
             pipFullScreenStartPosition = positionMs
         },
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier.fillMaxSize(),
+        bottomClear = if (currentRoute == Routes.COOKING) {
+            COOKING_CONTROLS_HEIGHT + WindowInsets.systemBars.asPaddingValues().calculateBottomPadding()
+        } else 76.dp,
     )
 
     if (pipFullScreenVideoUrl != null) {
@@ -5721,6 +6089,7 @@ fun WispNavHost(
             } else null,
         )
     }
+    cooking.zap.app.ui.component.ReportDialogHost()
     } // CompositionLocalProvider
     } // Box
 

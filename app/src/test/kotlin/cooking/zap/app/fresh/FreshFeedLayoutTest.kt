@@ -78,10 +78,11 @@ class FreshFeedLayoutTest {
         assertTrue(FreshFeedLayout.settled(FreshFeedState(hasLoaded = true)))
         assertTrue(FreshFeedLayout.settled(loaded(listOf(event(10)))))
 
+        // StartupFeedTest checks the rules. This checks that the screen uses them.
         val loading = sequenceOf("src/main/kotlin/cooking/zap/app", "app/src/main/kotlin/cooking/zap/app")
             .map { java.io.File(it, "ui/screen/LoadingScreen.kt") }.first { it.isFile }.readText()
-        assertTrue(loading.contains("val freshSettled = feedType == FeedType.FRESH && FreshFeedLayout.settled(freshState)"))
-        assertTrue(loading.contains("val feedReady = feed.isNotEmpty() || freshSettled"))
+        assertTrue(loading.contains("val ownMessage = StartupFeed.hasOwnMessage(feedType, relayFeedStatus, freshState, initDone)"))
+        assertTrue(loading.contains("ownMessage = ownMessage,"))
     }
 
     @Test
@@ -127,6 +128,7 @@ class FreshFeedLayoutTest {
             items,
         )
         assertEquals(Item.Post(posts[0], 0), FreshFeedLayout.items(state, showTeaser = false).first())
+        assertEquals("the line about a feed that is gone tops it all", listOf(Item.MovedLine) + items, FreshFeedLayout.items(state, showTeaser = true, showMovedLine = true))
     }
 
     @Test

@@ -1,5 +1,6 @@
 package cooking.zap.app.viewmodel
 
+import androidx.annotation.StringRes
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cooking.zap.app.nostr.Bolt11
@@ -19,7 +20,6 @@ import cooking.zap.app.nostr.NofferPricing
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.toHex
-import cooking.zap.app.relay.RelayEvent
 import cooking.zap.app.repo.SigningMode
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.KeyRepository
@@ -27,6 +27,14 @@ import cooking.zap.app.repo.BalanceUnit
 import cooking.zap.app.repo.NofferClient
 import cooking.zap.app.repo.NwcLiveness
 import cooking.zap.app.repo.NwcRepository
+import cooking.zap.app.repo.OwnLists
+import cooking.zap.app.repo.PaymentProblem
+import cooking.zap.app.repo.paymentProblem
+import cooking.zap.app.ui.util.paymentErrorText
+import cooking.zap.app.R
+import cooking.zap.app.repo.ProfileContent
+import cooking.zap.app.repo.OnchainPayment
+import cooking.zap.app.repo.PreparedPayment
 import cooking.zap.app.repo.SparkRepository
 import cooking.zap.app.repo.StableBalanceState
 import cooking.zap.app.repo.StoredPhrase
@@ -37,25 +45,29 @@ import android.util.Log
 import cooking.zap.app.repo.WalletTransaction
 import cooking.zap.app.repo.ZapSender
 import cooking.zap.app.repo.checkedOfferInvoice
+import cooking.zap.app.repo.formatMsatsAsSats
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.relay.deleteWalletBackups
+import cooking.zap.app.relay.findBackupsOfWallet
+import cooking.zap.app.relay.findNwcBackup
+import cooking.zap.app.relay.findSparkBackups
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.yield
 import okhttp3.OkHttpClient
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
 
 sealed class WalletState {
     object NotConnected : WalletState()
@@ -145,10 +157,15 @@ sealed class WalletPage {
         val invoice: String,
         val amountSats: Long?,
         val paymentHash: String?,
-        val description: String?
+        val description: String?,
+        /** Shown above Pay when the invoice isn't for the amount the member typed. */
+        val amountNote: String? = null
     ) : WalletPage()
     data class Sending(val invoice: String) : WalletPage()
-    data class SendResult(val success: Boolean, val message: String) : WalletPage()
+    /** @param problem why it isn't known to be sent, a text to show. Null when it was sent. */
+    data class SendResult(@StringRes val problem: Int?) : WalletPage() {
+        val success get() = problem == null
+    }
     object ReceiveAmount : WalletPage()
     data class ReceiveInvoice(val invoice: String, val amountSats: Long) : WalletPage()
     data class ReceiveSuccess(val amountSats: Long) : WalletPage()
@@ -164,14 +181,12 @@ sealed class WalletPage {
     data class OnchainSendConfirm(
         val address: String,
         val amountSats: Long,
-        val feeQuote: cooking.zap.app.repo.SparkRepository.OnchainFeeQuote,
-        val prepareData: Any
+        val feeQuote: cooking.zap.app.repo.SparkRepository.OnchainFeeQuote
     ) : WalletPage()
-    data class OnchainSendResult(
-        val success: Boolean,
-        val paymentId: String?,
-        val message: String
-    ) : WalletPage()
+    /** @param problem as in [SendResult] */
+    data class OnchainSendResult(val paymentId: String?, @StringRes val problem: Int?) : WalletPage() {
+        val success get() = problem == null
+    }
 }
 
 class WalletViewModel(
@@ -182,6 +197,7 @@ class WalletViewModel(
     val relayPool: RelayPool,
     val keyRepo: KeyRepository,
     private val contentResolver: ContentResolver? = null,
+    private val ownLists: OwnLists? = null,
 ) : ViewModel() {
 
     private val _walletMode = MutableStateFlow(walletModeRepo.getMode())
@@ -217,6 +233,13 @@ class WalletViewModel(
     private val pageStack = mutableListOf<WalletPage>(WalletPage.Home)
     private val _currentPage = MutableStateFlow<WalletPage>(WalletPage.Home)
     val currentPage: StateFlow<WalletPage> = _currentPage
+
+    /** Whether the member is looking at the wallet. Its pages stay open when they go to another screen. */
+    var isOnScreen = false
+
+    /** How a payment ended whose own page the member wasn't on: a short text. Kept until it is shown. */
+    private val _resultsElsewhere = Channel<Int>(Channel.UNLIMITED)
+    val resultsElsewhere: Flow<Int> = _resultsElsewhere.receiveAsFlow()
 
     // Send flow
     private val _sendInput = MutableStateFlow("")
@@ -264,7 +287,8 @@ class WalletViewModel(
     // Fee estimation
     private val _feeState = MutableStateFlow<FeeState>(FeeState.Idle)
     val feeState: StateFlow<FeeState> = _feeState
-    private var _preparedPaymentData: Any? = null
+    /** The fee and the prepared payment, for the invoice on the confirm page. */
+    private val preparedInvoice = PreparedPayment<String, Pair<Long?, Any>>()
 
     // On-chain state
     val unclaimedDeposits: StateFlow<List<breez_sdk_spark.DepositInfo>> = sparkRepo.unclaimedDeposits
@@ -276,7 +300,7 @@ class WalletViewModel(
     // Quote) before navigating to the confirm screen.
     private val _onchainFeeQuote = MutableStateFlow<SparkRepository.OnchainFeeQuote?>(null)
     val onchainFeeQuote: StateFlow<SparkRepository.OnchainFeeQuote?> = _onchainFeeQuote
-    private var _onchainPrepareData: Any? = null
+    private val preparedOnchain = PreparedPayment<OnchainPayment, Pair<SparkRepository.OnchainFeeQuote, Any>>()
     // Bitcoin deposit address shown inline in the Receive screen's Bitcoin tab.
     private val _depositAddress = MutableStateFlow<String?>(null)
     val depositAddress: StateFlow<String?> = _depositAddress
@@ -401,6 +425,9 @@ class WalletViewModel(
      * clearing here.
      */
     private fun clearWalletDisplayState() {
+        // A payment one wallet prepared is never kept for the next one.
+        clearFeeState()
+        clearOnchainQuote()
         _transactions.value = emptyList()
         _transactionsError.value = null
         _hasMoreTransactions.value = true
@@ -563,12 +590,15 @@ class WalletViewModel(
         _phraseNotSaved.value = false
         val leaving = pageStack.removeAt(pageStack.lastIndex)
         if (leaving is WalletPage.SendConfirm) clearFeeState()
+        if (leaving is WalletPage.OnchainSendAmount) clearOnchainQuote()
         _currentPage.value = pageStack.last()
         return true
     }
 
     fun navigateHome() {
         stopSyncPolling()
+        clearFeeState()
+        clearOnchainQuote()
         pageStack.clear()
         pageStack.add(WalletPage.Home)
         _currentPage.value = WalletPage.Home
@@ -646,62 +676,15 @@ class WalletViewModel(
         nwcRestoreJob = viewModelScope.launch {
             try {
                 relayPool.ensureWriteRelaysConnected()
-                val pubkey = signer.pubkeyHex
-                val subId = "nwc-restore-${System.currentTimeMillis()}"
-                val filter = Filter(
-                    kinds = listOf(Nip78.KIND),
-                    authors = listOf(pubkey),
-                    dTags = listOf("zapcooking-nwc-backup")
-                )
-                val seenEventIds = mutableSetOf<String>()
-                val events = mutableListOf<NostrEvent>()
-                var eoseCount = 0
-                val collectJob = launch {
-                    relayPool.relayEvents.collect { relayEvent: RelayEvent ->
-                        if (relayEvent.subscriptionId == subId && seenEventIds.add(relayEvent.event.id)) {
-                            events.add(relayEvent.event)
-                        }
-                    }
-                }
-                val eoseJob = launch {
-                    relayPool.eoseSignals.collect { id ->
-                        if (id == subId) eoseCount++
-                    }
-                }
-                try {
-                    yield()
-                    val allCount = relayPool.getRelayUrls().size
-                    relayPool.sendToAll(ClientMessage.req(subId, filter))
-
-                    withTimeoutOrNull(8_000) {
-                        while (eoseCount < allCount) {
-                            delay(200)
-                            if (eoseCount >= (allCount * 2 + 2) / 3) break
-                        }
-                    }
-                } finally {
-                    collectJob.cancel()
-                    eoseJob.cancel()
-                    relayPool.closeOnAllRelays(subId)
-                }
-
-                val latest = events
-                    .filter { !Nip78.isDeletedBackup(it) }
-                    .maxByOrNull { it.created_at }
+                val latest = findNwcBackup(relayPool, signer.pubkeyHex)
 
                 if (latest == null) {
                     _nwcRestoreState.value = NwcRestoreState.NotFound
                     return@launch
                 }
 
-                val decrypted = try {
-                    withContext(Dispatchers.Default) {
-                        signer.nip44Decrypt(latest.content, latest.pubkey)
-                    }
-                } catch (_: Exception) { null }
-
-                if (decrypted != null &&
-                    (decrypted.startsWith("nostr+walletconnect://") || decrypted.startsWith("nostrwalletconnect://"))) {
+                val decrypted = withContext(Dispatchers.Default) { Nip78.decryptNwcBackup(signer, latest) }
+                if (decrypted != null) {
                     _nwcRestoreState.value = NwcRestoreState.Found(decrypted, latest.created_at)
                 } else {
                     _nwcRestoreState.value = NwcRestoreState.NotFound
@@ -731,67 +714,8 @@ class WalletViewModel(
             try {
                 val t0 = System.currentTimeMillis()
                 relayPool.ensureWriteRelaysConnected()
-                val tConn = System.currentTimeMillis()
-                Log.d("WalletBackup", "autoCheck: ensureWriteRelaysConnected took ${tConn - t0}ms")
-                val pubkey = signer.pubkeyHex
-                val ts = System.currentTimeMillis()
-                val subId = "auto-check-$ts"
-                val filter = Nip78.backupFilter(pubkey)
-                val seenEventIds = mutableSetOf<String>()
-                val events = mutableListOf<NostrEvent>()
-                var eoseCount = 0
-                var foundSparkBackup = false
-                Log.d("WalletBackup", "autoCheck: connected=${relayPool.connectedCount.value} all=${relayPool.getRelayUrls().size}")
-                val collectJob = launch {
-                    relayPool.relayEvents.collect { relayEvent: RelayEvent ->
-                        if (relayEvent.subscriptionId == subId && seenEventIds.add(relayEvent.event.id)) {
-                            val dTag = Nip78.extractDTag(relayEvent.event)
-                            if (dTag != null && dTag.startsWith("spark-wallet-backup")) {
-                                foundSparkBackup = true
-                                Log.d("WalletBackup", "autoCheck: spark backup d=$dTag from=${relayEvent.relayUrl} +${System.currentTimeMillis() - tConn}ms")
-                            }
-                            events.add(relayEvent.event)
-                        }
-                    }
-                }
-                val eoseJob = launch {
-                    relayPool.eoseSignals.collect { id ->
-                        if (id == subId) {
-                            eoseCount++
-                            Log.d("WalletBackup", "autoCheck: EOSE $eoseCount +${System.currentTimeMillis() - tConn}ms")
-                        }
-                    }
-                }
-                yield() // ensure collectors are subscribed before sending REQ
-                val allCount = relayPool.getRelayUrls().size
-                val minEose = (allCount * 2 + 2) / 3 // 2/3 majority
-                relayPool.sendToAll(ClientMessage.req(subId, filter))
-                Log.d("WalletBackup", "autoCheck: REQ sent to $allCount relays (need $minEose EOSE) +${System.currentTimeMillis() - tConn}ms")
-
-                // Wait for 2/3 of relays, or early-exit if backup found + majority
-                withTimeoutOrNull(10_000) {
-                    while (eoseCount < allCount) {
-                        delay(200)
-                        if (eoseCount >= minEose && (foundSparkBackup || eoseCount >= allCount - 2)) break
-                    }
-                }
-                val tEose = System.currentTimeMillis()
-                Log.d("WalletBackup", "autoCheck: EOSE wait done $eoseCount/$allCount events=${events.size} (deduped) took ${tEose - tConn}ms (total ${tEose - t0}ms)")
-                collectJob.cancel()
-                eoseJob.cancel()
-                relayPool.closeOnAllRelays(subId)
-
-                // Filter to spark-wallet-backup events only, group by d-tag
-                val sparkEvents = events.filter { event ->
-                    val dTag = Nip78.extractDTag(event)
-                    dTag != null && dTag.startsWith("spark-wallet-backup") && !Nip78.isDeletedBackup(event)
-                }
-                Log.d("WalletBackup", "autoCheck: ${sparkEvents.size} valid spark events out of ${events.size} total")
-
-                val newestPerWallet = sparkEvents
-                    .groupBy { Nip78.extractDTag(it) }
-                    .mapValues { (_, evts) -> evts.maxByOrNull { it.created_at }!! }
-                    .values.sortedByDescending { it.created_at }
+                val newestPerWallet = findSparkBackups(relayPool, signer.pubkeyHex, "auto-check")
+                Log.d("WalletBackup", "autoCheck: ${newestPerWallet.size} wallets with a backup")
 
                 if (newestPerWallet.isEmpty()) {
                     Log.d("WalletBackup", "autoCheck: no valid spark backup (total ${System.currentTimeMillis() - t0}ms)")
@@ -1053,7 +977,11 @@ class WalletViewModel(
         }
     }
 
-    fun refreshBalance() {
+    /**
+     * Reads the balance again. With [keepShown], a balance on screen stays when it can't be read:
+     * an error here replaces the whole wallet, which would hide how a payment ended.
+     */
+    fun refreshBalance(keepShown: Boolean = false) {
         viewModelScope.launch {
             val result = activeProvider.fetchBalance()
             result.fold(
@@ -1061,6 +989,7 @@ class WalletViewModel(
                     _walletState.value = WalletState.Connected(balanceMsats)
                 },
                 onFailure = { e ->
+                    if (keepShown && _walletState.value is WalletState.Connected) return@launch
                     _walletState.value = WalletState.Error(e.message ?: "Failed to fetch balance")
                 }
             )
@@ -1324,35 +1253,15 @@ class WalletViewModel(
     fun addAddressToNostrBio() {
         val address = _registeredAddress.value ?: return
         val signer = buildSigner() ?: return
-        val pubkeyHex = keyRepo.getPubkeyHex() ?: return
+        val lists = ownLists ?: return
         _showBioPrompt.value = false
 
         viewModelScope.launch {
-            try {
-                val profile = eventRepo.getProfileData(pubkeyHex)
-
-                // Build kind 0 JSON preserving all existing fields
-                val content = buildJsonObject {
-                    // Preserve existing fields
-                    if (profile != null) {
-                        profile.name?.let { put("name", JsonPrimitive(it)) }
-                        profile.displayName?.let { put("display_name", JsonPrimitive(it)) }
-                        profile.about?.let { put("about", JsonPrimitive(it)) }
-                        profile.picture?.let { put("picture", JsonPrimitive(it)) }
-                        profile.banner?.let { put("banner", JsonPrimitive(it)) }
-                        profile.nip05?.let { put("nip05", JsonPrimitive(it)) }
-                    }
-                    // Set the lightning address
-                    put("lud16", JsonPrimitive(address))
-                }.toString()
-
-                val event = signer.signEvent(kind = 0, content = content)
-                val msg = ClientMessage.event(event)
-                relayPool.sendToWriteRelays(msg)
-                // Update local profile cache so the UI reflects the change immediately
-                eventRepo.cacheEvent(event)
-            } catch (_: Exception) {
-                // Silently fail — profile update is best-effort
+            // When it can't be saved, OwnLists.messages says why.
+            lists.edit(signer, 0) {
+                ProfileContent.edited(
+                    eventRepo.getSignedProfile(signer.pubkeyHex), eventRepo.getProfileData(signer.pubkeyHex), mapOf("lud16" to address),
+                )
             }
 
             _registeredAddress.value = null
@@ -1542,57 +1451,68 @@ class WalletViewModel(
     }
 
     fun prepareFee(invoice: String) {
+        clearFeeState()
         if (_walletMode.value != WalletMode.SPARK) {
             _feeState.value = FeeState.Unavailable
             return
         }
         _feeState.value = FeeState.Loading
-        viewModelScope.launch {
-            sparkRepo.prepareSendPayment(invoice).fold(
-                onSuccess = { (feeSats, prepareData) ->
-                    _preparedPaymentData = prepareData
-                    _feeState.value = if (feeSats != null) FeeState.Estimated(feeSats) else FeeState.Unavailable
-                },
-                onFailure = {
-                    _feeState.value = FeeState.Unavailable
-                }
-            )
+        preparedInvoice.prepare(viewModelScope, invoice, sparkRepo::prepareSendPayment) { answer ->
+            val feeSats = answer.getOrNull()?.first
+            _feeState.value = if (feeSats != null) FeeState.Estimated(feeSats) else FeeState.Unavailable
         }
     }
 
     private fun clearFeeState() {
         _feeState.value = FeeState.Idle
-        _preparedPaymentData = null
+        preparedInvoice.clear()
     }
 
     fun payInvoice(invoice: String) {
-        navigateTo(WalletPage.Sending(invoice))
+        // Only the invoice on the page, and only once: after the first tap the page is Sending.
+        if ((_currentPage.value as? WalletPage.SendConfirm)?.invoice != invoice) return
+        val prepared = preparedInvoice.take(invoice)
+        clearFeeState()
+        val sending = WalletPage.Sending(invoice)
+        navigateTo(sending)
         viewModelScope.launch {
-            val preparedData = _preparedPaymentData
-            clearFeeState()
-
-            val result = if (preparedData != null && _walletMode.value == WalletMode.SPARK) {
-                sparkRepo.sendPreparedPayment(preparedData)
+            val result = if (prepared != null && _walletMode.value == WalletMode.SPARK) {
+                sparkRepo.sendPreparedPayment(prepared.second)
             } else {
+                // Nothing was prepared for this invoice, so the wallet prepares it now.
                 activeProvider.payInvoice(invoice)
             }
 
             result.fold(
                 onSuccess = {
-                    pageStack.removeAt(pageStack.lastIndex)
-                    val resultPage = WalletPage.SendResult(true, "Payment sent!")
-                    pageStack.add(resultPage)
-                    _currentPage.value = resultPage
-                    refreshBalance()
+                    showResult(sending, WalletPage.SendResult(null), null)
+                    refreshBalance(keepShown = true)
                 },
                 onFailure = { e ->
-                    pageStack.removeAt(pageStack.lastIndex)
-                    val resultPage = WalletPage.SendResult(false, e.message ?: "Payment failed")
-                    pageStack.add(resultPage)
-                    _currentPage.value = resultPage
+                    paymentErrorText(e).let { showResult(sending, WalletPage.SendResult(it), it) }
                 }
             )
         }
+    }
+
+    /**
+     * Puts a payment's [result] where that payment's own page is, also when another page is on top.
+     * When the member has left that page, no other page is touched and [resultsElsewhere] tells them.
+     * It also tells them when they are on another screen: the Wallet tab would close the page unseen.
+     */
+    private fun showResult(own: WalletPage, result: WalletPage, @StringRes problem: Int?) {
+        // The same page, not an equal one: the same invoice can be opened again meanwhile.
+        val at = pageStack.indexOfFirst { it === own }
+        if (at < 0 || !isOnScreen) _resultsElsewhere.trySend(
+            when (problem) {
+                null -> R.string.wallet_onchain_payment_sent
+                PaymentProblem.UNCONFIRMED.paymentText -> R.string.payment_unconfirmed_elsewhere
+                else -> R.string.lightning_payment_failed
+            }
+        )
+        if (at < 0) return
+        pageStack[at] = result
+        _currentPage.value = pageStack.last()
     }
 
     // --- On-chain flow ---
@@ -1620,48 +1540,60 @@ class WalletViewModel(
      * screen shows the breakdown + Continue). Does not navigate.
      */
     fun prepareOnchainSend(address: String, amountSats: Long) {
+        clearOnchainQuote()
         _onchainFeeLoading.value = true
         _onchainError.value = null
-        viewModelScope.launch {
-            sparkRepo.prepareOnchainSend(address, amountSats).fold(
-                onSuccess = { (feeQuote, prepareData) ->
-                    _onchainFeeQuote.value = feeQuote
-                    _onchainPrepareData = prepareData
-                },
+        preparedOnchain.prepare(
+            viewModelScope,
+            OnchainPayment(address, amountSats),
+            { sparkRepo.prepareOnchainSend(it.address, it.amountSats) }
+        ) { answer ->
+            answer.fold(
+                onSuccess = { (feeQuote, _) -> _onchainFeeQuote.value = feeQuote },
                 onFailure = { e -> _onchainError.value = e.message ?: "Failed to estimate fee" }
             )
             _onchainFeeLoading.value = false
         }
     }
 
-    /** Discard a held fee quote (e.g. when the amount changes or on back). */
+    /** Discard a fee quote, held or on its way (e.g. when the amount changes or on back). */
     fun clearOnchainQuote() {
         _onchainFeeQuote.value = null
-        _onchainPrepareData = null
+        _onchainFeeLoading.value = false
+        preparedOnchain.clear()
     }
 
     /** Advance from the amount screen to the confirm screen using the held quote. */
     fun continueToOnchainConfirm(address: String, amountSats: Long) {
-        val quote = _onchainFeeQuote.value ?: return
-        val prepareData = _onchainPrepareData ?: return
-        navigateTo(WalletPage.OnchainSendConfirm(address, amountSats, quote, prepareData))
+        // A quote for another address or amount is dropped, which brings "Get Fee Quote" back.
+        val (quote, _) = preparedOnchain.find(OnchainPayment(address, amountSats)) ?: return clearOnchainQuote()
+        navigateTo(WalletPage.OnchainSendConfirm(address, amountSats, quote))
     }
 
-    fun sendOnchain(prepareData: Any, speed: breez_sdk_spark.OnchainConfirmationSpeed = breez_sdk_spark.OnchainConfirmationSpeed.MEDIUM) {
+    /** Sends what was prepared for exactly this address and amount, once. */
+    fun sendOnchain(
+        address: String,
+        amountSats: Long,
+        speed: breez_sdk_spark.OnchainConfirmationSpeed = breez_sdk_spark.OnchainConfirmationSpeed.MEDIUM
+    ) {
+        val prepared = preparedOnchain.take(OnchainPayment(address, amountSats))
+        clearOnchainQuote()
+        if (prepared == null) {
+            // A second tap while it is being sent changes nothing. Otherwise there is nothing to
+            // send for this page, so go back to where a new fee can be asked for.
+            if (!_isLoading.value && _currentPage.value is WalletPage.OnchainSendConfirm) navigateBack()
+            return
+        }
         _isLoading.value = true
+        val confirming = pageStack.last()
         viewModelScope.launch {
-            sparkRepo.sendOnchain(prepareData, speed).fold(
+            sparkRepo.sendOnchain(prepared.second, speed).fold(
                 onSuccess = { paymentId ->
-                    val resultPage = WalletPage.OnchainSendResult(true, paymentId, "Payment sent")
-                    pageStack.removeAt(pageStack.lastIndex)
-                    pageStack.add(resultPage)
-                    _currentPage.value = resultPage
+                    showResult(confirming, WalletPage.OnchainSendResult(paymentId, null), null)
+                    refreshBalance(keepShown = true)
                 },
                 onFailure = { e ->
-                    val resultPage = WalletPage.OnchainSendResult(false, null, e.message ?: "Payment failed")
-                    pageStack.removeAt(pageStack.lastIndex)
-                    pageStack.add(resultPage)
-                    _currentPage.value = resultPage
+                    paymentProblem(e).paymentText.let { showResult(confirming, WalletPage.OnchainSendResult(null, it), it) }
                 }
             )
             _isLoading.value = false
@@ -2016,77 +1948,8 @@ class WalletViewModel(
             try {
                 val t0 = System.currentTimeMillis()
                 relayPool.ensureWriteRelaysConnected()
-                val tConn = System.currentTimeMillis()
-                Log.d("WalletBackup", "search: ensureWriteRelaysConnected took ${tConn - t0}ms")
-                val pubkey = signer.pubkeyHex
-                val ts = System.currentTimeMillis()
-                val subId = "wallet-backup-$ts"
-                val filter = Nip78.backupFilter(pubkey)
-                // Collect events until enough relays EOSE
-                val seenEventIds = mutableSetOf<String>()
-                val events = mutableListOf<NostrEvent>()
-                var eoseCount = 0
-                var foundSparkBackup = false
-                Log.d("WalletBackup", "search: connected=${relayPool.connectedCount.value} read=${relayPool.getReadRelayUrls().size} all=${relayPool.getRelayUrls().size}")
-                val collectJob = launch {
-                    relayPool.relayEvents.collect { relayEvent: RelayEvent ->
-                        if (relayEvent.subscriptionId == subId && seenEventIds.add(relayEvent.event.id)) {
-                            val dTag = Nip78.extractDTag(relayEvent.event)
-                            if (dTag != null && dTag.startsWith("spark-wallet-backup")) {
-                                foundSparkBackup = true
-                                Log.d("WalletBackup", "search: spark backup d=$dTag from=${relayEvent.relayUrl} +${System.currentTimeMillis() - tConn}ms")
-                            }
-                            events.add(relayEvent.event)
-                        }
-                    }
-                }
-                val eoseJob = launch {
-                    relayPool.eoseSignals.collect { id ->
-                        if (id == subId) {
-                            eoseCount++
-                            Log.d("WalletBackup", "search: EOSE $eoseCount +${System.currentTimeMillis() - tConn}ms")
-                        }
-                    }
-                }
-                val tEose: Long
-                try {
-                    yield() // ensure collectors are subscribed before sending REQ
-                    val allCount = relayPool.getRelayUrls().size
-                    val minEose = (allCount * 2 + 2) / 3 // 2/3 majority
-                    relayPool.sendToAll(ClientMessage.req(subId, filter))
-                    Log.d("WalletBackup", "search: REQ sent to $allCount relays (need $minEose EOSE) +${System.currentTimeMillis() - tConn}ms")
-
-                    // Wait for 2/3 of relays, or early-exit if backup found + majority
-                    withTimeoutOrNull(10_000) {
-                        while (eoseCount < allCount) {
-                            delay(200)
-                            if (eoseCount >= minEose && (foundSparkBackup || eoseCount >= allCount - 2)) break
-                        }
-                    }
-                    tEose = System.currentTimeMillis()
-                    Log.d("WalletBackup", "search: EOSE wait done $eoseCount/$allCount events=${events.size} (deduped) took ${tEose - tConn}ms (total ${tEose - t0}ms)")
-                } finally {
-                    // Always clean up, even if this coroutine is cancelled (a
-                    // newer search superseding it) or an exception is thrown —
-                    // otherwise the collectors leak for the rest of the app's
-                    // lifetime and the subscription is never closed.
-                    collectJob.cancel()
-                    eoseJob.cancel()
-                    relayPool.closeOnAllRelays(subId)
-                }
-
-                // Filter to spark-wallet-backup events only, group by d-tag (keep newest per wallet)
-                val sparkEvents = events.filter { event ->
-                    val dTag = Nip78.extractDTag(event)
-                    dTag != null && dTag.startsWith("spark-wallet-backup") && !Nip78.isDeletedBackup(event)
-                }
-                Log.d("WalletBackup", "search: ${sparkEvents.size} valid spark events out of ${events.size} total")
-
-                // Group by d-tag and keep the newest event per wallet
-                val newestPerWallet = sparkEvents
-                    .groupBy { Nip78.extractDTag(it) }
-                    .mapValues { (_, evts) -> evts.maxByOrNull { it.created_at }!! }
-                    .values.sortedByDescending { it.created_at }
+                val newestPerWallet = findSparkBackups(relayPool, signer.pubkeyHex, "wallet-backup")
+                Log.d("WalletBackup", "search: ${newestPerWallet.size} wallets with a backup")
 
                 if (newestPerWallet.isEmpty()) {
                     Log.d("WalletBackup", "search: no valid spark backup (total ${System.currentTimeMillis() - t0}ms)")
@@ -2178,71 +2041,18 @@ class WalletViewModel(
         _relayBackupCheckLoading.value = true
         relayBackupStatusJob = viewModelScope.launch {
             try {
-                val t0 = System.currentTimeMillis()
                 relayPool.ensureWriteRelaysConnected()
-                val tConn = System.currentTimeMillis()
-                Log.d("WalletBackup", "statusCheck: ensureWriteRelaysConnected took ${tConn - t0}ms")
                 val relayUrls = relayPool.getRelayUrls()
-                val filter = Nip78.backupFilterForDTag(pubkey, mnemonic)
-                val ts = System.currentTimeMillis()
-                // "relay-backup" prefix matches SubscriptionTracker's priority
-                // list so repeated checks are never silently dropped by the
-                // per-relay subscription soft cap.
-                val subId = "relay-backup-status-$ts"
-
-                // Track which relays returned a valid backup
-                val relaysWithBackup = mutableSetOf<String>()
-                // Track EOSE count to know when all relays have responded
-                var eoseCount = 0
-                val relayCount = relayUrls.size
-                val minEose = (relayCount * 2 + 2) / 3 // 2/3 majority
-
-                val collectJob = launch {
-                    relayPool.relayEvents.collect { relayEvent: RelayEvent ->
-                        if (relayEvent.subscriptionId == subId && !Nip78.isDeletedBackup(relayEvent.event)) {
-                            Log.d("WalletBackup", "statusCheck: backup found on ${relayEvent.relayUrl} +${System.currentTimeMillis() - tConn}ms")
-                            relaysWithBackup.add(relayEvent.relayUrl)
-                        }
-                    }
-                }
-
-                val eoseJob = launch {
-                    relayPool.eoseSignals.collect { id ->
-                        if (id == subId) {
-                            eoseCount++
-                            Log.d("WalletBackup", "statusCheck: EOSE $eoseCount/$relayCount +${System.currentTimeMillis() - tConn}ms")
-                        }
-                    }
-                }
-                try {
-                    yield() // ensure both collectors are subscribed before sending REQ
-
-                    relayPool.sendToAll(ClientMessage.req(subId, filter))
-                    Log.d("WalletBackup", "statusCheck: REQ sent to $relayCount relays (need $minEose EOSE)")
-
-                    // Wait until 2/3 of relays respond or timeout
-                    withTimeoutOrNull(8_000) {
-                        while (eoseCount < relayCount) {
-                            delay(200)
-                            if (eoseCount >= minEose) break
-                        }
-                    }
-                    Log.d("WalletBackup", "statusCheck: done EOSE=$eoseCount/$relayCount backupOn=${relaysWithBackup.size} relays (total ${System.currentTimeMillis() - t0}ms)")
-                } finally {
-                    // Always clean up, even if this coroutine is cancelled (a
-                    // newer check superseding it) or an exception is thrown.
-                    collectJob.cancel()
-                    eoseJob.cancel()
-                    relayPool.closeOnAllRelays(subId)
-                }
+                val answers = findBackupsOfWallet(relayPool, pubkey, mnemonic)
+                val relaysWithBackup = answers.copies.map { it.relayUrl }.toSet()
 
                 val statuses = relayUrls.map { url ->
                     RelayBackupInfo(relayUrl = url, hasBackup = url in relaysWithBackup)
                 }
                 _relayBackupStatuses.value = statuses
                 // Only flag backup as missing if a majority of relays responded
-                val minResponses = (relayCount + 1) / 2 // at least half
-                _backupMissing.value = eoseCount >= minResponses && statuses.none { it.hasBackup }
+                val minResponses = (answers.asked + 1) / 2 // at least half
+                _backupMissing.value = answers.done >= minResponses && statuses.none { it.hasBackup }
             } catch (e: CancellationException) {
                 // Superseded by a newer check — don't run the error path or
                 // clear the loading flag below (that check owns it now).
@@ -2329,8 +2139,10 @@ internal suspend fun lightningAddressConfirmPage(
 
 /**
  * The confirm page for an offer's invoice, which always shows the invoice's own amount.
- * [typedSats] is null when the service sets the price. Throws [InvoiceMismatchException]
- * when the invoice isn't for the typed amount, or its amount can't be read.
+ * [typedSats] is null when the member typed no amount. For a variable offer it is only a
+ * guide, because the service sets the price: the page says so when the invoice differs.
+ * Throws [InvoiceMismatchException] when the invoice isn't for the amount typed for any
+ * other offer, or its amount can't be read.
  */
 internal fun offerConfirmPage(
     noffer: NofferData,
@@ -2338,7 +2150,11 @@ internal fun offerConfirmPage(
     invoice: String,
     payeeName: String?
 ): WalletPage.SendConfirm {
-    val checked = checkedOfferInvoice(invoice, typedSats)
+    val isGuide = noffer.pricing == NofferPricing.VARIABLE
+    val checked = checkedOfferInvoice(invoice, typedSats.takeUnless { isGuide })
+    val amountNote = typedSats
+        ?.takeIf { isGuide && InvoiceAmountCheck.askedMsats(it) != checked.msats }
+        ?.let { "You entered ${java.text.DecimalFormat("#,##0").format(it)} sats, but the invoice is for ${formatMsatsAsSats(checked.msats)} sats." }
     val decoded = Bolt11.decode(invoice)
     // Map the payment hash to the offer's service pubkey so the
     // transaction history resolves the payee's profile, same as zaps.
@@ -2350,6 +2166,7 @@ internal fun offerConfirmPage(
         paymentHash = decoded?.paymentHash,
         description = decoded?.description?.takeIf { it.isNotBlank() }
             ?: payeeName?.let { "CLINK offer to $it" }
-            ?: "CLINK offer"
+            ?: "CLINK offer",
+        amountNote = amountNote
     )
 }

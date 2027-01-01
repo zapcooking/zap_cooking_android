@@ -47,7 +47,7 @@ class OnlyFoodVmConvergenceTest {
         isUserBlocked = { it in userBlocked },
         containsMutedWord = { c -> mutedWords.any { c.lowercase().contains(it) } },
         isThreadMuted = { false },
-        isDeleted = { it in deletedIds },
+        isDeleted = { it.id in deletedIds },
         isWotFiltered = { pk ->
             // Verbatim mirror of EventRepository.isOnlyFoodWotFiltered, incl. no-op guard.
             when {

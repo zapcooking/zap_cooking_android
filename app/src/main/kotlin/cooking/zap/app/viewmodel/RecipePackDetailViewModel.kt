@@ -85,7 +85,8 @@ class RecipePackDetailViewModel : ViewModel() {
         list: RecipeBookmarkRepository.CookbookList,
         recipeRepo: RecipeRepository,
     ) {
-        val key = "collection:${list.dTag}:${list.event.id}"
+        // Loads again after a report, because the cover can be the reported recipe's photo.
+        val key = "collection:${list.dTag}:${list.event.id}:${recipeRepo.reportedHere.value.size}"
         if (loadedKey == key && _pack.value != null) return
         loadedKey = key
 

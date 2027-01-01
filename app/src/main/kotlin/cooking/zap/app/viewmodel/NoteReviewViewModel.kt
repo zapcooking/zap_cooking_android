@@ -9,6 +9,7 @@ import cooking.zap.app.api.NoteReviewResult
 import cooking.zap.app.api.ZapCookingApi
 import cooking.zap.app.cheffy.Cheffy
 import cooking.zap.app.cheffy.NoteReview
+import cooking.zap.app.nostr.InvoiceAmountCheck
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.repo.DisclosurePreferences
@@ -16,6 +17,7 @@ import cooking.zap.app.repo.NoteReviewReplyPublisher
 import cooking.zap.app.repo.PendingInvoiceStore
 import cooking.zap.app.repo.StoredInvoice
 import cooking.zap.app.repo.WalletProvider
+import cooking.zap.app.repo.isUnsignedPrivate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -352,7 +354,8 @@ class NoteReviewViewModel @JvmOverloads constructor(
                     NoteReview.pollActionForStatus(status.status) == NoteReview.PollAction.EXPIRED
                 // A failed check counts as pending (invariant 6): with a
                 // still-live expiry we reuse rather than risk orphaning.
-                val live = !expiredByServer &&
+                // One for another amount is replaced below, like an expired one.
+                val live = !expiredByServer && isForOneDraft(prior.bolt11) &&
                     prior.expiresAtMillis > clock() + REUSE_EXPIRY_MARGIN_MS
                 if (live) {
                     _state.update { it.copy(invoice = prior) }
@@ -375,7 +378,14 @@ class NoteReviewViewModel @JvmOverloads constructor(
             // client's timeouts.
             val savedBefore = prefs?.loadPendingInvoice(signer.pubkeyHex)
             val result = withContext(NonCancellable) {
-                val minted = api.requestCreditInvoice(signer)
+                val answer = api.requestCreditInvoice(signer)
+                // The button says what a draft costs. An invoice for anything else is
+                // never shown, saved or paid.
+                val minted = if (answer is CreditInvoiceResult.Success && !isForOneDraft(answer.bolt11)) {
+                    CreditInvoiceResult.Error(NoteReview.INVOICE_SETUP_FAILED_LINE)
+                } else {
+                    answer
+                }
                 if (minted is CreditInvoiceResult.Success) {
                     // A late invoice belongs to the sheet and purchase that asked for it:
                     // it's saved, but never shown in, or saved over, a newer one.
@@ -420,6 +430,9 @@ class NoteReviewViewModel @JvmOverloads constructor(
             }
         }
     }
+
+    private fun isForOneDraft(bolt11: String) =
+        InvoiceAmountCheck.passes(bolt11, NoteReview.CREDIT_PRICE_SATS * 1000L)
 
     /**
      * The in-app wallet attempt (Phase 5b, web `executeCreditPayment`
@@ -572,7 +585,11 @@ class NoteReviewViewModel @JvmOverloads constructor(
         _state.update { it.copy(phase = NoteReview.Phase.POSTING, postError = "") }
         postJob?.cancel()
         postJob = viewModelScope.launch {
-            applyPublishOutcome(publisher.publish(content, parent, signer, clientTagEnabled))
+            val outcome = publisher.publish(content, parent, signer, clientTagEnabled)
+            // A signer's refusal can arrive after the sheet closed. It must not show up
+            // in the next sheet.
+            ensureActive()
+            applyPublishOutcome(outcome)
         }
     }
 
@@ -634,6 +651,13 @@ class NoteReviewViewModel @JvmOverloads constructor(
         signer: NostrSigner?,
         showSigning: Boolean,
     ) {
+        // The card doesn't offer it for a private reply. Checked here too, whichever way it was started.
+        if (_state.value.parent?.isUnsignedPrivate() == true) {
+            _state.update {
+                it.copy(phase = NoteReview.Phase.ERROR, mode = mode, message = NoteReview.PRIVATE_REPLY_LINE)
+            }
+            return
+        }
         // Defensive only — the trigger is gated on LocalCanSign, so a null
         // signer here is a wiring bug, surfaced in Cheffy voice.
         if (signer == null) {
@@ -666,7 +690,8 @@ class NoteReviewViewModel @JvmOverloads constructor(
             // (invariant 7) without touching the merged Phase 1 API: the
             // signer itself reports completion.
             val notifyingSigner = OnSignedSigner(signer) {
-                _state.update { s ->
+                // Signing can finish after the sheet closed. That's no news for the next one.
+                if (isActive) _state.update { s ->
                     if (s.phase == NoteReview.Phase.SIGNING) s.copy(phase = NoteReview.Phase.LOADING) else s
                 }
             }
@@ -678,6 +703,9 @@ class NoteReviewViewModel @JvmOverloads constructor(
                 noteId = st.parent?.id,
                 signer = notifyingSigner,
             )
+            // A request that fails after the sheet closed comes back as an ordinary
+            // error. It must not show up in the next sheet.
+            ensureActive()
             applyResult(result)
         }
     }

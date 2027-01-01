@@ -256,6 +256,14 @@ class NourishDiscoveryTest {
         assertEquals("new", pasta.eventId)
     }
 
+    @Test
+    fun parseAnalyses_leavesOutAccountsHeldOutOfDiscovery() {
+        fun scored(id: String, author: String) =
+            nourishEvent(id = id, createdAt = 100, recipePubkey = author, recipeDTag = "pasta", overall = 9)
+        val rows = NourishDiscovery.parseAnalyses(listOf(scored("a", RecipeDiscoveryHoldOut.PUBKEYS.single()), scored("b", "pk2")))
+        assertEquals(listOf("pk2"), rows.map { it.recipePubkey })
+    }
+
     // ─── Session cache ────────────────────────────────────────────
 
     @Test

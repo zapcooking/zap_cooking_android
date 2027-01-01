@@ -2,6 +2,7 @@ package cooking.zap.app.fresh
 
 import cooking.zap.app.nostr.HiddenRecipes
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.nostr.RecipeDiscoveryHoldOut
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -171,5 +172,36 @@ class FreshPostsTest {
     fun feedKindsAreTheContractKinds_no35000() {
         assertEquals(listOf(1, 30023, 1068), FreshPosts.FEED_KINDS)
         assertEquals(14 * 86_400L, FreshPosts.FREE_WINDOW_SECONDS)
+    }
+
+    // the two accounts kept out of the food feed
+
+    @Test
+    fun `posts of the two accounts kept out of the food feed never show, with or without a mute list`() {
+        assertEquals(2, FreshPosts.FOOD_FEED_BLOCKED_PUBKEYS.size)
+        val recipe = listOf(listOf("t", "zapcooking"), listOf("d", "x"))
+        for (key in FreshPosts.FOOD_FEED_BLOCKED_PUBKEYS.flatMap { listOf(it, it.uppercase()) }) for (rules in listOf(null, rules())) {
+            for (e in listOf(ev(pubkey = key), ev(pubkey = key, kind = 1068), ev(pubkey = key, kind = 30023, tags = recipe))) {
+                assertFalse(FreshPosts.passesFreshFilters(e, rules, now))
+                assertFalse("the recipe row", FreshPosts.passesReaderFilters(e, rules))
+            }
+        }
+        assertTrue(FreshPosts.passesFreshFilters(ev(), null, now))
+        assertFalse("Fresh shows no reposts, so none of theirs either", 6 in FreshPosts.FEED_KINDS)
+    }
+
+    // accounts held out of recipe discovery
+
+    @Test
+    fun `an account held out of recipe discovery keeps its other posts, not its recipes`() {
+        val key = RecipeDiscoveryHoldOut.PUBKEYS.single()
+        val recipe = listOf(listOf("t", "ZapCooking"), listOf("d", "x"))
+        for (e in listOf(ev(pubkey = key, kind = 30023, tags = recipe), ev(pubkey = key, kind = 35000))) {
+            assertFalse(FreshPosts.passesFreshFilters(e, null, now))
+            assertFalse("the recipe row", FreshPosts.passesReaderFilters(e, rules()))
+        }
+        assertTrue(FreshPosts.passesFreshFilters(ev(pubkey = key), null, now))
+        assertTrue("an article", FreshPosts.passesFreshFilters(ev(pubkey = key, kind = 30023, tags = listOf(listOf("d", "x"))), null, now))
+        assertTrue("someone else's recipe", FreshPosts.passesFreshFilters(ev(kind = 30023, tags = recipe), null, now))
     }
 }

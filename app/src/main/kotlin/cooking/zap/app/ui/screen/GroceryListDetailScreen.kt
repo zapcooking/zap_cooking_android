@@ -488,6 +488,7 @@ private fun RecipeLinkChips(
                 val (_, author, dTag) = parts
                 val event = recipeRepo.findRecipeEventByCoordinate(30023, author, dTag)
                     ?: recipeRepo.requestRecipeEventByCoordinate(30023, author, dTag)
+                event?.let(recipeRepo::keepOnPhone)
                 val title = event?.let { RecipeFormats.forEvent(it)?.parse(it)?.title }
                 title?.let { Triple(it, author, dTag) }
             }

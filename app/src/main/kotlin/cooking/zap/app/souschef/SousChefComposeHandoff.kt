@@ -26,10 +26,7 @@ fun RecipeParser.Recipe.toComposeHandoffMarkdown(multiplier: Double = 1.0): Stri
                         IngredientScaler.scaleLine(it, multiplier)
                     },
                 ),
-                ingredients = content.ingredients.map {
-                    IngredientScaler.scaleLine(it, multiplier)
-                },
-            ),
+            ).scaleIngredients { IngredientScaler.scaleLine(it, multiplier) },
         )
     }
     val heading = "# ${scaled.title?.takeIf { it.isNotBlank() } ?: "Untitled"}\n"

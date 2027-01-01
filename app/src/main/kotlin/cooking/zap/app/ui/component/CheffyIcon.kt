@@ -7,25 +7,23 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.Fill
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.vector.PathParser
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import cooking.zap.app.cheffy.Cheffy
 
 /**
- * Cheffy — Zap Cooking's kitchen-companion mascot (concern 2.3). A **compact**
- * port of the web `CheffyIcon.svelte` color variant: a rounded face under an
- * oversized, slightly tilted chef toque whose right fold is a **Zap lightning
- * accent** (the signature). The toque uses the app theme's primary so it tints
- * with the "zapcooking" palette; face/ink/bolt are the web's fixed brand
- * colors. The `character`/avatar variant is deferred to 2.3b.
+ * Cheffy — Zap Cooking's kitchen companion: a white toque with a big Zap bolt
+ * over a plain, winking face. A port of the web `CheffyIcon.svelte`, built from
+ * its exact SVG path data (viewBox 0 0 64 64) via [PathParser] so the two match
+ * at any size.
  *
- * Built from the web's exact SVG path data (viewBox 0 0 64 64) via [PathParser]
- * so the silhouette matches the web at any size.
+ * It is one drawing at every size, so keep it simple — it's mostly seen at
+ * 20–28dp. Every mood winks and smiles except [Cheffy.Expression.CONCERNED].
  */
 @Composable
 fun CheffyIcon(
@@ -33,102 +31,77 @@ fun CheffyIcon(
     size: Dp = 24.dp,
     expression: Cheffy.Expression = Cheffy.Expression.NEUTRAL,
 ) {
-    val hat = MaterialTheme.colorScheme.primary
-    val face = Color(0xFFF6DCA6)
-    val ink = Color(0xFF3A2415)
-    val bolt = Color(0xFFFFC83A)
-    val boltEdge = Color(0xFFC23A00)
-
-    val g = GEOMETRY.getValue(expression)
+    val concerned = expression == Cheffy.Expression.CONCERNED
 
     Canvas(modifier = modifier.size(size)) {
         val s = this.size.minDimension / 64f
         withTransform({ scale(s, s, pivot = Offset.Zero) }) {
-            // Face.
-            drawPath(FACE, color = face, style = Fill)
+            // Outline (a stroke behind the fills), then flat fills.
+            drawPath(HEAD, color = INK, style = OUTLINE)
+            drawPath(BAND, color = INK, style = OUTLINE)
+            drawPath(CROWN, color = INK, style = OUTLINE)
+            drawPath(HEAD, color = SKIN)
+            drawPath(CROWN, color = Color.White)
+            drawPath(BAND, color = Color.White)
+            // Brim: carries the outline across between hat and face.
+            drawLine(INK, start = Offset(17f, 33.7f), end = Offset(47f, 33.7f), strokeWidth = 2.2f)
 
-            // Toque (band + 3 puffs + Zap), tilted -4° about (32,18) like the web.
-            withTransform({ rotate(-4f, pivot = Offset(32f, 18f)) }) {
-                drawCircle(hat, radius = 9f, center = Offset(20.5f, 12.5f))
-                drawCircle(hat, radius = 10f, center = Offset(32f, 8.5f))
-                drawCircle(hat, radius = 8f, center = Offset(43.5f, 13f))
-                drawPath(BAND, color = hat, style = Fill)
-                // Zap fold accent — the signature feature.
-                drawPath(ZAP, color = bolt, style = Fill)
-                drawPath(ZAP, color = boltEdge, style = Stroke(width = 0.8f))
+            withTransform({
+                translate(32f, 18.4f)
+                scale(0.1447f, 0.1258f, pivot = Offset.Zero)
+                translate(-190.8f, -191.4f)
+            }) {
+                drawPath(BOLT, color = ZAP_ORANGE)
             }
 
-            // Eyes.
-            if (g.eyeStyle == EyeStyle.HAPPY) {
-                drawPath(HAPPY_LEFT_EYE, color = ink, style = Stroke(width = 2.5f))
-                drawPath(HAPPY_RIGHT_EYE, color = ink, style = Stroke(width = 2.5f))
+            drawCircle(INK, radius = 2.8f, center = Offset(24.4f, 42.6f))
+            if (concerned) {
+                drawCircle(INK, radius = 2.8f, center = Offset(39.6f, 42.6f))
+                drawPath(FROWN, color = INK, style = FACE_LINE)
             } else {
-                val r = when (g.eyeStyle) {
-                    EyeStyle.WIDE -> 3.9f
-                    EyeStyle.SMALL -> 2.8f
-                    else -> 3.3f // ROUND, UP
-                }
-                val dy = if (g.eyeStyle == EyeStyle.UP) -0.8f else 0f
-                for (cx in listOf(LEFT_EYE, RIGHT_EYE)) {
-                    drawCircle(ink, radius = r, center = Offset(cx, EYE_Y + dy))
-                    drawCircle(Color.White, radius = r * 0.32f, center = Offset(cx + 1.1f, EYE_Y + dy - 1.1f))
-                }
+                drawPath(WINK, color = INK, style = FACE_LINE)
+                drawPath(SMILE, color = INK, style = FACE_LINE)
             }
-
-            // Brow + mouth.
-            drawPath(g.brow, color = ink, style = Stroke(width = 1.9f))
-            drawPath(g.mouth, color = ink, style = if (g.mouthFilled) Fill else Stroke(width = 2f))
         }
     }
 }
 
-private enum class EyeStyle { ROUND, WIDE, SMALL, HAPPY, UP }
+private val INK = Color(0xFF3A2415)
+private val SKIN = Color(0xFFF8CDA6)
 
-private class Geometry(
-    val eyeStyle: EyeStyle,
-    val mouth: Path,
-    val mouthFilled: Boolean,
-    val brow: Path,
-)
+// Fixed Zap orange, not the theme primary: many accents are too pale to see
+// on the white toque.
+private val ZAP_ORANGE = Color(0xFFEC4700)
+
+private val OUTLINE = Stroke(width = 4.4f, join = StrokeJoin.Round)
+private val FACE_LINE = Stroke(width = 2.8f, cap = StrokeCap.Round)
 
 private fun parse(d: String): Path = PathParser().parsePathString(d).toPath()
-
-private const val LEFT_EYE = 25.6f
-private const val RIGHT_EYE = 38.6f
-private const val EYE_Y = 39f
 
 // All paths are parsed ONCE at class-load (viewBox 0 0 64 64). CheffyIcon can
 // render in lists (drawer, pending bubble), so we never re-allocate a
 // PathParser per draw. The parsed Paths are only read, never mutated.
-private val FACE = parse(
-    "M32 22.5 C19.8 22.5 13 30.5 13 39.5 C13 50.2 21.2 56.5 32 56.5 C42.8 56.5 51 50.2 51 39.5 C51 30.5 44.2 22.5 32 22.5 Z",
+private val HEAD = parse(
+    "M14 45.3 C14 37.84 20.04 31.8 27.5 31.8 H36.5 " +
+        "C43.96 31.8 50 37.84 50 45.3 V46.3 C50 53.76 43.96 59.8 36.5 59.8 " +
+        "H27.5 C20.04 59.8 14 53.76 14 46.3 Z",
 )
-private val BAND = parse(
-    "M16.5 18 L47.5 18 Q49 18 49 20.5 L49 23.5 Q49 25.5 47 25.5 L17 25.5 Q15 25.5 15 23.5 L15 20.5 Q15 18 16.5 18 Z",
+private val BAND = parse("M17 25.8 H47 V32.6 H17 Z")
+private val CROWN = parse(
+    "M15.63 26.6 A8.4 8.4 0 0 1 22.43 11.29 A10 10 0 0 1 41.57 11.29 A8.4 8.4 0 0 1 48.37 26.6 Z",
 )
-private val ZAP = parse("M46 6 L40.4 14.5 L45 14.5 L39.4 23.5 L52 11.5 L46.4 11.5 L50.4 6 Z")
-private val HAPPY_LEFT_EYE = parse("M22.6 40 Q25.6 36.4 28.6 40")
-private val HAPPY_RIGHT_EYE = parse("M35.6 40 Q38.6 36.4 41.6 40")
+private val WINK = parse("M36 43.8 Q39.6 39.8 43.2 43.8")
+private val SMILE = parse("M27.4 51 Q32 56 36.6 51")
+private val FROWN = parse("M27.4 54 Q32 49.4 36.6 54")
 
-// Mirrors the web CheffyIcon expression switch (eyes/brow/mouth per mood),
-// parsed once per expression.
-private val GEOMETRY: Map<Cheffy.Expression, Geometry> = mapOf(
-    Cheffy.Expression.HAPPY to Geometry(
-        EyeStyle.HAPPY, parse("M26.8 45.6 Q32.7 51.8 38.4 45.8"), false, parse("M35.4 32.6 Q38.6 30.8 41.8 32.2"),
-    ),
-    Cheffy.Expression.THINKING to Geometry(
-        EyeStyle.UP, parse("M30.4 48.4 Q33.2 47.2 35.8 48.8"), false, parse("M35.2 31.2 Q38.8 29.5 42.2 31.0"),
-    ),
-    Cheffy.Expression.EXCITED to Geometry(
-        EyeStyle.WIDE, parse("M27.4 45.2 Q32.5 53.0 37.6 45.2 Z"), true, parse("M35.2 31.4 Q38.6 29.6 42.0 31.2"),
-    ),
-    Cheffy.Expression.CONCERNED to Geometry(
-        EyeStyle.SMALL, parse("M28.8 49.0 Q32.5 46.4 36.2 49.0"), false, parse("M35.4 31.0 Q38.4 32.2 41.8 30.6"),
-    ),
-    Cheffy.Expression.COOKING to Geometry(
-        EyeStyle.SMALL, parse("M28.0 46.0 Q32.6 51.2 37.0 46.0"), false, parse("M35.4 32.2 Q38.6 30.5 41.8 31.8"),
-    ),
-    Cheffy.Expression.NEUTRAL to Geometry(
-        EyeStyle.ROUND, parse("M28.6 46.4 Q33.0 49.8 36.8 46.4"), false, parse("M35.6 33.0 Q38.6 31.3 41.6 32.6"),
-    ),
+// The brand mark's bolt (382×382 space); drawn 24 units tall and 15% wider
+// than the logo so it stays readable at small sizes.
+private val BOLT = parse(
+    "M256.47 170.22C255.44 168.04 253.31 166.69 250.9 166.69H208.99L208.79 166.43" +
+        "L225.04 103.91C225.78 101.04 224.51 98.2101 221.87 96.8701" +
+        "C219.23 95.5301 216.2 96.1601 214.32 98.4501L125.94 206.16" +
+        "C124.41 208.02 124.1 210.53 125.13 212.7C126.16 214.88 128.29 216.23 130.7 216.23H172.61" +
+        "L172.81 216.49L156.56 279.01C155.82 281.88 157.09 284.71 159.73 286.05" +
+        "C160.65 286.52 161.62 286.75 162.57 286.75C164.34 286.75 166.06 285.96 167.28 284.47" +
+        "L255.66 176.76C257.19 174.9 257.5 172.39 256.47 170.22Z",
 )

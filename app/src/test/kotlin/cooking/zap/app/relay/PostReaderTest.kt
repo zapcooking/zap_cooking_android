@@ -15,6 +15,7 @@ import org.junit.Test
 /** The app's real relay pool against made-up relays. All posts are made up. */
 class PostReaderTest {
     private val relays = FakeRelays()
+    private var readCount = 0
     private val keys = Keys.generate()
     private val now = System.currentTimeMillis() / 1000 - 100_000
     private val primal = "relay.primal.net"
@@ -38,10 +39,13 @@ class PostReaderTest {
         isGenuine: (NostrEvent) -> Boolean = NostrEvent::verifySignature,
         onRelay: (String, PostRead) -> Unit = { _, _ -> },
     ): Got = runBlocking {
+        // A new name each time: the pool can ask twice as a relay connects, and the second
+        // answer would then end the next read.
+        val name = "posts-read-${++readCount}"
         val posts = mutableListOf<String>()
         val reads = PostReader(relays.pool, connectMs = 2_000, timeoutMs = timeoutMs, isGenuine = isGenuine)
-            .read("posts", both, filters, retry, onRelay) { posts += it.id }
-        PostReader.subIds("posts", filters).forEach(relays.pool::closeOnAllRelays)
+            .read(name, both, filters, retry, onRelay) { posts += it.id }
+        PostReader.subIds(name, filters).forEach(relays.pool::closeOnAllRelays)
         Got(posts, reads)
     }
 
@@ -61,7 +65,7 @@ class PostReaderTest {
     @Test fun `either relay can fail in any way without costing the other's posts`() {
         val shared = post(now)
         hold("*", shared)
-        for (broken in listOf(primal, ditto)) for (how in FakeRelays.Mode.entries - FakeRelays.Mode.ANSWERS) {
+        for (broken in listOf(primal, ditto)) for (how in listOf(FakeRelays.Mode.SILENT, FakeRelays.Mode.REFUSES, FakeRelays.Mode.DOWN)) {
             relays.modes.clear()
             relays.modes[broken] = how
             both.forEach { relays.pool.disconnectRelay(it) } // a relay that is down can't answer on an old connection
@@ -134,7 +138,7 @@ class PostReaderTest {
     }
 
     @Test fun `a relay that ignores the end date can't be paged forever`() {
-        // Without `pages` the made-up relays send everything they hold.
+        relays.all = FakeRelays.Mode.IGNORES_UNTIL
         hold("*", post(now))
         val got = read(listOf(filter.copy(until = now - 5)))
         assertEquals(emptyList<String>(), got.posts)

@@ -28,6 +28,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -153,7 +154,9 @@ class ThreadViewModel : ViewModel() {
         spamClassifier: NSpamClassifier? = null,
         spamAuthorCache: SpamAuthorCache? = null,
         safetyPrefs: SafetyPreferences? = null,
-        contactRepo: ContactRepository? = null
+        contactRepo: ContactRepository? = null,
+        /** Looks for a Bite with this id, which the thread's own request leaves out. */
+        findClip: (suspend (String) -> NostrEvent?)? = null,
     ) {
         seedEventId = eventId
         this.muteRepo = muteRepo
@@ -249,7 +252,7 @@ class ThreadViewModel : ViewModel() {
                 if (event.kind != 1 && event.kind != Nip22.KIND_COMMENT) return@collect
 
                 // Silently drop events the user has already deleted on some other client/session.
-                if (eventRepo.deletedEventsRepo?.isDeleted(event.id) == true) return@collect
+                if (eventRepo.deletedEventsRepo?.isDeleted(event) == true) return@collect
 
                 eventRepo.cacheEvent(event)
                 eventRepo.addEventRelay(event.id, relayUrl)
@@ -310,8 +313,22 @@ class ThreadViewModel : ViewModel() {
             // Phase 1: Fetch root if not cached
             val needsFetchRoot = _rootEvent.value == null || _rootEvent.value?.id != rootId
             if (needsFetchRoot) {
-                relayPool.sendToAll(ClientMessage.req("thread-root", Filter(ids = listOf(rootId))))
-                subManager.awaitEoseWithTimeout("thread-root", 5_000)
+                if (!eventRepo.isPrivate(rootId)) {
+                    // Only for the post that was opened: its page is what checks for a deletion.
+                    val clipSearch = findClip?.takeIf { rootId == seedEventId }?.let { find ->
+                        launch { find(rootId)?.let { showClip(it, eventRepo, metadataFetcher) } }
+                    }
+                    val found = clipSearch?.let { search ->
+                        launch {
+                            _rootEvent.first { it != null }
+                            search.cancel()
+                        }
+                    }
+                    relayPool.sendToAll(ClientMessage.req("thread-root", Filter(ids = listOf(rootId))))
+                    subManager.awaitEoseWithTimeout("thread-root", 5_000)
+                    clipSearch?.join()
+                    found?.cancel()
+                }
                 // The root can be unreachable — old notes get pruned from every
                 // relay. Degrade: keep the seed as the screen root and keep
                 // streaming — a truncated-but-correct branch beats an empty
@@ -339,7 +356,8 @@ class ThreadViewModel : ViewModel() {
             // comment branch is invisible to both filters.
             val rootEvent = _rootEvent.value
             streamTargets = buildStreamTargets()
-            val targetList = streamTargets.toList()
+            // [streamTargets] itself keeps the private replies: it also says what belongs in this thread.
+            val targetList = eventRepo.withoutPrivate(streamTargets)
             // Two filters in ONE REQ gives relay-side OR; folding `#e` and `#E`
             // into a single filter would AND them and match nothing new. A
             // NIP-10 reply carries the root in a lowercase `e`, but a NIP-22
@@ -361,29 +379,40 @@ class ThreadViewModel : ViewModel() {
                 limit = 500
             )
             val twoFilterReq = ClientMessage.req("thread-replies", listOf(repliesFilter, commentRootFilter))
-            if (rootEvent != null) {
-                outboxRouter.subscribeToUserReadRelays(
-                    "thread-replies", rootEvent.pubkey, listOf(repliesFilter, commentRootFilter)
-                )
-            } else {
-                // Root still not found — query all relays as fallback
-                relayPool.sendToAll(twoFilterReq)
-            }
-            // Also query top scored relays as safety net
-            for (url in topRelayUrls) {
-                relayPool.sendToRelayOrEphemeral(url, twoFilterReq)
-            }
+            if (targetList.isNotEmpty()) {
+                if (rootEvent != null) {
+                    outboxRouter.subscribeToUserReadRelays(
+                        "thread-replies", rootEvent.pubkey, listOf(repliesFilter, commentRootFilter)
+                    )
+                } else {
+                    // Root still not found — query all relays as fallback
+                    relayPool.sendToAll(twoFilterReq)
+                }
+                // Also query top scored relays as safety net
+                for (url in topRelayUrls) {
+                    relayPool.sendToRelayOrEphemeral(url, twoFilterReq)
+                }
 
-            // Wait for replies EOSE, then hide spinner
-            subManager.awaitEoseWithTimeout("thread-replies", 5_000)
+                // Wait for replies EOSE, then hide spinner
+                subManager.awaitEoseWithTimeout("thread-replies", 5_000)
+            }
             _isLoading.value = false
 
             // Baseline metadata subscription for all events known at this point
             subscribeThreadMetadata(relayPool, eventRepo, subManager)
 
             // Start incremental metadata batching for late arrivals
-            startMetadataBatching(relayPool)
+            startMetadataBatching(relayPool, eventRepo)
         }
+    }
+
+    private fun showClip(clip: NostrEvent, eventRepo: EventRepository, metadataFetcher: MetadataFetcher) {
+        if (clip.id != rootId || _rootEvent.value != null) return
+        eventRepo.cacheEvent(clip)
+        threadEvents[clip.id] = clip
+        _rootEvent.value = clip
+        if (eventRepo.getProfileData(clip.pubkey) == null) metadataFetcher.addToPendingProfiles(clip.pubkey)
+        rebuildTree()
     }
 
     /**
@@ -471,15 +500,18 @@ class ThreadViewModel : ViewModel() {
         val rootAuthorPubkey = _rootEvent.value?.pubkey
 
         // Phase 1: Root note engagement (high priority) — await EOSE for reliable counts
-        val rootSubId = "thread-reactions"
-        activeMetadataSubs.add(rootSubId)
-        // Include kind 5 so reply deletions (which reference the reply id, not the root) also arrive here.
-        val rootFilter = Filter(kinds = listOf(5, 7, 6, 1018, 9735), eTags = listOf(rootId))
-        sendToEngagementRelays(relayPool, rootSubId, rootFilter, rootAuthorPubkey)
-        subManager.awaitEoseWithTimeout(rootSubId, 3_500)
+        // The answers to a private reply come from the message relays, for all of the member's messages.
+        if (!eventRepo.isPrivate(rootId)) {
+            val rootSubId = "thread-reactions"
+            activeMetadataSubs.add(rootSubId)
+            // Include kind 5 so reply deletions (which reference the reply id, not the root) also arrive here.
+            val rootFilter = Filter(kinds = listOf(5, 7, 6, 1018, 9735), eTags = listOf(rootId))
+            sendToEngagementRelays(relayPool, rootSubId, rootFilter, rootAuthorPubkey)
+            subManager.awaitEoseWithTimeout(rootSubId, 3_500)
+        }
 
         // Phase 2: Reply engagement (lower priority) — fire-and-forget
-        val replyIds = eventIds.filter { it != rootId }
+        val replyIds = eventRepo.withoutPrivate(eventIds.filter { it != rootId })
         if (replyIds.isNotEmpty()) {
             replyIds.chunked(50).forEachIndexed { index, batch ->
                 val subId = "thread-reactions-${index + 1}"
@@ -494,7 +526,7 @@ class ThreadViewModel : ViewModel() {
      * Batch pending metadata IDs every 500ms into new subscriptions.
      * Late-arriving events get their engagement data fetched incrementally.
      */
-    private fun startMetadataBatching(relayPool: RelayPool) {
+    private fun startMetadataBatching(relayPool: RelayPool, eventRepo: EventRepository) {
         metadataBatchJob = viewModelScope.launch {
             while (true) {
                 delay(500)
@@ -504,7 +536,7 @@ class ThreadViewModel : ViewModel() {
                     if (newIds.isEmpty()) null
                     else {
                         metadataSubscribedIds.addAll(newIds)
-                        newIds.toList()
+                        eventRepo.withoutPrivate(newIds).ifEmpty { null }
                     }
                 } ?: continue
                 metadataBatchIndex++
@@ -560,7 +592,7 @@ class ThreadViewModel : ViewModel() {
      */
     private fun isIgnoredStrayKind1(event: NostrEvent): Boolean =
         event.kind == 1 &&
-            eventRepoRef?.isPrivate(event.id) != true &&
+            eventRepoRef?.isPrivate(event) != true &&
             Nip22.isStrayKind1OnComment(event) { id ->
                 (threadEvents[id] ?: eventRepoRef?.getEvent(id))?.kind
             }
@@ -577,7 +609,7 @@ class ThreadViewModel : ViewModel() {
         val mutedEventIds = mutableSetOf<String>()
         for (event in threadEvents.values) {
             if (event.id == rootId) continue
-            if (deletedRepo?.isDeleted(event.id) == true) continue
+            if (deletedRepo?.isDeleted(event) == true) continue
             // Muted replies stay in the tree, flagged for the UI's per-row
             // placeholder reveal (iOS/web parity) — their own replies still
             // hang off them. The placeholder wins over the filters below, as

@@ -44,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import cooking.zap.app.ui.component.LocalReporter
 import cooking.zap.app.R
 import cooking.zap.app.nostr.Nip29
 import cooking.zap.app.nostr.NostrSigner
@@ -51,7 +52,10 @@ import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.GroupRoom
 import cooking.zap.app.ui.component.GroupCard
 import cooking.zap.app.ui.component.ProfilePicture
+import cooking.zap.app.ui.component.RoomBusyRow
+import cooking.zap.app.ui.component.RoomChangeProblem
 import cooking.zap.app.viewmodel.GroupListViewModel
+import cooking.zap.app.viewmodel.RoomChange
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -82,29 +86,23 @@ fun RoomsTab(
 
     var showCreate by remember { mutableStateOf(false) }
     var showRedeem by remember { mutableStateOf(false) }
-    var adminError by remember { mutableStateOf<GroupListViewModel.AdminError?>(null) }
-    var joinError by remember { mutableStateOf<GroupListViewModel.JoinError?>(null) }
+    val changes by groupListViewModel.roomChanges.collectAsState()
+    val creating = changes.any { it.action == RoomChange.Action.CREATE && it.state == RoomChange.State.UnderWay }
+    val joins = changes.filter { it.action == RoomChange.Action.JOIN }
+    val joining = joins.any { it.state == RoomChange.State.UnderWay }
+    val joinFailed = joins.any { it.state != RoomChange.State.UnderWay }
 
     LaunchedEffect(groupListViewModel) {
         groupListViewModel.discoverGroups()
     }
-    LaunchedEffect(groupListViewModel) {
-        groupListViewModel.adminErrors.collect { adminError = it }
-    }
-    LaunchedEffect(groupListViewModel) {
-        groupListViewModel.joinErrors.collect {
-            joinError = it
-            // A rejection (e.g. consumed/invalid invite code) must clear the redeem dialog's
-            // "Joining…" state — dismiss it so the error shows and the user can retry.
-            showRedeem = false
-        }
-    }
+    // The invite dialog waits for the group to appear. Closed, so that the reason shows.
+    LaunchedEffect(joinFailed) { if (joinFailed) showRedeem = false }
 
     // Public browse = visible, non-private rooms we haven't already joined.
     val joinedKeys = remember(joined) { joined.map { "${it.relayUrl}|${it.groupId}" }.toSet() }
     val browse = remember(discovered, joinedKeys) {
         discovered.filter { g ->
-            !g.metadata.isHidden && !g.metadata.isPrivate &&
+            g.metadata.settings?.let { !it.isHidden && !it.isPrivate } == true &&
                 "${g.relayUrl}|${g.metadata.groupId}" !in joinedKeys
         }
     }
@@ -124,11 +122,13 @@ fun RoomsTab(
                 IconButton(onClick = { showRedeem = true }) {
                     Icon(Icons.Outlined.Link, contentDescription = stringResource(R.string.action_paste_invite))
                 }
-                IconButton(onClick = { showCreate = true }) {
+                IconButton(onClick = { showCreate = true }, enabled = !creating) {
                     Icon(Icons.Outlined.Add, contentDescription = stringResource(R.string.action_create_group))
                 }
             }
         }
+        if (creating) RoomBusyRow(stringResource(R.string.room_change_busy_create))
+        if (joining) RoomBusyRow(stringResource(R.string.label_joining_room))
         val nothingToShow = joined.isEmpty() && browse.isEmpty() && !discoveryLoading
         if (nothingToShow) {
             Column(
@@ -249,76 +249,10 @@ fun RoomsTab(
         )
     }
 
-    adminError?.let { err ->
-        val isCreateMembersOnly = err.action.startsWith("createGroup") &&
-            err.message.contains("member", ignoreCase = true)
-        AlertDialog(
-            onDismissRequest = { adminError = null },
-            title = { Text(stringResource(R.string.title_action_failed)) },
-            text = {
-                Column {
-                    if (isCreateMembersOnly) {
-                        Text(
-                            stringResource(R.string.msg_create_members_only),
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                    } else {
-                        Text(
-                            "The relay rejected this action.",
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = "Step: ${err.action}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    if (!isCreateMembersOnly && err.message.isNotBlank()) {
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = "Relay said: ${err.message}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { adminError = null }) {
-                    Text(stringResource(R.string.btn_ok))
-                }
-            }
-        )
-    }
-
-    joinError?.let { err ->
-        AlertDialog(
-            onDismissRequest = { joinError = null },
-            title = { Text(stringResource(R.string.title_join_rejected)) },
-            text = {
-                Column {
-                    Text(
-                        stringResource(R.string.msg_join_rejected_body),
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                    if (err.message.isNotBlank()) {
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            text = "Relay said: ${err.message}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { joinError = null }) {
-                    Text(stringResource(R.string.btn_ok))
-                }
-            }
-        )
-    }
+    RoomChangeProblem(
+        groupListViewModel,
+        nameOf = { eventRepo.getProfileData(it)?.displayString ?: (it.take(10) + "…") }
+    )
 }
 
 @Composable
@@ -339,7 +273,8 @@ private fun GroupRoomRow(
     onToggleNotify: (Boolean) -> Unit = {},
     onClick: () -> Unit
 ) {
-    val lastMsg = room.messages.lastOrNull()
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    val lastMsg = room.messages.lastOrNull { it.id !in hiddenHere }
     val displayName = room.metadata?.name ?: room.groupId.ifEmpty { room.relayUrl }
 
     Row(

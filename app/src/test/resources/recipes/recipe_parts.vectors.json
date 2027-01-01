@@ -1,0 +1,893 @@
+{
+  "description": "Names of parts (\"### For the sauce\") and other # in recipes. Written by the website's own code: src/lib/recipeValidator.ts and src/lib/recipe/sections.ts at 1c1a0ef0. \"saved\" is the text after opening the recipe for editing and publishing it unchanged. The same file is in both phone apps.",
+  "cases": [
+    {
+      "id": "issue-example",
+      "markdown": "\n## Ingredients\n\n### For the cake\n- 1 cup flour\n- 2 eggs\n### For the sauce\n- 1 cup cream\n\n\n## Directions\n\n### For the cake\n1. Open a #10 can of plums.\n2. Bake it.\n### For the sauce\n3. Whisk it.\n",
+      "recipe": true,
+      "ingredients": [
+        "1 cup flour",
+        "2 eggs",
+        "1 cup cream"
+      ],
+      "ingredientNames": [
+        {
+          "before": 0,
+          "name": "For the cake"
+        },
+        {
+          "before": 2,
+          "name": "For the sauce"
+        }
+      ],
+      "steps": [
+        "Open a #10 can of plums.",
+        "Bake it.",
+        "Whisk it."
+      ],
+      "stepNames": [
+        {
+          "before": 0,
+          "name": "For the cake"
+        },
+        {
+          "before": 2,
+          "name": "For the sauce"
+        }
+      ],
+      "ingredientLines": [
+        "### For the cake",
+        "1 cup flour",
+        "2 eggs",
+        "### For the sauce",
+        "1 cup cream"
+      ],
+      "stepLines": [
+        "### For the cake",
+        "Open a #10 can of plums.",
+        "Bake it.",
+        "### For the sauce",
+        "Whisk it."
+      ],
+      "saved": "\n## Ingredients\n\n### For the cake\n- 1 cup flour\n- 2 eggs\n### For the sauce\n- 1 cup cream\n\n\n## Directions\n\n### For the cake\n1. Open a #10 can of plums.\n2. Bake it.\n### For the sauce\n3. Whisk it.\n"
+    },
+    {
+      "id": "every-section",
+      "markdown": "\n## Chef's notes\n\nUse pan #2.\n\n### Timing\nStart early. See #sourdough.\n\n## Details\n\n- ⏲️ Prep time: 10 min (#1)\n- 🍳 Cook time: 20 min\n- 🍽️ Servings: 4\n\n## Ingredients\n\n- 2 eggs\n### For the sauce\n- 1 cup cream\n\n\n## Directions\n\n1. Mix.\n### For the sauce\n2. Whisk.\n\n\n## Additional Resources\n\nhttps://example.com/bread#video\n\n### More\n- #bread\n\n",
+      "recipe": true,
+      "ingredients": [
+        "2 eggs",
+        "1 cup cream"
+      ],
+      "ingredientNames": [
+        {
+          "before": 1,
+          "name": "For the sauce"
+        }
+      ],
+      "steps": [
+        "Mix.",
+        "Whisk."
+      ],
+      "stepNames": [
+        {
+          "before": 1,
+          "name": "For the sauce"
+        }
+      ],
+      "ingredientLines": [
+        "2 eggs",
+        "### For the sauce",
+        "1 cup cream"
+      ],
+      "stepLines": [
+        "Mix.",
+        "### For the sauce",
+        "Whisk."
+      ],
+      "saved": "\n## Chef's notes\n\nUse pan #2.\n\n### Timing\nStart early. See #sourdough.\n\n## Details\n\n- ⏲️ Prep time: 10 min (#1)\n- 🍳 Cook time: 20 min\n- 🍽️ Servings: 4\n\n## Ingredients\n\n- 2 eggs\n### For the sauce\n- 1 cup cream\n\n\n## Directions\n\n1. Mix.\n### For the sauce\n2. Whisk.\n\n\n## Additional Resources\n\nhttps://example.com/bread#video\n\n### More\n- #bread\n\n"
+    },
+    {
+      "id": "names-only-in-ingredients",
+      "markdown": "\n## Ingredients\n\n- 2 eggs\n### For the sauce\n- 1 cup cream\n\n\n## Directions\n\n1. Mix.\n2. Whisk.\n",
+      "recipe": true,
+      "ingredients": [
+        "2 eggs",
+        "1 cup cream"
+      ],
+      "ingredientNames": [
+        {
+          "before": 1,
+          "name": "For the sauce"
+        }
+      ],
+      "steps": [
+        "Mix.",
+        "Whisk."
+      ],
+      "stepNames": [],
+      "ingredientLines": [
+        "2 eggs",
+        "### For the sauce",
+        "1 cup cream"
+      ],
+      "stepLines": [
+        "Mix.",
+        "Whisk."
+      ],
+      "saved": "\n## Ingredients\n\n- 2 eggs\n### For the sauce\n- 1 cup cream\n\n\n## Directions\n\n1. Mix.\n2. Whisk.\n"
+    },
+    {
+      "id": "names-only-in-steps",
+      "markdown": "\n## Ingredients\n\n- 2 eggs\n- 1 cup cream\n\n\n## Directions\n\n### For the cake\n1. Mix.\n### For the sauce\n2. Whisk.\n",
+      "recipe": true,
+      "ingredients": [
+        "2 eggs",
+        "1 cup cream"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "Mix.",
+        "Whisk."
+      ],
+      "stepNames": [
+        {
+          "before": 0,
+          "name": "For the cake"
+        },
+        {
+          "before": 1,
+          "name": "For the sauce"
+        }
+      ],
+      "ingredientLines": [
+        "2 eggs",
+        "1 cup cream"
+      ],
+      "stepLines": [
+        "### For the cake",
+        "Mix.",
+        "### For the sauce",
+        "Whisk."
+      ],
+      "saved": "\n## Ingredients\n\n- 2 eggs\n- 1 cup cream\n\n\n## Directions\n\n### For the cake\n1. Mix.\n### For the sauce\n2. Whisk.\n"
+    },
+    {
+      "id": "name-further-down",
+      "markdown": "\n## Ingredients\n\n- 2 eggs\n### For the sauce\n- 1 cup cream\n\n\n## Directions\n\n1. Mix.\n2. Bake.\n### For the sauce\n3. Whisk.\n",
+      "recipe": true,
+      "ingredients": [
+        "2 eggs",
+        "1 cup cream"
+      ],
+      "ingredientNames": [
+        {
+          "before": 1,
+          "name": "For the sauce"
+        }
+      ],
+      "steps": [
+        "Mix.",
+        "Bake.",
+        "Whisk."
+      ],
+      "stepNames": [
+        {
+          "before": 2,
+          "name": "For the sauce"
+        }
+      ],
+      "ingredientLines": [
+        "2 eggs",
+        "### For the sauce",
+        "1 cup cream"
+      ],
+      "stepLines": [
+        "Mix.",
+        "Bake.",
+        "### For the sauce",
+        "Whisk."
+      ],
+      "saved": "\n## Ingredients\n\n- 2 eggs\n### For the sauce\n- 1 cup cream\n\n\n## Directions\n\n1. Mix.\n2. Bake.\n### For the sauce\n3. Whisk.\n"
+    },
+    {
+      "id": "names-that-start-with-section-names",
+      "markdown": "\n## Ingredients\n\n- 2 plums\n### Ingredients for the sauce\n- 1 cup milk\n\n\n## Directions\n\n1. Stir.\n### Directions for the sauce\n2. Pour.\n",
+      "recipe": true,
+      "ingredients": [
+        "2 plums",
+        "1 cup milk"
+      ],
+      "ingredientNames": [
+        {
+          "before": 1,
+          "name": "Ingredients for the sauce"
+        }
+      ],
+      "steps": [
+        "Stir.",
+        "Pour."
+      ],
+      "stepNames": [
+        {
+          "before": 1,
+          "name": "Directions for the sauce"
+        }
+      ],
+      "ingredientLines": [
+        "2 plums",
+        "### Ingredients for the sauce",
+        "1 cup milk"
+      ],
+      "stepLines": [
+        "Stir.",
+        "### Directions for the sauce",
+        "Pour."
+      ],
+      "saved": "\n## Ingredients\n\n- 2 plums\n### Ingredients for the sauce\n- 1 cup milk\n\n\n## Directions\n\n1. Stir.\n### Directions for the sauce\n2. Pour.\n"
+    },
+    {
+      "id": "names-that-are-section-names",
+      "markdown": "\n## Ingredients\n\n- 2 plums\n### Details\n- 1 cup milk\n\n\n## Directions\n\n1. Boil.\n### Ingredients\n2. Peel.\n",
+      "recipe": true,
+      "ingredients": [
+        "2 plums",
+        "1 cup milk"
+      ],
+      "ingredientNames": [
+        {
+          "before": 1,
+          "name": "Details"
+        }
+      ],
+      "steps": [
+        "Boil.",
+        "Peel."
+      ],
+      "stepNames": [
+        {
+          "before": 1,
+          "name": "Ingredients"
+        }
+      ],
+      "ingredientLines": [
+        "2 plums",
+        "### Details",
+        "1 cup milk"
+      ],
+      "stepLines": [
+        "Boil.",
+        "### Ingredients",
+        "Peel."
+      ],
+      "saved": "\n## Ingredients\n\n- 2 plums\n### Details\n- 1 cup milk\n\n\n## Directions\n\n1. Boil.\n### Ingredients\n2. Peel.\n"
+    },
+    {
+      "id": "smaller-names",
+      "markdown": "\n## Ingredients\n\n- 1 egg\n#### Sauce\n- milk\n\n\n## Directions\n\n1. Mix.\n###### Sauce\n2. Warm.\n",
+      "recipe": true,
+      "ingredients": [
+        "1 egg",
+        "milk"
+      ],
+      "ingredientNames": [
+        {
+          "before": 1,
+          "name": "Sauce"
+        }
+      ],
+      "steps": [
+        "Mix.",
+        "Warm."
+      ],
+      "stepNames": [
+        {
+          "before": 1,
+          "name": "Sauce"
+        }
+      ],
+      "ingredientLines": [
+        "1 egg",
+        "#### Sauce",
+        "milk"
+      ],
+      "stepLines": [
+        "Mix.",
+        "###### Sauce",
+        "Warm."
+      ],
+      "saved": "\n## Ingredients\n\n- 1 egg\n#### Sauce\n- milk\n\n\n## Directions\n\n1. Mix.\n###### Sauce\n2. Warm.\n"
+    },
+    {
+      "id": "number-sign-in-items",
+      "markdown": "\n## Ingredients\n\n- #10 can of plums\n- 1 cup #00 flour\n- 1 #10 can tomatoes\n\n\n## Directions\n\n1. #1 is first.\n2. Coil fold #1: rest.\n3. Coil fold # 2: rest.\n4. #3 is the last fold.\n",
+      "recipe": true,
+      "ingredients": [
+        "#10 can of plums",
+        "1 cup #00 flour",
+        "1 #10 can tomatoes"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "#1 is first.",
+        "Coil fold #1: rest.",
+        "Coil fold # 2: rest.",
+        "#3 is the last fold."
+      ],
+      "stepNames": [],
+      "ingredientLines": [
+        "#10 can of plums",
+        "1 cup #00 flour",
+        "1 #10 can tomatoes"
+      ],
+      "stepLines": [
+        "#1 is first.",
+        "Coil fold #1: rest.",
+        "Coil fold # 2: rest.",
+        "#3 is the last fold."
+      ],
+      "saved": "\n## Ingredients\n\n- #10 can of plums\n- 1 cup #00 flour\n- 1 #10 can tomatoes\n\n\n## Directions\n\n1. #1 is first.\n2. Coil fold #1: rest.\n3. Coil fold # 2: rest.\n4. #3 is the last fold.\n"
+    },
+    {
+      "id": "number-sign-without-bullet",
+      "markdown": "\n## Ingredients\n\n- 2 eggs\n#8 shrimp\n\n\n## Directions\n\n1. Use pan #2.\n2. #3 is last.\n#4 Eat.\n",
+      "recipe": true,
+      "ingredients": [
+        "2 eggs",
+        "#8 shrimp"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "Use pan #2.",
+        "#3 is last.",
+        "#4 Eat."
+      ],
+      "stepNames": [],
+      "ingredientLines": [
+        "2 eggs",
+        "#8 shrimp"
+      ],
+      "stepLines": [
+        "Use pan #2.",
+        "#3 is last.",
+        "#4 Eat."
+      ],
+      "saved": "\n## Ingredients\n\n- 2 eggs\n- #8 shrimp\n\n\n## Directions\n\n1. Use pan #2.\n2. #3 is last.\n3. #4 Eat.\n"
+    },
+    {
+      "id": "other-number-sign-lines",
+      "markdown": "\n## Ingredients\n\n- 1 egg\n#yum\n\n\n## Directions\n\n1. Eat.\n# Note\n2. Rest.\n",
+      "recipe": true,
+      "ingredients": [
+        "1 egg"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "Eat.",
+        "# Note",
+        "Rest."
+      ],
+      "stepNames": [],
+      "ingredientLines": [
+        "1 egg",
+        "#yum"
+      ],
+      "stepLines": [
+        "Eat.",
+        "# Note",
+        "Rest."
+      ],
+      "saved": "\n## Ingredients\n\n- 1 egg\n- #yum\n\n\n## Directions\n\n1. Eat.\n2. # Note\n3. Rest.\n"
+    },
+    {
+      "id": "no-space-is-no-name",
+      "markdown": "\n## Ingredients\n\n- 1 egg\n\n\n## Directions\n\n###Cake\n1. Mix.\n",
+      "recipe": true,
+      "ingredients": [
+        "1 egg"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "###Cake",
+        "Mix."
+      ],
+      "stepNames": [],
+      "ingredientLines": [
+        "1 egg"
+      ],
+      "stepLines": [
+        "###Cake",
+        "Mix."
+      ],
+      "saved": "\n## Ingredients\n\n- 1 egg\n\n\n## Directions\n\n1. ###Cake\n2. Mix.\n"
+    },
+    {
+      "id": "heading-with-no-steps-is-a-step",
+      "markdown": "\n## Ingredients\n\n- 1 egg\n\n\n## Directions\n\n1. Mix.\n### Bake it\n#### Sauce\n2. Whisk.\n### Enjoy!\n",
+      "recipe": true,
+      "ingredients": [
+        "1 egg"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "Mix.",
+        "Bake it",
+        "Whisk.",
+        "Enjoy!"
+      ],
+      "stepNames": [
+        {
+          "before": 2,
+          "name": "Sauce"
+        }
+      ],
+      "ingredientLines": [
+        "1 egg"
+      ],
+      "stepLines": [
+        "Mix.",
+        "### Bake it",
+        "#### Sauce",
+        "Whisk.",
+        "### Enjoy!"
+      ],
+      "saved": "\n## Ingredients\n\n- 1 egg\n\n\n## Directions\n\n1. Mix.\n### Bake it\n#### Sauce\n2. Whisk.\n### Enjoy!\n"
+    },
+    {
+      "id": "every-step-a-heading",
+      "markdown": "\n## Ingredients\n\n- 1 egg\n\n\n## Directions\n\n### Mix.\n### Bake.\n",
+      "recipe": true,
+      "ingredients": [
+        "1 egg"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "Mix.",
+        "Bake."
+      ],
+      "stepNames": [],
+      "ingredientLines": [
+        "1 egg"
+      ],
+      "stepLines": [
+        "### Mix.",
+        "### Bake."
+      ],
+      "saved": "\n## Ingredients\n\n- 1 egg\n\n\n## Directions\n\n### Mix.\n### Bake.\n"
+    },
+    {
+      "id": "numbers-start-again",
+      "markdown": "\n## Ingredients\n\n- 1 egg\n\n\n## Directions\n\n### Cake\n1. Mix.\n2. Bake.\n### Sauce\n1. Whisk.\n",
+      "recipe": true,
+      "ingredients": [
+        "1 egg"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "Mix.",
+        "Bake.",
+        "Whisk."
+      ],
+      "stepNames": [
+        {
+          "before": 0,
+          "name": "Cake"
+        },
+        {
+          "before": 2,
+          "name": "Sauce"
+        }
+      ],
+      "ingredientLines": [
+        "1 egg"
+      ],
+      "stepLines": [
+        "### Cake",
+        "Mix.",
+        "Bake.",
+        "### Sauce",
+        "Whisk."
+      ],
+      "saved": "\n## Ingredients\n\n- 1 egg\n\n\n## Directions\n\n### Cake\n1. Mix.\n2. Bake.\n### Sauce\n3. Whisk.\n"
+    },
+    {
+      "id": "short-line-after-a-number-sign",
+      "markdown": "\n## Ingredients\n\n- egg\n\n\n## Directions\n\n1. Fold #1.\nRest it.\n2. Bake.\n",
+      "recipe": true,
+      "ingredients": [
+        "egg"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "Fold #1.",
+        "Rest it.",
+        "Bake."
+      ],
+      "stepNames": [],
+      "ingredientLines": [
+        "egg"
+      ],
+      "stepLines": [
+        "Fold #1.",
+        "Rest it.",
+        "Bake."
+      ],
+      "saved": "\n## Ingredients\n\n- egg\n\n\n## Directions\n\n1. Fold #1.\n2. Rest it.\n3. Bake.\n"
+    },
+    {
+      "id": "two-number-signs-inside-a-step",
+      "markdown": "\n## Ingredients\n\n- egg\n\n\n## Directions\n\n1. Press ## Start\n2. Bake.\n",
+      "recipe": true,
+      "ingredients": [
+        "egg"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "Press ## Start",
+        "Bake."
+      ],
+      "stepNames": [],
+      "ingredientLines": [
+        "egg"
+      ],
+      "stepLines": [
+        "Press ## Start",
+        "Bake."
+      ],
+      "saved": "\n## Ingredients\n\n- egg\n\n\n## Directions\n\n1. Press ## Start\n2. Bake.\n"
+    },
+    {
+      "id": "unknown-section-ends-the-steps",
+      "markdown": "## Ingredients\n- egg\n## Directions\n1. Boil.\n## 🍽 Closing\nEnjoy.\n## Notes (mine)\n1. No step.\n",
+      "recipe": true,
+      "ingredients": [
+        "egg"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "Boil."
+      ],
+      "stepNames": [],
+      "ingredientLines": [
+        "egg"
+      ],
+      "stepLines": [
+        "Boil."
+      ],
+      "saved": "\n## Ingredients\n\n- egg\n\n\n## Directions\n\n1. Boil.\n\n## 🍽 Closing\nEnjoy.\n\n## Notes (mine)\n1. No step.\n"
+    },
+    {
+      "id": "heading-inside-the-notes",
+      "markdown": "## Chef's notes\nTips.\n### Ingredients for later\n- buy fresh\n\n## Ingredients\n- egg\n\n## Directions\n1. Boil.\n",
+      "recipe": true,
+      "ingredients": [
+        "egg"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "Boil."
+      ],
+      "stepNames": [],
+      "ingredientLines": [
+        "egg"
+      ],
+      "stepLines": [
+        "Boil."
+      ],
+      "saved": "\n## Chef's notes\n\nTips.\n### Ingredients for later\n- buy fresh\n\n## Ingredients\n\n- egg\n\n\n## Directions\n\n1. Boil.\n"
+    },
+    {
+      "id": "own-heading-in-empty-notes",
+      "markdown": "\n## Chef's notes\n\n## Topping (warm)\n1. Melt the butter.\n\n## Ingredients\n\n- egg\n\n\n## Directions\n\n1. Boil.\n\n\n## Additional Resources\n\n## More of my recipes\nSoup.\n\n",
+      "recipe": true,
+      "ingredients": [
+        "egg"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "Boil."
+      ],
+      "stepNames": [],
+      "ingredientLines": [
+        "egg"
+      ],
+      "stepLines": [
+        "Boil."
+      ],
+      "saved": "\n## Chef's notes\n\n## Topping (warm)\n1. Melt the butter.\n\n## Ingredients\n\n- egg\n\n\n## Directions\n\n1. Boil.\n\n\n## Additional Resources\n\n## More of my recipes\nSoup.\n\n"
+    },
+    {
+      "id": "empty-notes",
+      "markdown": "\n## Chef's notes\n\n## Ingredients\n\n- egg\n\n\n## Directions\n\n1. Boil.\n",
+      "recipe": true,
+      "ingredients": [
+        "egg"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "Boil."
+      ],
+      "stepNames": [],
+      "ingredientLines": [
+        "egg"
+      ],
+      "stepLines": [
+        "Boil."
+      ],
+      "saved": "\n## Ingredients\n\n- egg\n\n\n## Directions\n\n1. Boil.\n"
+    },
+    {
+      "id": "smaller-section-headings",
+      "markdown": "### Ingredients\n- egg\n\n### Directions\n1. Boil.\n2. Peel.\n",
+      "recipe": true,
+      "ingredients": [
+        "egg"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "Boil.",
+        "Peel."
+      ],
+      "stepNames": [],
+      "ingredientLines": [
+        "egg"
+      ],
+      "stepLines": [
+        "Boil.",
+        "Peel."
+      ],
+      "saved": "\n## Ingredients\n\n- egg\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n"
+    },
+    {
+      "id": "smaller-steps-heading-only",
+      "markdown": "## Ingredients\n- egg\n\n### Directions\n1. Boil.\n",
+      "recipe": true,
+      "ingredients": [
+        "egg"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "Boil."
+      ],
+      "stepNames": [],
+      "ingredientLines": [
+        "egg"
+      ],
+      "stepLines": [
+        "Boil."
+      ],
+      "saved": "\n## Ingredients\n\n- egg\n\n\n## Directions\n\n1. Boil.\n"
+    },
+    {
+      "id": "indented-headings",
+      "markdown": "  ## Ingredients\n- egg\n\n    ## Directions\n1. Boil.\n",
+      "recipe": true,
+      "ingredients": [
+        "egg"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "Boil."
+      ],
+      "stepNames": [],
+      "ingredientLines": [
+        "egg"
+      ],
+      "stepLines": [
+        "Boil."
+      ],
+      "saved": "\n## Ingredients\n\n- egg\n\n\n## Directions\n\n1. Boil.\n"
+    },
+    {
+      "id": "windows-line-ends",
+      "markdown": "## Ingredients\r\n- egg\r\n### Sauce\r\n- milk\r\n\r\n## Directions\r\n1. Boil.\r\n### Sauce\r\n2. Warm.\r\n",
+      "recipe": true,
+      "ingredients": [
+        "egg",
+        "milk"
+      ],
+      "ingredientNames": [
+        {
+          "before": 1,
+          "name": "Sauce"
+        }
+      ],
+      "steps": [
+        "Boil.",
+        "Warm."
+      ],
+      "stepNames": [
+        {
+          "before": 1,
+          "name": "Sauce"
+        }
+      ],
+      "ingredientLines": [
+        "egg",
+        "### Sauce",
+        "milk"
+      ],
+      "stepLines": [
+        "Boil.",
+        "### Sauce",
+        "Warm."
+      ],
+      "saved": "\n## Ingredients\n\n- egg\n### Sauce\n- milk\n\n\n## Directions\n\n1. Boil.\n### Sauce\n2. Warm.\n"
+    },
+    {
+      "id": "ingredients-last",
+      "markdown": "## Directions\n1. Boil.\n\n## Ingredients\n- egg\n- salt",
+      "recipe": true,
+      "ingredients": [
+        "egg",
+        "salt"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "Boil."
+      ],
+      "stepNames": [],
+      "ingredientLines": [
+        "egg",
+        "salt"
+      ],
+      "stepLines": [
+        "Boil."
+      ],
+      "saved": "\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n"
+    },
+    {
+      "id": "no-number-sign",
+      "markdown": "\n## Ingredients\n\n- 2 cups flour\n- 1 egg\n\n\n## Directions\n\n1. Mix the flour and egg.\n2. Bake.\n",
+      "recipe": true,
+      "ingredients": [
+        "2 cups flour",
+        "1 egg"
+      ],
+      "ingredientNames": [],
+      "steps": [
+        "Mix the flour and egg.",
+        "Bake."
+      ],
+      "stepNames": [],
+      "ingredientLines": [
+        "2 cups flour",
+        "1 egg"
+      ],
+      "stepLines": [
+        "Mix the flour and egg.",
+        "Bake."
+      ],
+      "saved": "\n## Ingredients\n\n- 2 cups flour\n- 1 egg\n\n\n## Directions\n\n1. Mix the flour and egg.\n2. Bake.\n"
+    },
+    {
+      "id": "refused-loose-text",
+      "markdown": "\n## Ingredients\n\n- egg\n\n\n## Directions\n\n1. Boil.\nThen rest.\n",
+      "recipe": false
+    },
+    {
+      "id": "refused-wrong-number",
+      "markdown": "\n## Ingredients\n\n- egg\n\n\n## Directions\n\n1. Boil.\n3. Peel.\n",
+      "recipe": false
+    },
+    {
+      "id": "refused-loose-text-before-a-name",
+      "markdown": "\n## Ingredients\n\n- egg\n\n\n## Directions\n\nFirst this.\n### Sauce\n1. Boil.\n",
+      "recipe": false
+    },
+    {
+      "id": "refused-names-but-no-ingredient",
+      "markdown": "\n## Ingredients\n\n### Sauce\n\n\n## Directions\n\n1. Boil.\n",
+      "recipe": false
+    },
+    {
+      "id": "refused-article",
+      "markdown": "# Why\n\nAn article.\n\n## Why\nBecause.\n\n### Ingredients\nNone.\n",
+      "recipe": false
+    }
+  ],
+  "edits": [
+    {
+      "id": "every-kind",
+      "markdown": "# Cake\n\nA line first.\n\n## Details\n\n- ⏲️ Prep time: 5 min\n- 🍳 Cook time: 10 min\n- ⏱️ Total time: $& 15 min\n- 🍽️ Servings: 4\n\n## Storage\n\nTwo days.\n\n## Ingredients\n\n- egg\n- salt\n\n## Equipment\n\n- pan\n\n## Directions\n\n1. Boil.\n2. Peel.\n\n## Notes\n\nFirst line.\n\n  - kept *as is*\n1) odd\n\n## Wine\n\nRed.\n\n## Additional Resources\n\nhttps://example.com\n",
+      "saved": "\n# Cake\n\nA line first.\n\n## Details\n\n- ⏲️ Prep time: 5 min\n- 🍳 Cook time: 10 min\n- ⏱️ Total time: $& 15 min\n- 🍽️ Servings: 4\n\n## Storage\n\nTwo days.\n\n## Ingredients\n\n- egg\n- salt\n\n## Equipment\n\n- pan\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n\n## Notes\n\nFirst line.\n\n  - kept *as is*\n1) odd\n\n## Wine\n\nRed.\n\n\n## Additional Resources\n\nhttps://example.com\n\n",
+      "changed": "\n# Cake\n\nA line first.\n\n## Details\n\n- 🍳 Cook time: 10 min\n- ⏱️ Total time: $& 15 min\n- 🍽️ Servings: 4\n\n## Storage\n\nTwo days.\n\n## Ingredients\n\n- rice\n- salt\n\n## Equipment\n\n- pan\n\n\n## Directions\n\n1. Wash.\n2. Peel.\n\n## Notes\n\nFirst line.\n\n  - kept *as is*\n1) odd\n\n## Wine\n\nRed.\n\n\n## Additional Resources\n\nhttps://example.com\n\n"
+    },
+    {
+      "id": "before-the-first-heading",
+      "markdown": "Grandma's.\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n",
+      "saved": "\nGrandma's.\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n",
+      "changed": "\nGrandma's.\n\n## Ingredients\n\n- rice\n- salt\n\n\n## Directions\n\n1. Wash.\n2. Peel.\n"
+    },
+    {
+      "id": "total-time",
+      "markdown": "\n## Details\n\n- ⏲️ Prep time: 5 min\n- ⏱️ Total time: 1 hour\n- 🍽️ Servings: 4\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n",
+      "saved": "\n## Details\n\n- ⏲️ Prep time: 5 min\n- ⏱️ Total time: 1 hour\n- 🍽️ Servings: 4\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n",
+      "changed": "\n## Details\n\n- ⏱️ Total time: 1 hour\n- 🍽️ Servings: 4\n\n## Ingredients\n\n- rice\n- salt\n\n\n## Directions\n\n1. Wash.\n2. Peel.\n"
+    },
+    {
+      "id": "details-without-our-lines",
+      "markdown": "\n## Details\n\n- Yield: 2 cups\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n",
+      "saved": "\n## Details\n\n- Yield: 2 cups\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n",
+      "changed": "\n## Details\n\n- Yield: 2 cups\n\n## Ingredients\n\n- rice\n- salt\n\n\n## Directions\n\n1. Wash.\n2. Peel.\n"
+    },
+    {
+      "id": "empty-cook-time-and-two-servings",
+      "markdown": "\n## Details\n\n- 🍳 Cook time:\n- 🍽️ Servings: 4\n- 🍽️ Servings: 6 small\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n",
+      "saved": "\n## Details\n\n- 🍳 Cook time: - 🍽️ Servings: 4\n- 🍽️ Servings: 6 small\n- 🍽️ Servings: 4\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n",
+      "changed": "\n## Details\n\n- 🍳 Cook time: - 🍽️ Servings: 4\n- 🍽️ Servings: 6 small\n- 🍽️ Servings: 4\n\n## Ingredients\n\n- rice\n- salt\n\n\n## Directions\n\n1. Wash.\n2. Peel.\n"
+    },
+    {
+      "id": "prep-time-only",
+      "markdown": "\n## Details\n\n- ⏲️ Prep time: 5 min\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n",
+      "saved": "\n## Details\n\n- ⏲️ Prep time: 5 min\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n",
+      "changed": "\n## Ingredients\n\n- rice\n- salt\n\n\n## Directions\n\n1. Wash.\n2. Peel.\n"
+    },
+    {
+      "id": "details-with-loose-text",
+      "markdown": "## Details\n\nOverview.\n\n* ⏲️ Prep time: 5 min\nServes many.\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n\n## Details for two\n\n- half\n",
+      "saved": "\n## Details\n\n- ⏲️ Prep time: 5 min\nOverview.\n\nServes many.\n\n### Details for two\n\n- half\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n",
+      "changed": "\n## Details\n\nOverview.\n\nServes many.\n\n### Details for two\n\n- half\n\n## Ingredients\n\n- rice\n- salt\n\n\n## Directions\n\n1. Wash.\n2. Peel.\n"
+    },
+    {
+      "id": "own-headings-in-the-free-text",
+      "markdown": "\n## Chef's notes\n\nTip.\n\n## Topping\nButter.\n\n## Wine\n\nRed.\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n\n\n## Additional Resources\n\nLink.\n\n## More\n\nSoup.\n\n",
+      "saved": "\n## Chef's notes\n\nTip.\n\n## Topping\nButter.\n\n## Wine\n\nRed.\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n\n\n## Additional Resources\n\nLink.\n\n## More\n\nSoup.\n\n",
+      "changed": "\n## Chef's notes\n\nTip.\n\n## Topping\nButter.\n\n## Wine\n\nRed.\n\n## Ingredients\n\n- rice\n- salt\n\n\n## Directions\n\n1. Wash.\n2. Peel.\n\n\n## Additional Resources\n\nLink.\n\n## More\n\nSoup.\n\n"
+    },
+    {
+      "id": "optional-in-the-notes-heading",
+      "markdown": "\n## Chef's notes (optional)\n\nTip.\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n",
+      "saved": "\n## Chef's notes\n\nTip.\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n",
+      "changed": "\n## Chef's notes\n\nTip.\n\n## Ingredients\n\n- rice\n- salt\n\n\n## Directions\n\n1. Wash.\n2. Peel.\n"
+    },
+    {
+      "id": "longer-headings",
+      "markdown": "\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n\n## Ingredients for the sauce\n- milk\n\n## Directions for the sauce\n1. Whisk.\n",
+      "saved": "\n## Ingredients\n\n- egg\n- salt\n### Ingredients for the sauce\n- milk\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n### Directions for the sauce\n3. Whisk.\n",
+      "changed": "\n## Ingredients\n\n- rice\n- salt\n### Ingredients for the sauce\n- milk\n\n\n## Directions\n\n1. Wash.\n2. Peel.\n### Directions for the sauce\n3. Whisk.\n"
+    },
+    {
+      "id": "only-longer-headings",
+      "markdown": "## Ingredients for the cake\n- egg\n\n## Directions for the cake\n1. Boil.\n",
+      "saved": "\n## Ingredients\n\n### Ingredients for the cake\n- egg\n\n\n## Directions\n\n### Directions for the cake\n1. Boil.\n",
+      "changed": "\n## Ingredients\n\n- rice\n- egg\n\n\n## Directions\n\n1. Wash.\n2. Boil.\n"
+    },
+    {
+      "id": "repeated-headings",
+      "markdown": "\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n\n## Ingredients\n- milk\n\n## Directions\n1. Whisk.\n",
+      "saved": "\n## Ingredients\n\n- egg\n- salt\n- milk\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n3. Whisk.\n",
+      "changed": "\n## Ingredients\n\n- rice\n- salt\n- milk\n\n\n## Directions\n\n1. Wash.\n2. Peel.\n3. Whisk.\n"
+    },
+    {
+      "id": "short-step-under-a-second-lowercase-heading",
+      "markdown": "\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n\n## directions\nStir.\n",
+      "saved": "\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Stir.\n",
+      "changed": "\n## Ingredients\n\n- rice\n- salt\n\n\n## Directions\n\n1. Wash.\n2. Stir.\n"
+    },
+    {
+      "id": "notes-twice",
+      "markdown": "## Chef's notes\nOne.\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n\n## Chef's notes\nTwo.\n",
+      "saved": "\n## Chef's notes\n\nOne.\n\nTwo.\n\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n",
+      "changed": "\n## Chef's notes\n\nOne.\n\nTwo.\n\n## Ingredients\n\n- rice\n- salt\n\n\n## Directions\n\n1. Wash.\n2. Peel.\n"
+    },
+    {
+      "id": "unknown-section-at-the-end",
+      "markdown": "\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n\n## Notes\n\nKeeps two days.",
+      "saved": "\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n\n## Notes\n\nKeeps two days.\n",
+      "changed": "\n## Ingredients\n\n- rice\n- salt\n\n\n## Directions\n\n1. Wash.\n2. Peel.\n\n## Notes\n\nKeeps two days.\n"
+    },
+    {
+      "id": "windows-line-ends",
+      "markdown": "# Cake\r\n\r\n## Details\r\n- ⏲️ Prep time: 5 min\r\n- Yield: 2\r\n\r\n## Ingredients\r\n- egg\r\n\r\n## Directions\r\n1. Boil.\r\n\r\n## Notes\r\nOne.\r\nTwo.\r\n",
+      "saved": "\n# Cake\n\n## Details\n\n- ⏲️ Prep time: 5 min\n- Yield: 2\n\n## Ingredients\n\n- egg\n\n\n## Directions\n\n1. Boil.\n\n## Notes\r\nOne.\r\nTwo.\n",
+      "changed": "\n# Cake\n\n## Details\n\n- Yield: 2\n\n## Ingredients\n\n- rice\n\n\n## Directions\n\n1. Wash.\n\n## Notes\r\nOne.\r\nTwo.\n"
+    },
+    {
+      "id": "nothing-extra",
+      "markdown": "\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n",
+      "saved": "\n## Ingredients\n\n- egg\n- salt\n\n\n## Directions\n\n1. Boil.\n2. Peel.\n",
+      "changed": "\n## Ingredients\n\n- rice\n- salt\n\n\n## Directions\n\n1. Wash.\n2. Peel.\n"
+    }
+  ]
+}

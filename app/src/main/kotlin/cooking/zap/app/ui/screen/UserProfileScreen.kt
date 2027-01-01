@@ -50,8 +50,13 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Close
+import cooking.zap.app.report.withoutReported
+import cooking.zap.app.ui.component.ReportedNotice
+import cooking.zap.app.ui.component.LocalReporter
+import cooking.zap.app.report.isIn
 import cooking.zap.app.nostr.Nip30
 import cooking.zap.app.nostr.toNpub
+import cooking.zap.app.ui.component.MemberBadgeIcon
 import cooking.zap.app.ui.component.Nip05Badge
 import cooking.zap.app.ui.component.RichContent
 import cooking.zap.app.ui.component.parseImetaTags
@@ -111,6 +116,8 @@ import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.ContactRepository
 import cooking.zap.app.repo.EventRepository
+import cooking.zap.app.repo.MemberBadge
+import cooking.zap.app.repo.MemberBadgeRepository
 import cooking.zap.app.repo.Nip05Repository
 import cooking.zap.app.repo.Nip05Status
 import cooking.zap.app.repo.RelayInfoRepository
@@ -138,15 +145,16 @@ import android.widget.Toast
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 
 import kotlinx.serialization.json.put
 import cooking.zap.app.nostr.RecipeParser
+import cooking.zap.app.viewmodel.ZapFailure
 
 private sealed class ProfileZapStatus {
     object Idle : ProfileZapStatus()
     data class InProgress(val msats: Long) : ProfileZapStatus()
     data class Success(val sats: Long) : ProfileZapStatus()
-    data class Failure(val message: String) : ProfileZapStatus()
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -175,7 +183,7 @@ fun UserProfileScreen(
     isWalletConnected: Boolean = false,
     onWallet: () -> Unit = {},
     zapSuccess: SharedFlow<String>? = null,
-    zapError: SharedFlow<String>? = null,
+    zapFailures: StateFlow<List<ZapFailure>>? = null,
     zapInProgressIds: Set<String> = emptySet(),
     canPrivateZap: Boolean = false,
     fetchDmRelays: (suspend (String) -> Boolean)? = null,
@@ -186,6 +194,7 @@ fun UserProfileScreen(
     profilePubkey: String = "",
     relayInfoRepo: RelayInfoRepository? = null,
     nip05Repo: Nip05Repository? = null,
+    memberBadgeRepo: MemberBadgeRepository? = null,
     listedIds: Set<String> = emptySet(),
     pinnedIds: Set<String> = emptySet(),
     onTogglePin: (String) -> Unit = {},
@@ -264,9 +273,11 @@ fun UserProfileScreen(
     val relaySourceVersion by eventRepo?.relaySourceVersion?.collectAsState() ?: remember { mutableIntStateOf(0) }
     val pollVoteVersion by eventRepo?.pollVoteVersion?.collectAsState() ?: remember { mutableIntStateOf(0) }
 
+    val memberBadges by memberBadgeRepo?.badges?.collectAsState() ?: remember { mutableStateOf(emptyMap<String, MemberBadge>()) }
+    LaunchedEffect(profilePubkey) { memberBadgeRepo?.look(profilePubkey) }
+
     var zapTargetEvent by remember { mutableStateOf<NostrEvent?>(null) }
     var zapAnimatingIds by remember { mutableStateOf(emptySet<String>()) }
-    var zapErrorMessage by remember { mutableStateOf<String?>(null) }
 
     var showProfileZapSheet by remember { mutableStateOf(false) }
     var profileZapSheetInitialTab by remember { mutableStateOf(cooking.zap.app.ui.component.ProfileZapTab.ZAP) }
@@ -286,11 +297,10 @@ fun UserProfileScreen(
     }
 
     LaunchedEffect(Unit) {
-        zapError?.collect { error ->
-            if (profileZapStatus is ProfileZapStatus.InProgress) {
-                profileZapStatus = ProfileZapStatus.Failure(error)
-            } else {
-                zapErrorMessage = error
+        // ZapFailureDialog says what went wrong. Here only "Sending zap..." has to go.
+        zapFailures?.collect { failures ->
+            if (profileZapStatus is ProfileZapStatus.InProgress && failures.any { it.id == profilePubkey }) {
+                profileZapStatus = ProfileZapStatus.Idle
             }
         }
     }
@@ -313,7 +323,8 @@ fun UserProfileScreen(
                 onZap(event, amountMsats, message, isAnonymous, isPrivate)
             },
             onGoToWallet = onWallet,
-            canPrivateZap = resolvedCanPrivateZap
+            canPrivateZap = resolvedCanPrivateZap,
+            forcePrivate = zapTargetEvent?.let { eventRepo?.isPrivate(it) } == true
         )
     }
 
@@ -361,27 +372,6 @@ fun UserProfileScreen(
                 }
             )
         }
-        is ProfileZapStatus.Failure -> {
-            AlertDialog(
-                onDismissRequest = { profileZapStatus = ProfileZapStatus.Idle },
-                title = { Text(stringResource(R.string.zap_failed)) },
-                text = { Text(s.message) },
-                confirmButton = {
-                    TextButton(onClick = { profileZapStatus = ProfileZapStatus.Idle }) { Text(stringResource(R.string.btn_ok)) }
-                }
-            )
-        }
-    }
-
-    if (zapErrorMessage != null) {
-        AlertDialog(
-            onDismissRequest = { zapErrorMessage = null },
-            title = { Text(stringResource(R.string.zap_failed)) },
-            text = { Text(zapErrorMessage ?: "") },
-            confirmButton = {
-                TextButton(onClick = { zapErrorMessage = null }) { Text(stringResource(R.string.btn_ok)) }
-            }
-        )
     }
 
     var showQrDialog by remember { mutableStateOf(false) }
@@ -548,6 +538,10 @@ fun UserProfileScreen(
                                     }
                                 )
                             }
+                            cooking.zap.app.ui.component.ReportMenuItem(
+                                cooking.zap.app.report.ReportTarget(pubkey = profilePubkey),
+                                closeMenu = { menuExpanded = false }
+                            )
                         }
                     }
                 },
@@ -559,23 +553,11 @@ fun UserProfileScreen(
             )
         }
     ) { padding ->
-        val galleryPosts by viewModel.galleryPosts.collectAsState()
-        val mediaItems = remember(rootNotes.size, replies.size, selectedTabId) {
-            if (selectedTabId != 3) emptyList()
-            else (rootNotes + replies)
-                .sortedByDescending { it.created_at }
-                .flatMap { event ->
-                    val imeta = parseImetaTags(event.tags)
-                    parseContent(event.content, imetaMap = imeta).mapNotNull { segment ->
-                        when (segment) {
-                            is ContentSegment.ImageSegment -> MediaItem(segment.meta.url, MediaType.IMAGE, segment.meta.alt)
-                            is ContentSegment.VideoSegment -> MediaItem(segment.meta.url, MediaType.VIDEO, segment.meta.alt)
-                            is ContentSegment.UnknownMediaSegment -> MediaItem(segment.meta.url, MediaType.IMAGE, segment.meta.alt)
-                            else -> null
-                        }
-                    }
-                }
-                .distinctBy { it.url }
+        val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+        val allGalleryPosts by viewModel.galleryPosts.collectAsState()
+        val galleryPosts = remember(allGalleryPosts, hiddenHere) { allGalleryPosts.withoutReported(hiddenHere) }
+        val mediaItems = remember(rootNotes.size, replies.size, selectedTabId, hiddenHere) {
+            if (selectedTabId != 3) emptyList() else profileMedia(rootNotes + replies, hiddenHere)
         }
 
         val listState = rememberLazyListState()
@@ -637,8 +619,9 @@ fun UserProfileScreen(
                     isOwnProfile = isOwnProfile,
                     isFollowing = isFollowing,
                     onEditProfile = onEditProfile,
-                    onToggleFollow = { viewModel.toggleFollow(contactRepo, relayPool, signer) },
+                    onToggleFollow = { viewModel.toggleFollow(contactRepo, signer) },
                     nip05Repo = nip05Repo,
+                    memberBadge = memberBadges[profilePubkey.lowercase()],
                     pubkey = profilePubkey,
                     eventRepo = eventRepo,
                     onNavigateToProfile = onNavigateToProfile,
@@ -1412,6 +1395,7 @@ private fun ProfileHeader(
     onEditProfile: () -> Unit,
     onToggleFollow: () -> Unit,
     nip05Repo: Nip05Repository? = null,
+    memberBadge: MemberBadge? = null,
     pubkey: String = "",
     eventRepo: EventRepository? = null,
     onNavigateToProfile: ((String) -> Unit)? = null,
@@ -1563,8 +1547,11 @@ private fun ProfileHeader(
             Text(
                 text = profile?.displayString ?: "",
                 style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurface,
+                // A long name wraps instead of pushing what follows off the screen.
+                modifier = Modifier.weight(1f, fill = false)
             )
+            memberBadge?.let { MemberBadgeIcon(it) }
             if (followsYou) {
                 Text(
                     text = stringResource(R.string.profile_follows_you),
@@ -2072,9 +2059,26 @@ internal fun profileGalleryTile(event: NostrEvent): ProfileGalleryTile {
     return ProfileGalleryTile(Nip68.parseImetaEntries(event).firstOrNull()?.url, isVideo = false)
 }
 
-private enum class MediaType { IMAGE, VIDEO }
+internal enum class MediaType { IMAGE, VIDEO }
 
-private data class MediaItem(val url: String, val type: MediaType, val alt: String? = null)
+internal data class MediaItem(val url: String, val type: MediaType, val alt: String? = null)
+
+/** The Media tab: every picture and video in [posts], newest first, but none from a reported post. */
+internal fun profileMedia(posts: List<NostrEvent>, hidden: Set<String>): List<MediaItem> =
+    posts.withoutReported(hidden)
+        .sortedByDescending { it.created_at }
+        .flatMap { event ->
+            val imeta = parseImetaTags(event.tags)
+            parseContent(event.content, imetaMap = imeta).mapNotNull { segment ->
+                when (segment) {
+                    is ContentSegment.ImageSegment -> MediaItem(segment.meta.url, MediaType.IMAGE, segment.meta.alt)
+                    is ContentSegment.VideoSegment -> MediaItem(segment.meta.url, MediaType.VIDEO, segment.meta.alt)
+                    is ContentSegment.UnknownMediaSegment -> MediaItem(segment.meta.url, MediaType.IMAGE, segment.meta.alt)
+                    else -> null
+                }
+            }
+        }
+        .distinctBy { it.url }
 
 @Composable
 private fun MediaGridRow(
@@ -2175,6 +2179,12 @@ private fun ProfileArticleCard(
     onArticleClick: ((Int, String, String) -> Unit)?,
     onProfileClick: ((String) -> Unit)?
 ) {
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    if (event.isIn(hiddenHere)) {
+        ReportedNotice()
+        return
+    }
+
     val title = remember(event) { event.tags.firstOrNull { it.size >= 2 && it[0] == "title" }?.get(1) }
     val summary = remember(event) { event.tags.firstOrNull { it.size >= 2 && it[0] == "summary" }?.get(1) }
     val image = remember(event) { event.tags.firstOrNull { it.size >= 2 && it[0] == "image" }?.get(1) }
