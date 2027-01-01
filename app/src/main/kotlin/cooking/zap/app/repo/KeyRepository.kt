@@ -49,12 +49,15 @@ class KeyRepository internal constructor(
     private val encPrefs: SharedPreferences,
     /** Names of the settings files on this phone, or null when they can't be listed. */
     private val savedFiles: () -> List<String>? = { emptyList() },
+    /** Different each time the app starts. */
+    private val appRun: String = APP_RUN,
+    private val now: () -> Long = System::currentTimeMillis,
     private val openPrefs: (String) -> SharedPreferences
 ) {
     constructor(context: Context) : this(
         openKeyStore(context),
         { java.io.File(context.applicationInfo.dataDir, "shared_prefs").list()?.toList() },
-        { name -> context.getSharedPreferences(name, Context.MODE_PRIVATE) }
+        openPrefs = { name -> context.getSharedPreferences(name, Context.MODE_PRIVATE) }
     )
 
     /** Whose settings [prefs] has. */
@@ -253,11 +256,21 @@ class KeyRepository internal constructor(
             .forgetSignUp()
             .putString(SIGN_UP_PUBKEY, keypair.pubkey.toHex())
             .putString(SIGN_UP_PREVIOUS, previous)
+            .putString(SIGN_UP_RUN, appRun)
+            .putLong(SIGN_UP_AT, now())
             .apply()
     }
 
-    /** This app generated the active key, so nothing was published with it before its sign-up. */
-    fun isFromSignUp(): Boolean = getPubkeyHex().let { it != null && encPrefs.getString(SIGN_UP_PUBKEY, null) == it }
+    /**
+     * Sign-up made the active key a moment ago, so the account surely has no profile, relay list
+     * or follows yet. Not so once the app has closed, or the step was left open for long: sign-up
+     * may have published them by then, or the cook may have taken the key to another app.
+     */
+    fun isJustMade(): Boolean {
+        val active = getPubkeyHex() ?: return false
+        if (encPrefs.getString(SIGN_UP_PUBKEY, null) != active || hasFinishedOnboarding(active)) return false
+        return encPrefs.getString(SIGN_UP_RUN, null) == appRun && now() - encPrefs.getLong(SIGN_UP_AT, 0L) in 0..JUST_NOW_MS
+    }
 
     /**
      * Keep the active key from now on, even if its onboarding is never finished. Called before
@@ -297,6 +310,7 @@ class KeyRepository internal constructor(
 
     private fun SharedPreferences.Editor.forgetSignUp(): SharedPreferences.Editor =
         remove(SIGN_UP_PUBKEY).remove(SIGN_UP_PREVIOUS).remove(SIGN_UP_KEPT)
+            .remove(SIGN_UP_RUN).remove(SIGN_UP_AT)
 
     fun updateAccountMetadata(pubkeyHex: String, displayName: String?, picture: String?) {
         val accounts = loadAccountList().toMutableList()
@@ -607,6 +621,13 @@ class KeyRepository internal constructor(
         /** A file an account leaves behind. Nothing deletes these when the account is removed. */
         private val ACCOUNT_FILE = Regex("(?:wisp_prefs|group_rooms)_([0-9a-f]{64})\\.xml")
         private const val SIGN_UP_KEPT = "sign_up_key_kept"
+        private const val SIGN_UP_RUN = "sign_up_app_run"
+        private const val SIGN_UP_AT = "sign_up_at"
+
+        private val APP_RUN = java.util.UUID.randomUUID().toString()
+
+        /** Long enough to back up a key and fill in a profile. */
+        private const val JUST_NOW_MS = 60 * 60 * 1000L
 
         private fun openKeyStore(context: Context): SharedPreferences = EncryptedSharedPreferences.create(
             context,

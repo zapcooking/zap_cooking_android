@@ -24,16 +24,15 @@ import cooking.zap.app.relay.PostRelays
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.relay.RelayProber
-import cooking.zap.app.nostr.Nip78
 import cooking.zap.app.nostr.RecipeDiscoveryHoldOut
 import cooking.zap.app.repo.BlossomRepository
 import cooking.zap.app.repo.ContactRepository
+import cooking.zap.app.repo.ExistingProfile
 import cooking.zap.app.repo.ExtendedNetworkRepository
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.KeyRepository
 import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.OwnLists
-import cooking.zap.app.repo.ProfileContent
 import cooking.zap.app.repo.SparkRepository
 import cooking.zap.app.repo.WalletMode
 import cooking.zap.app.repo.WalletModeRepository
@@ -282,8 +281,8 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
     ): Boolean {
         val s = signer ?: keyRepo.getKeypair()?.let { LocalSigner(it.privkey, it.pubkey) } ?: return false
         // Any other account that ends up here may have a relay list and a profile already.
-        val isNew = keyRepo.isFromSignUp()
-        if (isNew) ownLists.startedNew(s.pubkeyHex)
+        val existing = if (keyRepo.isJustMade()) null else ExistingProfile(ownLists, eventRepo, keyRepo, s)
+        if (existing == null) ownLists.startedNew(s.pubkeyHex)
         val discovered = _discoveredRelays.value ?: RelayConfig.DEFAULTS
         // Always include The Pantry (zap.cooking's members relay) in the new
         // account's NIP-65 list. Read+write so the user publishes to and reads
@@ -296,12 +295,22 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
 
         return try {
             _publishing.value = true
+            _error.value = null
 
             // From here on the account exists outside this phone (a lightning address, a relay
             // list, a profile), so Back must no longer remove its key.
             keyRepo.keepSignUpKey()
-            if (isNew) keyRepo.saveRelays(relays)
+            if (existing == null) keyRepo.saveRelays(relays)
             relayPool.updateRelays(relays)
+
+            val relayTags = Nip65.buildRelayTags(relays)
+            // Before the wallet registers anything.
+            val notLoaded = existing?.load(relayTags)
+            if (notLoaded != null) {
+                _error.value = notLoaded
+                _publishing.value = false
+                return false
+            }
 
             // Wait for Spark wallet and register lightning address
             var lightningAddress: String? = null
@@ -312,7 +321,14 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                         sparkRepo.isConnected.first { it }
                     }
                     if (connected != null) {
+                        // One the wallet already has may be the cook's own choice, and a new one would
+                        // replace it. When the wallet can't say, none is registered.
+                        val known = if (existing == null) Result.success(null) else sparkRepo.readLightningAddress()
+                        // The profile keeps the address it has, which may be from another wallet.
+                        val addressStays = existing?.hasLightningAddress() == true
+                        if (!addressStays) lightningAddress = known.getOrNull()
                         for (attempt in 1..3) {
+                            if (addressStays || known.isFailure || lightningAddress != null) break
                             val username = generateUsername()
                             val available = sparkRepo.checkLightningAddressAvailable(username)
                                 .getOrNull() ?: false
@@ -327,7 +343,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                         // The wallet calls above return failures instead of throwing, so check
                         // here: after Back, walletModeRepo belongs to another account.
                         currentCoroutineContext().ensureActive()
-                        walletModeRepo?.setMode(WalletMode.SPARK)
+                        if (existing == null || walletModeRepo?.getMode() == WalletMode.NONE) walletModeRepo?.setMode(WalletMode.SPARK)
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -338,22 +354,12 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
 
             _phase.value = OnboardingPhase.BROADCASTING
 
-            val relayTags = Nip65.buildRelayTags(relays)
-            if (!isNew) {
-                val known = ownLists.edit(s, 10002, alsoTo = RelayConfig.DEFAULT_INDEXER_RELAYS, quiet = true) {
-                    // Theirs stays.
-                    if (keyRepo.relayListDate(10002).savedAt != null) null else OwnLists.Draft(relayTags)
-                }
-                val fields = listOf("name" to _name.value, "about" to _about.value, "picture" to _picture.value, "lud16" to lightningAddress)
-                val saved = ownLists.edit(s, 0, alsoTo = RelayConfig.DEFAULT_INDEXER_RELAYS, quiet = true) {
-                    val new = fields.filter { !it.second.isNullOrBlank() }
-                    if (new.isEmpty()) null
-                    else ProfileContent.edited(eventRepo.getSignedProfile(s.pubkeyHex), eventRepo.getProfileToShow(s.pubkeyHex), new.toMap())
-                }
-                val failed = listOf(known, saved).firstOrNull { it == OwnLists.Result.NOT_LOADED || it == OwnLists.Result.CANT_REPLACE }
+            if (existing != null) {
+                _error.value = existing.add(
+                    mapOf("name" to _name.value, "about" to _about.value, "picture" to _picture.value, "lud16" to lightningAddress),
+                )
                 _publishing.value = false
-                if (failed != null) _error.value = OwnLists.messageFor(if (failed == saved) 0 else 10002, failed)
-                return failed == null
+                return _error.value == null
             }
 
             val relayListEvent = s.signEvent(kind = 10002, content = "", tags = relayTags)
@@ -377,26 +383,6 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                 relayPool.sendToWriteRelays(profileMsg)
                 for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
                     relayPool.sendToRelayOrEphemeral(url, profileMsg)
-                }
-            }
-
-            // NIP-78 relay backup is only useful for non-default wallets — the
-            // default wallet's mnemonic is derived from the nsec, and Breez
-            // remembers its lightning address registration server-side, so
-            // there's nothing extra to persist on relays.
-            val privkey = keyRepo.getKeypair()?.privkey
-            if (sparkRepo != null && privkey != null && !sparkRepo.isDefaultWallet(privkey)) {
-                val mnemonic = sparkRepo.getMnemonic()
-                if (mnemonic != null) {
-                    viewModelScope.launch {
-                        try {
-                            val backupEvent = Nip78.createBackupEvent(s, mnemonic)
-                            val backupMsg = ClientMessage.event(backupEvent)
-                            relayPool.sendToWriteRelays(backupMsg)
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Mnemonic backup failed: ${e.message}")
-                        }
-                    }
                 }
             }
 
@@ -584,7 +570,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
 
         val allFollows = selectedPubkeys + myPubkey
 
-        if (keyRepo.isFromSignUp()) ownLists.startedNew(myPubkey)
+        if (keyRepo.isJustMade()) ownLists.startedNew(myPubkey)
         ownLists.edit(s, 3, alsoTo = RelayConfig.DEFAULT_INDEXER_RELAYS) {
             val now = contactRepo.getFollowList()
             val follows = allFollows.fold(now) { list, pubkey -> Nip02.addFollow(list, pubkey) }

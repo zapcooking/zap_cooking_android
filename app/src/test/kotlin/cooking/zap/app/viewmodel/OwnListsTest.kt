@@ -14,6 +14,7 @@ import cooking.zap.app.relay.OwnRecordReader
 import cooking.zap.app.relay.OwnRecordRelays
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.repo.AccountSigner
+import cooking.zap.app.repo.ExistingProfile
 import cooking.zap.app.repo.InboxMover
 import cooking.zap.app.repo.OwnLists
 import cooking.zap.app.repo.OwnLists.Draft
@@ -35,6 +36,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -371,6 +375,77 @@ class OwnListsTest {
         RelayConfig.DEFAULTS.drop(1).forEach { relays.modes[it.url.removePrefix("wss://")] = Mode.SILENT }
         assertEquals(Result.DONE, phone.own.edit(phone.me, 3) { Draft(follows.tags(1)) })
         assertEquals(0, relays.asks(3))
+    }
+
+    // ---- sign-up's profile step for an account that may have been used --------------
+
+    private val signUpRelays = listOf(listOf("r", relayUrl(8)), listOf("r", relayUrl(9)))
+    private fun OwnListsPhone.existing() = ExistingProfile(own, events, keys, me)
+    private fun content(event: NostrEvent) = Json.parseToJsonElement(event.content).jsonObject.mapValues { it.value.jsonPrimitive.content }
+
+    @Test fun `an interrupted sign-up only adds to what the account has`() = runBlocking {
+        val phone = phone()
+        have(phone.me.signEvent(10002, "", listOf(listOf("r", "wss://nos.lol")), now - 100))
+        have(phone.me.signEvent(0, """{"name":"old","about":"cook","lud16":"me@example.com","website":"w"}""", emptyList(), now - 100))
+        val existing = phone.existing()
+        assertNull(existing.load(signUpRelays))
+        assertTrue(existing.hasLightningAddress())
+        assertNull(existing.add(mapOf("name" to "new", "about" to "", "picture" to null)))
+        assertEquals(mapOf("name" to "new", "about" to "cook", "lud16" to "me@example.com", "website" to "w"), content(awaitSent(0)))
+        assertEquals(emptyList<NostrEvent>(), sent(10002))
+    }
+
+    @Test fun `an interrupted sign-up that published nothing still gets its relays and profile`() = runBlocking {
+        val phone = phone()
+        // Sign-up had saved its relays, and then the app closed.
+        phone.keys.saveRelays(listOf(RelayConfig(relayUrl(7))))
+        val existing = phone.existing()
+        assertNull(existing.load(signUpRelays))
+        assertEquals(signUpRelays, awaitSent(10002).tags)
+        assertFalse(existing.hasLightningAddress())
+        assertNull(existing.add(mapOf("name" to "me", "lud16" to "me@example.com")))
+        assertEquals(mapOf("name" to "me", "lud16" to "me@example.com"), content(awaitSent(0)))
+    }
+
+    @Test fun `nothing is published while relays don't answer, and Continue works once they do`() = runBlocking {
+        val phone = phone()
+        relays.pool.updateRelays(emptyList())
+        relays.all = Mode.DOWN
+        assertEquals(OwnLists.messageFor(10002, Result.NOT_LOADED), phone.existing().load(signUpRelays))
+        delay(300)
+        assertEquals(emptyList<NostrEvent>(), sent(10002) + sent(0))
+        relays.all = Mode.ANSWERS
+        assertNull(phone.existing().load(signUpRelays))
+    }
+
+    @Test fun `relays still connecting from the last Continue are waited for`() = runBlocking {
+        val phone = phone()
+        relays.pool.updateRelays(emptyList())
+        relays.connectMs = 1_200 // later than one read waits, sooner than two
+        assertEquals(OwnLists.messageFor(10002, Result.NOT_LOADED), phone.existing().load(signUpRelays))
+        relays.connectMs = 0 // for the relays it gets now; the others are still on their way
+        assertNull(phone.existing().load(signUpRelays))
+    }
+
+    @Test fun `a profile that can't be read keeps the step from going on`() = runBlocking {
+        val phone = phone()
+        have(phone.me.signEvent(10002, "", RelayConfig.DEFAULTS.map { listOf("r", it.url) }, now - 100))
+        relays.silentKind = 0
+        assertEquals(OwnLists.messageFor(0, Result.NOT_LOADED), phone.existing().load(signUpRelays))
+    }
+
+    @Test fun `either form of a Lightning address counts as having one`() = runBlocking {
+        for ((profile, has) in listOf(
+            """{"lud16":"me@example.com"}""" to true, """{"lud06":"lnurl1old"}""" to true,
+            """{"name":"me","lud16":""}""" to false, """{"lud16":null}""" to false,
+        )) {
+            relays.events.clear()
+            sentLists.nextCase(phones)
+            val phone = phone()
+            have(phone.me.signEvent(0, profile, emptyList(), now - 100))
+            assertNull(phone.existing().load(signUpRelays))
+            assertEquals(profile, has, phone.existing().hasLightningAddress())
+        }
     }
 
     // ---- follows ----------------------------------------------------------------

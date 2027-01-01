@@ -101,7 +101,7 @@ interface OldRooms {
  */
 class OwnLists(
     private val relayPool: RelayPool,
-    outboxRouter: OutboxRouter,
+    private val outboxRouter: OutboxRouter,
     userReadRelaysProvider: () -> List<String>,
     private val getUserPubkey: () -> String?,
     private val records: Map<Int, OwnRecord>,
@@ -221,6 +221,15 @@ class OwnLists(
     /** A new account surely has none of these, so its first versions need no read. */
     fun startedNew(author: String) {
         newAccounts += author
+    }
+
+    /**
+     * [author] tries again, perhaps with the connection back. The pool leaves a relay it couldn't
+     * reach alone for minutes, and a read counts that as no answer, so each gets another try.
+     */
+    fun askAgain(author: String) {
+        (OwnRecordRelays.BUILT_IN + relayPool.getWriteRelayUrls() + outboxRouter.knownWriteRelays(author).orEmpty())
+            .forEach(relayPool::clearCooldown)
     }
 
     /** The member deleted a named list. What relays still have of it isn't used again. */
