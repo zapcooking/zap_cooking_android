@@ -570,7 +570,8 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
 
         val allFollows = selectedPubkeys + myPubkey
 
-        if (keyRepo.isJustMade()) ownLists.startedNew(myPubkey)
+        // Also takes it back: the step before this one may be over an hour ago.
+        ownLists.startedNew(myPubkey, isNew = keyRepo.isJustMade())
         ownLists.edit(s, 3, alsoTo = RelayConfig.DEFAULT_INDEXER_RELAYS) {
             val now = contactRepo.getFollowList()
             val follows = allFollows.fold(now) { list, pubkey -> Nip02.addFollow(list, pubkey) }

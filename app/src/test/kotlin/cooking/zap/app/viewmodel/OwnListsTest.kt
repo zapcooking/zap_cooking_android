@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.LocalSigner
+import cooking.zap.app.nostr.Nip02
 import cooking.zap.app.nostr.Nip51
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.RecipeParser
@@ -377,6 +378,18 @@ class OwnListsTest {
         assertEquals(0, relays.asks(3))
     }
 
+    @Test fun `an account that isn't new any more keeps the follows it got elsewhere`() = runBlocking {
+        val phone = phone()
+        phone.own.startedNew(phone.pubkey)
+        have(phone.me.signEvent(3, "", follows.tags(1, 2, 3), now - 100))
+        phone.own.startedNew(phone.pubkey, isNew = false)
+        val result = phone.own.edit(phone.me, 3) {
+            Draft(Nip02.buildFollowTags(Nip02.addFollow(phone.contacts.getFollowList(), id(5))))
+        }
+        assertEquals(Result.DONE, result)
+        assertEquals(follows.values(1, 2, 3, 5), awaitSent(3).tags.map { it[1] }.toSet())
+    }
+
     // ---- sign-up's profile step for an account that may have been used --------------
 
     private val signUpRelays = listOf(listOf("r", relayUrl(8)), listOf("r", relayUrl(9)))
@@ -416,6 +429,25 @@ class OwnListsTest {
         assertEquals(emptyList<NostrEvent>(), sent(10002) + sent(0))
         relays.all = Mode.ANSWERS
         assertNull(phone.existing().load(signUpRelays))
+    }
+
+    @Test fun `Continue works at once after an outage, with sign-up's relays saved`() = runBlocking {
+        val phone = phone()
+        // Sign-up comes before the app starts to save what relays send, which would help here.
+        phone.scope.coroutineContext.job.children.forEach { it.cancelAndJoin() }
+        val urls = (1..8).map(::relayUrl)
+        val list = urls.map { listOf("r", it) }
+        have(phone.me.signEvent(10002, "", list, now - 100))
+        have(phone.me.signEvent(0, """{"name":"old"}""", emptyList(), now - 100))
+        fun saved() = relays.pool.updateRelays((urls + RelayConfig.MEMBERS_RELAY).map { RelayConfig(it) })
+        relays.all = Mode.DOWN
+        saved()
+        assertEquals(OwnLists.messageFor(10002, Result.NOT_LOADED), phone.existing().load(list))
+        delay(4_000) // their second try, after 3 seconds, fails too, and the next is 6 seconds later
+        relays.all = Mode.ANSWERS
+        saved()
+        assertNull(phone.existing().load(list))
+        assertEquals("old", phone.events.getProfileToShow(phone.pubkey)?.name)
     }
 
     @Test fun `relays still connecting from the last Continue are waited for`() = runBlocking {
