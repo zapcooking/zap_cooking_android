@@ -52,7 +52,6 @@
     <string name="auth_or_log_in_with_key">Или войдите по ключу</string>
     <string name="auth_nsec_or_npub">nsec или npub…</string>
     <string name="auth_wisp">Zap Cooking</string>
-    <string name="auth_tagline">небольшой интерфейс для прокрутки постов</string>
     <string name="auth_hide_key">Скрыть ключ</string>
     <string name="auth_show_key">Показать ключ</string>
     <string name="auth_already_on_phone">Этот аккаунт уже есть на телефоне, мы переключились на него.</string>
