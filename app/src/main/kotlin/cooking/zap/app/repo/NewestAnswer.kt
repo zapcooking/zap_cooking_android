@@ -16,24 +16,24 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal suspend fun RelayPool.newestAnswer(subId: String, filter: Filter): NostrEvent? {
     val request = ClientMessage.req(subId, filter)
     val answers = mutableListOf<NostrEvent>()
-    withTimeoutOrNull(4000L) {
-        relayEvents
-            // Listening before any relay is asked: relayEvents keeps nothing for a late listener.
-            .onSubscription {
-                for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-                    sendToRelayOrEphemeral(url, request, skipBadCheck = true)
+    try {
+        withTimeoutOrNull(4000L) {
+            relayEvents
+                // Listening before any relay is asked: relayEvents keeps nothing for a late listener.
+                .onSubscription {
+                    for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
+                        sendToRelayOrEphemeral(url, request, skipBadCheck = true)
+                    }
+                    sendToAll(request)
                 }
-                sendToAll(request)
-            }
-            .filter { it.subscriptionId == subId }
-            .collect { answers.add(it.event) }
+                .filter { it.subscriptionId == subId }
+                .collect { answers.add(it.event) }
+        }
+    } finally {
+        // Also when the screen closes first: a relay takes only so many open requests. And only where
+        // it was asked: the name has a part of someone's pubkey.
+        closeExceptOn(subId, keep = emptySet())
     }
-
-    val close = ClientMessage.close(subId)
-    for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-        sendToRelay(url, close)
-    }
-    sendToAll(close)
 
     return answers.maxByOrNull { it.created_at }
 }

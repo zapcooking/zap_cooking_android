@@ -278,6 +278,8 @@ class RelayPool {
             "thread-", "user", "quote-", "editprofile", "notif", "dms", "search-", "hashtag-", "drafts", "compose_latest_draft",
             "wallet-backup-", "auto-check-", "relay-backup-status-", "nwc-restore-", "delete-backup-",
             "authread-", "nourish-pub-", "nourish-recipes-",
+            // Where to send something private: a list the app saw before still counts.
+            "dm_relay_", "rl_",
         )
     }
 
