@@ -38,7 +38,8 @@ class CheffySavedRecipesTest {
     private val ownWork = OwnWork(this)
     private val keys = Keys.generate()
     private val me = keys.pubkey.toHex()
-    private val cook = "cd".repeat(32)
+    private val cookKeys = Keys.generate()
+    private val cook = cookKeys.pubkey.toHex()
     private val slowHost = "relay.noswhere.com"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -68,10 +69,10 @@ class CheffySavedRecipesTest {
 
     private fun coord(dTag: String) = "30023:$cook:$dTag"
 
-    private fun recipe(dTag: String, title: String = "Pasta", at: Long = 1_000) = NostrEvent.createUnsigned(
-        cook, 30023, "## Ingredients\n- pasta\n\n## Directions\n1. Boil.",
+    private fun recipe(dTag: String, title: String = "Pasta", at: Long = 1_000) = NostrEvent.create(
+        cookKeys.privkey, cookKeys.pubkey, 30023, "## Ingredients\n- pasta\n\n## Directions\n1. Boil.",
         listOf(listOf("d", dTag), listOf("title", title), listOf("t", "zapcooking"), listOf("t", "dinner")), at,
-    ).withSignature("0".repeat(128))
+    )
 
     private fun savedList(vararg dTags: String, at: Long = 1_000) = NostrEvent.create(
         keys.privkey, keys.pubkey, 30001, "",
@@ -157,10 +158,10 @@ class CheffySavedRecipesTest {
 
     private fun listRequests() = relays.requests.filter { it.second.startsWith("recipe-bookmarks-") }.map { it.second }.toSet().size
 
-    private val soup get() = NostrEvent.createUnsigned(
-        cook, 30023, "## Ingredients\n- leek\n\n## Directions\n1. Boil.",
+    private val soup get() = NostrEvent.create(
+        cookKeys.privkey, cookKeys.pubkey, 30023, "## Ingredients\n- leek\n\n## Directions\n1. Boil.",
         listOf(listOf("d", "soup"), listOf("title", "Leek soup"), listOf("t", "zapcooking"), listOf("t", "dinner")), 1_000,
-    ).withSignature("0".repeat(128))
+    )
 
     @Test
     fun emptyListOnThePhone_noConnection_saysNotLoaded() {
@@ -202,5 +203,28 @@ class CheffySavedRecipesTest {
         relays.all = Mode.SILENT
         assertEquals(listOf(coord("soup")) to "", planWithoutPasta())
         assertEquals(0, listRequests())
+    }
+
+    // ---- Explore recipes, with an account held out of discovery ----
+
+    /** 200 of theirs are newest. Others' older ones are found, and a saved one of theirs stays. */
+    @Test
+    fun explore_leavesOutTheHeldOutAccount_butASavedOneStays() = runBlocking {
+        val other = Keys.generate()
+        val holdOut = MealPlanCandidateSource(recipes, events, bookmarks, relays.pool, subs, scope, isHeldOut = { it == cook })
+        repeat(200) { relays.events += "*" to recipe("theirs$it", at = 5_000L + it) }
+        repeat(3) {
+            relays.events += "*" to NostrEvent.create(
+                other.privkey, other.pubkey, 30023, "## Ingredients\n- pasta\n\n## Directions\n1. Boil.",
+                listOf(listOf("d", "o$it"), listOf("title", "Soup"), listOf("t", "zapcooking")), 1_000L + it,
+            )
+        }
+        relays.pages = true
+        suspend fun found(source: RecipeSource) =
+            withTimeout(60_000) { holdOut.collect(source, me, Int.MAX_VALUE) }.candidates.map { it.a }
+        val others = (2 downTo 0).map { "30023:${other.pubkey.toHex()}:o$it" }
+        assertEquals(others, found(RecipeSource.EXPLORE))
+        bookmarks.applyEvent(savedList("theirs7"))
+        assertEquals(listOf(coord("theirs7")), found(RecipeSource.SAVED))
     }
 }

@@ -254,8 +254,8 @@ class RecipeComposeViewModel : ViewModel() {
             _prepTime.value = parsed.details.prepTime.orEmpty()
             _cookTime.value = parsed.details.cookTime.orEmpty()
             _servings.value = parsed.details.servings.orEmpty()
-            _ingredients.value = parsed.ingredients.map { Row(nextId(), it) }
-            _directions.value = parsed.directions.map { Row(nextId(), it) }
+            _ingredients.value = parsed.ingredientLines.map { Row(nextId(), it) }
+            _directions.value = parsed.directionLines.map { Row(nextId(), it) }
             _additionalResources.value = parsed.additionalMarkdown.orEmpty()
         } else {
             // Salvage the raw text so nothing is lost; rows stay the reset single
@@ -344,7 +344,7 @@ class RecipeComposeViewModel : ViewModel() {
             }
             .toMap()
 
-        val c = recipe.content
+        val c = RecipeParser.parseForEditing(event.content)
         _chefNotes.value = c.chefNotes.orEmpty()
         _prepTime.value = c.details.prepTime.orEmpty()
         _cookTime.value = c.details.cookTime.orEmpty()
@@ -352,9 +352,10 @@ class RecipeComposeViewModel : ViewModel() {
         _additionalResources.value = c.additionalMarkdown.orEmpty()
         // Keep one blank row when a section parsed empty, so the field never
         // disappears — same invariant the row helpers maintain.
-        _ingredients.value = c.ingredients.map { Row(nextId(), it) }
+        // The lines, not only the ingredients and steps: a name of a part has a row too.
+        _ingredients.value = c.ingredientLines.map { Row(nextId(), it) }
             .ifEmpty { listOf(Row(nextId(), "")) }
-        _directions.value = c.directions.map { Row(nextId(), it) }
+        _directions.value = c.directionLines.map { Row(nextId(), it) }
             .ifEmpty { listOf(Row(nextId(), "")) }
         return true
     }
@@ -457,9 +458,8 @@ class RecipeComposeViewModel : ViewModel() {
     private val hostedImageUrls: List<String>
         get() = _images.value.mapNotNull { (it.status as? ImageItem.Status.Done)?.url }
 
-    /** Trimmed, non-blank ingredient strings, in row order. */
-    private fun cleanIngredients() = _ingredients.value.map { it.text.trim() }.filter { it.isNotEmpty() }
-    private fun cleanDirections() = _directions.value.map { it.text.trim() }.filter { it.isNotEmpty() }
+    private fun cleanIngredients() = _ingredients.value.flatMap { publishedLines(it.text) }
+    private fun cleanDirections() = _directions.value.flatMap { publishedLines(it.text) }
 
     /**
      * Why publish is blocked, or null if ready — the defensive publish-time
@@ -560,16 +560,18 @@ class RecipeComposeViewModel : ViewModel() {
             publishedAt = original?.let { RecipeParser.publishedAt(it) } ?: 0L,
             hashtags = emptyList(),
             categories = categories,
-            content = RecipeParser.RecipeContent(
+            content = RecipeParser.contentFromLines(
                 chefNotes = _chefNotes.value.trim().ifBlank { null },
                 details = RecipeParser.RecipeDetails(
                     prepTime = _prepTime.value.trim().ifBlank { null },
                     cookTime = _cookTime.value.trim().ifBlank { null },
                     servings = _servings.value.trim().ifBlank { null },
                 ),
-                ingredients = cleanIngredients(),
-                directions = cleanDirections(),
+                ingredientLines = cleanIngredients(),
+                directionLines = cleanDirections(),
                 additionalMarkdown = _additionalResources.value.trim().ifBlank { null },
+                // What the form doesn't show, or saving would delete it.
+                otherSections = original?.let { RecipeParser.parseForEditing(it.content).otherSections }.orEmpty(),
             ),
         )
         _publishState.value = PublishState.Publishing
@@ -636,9 +638,40 @@ class RecipeComposeViewModel : ViewModel() {
             images.isEmpty() -> "Add at least one photo."
             images.any { it.status !is ImageItem.Status.Done } ->
                 "Wait for photos to finish uploading (remove any that failed)."
-            ingredients.none { it.text.isNotBlank() } -> "Add at least one ingredient."
+            // Only names of parts isn't a recipe: every reader would hide it.
+            ingredients.none { row -> publishedLines(row.text).any { RecipeParser.partName(it) == null } } ->
+                "Add at least one ingredient."
             directions.none { it.text.isNotBlank() } -> "Add at least one direction."
             else -> null
+        }
+
+        /**
+         * What a row is published as. Every reader refuses a step with a second line, so a line
+         * break becomes a space. The name of a part in the row stays a line of its own.
+         */
+        fun publishedLines(row: String): List<String> {
+            val out = mutableListOf<String>()
+            for (line in row.split(LINE_BREAKS).map { it.trim() }.filter { it.isNotEmpty() }) {
+                val last = out.lastOrNull()
+                if (last == null || RecipeParser.partName(last) != null || RecipeParser.partName(line) != null) {
+                    out.add(line)
+                } else {
+                    out[out.lastIndex] = "$last $line"
+                }
+            }
+            return out
+        }
+        private val LINE_BREAKS = Regex("[\\r\\n\\u2028\\u2029]+")
+
+        /** The number before each row of the steps, as they'll be published: none for a name. */
+        fun stepNumbers(rows: List<Row>): List<Int?> {
+            var step = 0
+            return rows.map { row ->
+                val names = publishedLines(row.text).map { RecipeParser.partName(it) != null }.ifEmpty { listOf(false) }
+                val number = if (names.first()) null else step + 1
+                step += names.count { !it }
+                number
+            }
         }
 
         // Process-wide monotonic row/image ids (stable Compose keys). Not for crypto.

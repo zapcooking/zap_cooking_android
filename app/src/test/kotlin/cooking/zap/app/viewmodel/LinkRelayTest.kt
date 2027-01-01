@@ -2,7 +2,9 @@ package cooking.zap.app.viewmodel
 
 import android.app.Application
 import android.content.SharedPreferences
+import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.nostr.toHex
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.SubscriptionManager
 import cooking.zap.app.repo.EventRepository
@@ -36,7 +38,8 @@ import java.io.File
 @OptIn(ExperimentalCoroutinesApi::class)
 class LinkRelayTest {
     private val ownWork = OwnWork(this)
-    private val cook = "cd".repeat(32)
+    private val cookKeys = Keys.generate()
+    private val cook = cookKeys.pubkey.toHex()
     private val linkHost = "link.example.com"
     private val linkRelay = "wss://$linkHost"
     private val topHost = "top.example.com"
@@ -78,9 +81,9 @@ class LinkRelayTest {
         ownWork.endThenResetMain()
     }
 
-    private val article = NostrEvent.createUnsigned(
-        cook, 30023, "How I learned to cook.", listOf(listOf("d", "pasta"), listOf("title", "Pasta")),
-    ).withSignature("0".repeat(128))
+    private val article = NostrEvent.create(
+        cookKeys.privkey, cookKeys.pubkey, 30023, "How I learned to cook.", listOf(listOf("d", "pasta"), listOf("title", "Pasta")),
+    )
 
     private fun open() = vm.loadArticle(30023, cook, "pasta", events, recipes, pool, listOf(linkRelay))
 
@@ -120,6 +123,57 @@ class LinkRelayTest {
         answerLate(linkHost)
         assertEquals(article, runBlocking { withTimeout(5_000) { vm.article.first { it != null } } })
         until("closed once it came", 3_000) { relays.closed.any { it.first == linkHost && it.second.startsWith("addr-") } }
+    }
+
+    @Test
+    fun copyWithABadSignature_doesntEndTheWaitForTheRealOne() {
+        val bad = NostrEvent.createUnsigned(
+            cook, 30023, "Something else.", article.tags, article.created_at + 100,
+        ).withSignature("0".repeat(128))
+        relays.events += topHost to bad
+        relays.modes[linkHost] = FakeRelays.Mode.SILENT
+        open()
+        until("both asked") { asked(linkHost) > 0 && asked(topHost) > 0 }
+        until("the relay that is done is closed") { relays.closed.any { it.first == topHost && it.second.startsWith("addr-") } }
+        Thread.sleep(500)
+        assertFalse("the link's relay was cut off", relays.closed.any { it.first == linkHost && it.second.startsWith("addr-") })
+        assertNull(vm.article.value)
+
+        events.removeBadCopy(bad) // the app does this once the pool has checked it
+        answerLate(linkHost)
+        assertEquals(article, runBlocking { withTimeout(5_000) { vm.article.first { it != null } } })
+    }
+
+    private val badCopy = NostrEvent.createUnsigned(
+        cook, 30023, "Something else.", article.tags, article.created_at + 100,
+    ).withSignature("0".repeat(128))
+
+    private fun shown() = runBlocking { withTimeout(12_000) { vm.article.first { it != null } } }
+
+    @Test
+    fun badCopyInMemory_theRealArticleBehindItIsShown() {
+        events.cacheEvent(badCopy)
+        events.cacheEvent(article)
+        open()
+        assertEquals(article, shown())
+    }
+
+    @Test
+    fun badCopyThatStaysInMemory_doesntHideTheRealArticleFromARelay() {
+        events.cacheEvent(badCopy)
+        relays.events += linkHost to article
+        open()
+        assertEquals(article, shown())
+    }
+
+    @Test
+    fun badCopyThatArrivesAfterItsRemoval_isntShown() {
+        events.removeBadCopy(badCopy)
+        events.cacheEvent(badCopy)
+        assertNull(events.getEvent(badCopy.id))
+        events.cacheEvent(article)
+        open()
+        assertEquals(article, shown())
     }
 
     @Test

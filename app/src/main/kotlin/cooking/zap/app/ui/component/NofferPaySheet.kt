@@ -86,6 +86,7 @@ import cooking.zap.app.repo.payOffer
 import cooking.zap.app.repo.payOfferInvoice
 import cooking.zap.app.ui.theme.WispThemeColors
 import cooking.zap.app.ui.util.AmountFormatter
+import cooking.zap.app.ui.util.paymentErrorText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -270,6 +271,11 @@ fun NofferPaySheetContent(
     val amountSats = amountText.filter { it.isDigit() }.toLongOrNull()?.takeIf { it > 0 }
     val canPay = onPayInvoice != null && asking == null && !inFlight && (!needsAmountField || amountSats != null)
 
+    fun paid(result: Result<String>) {
+        val error = result.exceptionOrNull()
+        if (error == null) didPay = true else status = context.getString(paymentErrorText(error))
+    }
+
     fun pay() {
         val payInvoice = onPayInvoice ?: return
         scope.launch {
@@ -306,7 +312,7 @@ fun NofferPaySheetContent(
                 )
                 when (step) {
                     is OfferStep.Ask -> asking = step.invoice
-                    is OfferStep.Paid -> if (step.result.isSuccess) didPay = true else status = "Payment failed."
+                    is OfferStep.Paid -> paid(step.result)
                 }
             } catch (err: NofferException) {
                 status = if (err.code == 5 && err.rangeMin != null && err.rangeMax != null) {
@@ -329,8 +335,7 @@ fun NofferPaySheetContent(
         status = null
         scope.launch {
             try {
-                if (payOfferInvoice(noffer, invoice, payInvoice).isSuccess) didPay = true
-                else status = "Payment failed."
+                paid(payOfferInvoice(noffer, invoice, payInvoice))
             } catch (err: Exception) {
                 status = err.message ?: "Payment failed."
             } finally {

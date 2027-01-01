@@ -30,6 +30,7 @@ import cooking.zap.app.repo.UnsentGroceryStore
 import cooking.zap.app.repo.UnsentPlan
 import cooking.zap.app.repo.UnsentPlans
 import cooking.zap.app.repo.deletedEventsForTest
+import cooking.zap.app.repo.savedAsDeleted
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -2330,7 +2331,73 @@ class PlannerLoadTest {
         awaitSaved("Cod", "Soup", "Tacos", "Pizza")
     }
 
-    // ---- the member's own deletions --------------------------------------
+    // ---- deletions by id and by address --------------------------------------
+
+    private suspend fun request(signer: TestSigner, vararg tags: List<String>, at: Long = 1_760_000_500) =
+        signer.signEvent(kind = 5, content = "", tags = tags.toList(), createdAt = at)
+
+    @Test
+    fun idOnlyDeletion_newestVersionStillLoads() = runBlocking {
+        val newest = plan(1_760_000_100, me, "mon" to "Cod", "tue" to "Soup")
+        save(newest)
+        val vm = planner()
+        events.addEvent(request(someoneElse, listOf("e", newest.id)))
+        open(vm)
+        assertEquals(listOf("Cod", "Soup"), shown(vm))
+        assertTrue(add(vm, "wed", "Tacos"))
+        saveNow(vm)
+        assertEquals(listOf("Cod", "Soup", "Tacos"), saved())
+    }
+
+    @Test
+    fun idOnlyDeletion_versionSavedElsewhereIsFoundBeforeASave() = runBlocking {
+        for (older in listOf(true, false)) {
+            synchronized(stored) { stored.clear() }
+            if (older) save(plan(1_760_000_000, me, "mon" to "Cod"))
+            val vm = planner()
+            open(vm)
+            assertEquals(if (older) listOf("Cod") else emptyList(), shown(vm))
+            val newest = plan(1_760_000_100, me, "mon" to "Cod", "tue" to "Soup")
+            save(newest)
+            events.addEvent(request(someoneElse, listOf("e", newest.id)))
+            assertTrue(add(vm, "wed", "Tacos"))
+            saveNow(vm)
+            assertEquals("an older version on screen: $older", listOf("Cod", "Soup", "Tacos"), saved())
+            awaitClean(vm)
+            vm.clear()
+        }
+    }
+
+    @Test
+    fun newestIdWasSavedAsDeletedEarlier_theWeekStillLoads_andIsFoundBeforeASave() = runBlocking {
+        val storage = PhoneStorage()
+        val newest = plan(1_760_000_100, me, "mon" to "Cod", "tue" to "Soup")
+        val later = plan(1_760_000_200, me, "mon" to "Cod", "tue" to "Soup", "thu" to "Pizza")
+        storage.savedAsDeleted(newest, later)
+        onPhone += plan(1_760_000_000, me, "mon" to "Cod")
+        save(newest)
+        val deleted = deletedEventsForTest(storage)
+        assertTrue("the ids are still saved", deleted.isDeleted(newest) && deleted.isDeleted(later))
+        val vm = planner(deleted)
+        open(vm)
+        assertEquals(listOf("Cod", "Soup"), shown(vm))
+        save(later)
+        assertTrue(add(vm, "wed", "Tacos"))
+        saveNow(vm)
+        assertEquals(listOf("Cod", "Soup", "Tacos", "Pizza"), saved())
+    }
+
+    /** The first start of a version that keeps unsent changes looks at the phone's copies too. */
+    @Test
+    fun onlyThePhoneHasIt_andItsIdWasSavedAsDeleted_itIsSent() = runBlocking {
+        val mine = plan(1_760_000_200, me, "mon" to "Cod", "tue" to "Soup")
+        onPhone += mine
+        save(plan(1_760_000_100, me, "mon" to "Cod", "thu" to "Pizza"))
+        val vm = planner(deletedEventsForTest(PhoneStorage().also { it.savedAsDeleted(mine) }))
+        open(vm)
+        awaitSaved("Cod", "Soup", "Pizza")
+        assertEquals(listOf("Cod", "Soup", "Pizza"), shown(vm))
+    }
 
     @Test
     fun ownDeletionByAddress_staysAfterARestart_andALaterVersionComesBack() = runBlocking {
@@ -2347,5 +2414,20 @@ class PlannerLoadTest {
         save(plan(1_760_000_100, me, "mon" to "Cod", "tue" to "Soup"))
         refresh(vm)
         assertEquals(listOf("Cod", "Soup"), shown(vm))
+    }
+
+    @Test
+    fun anotherAccountsDeletionByAddress_changesNothing() = runBlocking {
+        val old = plan(1_760_000_000, me, "mon" to "Cod")
+        save(old)
+        val theirs = request(someoneElse, listOf("a", "30078:${me.pubkeyHex}:$dTag"), listOf("e", old.id))
+        urls.forEach { store(it, raw(theirs)) }
+        val vm = planner()
+        events.addEvent(theirs)
+        open(vm)
+        assertEquals(listOf("Cod"), shown(vm))
+        assertTrue(add(vm, "tue", "Soup"))
+        saveNow(vm)
+        assertEquals(listOf("Cod", "Soup"), saved())
     }
 }

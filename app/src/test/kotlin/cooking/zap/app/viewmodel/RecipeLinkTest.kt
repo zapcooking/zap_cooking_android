@@ -1,6 +1,8 @@
 package cooking.zap.app.viewmodel
 
+import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.nostr.toHex
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.SubscriptionManager
 import cooking.zap.app.repo.EventRepository
@@ -24,7 +26,8 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class RecipeLinkTest {
     private val ownWork = OwnWork(this)
-    private val cook = "cd".repeat(32)
+    private val cookKeys = Keys.generate()
+    private val cook = cookKeys.pubkey.toHex()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var relays: FakeRelays
     private lateinit var recipes: RecipeRepository
@@ -48,10 +51,10 @@ class RecipeLinkTest {
         ownWork.endThenResetMain()
     }
 
-    private fun event(content: String, dTag: String = "pasta") = NostrEvent.createUnsigned(
-        cook, 30023, content,
+    private fun event(content: String, dTag: String = "pasta") = NostrEvent.create(
+        cookKeys.privkey, cookKeys.pubkey, 30023, content,
         listOf(listOf("d", dTag), listOf("title", "Pasta"), listOf("t", "zapcooking")),
-    ).withSignature("0".repeat(128))
+    )
 
     private fun recipe(dTag: String = "pasta") = event("## Ingredients\n- pasta\n\n## Directions\n1. Boil.", dTag)
 

@@ -89,7 +89,9 @@ class RecipeDetailViewModel : ViewModel() {
             _recipe.value = resolved
             // Per-format dispatch (not a hardcoded 30023 lookup) so a future
             // second-format recipe resolves its raw event here too.
-            _event.value = recipeRepo.findRecipeEvent(author, dTag)
+            val event = recipeRepo.findRecipeEvent(author, dTag)
+            if (loadedKey != key) return@launch
+            _event.value = event
             _isLoading.value = false
         }
         // Nourish read runs independently (pantry REQ; anonymous OK) — never

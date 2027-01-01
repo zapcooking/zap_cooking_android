@@ -255,6 +255,9 @@ class RelayPool {
     @Volatile var isReconnecting = false
     var healthTracker: RelayHealthTracker? = null
 
+    /** Told about every good copy of an event and the relay it came from, before anyone else is. */
+    @Volatile var onCopy: ((NostrEvent, String) -> Unit)? = null
+
     companion object {
         const val MAX_PERSISTENT = 30
         const val MAX_DM_RELAYS = 10
@@ -632,7 +635,6 @@ class RelayPool {
             relay.messages.collect { msg ->
                 when (msg) {
                     is RelayMessage.EventMsg -> {
-                        watched[msg.subscriptionId]?.trySend(RelayAnswer(relay.config.url, msg.event))
                         // Some subscriptions bypass dedup since events may already
                         // have been seen during feed loading
                         val bypassDedup = dedupBypassPrefixes.any {
@@ -648,7 +650,10 @@ class RelayPool {
                         }
                         if (copy == EventCopies.Copy.BAD) {
                             Log.w("RelayPool", "Bad event dropped: id=${msg.event.id.take(12)} kind=${msg.event.kind} relay=${relay.config.url}")
+                        } else {
+                            onCopy?.invoke(msg.event, relay.config.url)
                         }
+                        watched[msg.subscriptionId]?.trySend(RelayAnswer(relay.config.url, msg.event))
                         if (copy.passOn) {
                             // Verify signature off the hot path — retract if invalid
                             if (copy == EventCopies.Copy.UNCHECKED) scope.launch(Dispatchers.Default) {

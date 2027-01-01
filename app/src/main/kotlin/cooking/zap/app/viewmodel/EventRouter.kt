@@ -1,6 +1,7 @@
 package cooking.zap.app.viewmodel
 
 import android.util.Log
+import cooking.zap.app.bites.PoolBiteRelays
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.DmMessage
 import cooking.zap.app.nostr.DmReaction
@@ -136,14 +137,16 @@ class EventRouter(
     /**
      * Kind 1 notes replying to a 1111 comment are main-feed notes, not comment
      * replies — they must not bump the comment's reply count (thread views hide
-     * them). Private rumor replies are exempt: private comment publishing is not
-     * implemented yet, so those rumors are still kind 1. Ports barrydeen/wisp#667.
+     * them). Private rumor replies are exempt: this app sends an answer to a
+     * comment as kind 1 as well. Ports barrydeen/wisp#667.
      */
     private fun isStrayKind1OnComment(event: NostrEvent): Boolean =
-        event.kind == 1 && !eventRepo.isPrivate(event.id) &&
+        event.kind == 1 && !eventRepo.isPrivate(event) &&
             Nip22.isStrayKind1OnComment(event) { id -> eventRepo.getEvent(id)?.kind }
 
     suspend fun processRelayEvent(event: NostrEvent, relayUrl: String, subscriptionId: String) {
+        // Bites keeps its own clips. Here they would count as already shown in the other feeds.
+        if (subscriptionId.startsWith(PoolBiteRelays.SUB_PREFIX)) return
         if (event.kind == Nip88.KIND_POLL_RESPONSE) {
             Log.d("POLL", "[EventRouter] received kind 1018 id=${event.id.take(12)} sub=$subscriptionId relay=$relayUrl")
         }
@@ -262,12 +265,12 @@ class EventRouter(
             if (event.kind == 9735) {
                 eventRepo.addEvent(event)
                 eventRepo.addEventRelay(event.id, relayUrl)
-                val zapperPubkey = eventRepo.resolveZapSender(event).first
+                val eTagId = event.tags.firstOrNull { it.size >= 2 && it[0] == "e" }?.get(1)
+                val zapperPubkey = eventRepo.resolveZapSender(event, eTagId?.let(dmRepo::zapTarget)).first
                 if (zapperPubkey != null && eventRepo.getProfileData(zapperPubkey) == null) {
                     metadataFetcher.addToPendingProfiles(zapperPubkey)
                 }
                 // Associate with a DM message if the e-tag points to a known rumorId
-                val eTagId = event.tags.firstOrNull { it.size >= 2 && it[0] == "e" }?.get(1)
                 if (eTagId != null) {
                     val found = dmRepo.findByRumorId(eTagId)
                     if (found != null) {
@@ -280,12 +283,15 @@ class EventRouter(
                 }
             }
         } else if (subscriptionId.startsWith("foryou-")) {
-            // FeedSubscriptionManager adds these to the feed itself. Caching one here first
-            // would mark it as seen, and the feed would then drop it.
+            // FeedSubscriptionManager adds these to the feed itself.
             return
         } else if (subscriptionId == "thread-root" || subscriptionId == "thread-replies" ||
                    subscriptionId.startsWith("thread-reactions")) {
             // ThreadViewModel handles these via its own RelayPool collector — skip entirely
+            return
+        } else if (subscriptionId.startsWith(RecipeCommentsViewModel.SUB_PREFIX)) {
+            // RecipeCommentsViewModel reads these itself. Cached here first, a like, repost or
+            // zap would count as seen already and never be added up.
             return
         } else if (subscriptionId.startsWith("engage") || subscriptionId.startsWith("user-engage")) {
             when (event.kind) {
@@ -495,11 +501,9 @@ class EventRouter(
                 FeedSubscriptionManager.isRelayLoadMore(subscriptionId)
             if (isRelayFeedSub) {
                 if (getIsHashtagFeed()) {
-                    // OnlyFood: skip cacheEvent() — it marks the global seenEventIds,
-                    // which would block the same event from later entering the
-                    // author-based main feed via addEvent(). addHashtagFeedEvent()
-                    // caches into eventCache itself without touching seenEventIds,
-                    // so a followed author's food note can appear in both feeds.
+                    // OnlyFood keeps only the notes it shows, and addHashtagFeedEvent() does that
+                    // itself. It doesn't mark them as seen, so a followed author's food note
+                    // can appear in both feeds.
                     eventRepo.addHashtagFeedEvent(event)
                 } else {
                     eventRepo.cacheEvent(event)
@@ -517,15 +521,7 @@ class EventRouter(
                         metadataFetcher.addToPendingProfiles(event.pubkey)
                     }
                 }
-                if (event.kind == 6 && event.content.isNotBlank()) {
-                    try {
-                        val inner = NostrEvent.fromJson(event.content)
-                        if (eventRepo.getProfileData(inner.pubkey) == null) {
-                            metadataFetcher.addToPendingProfiles(inner.pubkey)
-                        }
-                        metadataFetcher.fetchQuotedEvents(inner)
-                    } catch (_: Exception) {}
-                }
+                if (event.kind == 6) fetchForReposted(event)
             } else if (isFeedSub) {
                 if (event.kind in intArrayOf(20, 21, 22)) {
                     android.util.Log.d("GALLERY", "[EventRouter] feed sub gallery event kind=${event.kind} id=${event.id.take(12)} pubkey=${event.pubkey.take(8)} sub=$subscriptionId relay=$relayUrl")
@@ -538,21 +534,20 @@ class EventRouter(
                         metadataFetcher.addToPendingProfiles(event.pubkey)
                     }
                 }
-                if (event.kind == 6 && event.content.isNotBlank()) {
-                    try {
-                        val inner = NostrEvent.fromJson(event.content)
-                        if (eventRepo.getProfileData(inner.pubkey) == null) {
-                            metadataFetcher.addToPendingProfiles(inner.pubkey)
-                        }
-                        metadataFetcher.fetchQuotedEvents(inner)
-                    } catch (_: Exception) {}
-                }
+                if (event.kind == 6) fetchForReposted(event)
             } else {
                 eventRepo.cacheEvent(event)
                 // NIP-38: route user status events to addEvent so they get processed
                 if (event.kind == 30315) eventRepo.addEvent(event)
             }
         }
+    }
+
+    /** The author's profile and the quotes of a reposted post, when it's shown. */
+    private fun fetchForReposted(repost: NostrEvent) {
+        val post = eventRepo.repostedPost(repost)?.takeIf(eventRepo::mayShow) ?: return
+        if (eventRepo.getProfileData(post.pubkey) == null) metadataFetcher.addToPendingProfiles(post.pubkey)
+        metadataFetcher.fetchQuotedEvents(post)
     }
 
     private fun processGiftWrap(event: NostrEvent, relayUrl: String) {
@@ -579,11 +574,24 @@ class EventRouter(
         showOpenedBySigner(rumor, event, relayUrl)
     }
 
-    /** Private replies to posts, and reactions to them, are kept on the phone but not shown yet. */
     fun showOpenedBySigner(rumor: Nip17.Rumor, event: NostrEvent, relayUrl: String) {
-        val toReply = Nip17.isReaction(rumor) && rumor.tags.any { it.size >= 2 && it[0] == "k" && it[1] == "1" }
-        if (rumor.kind == 1 || toReply) return
         showPrivateItem(rumor, event, relayUrl, keyRepo.getPubkeyHex() ?: return)
+    }
+
+    /**
+     * Private replies a signer app opened before, and reactions to them. They are saved on the
+     * phone, and the message relay may not have them any more.
+     */
+    fun showSavedPrivateReplies() {
+        if (keyRepo.getSigningMode() != SigningMode.REMOTE) return
+        val myPubkey = keyRepo.getPubkeyHex() ?: return
+        val session = dmRepo.session
+        for (rumor in dmRepo.openedReplies()) {
+            val current = dmRepo.ifStill(myPubkey, session) {
+                if (rumor.kind in Nip17.PRIVATE_REPLY_KINDS) handlePrivateReply(rumor, myPubkey) else handlePrivateReplyReaction(rumor, myPubkey)
+            }
+            if (!current) return
+        }
     }
 
     private fun showPrivateItem(rumor: Nip17.Rumor, event: NostrEvent, relayUrl: String, myPubkey: String) {
@@ -593,8 +601,7 @@ class EventRouter(
         // public reactions; k=14 (or absent for back-compat) → DM reaction, route into
         // the DM conversation entry.
         if (Nip17.isReaction(rumor)) {
-            val kTag = rumor.tags.firstOrNull { it.size >= 2 && it[0] == "k" }?.get(1)
-            if (kTag == "1") {
+            if (Nip17.isReactionToReply(rumor)) {
                 handlePrivateReplyReaction(rumor, myPubkey)
                 return
             }
@@ -610,10 +617,10 @@ class EventRouter(
             return
         }
 
-        // NIP-17 private reply — kind 1 rumor with NIP-10 reply tags.
+        // NIP-17 private reply — kind 1 rumor with NIP-10 reply tags, or a NIP-22 comment.
         // Surface as a normal reply in threads + notifications, flagged as private.
-        if (rumor.kind == 1) {
-            handlePrivateReply(event, rumor, myPubkey)
+        if (rumor.kind in Nip17.PRIVATE_REPLY_KINDS) {
+            handlePrivateReply(rumor, myPubkey)
             return
         }
 
@@ -665,7 +672,7 @@ class EventRouter(
             content = rumor.content,
             sig = ""
         )
-        eventRepo.markPrivate(rumorId)
+        eventRepo.markPrivate(rumorId, myPubkey)
         eventRepo.addEvent(synthetic)
         if (rumor.pubkey == myPubkey) return
         notifRepo.addEvent(synthetic, myPubkey, source = "gift-wrap-private-reaction")
@@ -674,20 +681,22 @@ class EventRouter(
         }
     }
 
-    private fun handlePrivateReply(wrap: NostrEvent, rumor: Nip17.Rumor, myPubkey: String) {
+    private fun handlePrivateReply(rumor: Nip17.Rumor, myPubkey: String) {
         if (muteRepo.isBlocked(rumor.pubkey)) return
 
         val rumorId = Nip17.computeRumorId(rumor)
+        // The message relay keeps it, and sends it again.
+        if (eventRepo.deletedEventsRepo?.isDeletedHere(rumorId) == true) return
         val synthetic = NostrEvent(
             id = rumorId,
             pubkey = rumor.pubkey,
             created_at = rumor.createdAt,
-            kind = 1,
+            kind = rumor.kind,
             tags = rumor.tags,
             content = rumor.content,
             sig = ""
         )
-        eventRepo.markPrivate(rumorId)
+        eventRepo.markPrivate(rumorId, myPubkey)
         eventRepo.cacheEvent(synthetic)
         if (!Nip10.isStandaloneQuote(synthetic)) {
             val parentId = Nip10.getReplyTarget(synthetic)

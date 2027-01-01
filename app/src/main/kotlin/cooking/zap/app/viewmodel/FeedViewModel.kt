@@ -47,6 +47,7 @@ import cooking.zap.app.repo.NotificationRepository
 import cooking.zap.app.repo.OwnLists.Draft
 import cooking.zap.app.repo.PhoneRecipeFeedStore
 import cooking.zap.app.repo.PinRepository
+import cooking.zap.app.repo.PrivatePostAccounts
 import cooking.zap.app.repo.ProfileRepository
 import cooking.zap.app.repo.NwcRepository
 import cooking.zap.app.repo.SparkRepository
@@ -80,6 +81,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -207,15 +209,20 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     val muteRepo = MuteRepository(app, pubkeyHex)
     val nip05Repo = Nip05Repository()
     val relayHintStore = RelayHintStore(app)
-    val deletedEventsRepo = DeletedEventsRepository(app, pubkeyHex)
+    val deletedEventsRepo = DeletedEventsRepository(
+        app, pubkeyHex, cooking.zap.app.report.ReportedPosts.of(app),
+        ownAccounts = { keyRepo.getAccountList().mapTo(HashSet()) { it.pubkeyHex } },
+        isFollowed = { contactRepo.isFollowing(it) },
+    )
     private val recipeFeedPrefs =
         app.getSharedPreferences(PhoneRecipeFeedStore.PREFS_NAME, android.content.Context.MODE_PRIVATE)
 
+    val privatePosts = PrivatePostAccounts(pubkeyHex) { app.getSharedPreferences(it, Context.MODE_PRIVATE) }
     val eventPersistence: EventPersistence? = if (WispObjectBox.isInitialized) {
-        EventPersistence(pubkeyHex, onPrune = { cutoff ->
+        EventPersistence(pubkeyHex, privatePosts, onPrune = { cutoff ->
             // Recipes go too, so the Recipes feed has to fetch the older ones again.
             recipeFeedPrefs.edit().putLong(PhoneRecipeFeedStore.PRUNED_BEFORE, cutoff).commit()
-        })
+        }, prefs = app.getSharedPreferences("wisp_event_database", Context.MODE_PRIVATE))
     } else null
     val dmPersistence: cooking.zap.app.db.DmPersistence? = if (WispObjectBox.isInitialized) {
         cooking.zap.app.db.DmPersistence()
@@ -224,9 +231,11 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         it.currentUserPubkey = pubkeyHex
         it.deletedEventsRepo = deletedEventsRepo
         it.eventPersistence = eventPersistence
+        it.privatePosts = privatePosts
         it.keyRepo = keyRepo
+        relayPool.onCopy = it.pantryPosts::arrived
     }
-    val contactRepo = ContactRepository(app, pubkeyHex).also {
+    val contactRepo: ContactRepository = ContactRepository(app, pubkeyHex).also {
         eventRepo.contactRepo = it
     }
     val listRepo = ListRepository(app, pubkeyHex)
@@ -350,6 +359,32 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         ownLists = { ownLists },
     )
 
+    init {
+        eventPersistence?.let { saved ->
+            val kept = cooking.zap.app.repo.SavedByMember(
+                isOwn = { author -> author == getUserPubkey() || keyRepo.getAccountList().any { it.pubkeyHex == author } },
+                bookmarks = bookmarkRepo,
+                bookmarkSets = bookmarkSetRepo,
+                recipeCoordinates = { recipeBookmarkRepo.lists.value.flatMapTo(HashSet()) { it.coordinates } },
+                recipesKnown = { getUserPubkey()?.let(recipeBookmarkRepo::areListsKnown) ?: true },
+            )
+            val unsaved = cooking.zap.app.repo.UnsavedPosts(
+                onlyInPantry = eventRepo.pantryPosts::holds,
+                isKept = kept::has,
+                findOut = { getUserPubkey()?.let { recipeBookmarkRepo.listsKnown(it) } },
+                mayBeSaved = eventRepo::mayBeSavedLater,
+                scope = viewModelScope,
+                save = saved::saveHeldBack,
+            )
+            saved.unsaved = unsaved
+            eventRepo.pantryPosts.onPublic = unsaved::recheck
+            bookmarkRepo.onChange = unsaved::recheckAll
+            viewModelScope.launch(processingDispatcher) {
+                merge(bookmarkSetRepo.ownSets, recipeBookmarkRepo.lists).collect { unsaved.recheckAll() }
+            }
+        }
+    }
+
     /**
      * Encrypted grocery lists (kind 30078, NIP-44 self-encrypted) — My Kitchen
      * hub Grocery section. Writes exclude the members relay (see the repo doc).
@@ -435,6 +470,35 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     init {
         relayListRepo.isOwn = { it == getUserPubkey() }
         profileRepo.isOwn = { it == getUserPubkey() }
+    }
+
+    /** Reporting posts and people, from any screen (see [cooking.zap.app.ui.component.LocalReporter]). */
+    val reporter = cooking.zap.app.report.ReportController(
+        scope = viewModelScope,
+        reported = checkNotNull(deletedEventsRepo.reported),
+        account = { getUserPubkey() },
+        signer = { signer },
+        save = { zapCookingApi.sendReport(it) },
+        publish = { event, group ->
+            val message = cooking.zap.app.nostr.ClientMessage.event(event)
+            if (group == null) relayPool.sendToWriteRelays(message)
+            else relayPool.sendToRelayOrEphemeral(group.relayUrl, message, skipBadCheck = true)
+        },
+        removeFromScreens = { target ->
+            target.eventId?.let { eventRepo.removeEvent(it) }
+            target.address?.let { recipeRepo.removeRecipe(it) }
+        },
+        isBlocked = { muteRepo.isBlocked(it) },
+        block = { blockUser(it) },
+        staysInPantry = eventRepo.pantryPosts::holds,
+    )
+
+    /** The site's block lists, for recipe comments. The same for every account on this phone. */
+    val commentBlockList by lazy {
+        cooking.zap.app.repo.CommentBlockList(
+            getApplication<Application>().getSharedPreferences("comment_block_list", android.content.Context.MODE_PRIVATE),
+            zapCookingApi::getBlockLists,
+        )
     }
 
     /** Keeps the cook's private message inbox (kind 10050) on a relay that exists. */
@@ -690,8 +754,11 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     val zapInProgress: StateFlow<Set<String>> = socialActions.zapInProgress
     /** Relay count per re-broadcast; 0 means nothing was reachable. */
     val broadcastResult: SharedFlow<Int> = socialActions.broadcastResult
+    val deletedOnPhone: SharedFlow<Unit> = socialActions.deletedOnPhone
+    val privateReactionNotSent: SharedFlow<Unit> = socialActions.privateReactionNotSent
+    val stayedInPantry: SharedFlow<Unit> = socialActions.stayedInPantry
     val zapSuccess: SharedFlow<String> = socialActions.zapSuccess
-    val zapError: SharedFlow<String> = socialActions.zapError
+    val zapFailures: StateFlow<List<ZapFailure>> = socialActions.zapFailures
     val reactionSent: SharedFlow<Unit> = socialActions.reactionSent
     /** Rejected cold-cache bookmark writes (relay check inconclusive — nothing published). */
     val recipeBookmarkWriteErrors: SharedFlow<String> = recipeBookmarkRepo.writeErrors
@@ -845,6 +912,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     fun onAppResume(pausedMs: Long) {
         // Forwarded whatever feed is selected, so Fresh always knows.
         freshController.value?.foregrounded()
+        feedSub.movedToFreshLine.reopened(pausedMs)
         startup.onAppResume(pausedMs)
     }
     fun refreshRelays() = startup.refreshRelays()
@@ -932,7 +1000,13 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleReaction(event: NostrEvent, emoji: String) = socialActions.toggleReaction(event, emoji)
     fun sendZap(event: NostrEvent, amountMsats: Long, message: String = "", isAnonymous: Boolean = false, isPrivate: Boolean = false, extraRelayHints: List<String> = emptyList(), recipientOverride: String? = null, eventATag: String? = null) = socialActions.sendZap(event, amountMsats, message, isAnonymous, isPrivate, extraRelayHints, recipientOverride, eventATag)
     fun togglePin(eventId: String) = socialActions.togglePin(eventId)
-    fun deleteEvent(eventId: String, kind: Int) = socialActions.deleteEvent(eventId, kind)
+    /** Set while Bites is on. Deleting a clip takes more than an ordinary post: see BiteDeletion. */
+    var onDeleteBite: ((NostrEvent) -> Unit)? = null
+    fun deleteEvent(eventId: String, kind: Int) {
+        val bite = if (cooking.zap.app.bites.BiteRules.isClipKind(kind)) eventRepo.getEvent(eventId) else null
+        val ask = onDeleteBite
+        if (bite != null && ask != null) ask(bite) else socialActions.deleteEvent(eventId, kind)
+    }
     fun followAll(pubkeys: Set<String>) = socialActions.followAll(pubkeys)
     fun muteThread(rootEventId: String) = socialActions.muteThread(rootEventId)
     fun publishPollVote(pollEventId: String, optionIds: List<String>) = socialActions.publishPollVote(pollEventId, optionIds)
@@ -967,23 +1041,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteBookmarkSet(dTag: String) = listCrud.deleteBookmarkSet(dTag)
     fun fetchBookmarkSetEvents(dTag: String) = listCrud.fetchBookmarkSetEvents(dTag)
 
-    fun fetchBookmarkEvents() {
-        val ids = bookmarkRepo.getBookmarkedIds().toList()
-        if (ids.isEmpty()) return
-        val missing = ids.filter { eventRepo.getEvent(it) == null }
-        if (missing.isEmpty()) return
-        val subId = "fetch-bookmarks"
-        val filter = cooking.zap.app.nostr.Filter(ids = missing)
-        relayPool.sendToTopRelays(cooking.zap.app.nostr.ClientMessage.req(subId, filter))
-        viewModelScope.launch {
-            subManager.awaitEoseWithTimeout(subId)
-            subManager.closeSubscription(subId)
-            eventRepo.bumpEventCacheVersion()
-            kotlinx.coroutines.withContext(processingDispatcher) {
-                metadataFetcher.sweepMissingProfiles()
-            }
-        }
-    }
+    fun fetchBookmarkEvents() = listCrud.fetchBookmarkEvents()
 
     fun toggleBookmark(eventId: String) = listCrud.changeBookmark(eventId, add = !bookmarkRepo.isBookmarked(eventId))
 
@@ -1116,37 +1174,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
      * Fetch DM relays (kind 10050) for a pubkey if not already cached.
      * Returns true if the pubkey has DM relays (from cache or fresh fetch).
      */
-    suspend fun fetchDmRelaysIfMissing(pubkey: String): Boolean {
-        if (relayListRepo.hasDmRelays(pubkey)) return true
-
-        val subId = "zap_dm_relay_${pubkey.take(8)}"
-        val filter = Filter(
-            kinds = listOf(Nip51.KIND_DM_RELAYS),
-            authors = listOf(pubkey),
-            limit = 1
-        )
-        val reqMsg = ClientMessage.req(subId, filter)
-        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-            relayPool.sendToRelayOrEphemeral(url, reqMsg, skipBadCheck = true)
-        }
-        relayPool.sendToAll(reqMsg)
-
-        val result = withTimeoutOrNull(4000L) {
-            relayPool.relayEvents.first { it.subscriptionId == subId }
-        }
-
-        val closeMsg = ClientMessage.close(subId)
-        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-            relayPool.sendToRelay(url, closeMsg)
-        }
-        relayPool.sendToAll(closeMsg)
-
-        if (result != null) {
-            relayListRepo.updateDmRelaysFromEvent(result.event)
-        }
-
-        return relayListRepo.hasDmRelays(pubkey)
-    }
+    suspend fun fetchDmRelaysIfMissing(pubkey: String): Boolean = socialActions.fetchDmRelaysIfMissing(pubkey)
 
     override fun onCleared() {
         super.onCleared()

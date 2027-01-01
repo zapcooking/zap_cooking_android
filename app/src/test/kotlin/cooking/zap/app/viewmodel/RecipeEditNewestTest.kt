@@ -6,6 +6,7 @@ import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.RecipeDeletion
+import cooking.zap.app.nostr.RecipeParser
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.FakeRelays.Mode
 import cooking.zap.app.relay.OwnRecordReader
@@ -93,9 +94,14 @@ class RecipeEditNewestTest {
         ownWork.endThenResetMain()
     }
 
-    private fun recipe(title: String, after: Long, dTag: String = "pasta"): NostrEvent = runBlocking {
+    private fun recipe(
+        title: String,
+        after: Long,
+        dTag: String = "pasta",
+        content: String = "## Ingredients\n- pasta\n\n## Directions\n1. Boil.",
+    ): NostrEvent = runBlocking {
         signer.signEvent(
-            30023, "## Ingredients\n- pasta\n\n## Directions\n1. Boil.",
+            30023, content,
             listOf(
                 listOf("d", dTag), listOf("title", title), listOf("image", "https://example.com/a.jpg"),
                 listOf("t", "zapcooking"), listOf("t", "zapcooking-italian"),
@@ -200,6 +206,53 @@ class RecipeEditNewestTest {
         assertEquals("Pasta again", editor.title.value)
     }
 
+    /** Names such as "For the sauce" have a row of their own, and go back where they were. */
+    @Test
+    fun aRecipeWithNamesOfParts_publishedUnchanged_hasTheSameText() {
+        val content = "\n## Ingredients\n\n### For the pasta\n- #10 can of tomatoes\n### For the sauce\n- 1 cup cream\n" +
+            "\n\n## Directions\n\n### For the pasta\n1. Boil.\n### For the sauce\n2. Whisk.\n3. #1 fold.\n"
+        val named = recipe("Pasta", after = 0, content = content)
+        everywhere(named)
+        open(named)
+        assertEquals(
+            listOf("### For the pasta", "#10 can of tomatoes", "### For the sauce", "1 cup cream"),
+            editor.ingredients.value.map { it.text },
+        )
+        assertEquals(PublishState.Published(me, "pasta"), publish())
+        assertEquals(content, published()?.content)
+    }
+
+    /** The form doesn't show the line on top, the total time or the storage section. */
+    @Test
+    fun textTheFormHasNoFieldFor_isPublishedAgain() {
+        val content = "\nFrom my aunt.\n\n## Details\n\n- 🍳 Cook time: 10 min\n- Total time: 1 hour\n" +
+            "\n## Ingredients\n\n- pasta\n\n\n## Directions\n\n1. Boil.\n\n## Storage\n\nTwo days.\n"
+        val extra = recipe("Pasta", after = 0, content = content)
+        everywhere(extra)
+        open(extra)
+        editor.setTitle("Pasta again")
+        editor.updateDirection(editor.directions.value.single().id, "Boil well.")
+        assertEquals(PublishState.Published(me, "pasta"), publish())
+        assertEquals(content.replace("Boil.", "Boil well."), published()?.content)
+    }
+
+    /** Every reader refuses a step with a second line, and the recipe would be hidden. */
+    @Test
+    fun aLineBreakInARow_isPublishedAsASpace() {
+        everywhere(old)
+        open()
+        editor.updateIngredient(editor.ingredients.value.single().id, "pasta\nsalt")
+        editor.updateDirection(editor.directions.value.single().id, "Boil\nThen rest")
+        editor.addDirection()
+        editor.updateDirection(editor.directions.value.last().id, "Drain.\r\n\r\nServe.\n")
+        assertEquals(PublishState.Published(me, "pasta"), publish())
+        assertEquals(
+            "\n## Ingredients\n\n- pasta salt\n\n\n## Directions\n\n1. Boil Then rest\n2. Drain. Serve.\n",
+            published()?.content,
+        )
+        assertTrue(RecipeParser.isRecipe(published()!!))
+    }
+
     @Test
     fun anotherOfTheirRecipes_isNeverTakenForANewerVersion() {
         everywhere(old)
@@ -228,6 +281,15 @@ class RecipeEditNewestTest {
     fun aSignedNewerCopyOnThisPhone_isOpened() {
         everywhere(old)
         events.cacheEvent(recipe("Pasta 2", after = 10))
+        open()
+        assertEquals("Pasta 2", editor.title.value)
+    }
+
+    @Test
+    fun aSignedNewerCopyOnThisPhone_isOpened_alsoBehindANewestOneThatIsNotSigned() {
+        everywhere(old)
+        events.cacheEvent(recipe("Pasta 2", after = 10))
+        events.cacheEvent(recipe("Not signed", after = 20).copy(sig = ""))
         open()
         assertEquals("Pasta 2", editor.title.value)
     }

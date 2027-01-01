@@ -170,10 +170,11 @@ class FreshFeedScreenTest {
     // The composer
 
     @Test
-    fun `the composer opened from Fresh is the plain one`() {
+    fun `only the composer opened from Fresh offers food tags, and it never asks about them`() {
         val nav = File(mainDir, "Navigation.kt").readText()
-        val call = Regex("""composeViewModel\.setFoodTagSuggestions\(\s*feedViewModel\.feedType\.value == FeedType\.ONLY_FOOD\s*\)""")
-        assertEquals("food-tag pills are offered for OnlyFood only", 1, call.findAll(nav).count())
+        val call = Regex("""composeViewModel\.setFoodTagSuggestions\(\s*feedViewModel\.feedType\.value == FeedType\.FRESH\s*\)""")
+        assertEquals("food-tag pills are offered for Fresh only", 1, call.findAll(nav).count())
         assertEquals("and nowhere else", 1, Regex("""setFoodTagSuggestions\(""").findAll(nav).count())
+        assertFalse(File(mainDir, "ui/screen/ComposeScreen.kt").readText().contains("FoodTagConfirm"))
     }
 }

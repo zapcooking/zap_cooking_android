@@ -102,6 +102,7 @@ import cooking.zap.app.ui.component.MediaMeta
 import cooking.zap.app.ui.component.PipController
 import cooking.zap.app.ui.component.ProfilePicture
 import cooking.zap.app.ui.component.RichContent
+import cooking.zap.app.ui.component.updateKeepScreenOn
 import cooking.zap.app.viewmodel.LiveStreamViewModel
 import kotlinx.coroutines.launch
 
@@ -131,10 +132,15 @@ fun LiveStreamScreen(
     zapInProgressIds: Set<String> = emptySet()
 ) {
     val activity by viewModel.activity.collectAsState()
-    val messages by viewModel.messages.collectAsState()
+    val allMessages by viewModel.messages.collectAsState()
+    val hiddenHere by cooking.zap.app.ui.component.LocalReporter.current.reported.hidden.collectAsState()
+    val messages = remember(allMessages, hiddenHere) { allMessages.filter { it.id !in hiddenHere } }
     val messageText by viewModel.messageText.collectAsState()
     val sending by viewModel.sending.collectAsState()
     val replyTarget by viewModel.replyTarget.collectAsState()
+    LaunchedEffect(hiddenHere, replyTarget) {
+        if (replyTarget?.id in hiddenHere) viewModel.clearReplyTarget()
+    }
     val mentionCandidates by viewModel.mentionCandidates.collectAsState()
     val isLoadingOlder by viewModel.isLoadingOlder.collectAsState()
     val hasMoreHistory by viewModel.hasMoreChatHistory.collectAsState()
@@ -180,12 +186,25 @@ fun LiveStreamScreen(
     // The stream's real aspect ratio, reported by the player once the decoder
     // knows it (16:9 until then).
     var pipAspectRatio by remember { mutableFloatStateOf(16f / 9f) }
-    DisposableEffect(context) {
-        val window = context.findHostActivity()?.window
-        window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        onDispose {
-            window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    // The page keeps the screen on until the stream first plays. From then on
+    // only the player's own claim counts, so a paused or ended stream lets the
+    // screen sleep.
+    var streamHasPlayed by remember { mutableStateOf(false) }
+    DisposableEffect(streamPlayer) {
+        val player = streamPlayer ?: return@DisposableEffect onDispose {}
+        val listener = object : androidx.media3.common.Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                if (playing) streamHasPlayed = true
+            }
         }
+        player.addListener(listener)
+        if (player.isPlaying) streamHasPlayed = true
+        onDispose { player.removeListener(listener) }
+    }
+    DisposableEffect(context, streamHasPlayed) {
+        val screenOnOwner = Any()
+        context.updateKeepScreenOn(screenOnOwner, !streamHasPlayed)
+        onDispose { context.updateKeepScreenOn(screenOnOwner, false) }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -1136,6 +1155,10 @@ private fun LiveChatBubble(
                             }
                         )
                     }
+                    cooking.zap.app.ui.component.ReportMenuItem(
+                        cooking.zap.app.report.ReportTarget(message.senderPubkey, eventId = message.id),
+                        closeMenu = { menuExpanded = false }
+                    )
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.btn_share)) },
                         onClick = {

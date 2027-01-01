@@ -190,7 +190,7 @@
     <string name="tab_relay">Рилэй</string>
     <string name="tab_list">Список</string>
     <string name="tab_hashtags">Хештеги</string>
-    <!-- Fresh feed. "Fresh" is the feed's name and stays as is, like OnlyFood. Free tier only (FreshCopyTest). -->
+    <!-- Fresh feed. "Fresh" is the feed's name and stays as is. Free tier only (FreshCopyTest). -->
     <string name="tab_fresh">Fresh</string>
     <plurals name="fresh_new_since_last_visit">
         <item quantity="one">%d новый с вашего последнего визита</item>

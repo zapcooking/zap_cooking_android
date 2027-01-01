@@ -12,6 +12,7 @@ import cooking.zap.app.nostr.Nip37
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.SignerRejectedException
+import cooking.zap.app.nostr.toHex
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.repo.ContactRepository
@@ -373,6 +374,51 @@ class WaitingDraftsTest {
         sender.resume()
         until("her own relay's yes") { held().isEmpty() }
         assertEquals(setOf(host), relays.published.filter { it.second.kind == Nip37.KIND_DRAFT }.map { it.first }.toSet())
+    }
+
+    /** What only the encrypted part says: who gets the answer, and that it's private. */
+    private fun Nip37.Draft.privacy() = privateAnswer?.recipient to privateReply
+
+    @Test fun `an answer to a private post that waits stays private, for the same person, after a restart and another account`() {
+        val friend = Keys.generate().pubkey.toHex()
+        val private = NostrEvent.createUnsigned(friend, 1, "between us", listOf(listOf("p", ann.pubkeyHex)), 60)
+        composer().apply {
+            configureForReply(private)
+            updateContent(TextFieldValue("soup"))
+            saveDraft(relays.pool, private, ann)
+        }
+        until("kept") { held().isNotEmpty() }
+        val stored = files.getValue(WaitingDrafts.PREFS_NAME).all.values.single() as String
+        assertFalse("nothing on the phone says who or what it answers", friend in stored || private.id in stored || "private" in stored)
+
+        open(bob, "relay.primal.net")
+        list(bob).also { runBlocking { delay(2_500) } }.shows()
+        assertEquals("nothing went to the other account's relay", emptyList<NostrEvent>(), relays.published.map { it.second })
+
+        // Hers again, still without a connection. Every object here is new, and none has the private post.
+        relays.pool.disconnectAll()
+        keys.switchToAccount(ann.pubkeyHex)
+        relays.pool.updateRelays(listOf(RelayConfig("wss://$host", read = true, write = true)))
+        val draft = list().also { it.shows("soup") }.drafts.value.single()
+        assertEquals(friend to true, draft.privacy())
+        val stub = Nip37.extractReplyTargetContext(draft)!!.stubEvent
+        composer().apply {
+            loadDraft(draft)
+            configureForReply(stub)
+            assertEquals("locked on", true to true, privateReply.value to privateReplyLocked.value)
+            updateContent(TextFieldValue("soup and bread"))
+            saveDraft(relays.pool, stub, ann)
+        }
+        until("replaced") { text(held().single()) == "soup and bread" }
+        assertEquals(friend to true, list().also { it.shows("soup and bread") }.drafts.value.single().privacy())
+
+        connect()
+        until("the relay's yes") { held().isEmpty() }
+        val sent = relays.published.map { it.second }
+        assertEquals("only the draft", listOf(Nip37.KIND_DRAFT), sent.map { it.kind })
+        assertEquals("nothing public says more", setOf("d", "k"), sent.single().tags.map { it[0] }.toSet())
+        val read = runBlocking { Nip37.parseDraft(sent.single(), ann.nip44Decrypt(sent.single().content, ann.pubkeyHex))!! }
+        assertEquals(friend to true, read.privacy())
     }
 
     @Test fun `a yes from another account's relay doesn't end the wait`() = runBlocking {

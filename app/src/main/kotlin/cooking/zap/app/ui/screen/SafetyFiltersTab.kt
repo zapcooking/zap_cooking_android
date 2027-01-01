@@ -23,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import cooking.zap.app.FeatureFlags
 import cooking.zap.app.R
 import cooking.zap.app.repo.ExtendedNetworkCache
 import cooking.zap.app.repo.SafetyPreferences
@@ -104,33 +105,35 @@ fun SafetyFiltersTab(
             modifier = Modifier.padding(top = 4.dp)
         )
 
-        Spacer(Modifier.height(8.dp))
-        HorizontalDivider()
-        Spacer(Modifier.height(16.dp))
+        if (FeatureFlags.ONLY_FOOD_ENABLED) {
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(16.dp))
 
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.safety_onlyfood_wot_title),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.safety_onlyfood_wot_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                Switch(
+                    checked = onlyFoodWotEnabled,
+                    onCheckedChange = { safetyPrefs.setOnlyFoodWotEnabled(it) },
+                    colors = wispSwitchColors()
                 )
             }
-            Switch(
-                checked = onlyFoodWotEnabled,
-                onCheckedChange = { safetyPrefs.setOnlyFoodWotEnabled(it) },
-                colors = wispSwitchColors()
+            Text(
+                text = stringResource(R.string.safety_onlyfood_wot_description),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp)
             )
         }
-        Text(
-            text = stringResource(R.string.safety_onlyfood_wot_description),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 4.dp)
-        )
 
         Spacer(Modifier.height(12.dp))
 

@@ -52,8 +52,8 @@ enum class FreshTailStatus {
  *   already shows (by id or by coordinate). Loaded and exposed; nothing
  *   renders it yet.
  * @property visitMark this session's previous-visit mark ([FreshLastVisit]).
- * @property pendingNewCount tail posts held back. They are never put into
- *   the list on their own: [FreshFeedController.showPending] inserts them.
+ * @property pendingNewCount tail posts held back. Once the list shows posts, new
+ *   ones never join it on their own: [FreshFeedController.showPending] inserts them.
  * @property showsPendingPill posts wait that the reader has not dismissed.
  */
 data class FreshFeedState(
@@ -113,7 +113,8 @@ data class FreshFeedState(
  *   plus the skew), closed when the feed goes away, revived on foreground,
  *   restarted with an overlap on refresh, and retried with backoff while the
  *   app stays in the foreground. A tail post waits behind [FreshFeedState.pendingNewCount]
- *   until [showPending]; an edit of a long-form post already in the list
+ *   until [showPending], unless no post shows yet: then it goes into the list, with the
+ *   rest of that backlog; an edit of a long-form post already in the list
  *   replaces it in place at once.
  *
  * Nothing about viewing leaves the device: the client names no reader, and
@@ -278,6 +279,8 @@ class FreshFeedController(
     private var finishLine = FreshFinishLine.NONE
     private var visitMark: Long? = null
     private var tailStatus = FreshTailStatus.IDLE
+    /** No post showed when the tail's backlog began: all of it goes into the list. */
+    private var backlogFillsList = false
     private var retryAttempt = 0
 
     private var tailJob: Job? = null
@@ -496,8 +499,8 @@ class FreshFeedController(
                 // Failed, timed-out or refused refresh: keep what is shown.
                 // Posts that did arrive are already marked seen by the
                 // client, so the restarted tail won't send them again: they
-                // are held back instead of being lost.
-                holdPending(accepted)
+                // are kept instead of being lost.
+                takeNew(accepted)
                 persist(accepted)
                 // The refresh cancelled an unfinished recipe load; a kept
                 // finish line needs its row.
@@ -606,6 +609,7 @@ class FreshFeedController(
         val epoch = epoch
         val close = pendingClose
         tailStatus = FreshTailStatus.LIVE
+        backlogFillsList = posts.isEmpty()
         tailJob = scope.launch {
             close?.join()
             if (epoch != this@FreshFeedController.epoch || !selected) return@launch
@@ -621,6 +625,7 @@ class FreshFeedController(
         retryJob?.cancel()
         retryJob = null
         tailStatus = FreshTailStatus.IDLE
+        backlogFillsList = false
     }
 
     /**
@@ -641,27 +646,45 @@ class FreshFeedController(
                 if (accept(event)) {
                     persist(listOf(event))
                     // An edit of a long-form post already in the list takes
-                    // its row at once; everything else waits for showPending.
-                    // So does the relay's copy of an own post pinned already:
-                    // same id, same row, nothing new to announce.
+                    // its row at once. So does the relay's copy of an own post
+                    // pinned already: same id, same row, nothing new to
+                    // announce. Everything else goes through takeNew.
                     when {
                         event.kind == 30023 && replaceShownEdit(event) -> emit()
                         posts.any { it.id == event.id } -> {
                             insertByTime(event)
                             emit()
                         }
-                        else -> holdPending(listOf(event))
+                        else -> takeNew(listOf(event))
                     }
                 }
             }
+            FreshTailUpdate.BacklogEnd -> backlogFillsList = false
             FreshTailUpdate.Lost -> {
                 tailStatus = FreshTailStatus.LOST
+                backlogFillsList = false
                 scheduleTailRetry()
             }
-            is FreshTailUpdate.Revived -> tailStatus = FreshTailStatus.LIVE
-            is FreshTailUpdate.Ended -> tailStatus = FreshTailStatus.ENDED
+            is FreshTailUpdate.Revived -> {
+                tailStatus = FreshTailStatus.LIVE
+                backlogFillsList = posts.isEmpty()
+            }
+            is FreshTailUpdate.Ended -> {
+                tailStatus = FreshTailStatus.ENDED
+                backlogFillsList = false
+            }
         }
         publish()
+    }
+
+    /**
+     * New posts: held back while the reader has posts to read. With none on
+     * screen there is nothing to move, so they go into the list.
+     */
+    private fun takeNew(events: List<NostrEvent>) {
+        if (posts.isNotEmpty() && !backlogFillsList) return holdPending(events)
+        insertAll(events)
+        emit()
     }
 
     /** Hold posts back, skipping any already shown or waiting. */
@@ -680,11 +703,15 @@ class FreshFeedController(
         val waiting = pendingNew.filter(::accept)
         pendingNew.clear()
         pillDismissedAt = 0
-        for (event in waiting) {
+        insertAll(waiting)
+        emit()
+    }
+
+    private fun insertAll(events: List<NostrEvent>) {
+        for (event in events) {
             if (event.kind == 30023 && replaceEdit(event)) continue
             insertByTime(event)
         }
-        emit()
     }
 
     /**

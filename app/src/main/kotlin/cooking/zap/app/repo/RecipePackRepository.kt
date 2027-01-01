@@ -52,6 +52,8 @@ class RecipePackRepository(
     private val processingContext: CoroutineContext = Dispatchers.Default,
     private val userReadRelaysProvider: () -> List<String> = { emptyList() },
     private val userPubkeyProvider: () -> String? = { null },
+    /** Settable for tests that have no key for an account. */
+    private val isGenuine: (NostrEvent) -> Boolean = NostrEvent::verifySignature,
 ) {
     companion object {
         private const val PAGE_LIMIT = 60
@@ -270,7 +272,7 @@ class RecipePackRepository(
         val normalizedDTag = dTag.trim()
         if (normalizedAuthor.isBlank() || normalizedDTag.isBlank()) return null
 
-        val cached = cachedPackEventByCoordinate(normalizedAuthor, normalizedDTag)
+        val cached = withContext(processingContext) { cachedPackEventByCoordinate(normalizedAuthor, normalizedDTag) }
         val queried = queryPacks(
             subPrefix = "pack-coordinate",
             readFilters = PackFormats.active.map { it.packByCoordinateFilter(normalizedAuthor, normalizedDTag) },
@@ -332,6 +334,8 @@ class RecipePackRepository(
                 val event = relayEvent.event
                 if (event.id in seenIds) return@collect
                 if (PackFormats.forEvent(event) == null && event.kind != Nip51.KIND_BOOKMARK_SET) return@collect
+                // Only genuine ones count.
+                if (!isGenuine(event)) return@collect
                 seenIds.add(event.id)
                 collected.add(event)
                 eventRepo.cacheEvent(event)
@@ -420,7 +424,7 @@ class RecipePackRepository(
 
     private fun cachedPackEventByCoordinate(author: String, dTag: String): NostrEvent? {
         val fromCache = PackFormats.active.asSequence()
-            .mapNotNull { eventRepo.findAddressableEvent(it.kind, author, dTag) }
+            .mapNotNull { eventRepo.findAddressableEvent(it.kind, author, dTag, isGenuine) }
             .firstOrNull { eventHasDTag(it, dTag) }
 
         val fromDb = eventRepo.eventPersistence
@@ -439,7 +443,7 @@ class RecipePackRepository(
     }
 
     private fun cachedSavedListEvent(author: String, limit: Int = CACHE_LIMIT): NostrEvent? {
-        eventRepo.findAddressableEvent(Nip51.KIND_BOOKMARK_SET, author, SAVED_PACKS_DTAG)?.let { return it }
+        eventRepo.findAddressableEvent(Nip51.KIND_BOOKMARK_SET, author, SAVED_PACKS_DTAG, isGenuine)?.let { return it }
         val persistence = eventRepo.eventPersistence ?: return null
         val events = persistence.getEventsByKind(Nip51.KIND_BOOKMARK_SET, limit)
             .filter { it.pubkey == author }

@@ -1,5 +1,6 @@
 package cooking.zap.app.viewmodel
 
+import cooking.zap.app.FeatureFlags
 import cooking.zap.app.nostr.NostrEvent
 
 /**
@@ -87,5 +88,17 @@ internal object FreshFeedSwitch {
     ): List<String> = (listOf(feedSubId, relayFeedSubId) + FIXED_FEED_SUB_IDS + engagementSubIds).distinct()
 
     /** May [type] be selected at all? */
-    fun selectable(type: FeedType, freshEnabled: Boolean): Boolean = type != FeedType.FRESH || freshEnabled
+    fun selectable(
+        type: FeedType,
+        freshEnabled: Boolean = FeatureFlags.FRESH_FEED_ENABLED,
+        onlyFoodEnabled: Boolean = FeatureFlags.ONLY_FOOD_ENABLED,
+        trendingEnabled: Boolean = FeatureFlags.TRENDING_FEED_ENABLED,
+        forYouEnabled: Boolean = FeatureFlags.FOR_YOU_FEED_ENABLED,
+    ): Boolean = when (type) {
+        FeedType.FRESH -> freshEnabled
+        FeedType.ONLY_FOOD -> onlyFoodEnabled
+        FeedType.TRENDING -> trendingEnabled
+        FeedType.FOR_YOU -> forYouEnabled
+        else -> true
+    }
 }

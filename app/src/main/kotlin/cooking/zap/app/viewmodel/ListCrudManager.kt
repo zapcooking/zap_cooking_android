@@ -78,7 +78,7 @@ class ListCrudManager(
     /**
      * Add or remove one entry, and leave the rest as it is. In a list with any private entries a
      * new one is private too, and in a private one without entries. The bookmark list itself adds
-     * publicly.
+     * publicly. A private reply is only added where that is private.
      */
     private fun changeEntry(kind: Int, dTag: String, type: String, value: String, add: Boolean) {
         val s = getSigner() ?: return
@@ -92,6 +92,7 @@ class ListCrudManager(
                     // An emptied one can be private without a private part.
                     else -> list.hasPrivatePart || bookmarkSetRepo.getSet(s.pubkeyHex, dTag)?.isPrivate == true
                 }
+                if (add && !privately && type == "e" && eventRepo.isPrivate(value)) return@edit null
                 val hint = if (type == "e") eventRepo.getRelayHintsForEvents(setOf(value))[value] else null
                 val changed = if (add) list.adding(listOfNotNull(type, value, hint), privately) { s.encryptForSelf(it) }
                 else list.removing(listOf(type, value)) { s.encryptForSelf(it) }
@@ -162,11 +163,16 @@ class ListCrudManager(
     fun fetchBookmarkSetEvents(dTag: String) {
         val myPubkey = getUserPubkey() ?: return
         val set = bookmarkSetRepo.getSet(myPubkey, dTag) ?: return
-        val ids = set.eventIds.toList()
-        if (ids.isEmpty()) return
-        val missing = ids.filter { eventRepo.getEvent(it) == null }
+        fetchMissing("fetch-bkset-${dTag.take(8)}", set.eventIds)
+    }
+
+    fun fetchBookmarkEvents() = fetchMissing("fetch-bookmarks", bookmarkRepo.getBookmarkedIds())
+
+    /** Ask relays for the posts of a list that aren't on this phone. */
+    private fun fetchMissing(subId: String, eventIds: Collection<String>) {
+        // A private reply that was deleted here isn't on the phone either, and no public relay has it.
+        val missing = eventRepo.withoutPrivate(eventIds.filter { eventRepo.getEvent(it) == null })
         if (missing.isEmpty()) return
-        val subId = "fetch-bkset-${dTag.take(8)}"
         val filter = Filter(ids = missing)
         relayPool.sendToTopRelays(ClientMessage.req(subId, filter))
         scope.launch {

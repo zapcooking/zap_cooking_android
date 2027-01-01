@@ -3,6 +3,7 @@ package cooking.zap.app.nostr
 import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
+import android.database.Cursor
 import android.net.Uri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -98,17 +99,44 @@ class LocalSigner(
 class SignerRejectedException(message: String) : Exception(message)
 class SignerCancelledException(message: String) : Exception(message)
 
+/** What [RemoteSigner] needs from Android to reach the signer app. */
+internal interface SignerApp {
+    /** The silent way. Null when the signer app has to ask first. */
+    fun query(method: String, args: Array<String>): Cursor?
+
+    /** The signer app's own page, for [SignerIntentBridge]. */
+    fun page(uri: String, type: String, extras: Map<String, String>): Intent
+}
+
+private class InstalledSignerApp(
+    private val contentResolver: ContentResolver,
+    private val signerPackage: String
+) : SignerApp {
+    override fun query(method: String, args: Array<String>): Cursor? =
+        contentResolver.query(Uri.parse("content://${signerPackage}.$method"), args, null, null, null)
+
+    override fun page(uri: String, type: String, extras: Map<String, String>): Intent =
+        Intent(Intent.ACTION_VIEW, Uri.parse(uri)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            `package` = signerPackage
+            putExtra("type", type)
+            for ((name, value) in extras) putExtra(name, value)
+        }
+}
+
 /**
  * Delegates all signing/encryption to an external signer app via NIP-55 (e.g. Amber).
  * Tries the ContentResolver (silent mode) first; if the signer returns no cursor
  * (permissions not yet granted / "always ask" mode), falls back to intent-based signing
  * which launches the signer's approval UI via [SignerIntentBridge].
  */
-class RemoteSigner(
+class RemoteSigner internal constructor(
     override val pubkeyHex: String,
-    private val contentResolver: ContentResolver,
-    private val signerPackage: String
+    private val app: SignerApp
 ) : NostrSigner {
+
+    constructor(pubkeyHex: String, contentResolver: ContentResolver, signerPackage: String) :
+        this(pubkeyHex, InstalledSignerApp(contentResolver, signerPackage))
 
     private val npub: String = Nip19.npubEncode(pubkeyHex.hexToByteArray())
 
@@ -119,8 +147,11 @@ class RemoteSigner(
     }
 
     override suspend fun nip44Encrypt(plaintext: String, peerPubkeyHex: String): String {
-        return tryContentResolver("NIP44_ENCRYPT", plaintext, peerPubkeyHex)
+        val answer = tryContentResolver("NIP44_ENCRYPT", plaintext, peerPubkeyHex)
             ?: nip44ViaIntent("nip44_encrypt", plaintext, peerPubkeyHex)
+        // The answer itself stays out of the message: messages end up in logs.
+        if (!Nip44.isPayload(answer)) throw SignerRejectedException("Signer's answer to nip44_encrypt isn't in the NIP-44 format")
+        return answer
     }
 
     override suspend fun nip44Decrypt(ciphertext: String, peerPubkeyHex: String): String {
@@ -158,8 +189,7 @@ class RemoteSigner(
         eventJson: String,
         unsigned: NostrEvent
     ): NostrEvent? = withContext(Dispatchers.IO) {
-        val uri = Uri.parse("content://${signerPackage}.SIGN_EVENT")
-        val cursor = contentResolver.query(uri, arrayOf(eventJson, "", npub), null, null, null)
+        val cursor = app.query("SIGN_EVENT", arrayOf(eventJson, "", npub))
             ?: return@withContext null
 
         cursor.use {
@@ -169,7 +199,7 @@ class RemoteSigner(
             val eventIdx = it.getColumnIndex("event")
             if (eventIdx >= 0) {
                 val signedJson = it.getString(eventIdx)
-                if (!signedJson.isNullOrBlank()) return@withContext NostrEvent.fromJson(signedJson)
+                if (!signedJson.isNullOrBlank()) return@withContext NostrEvent.fromJson(signedJson).checkedFor(unsigned)
             }
 
             val sigIdx = it.getColumnIndex("signature")
@@ -177,8 +207,16 @@ class RemoteSigner(
             val sig = (if (sigIdx >= 0) it.getString(sigIdx) else null)
                 ?: (if (resIdx >= 0) it.getString(resIdx) else null)
                 ?: return@withContext null
-            return@withContext unsigned.withSignature(sig)
+            return@withContext unsigned.withSignature(sig).checkedFor(unsigned)
         }
+    }
+
+    /** The signed event, when it's the one we asked for and its signature is right. */
+    private fun NostrEvent.checkedFor(unsigned: NostrEvent): NostrEvent {
+        if (id != unsigned.id || !verifySignature()) {
+            throw SignerRejectedException("Signer's answer to SIGN_EVENT kind=${unsigned.kind} doesn't fit the event")
+        }
+        return this
     }
 
     private suspend fun tryContentResolver(
@@ -186,8 +224,7 @@ class RemoteSigner(
         data: String,
         peerPubkey: String = ""
     ): String? = withContext(Dispatchers.IO) {
-        val uri = Uri.parse("content://${signerPackage}.$method")
-        val cursor = contentResolver.query(uri, arrayOf(data, peerPubkey, npub), null, null, null)
+        val cursor = app.query(method, arrayOf(data, peerPubkey, npub))
             ?: return@withContext null
 
         cursor.use {
@@ -205,13 +242,12 @@ class RemoteSigner(
     }
 
     private suspend fun signEventViaIntent(eventJson: String, unsigned: NostrEvent): NostrEvent {
-        val intent = buildSignerIntent("nostrsigner:$eventJson", "sign_event") {
-            putExtra("id", unsigned.id)
-        }
+        val intent = page("nostrsigner:$eventJson", "sign_event", "id" to unsigned.id)
         return when (val result = SignerIntentBridge.requestSign(intent)) {
             is SignResult.Success -> {
-                if (!result.event.isNullOrBlank()) NostrEvent.fromJson(result.event)
+                val signed = if (!result.event.isNullOrBlank()) NostrEvent.fromJson(result.event)
                 else unsigned.withSignature(result.result)
+                signed.checkedFor(unsigned)
             }
             is SignResult.Rejected -> throw SignerRejectedException("Signer rejected SIGN_EVENT kind=${unsigned.kind}")
             is SignResult.Cancelled -> throw SignerCancelledException("Signing cancelled by user")
@@ -219,9 +255,7 @@ class RemoteSigner(
     }
 
     private suspend fun nip04ViaIntent(data: String, peerPubkeyHex: String): String {
-        val intent = buildSignerIntent("nostrsigner:$data", "nip04_decrypt") {
-            putExtra("pubkey", peerPubkeyHex)
-        }
+        val intent = page("nostrsigner:$data", "nip04_decrypt", "pubkey" to peerPubkeyHex)
         val result = SignerIntentBridge.requestSignWithRetry(intent) {
             tryContentResolver("NIP04_DECRYPT", data, peerPubkeyHex)
         }
@@ -234,9 +268,7 @@ class RemoteSigner(
 
     private suspend fun nip44ViaIntent(type: String, data: String, peerPubkeyHex: String): String {
         val crMethod = if (type == "nip44_encrypt") "NIP44_ENCRYPT" else "NIP44_DECRYPT"
-        val intent = buildSignerIntent("nostrsigner:$data", type) {
-            putExtra("pubkey", peerPubkeyHex)
-        }
+        val intent = page("nostrsigner:$data", type, "pubkey" to peerPubkeyHex)
         val result = SignerIntentBridge.requestSignWithRetry(intent) {
             tryContentResolver(crMethod, data, peerPubkeyHex)
         }
@@ -247,17 +279,8 @@ class RemoteSigner(
         }
     }
 
-    private inline fun buildSignerIntent(
-        uriString: String,
-        type: String,
-        extras: Intent.() -> Unit = {}
-    ): Intent = Intent(Intent.ACTION_VIEW, Uri.parse(uriString)).apply {
-        addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        `package` = signerPackage
-        putExtra("type", type)
-        putExtra("current_user", npub)
-        extras()
-    }
+    private fun page(uri: String, type: String, extra: Pair<String, String>): Intent =
+        app.page(uri, type, mapOf("current_user" to npub, extra))
 }
 
 /**

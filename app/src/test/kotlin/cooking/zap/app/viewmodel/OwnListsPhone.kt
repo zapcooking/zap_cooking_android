@@ -56,6 +56,9 @@ internal class PhoneStorage {
     private val files = ConcurrentHashMap<String, FakeSharedPreferences>()
     fun file(name: String) = files.getOrPut(name) { FakeSharedPreferences() }
 
+    /** Where the app keeps files that aren't preferences. */
+    val filesDir: File by lazy { kotlin.io.path.createTempDirectory("phone-files").toFile().also { it.deleteOnExit() } }
+
     /** Names of the files that were written, as Android has them. */
     fun saved(): List<String> = files.filterValues { it.values.isNotEmpty() }.keys.map { "$it.xml" }
 
@@ -221,8 +224,13 @@ internal class OwnListsPhone(
 
     /** Zaps under way, and what went wrong with one. */
     private val zapping = MutableStateFlow<Set<String>>(emptySet())
-    private val zapErrors = MutableSharedFlow<String>(extraBufferCapacity = 8)
-    val zapMessages = CopyOnWriteArrayList<String>()
+    private val zapFailures = MutableStateFlow<List<ZapFailure>>(emptyList())
+    private val zapsSent = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val sentZaps = CopyOnWriteArrayList<String>()
+
+    /** What the member is told about zaps. Nobody closes these messages, so they all stay. */
+    val zapMessages: List<String> get() = zapFailures.value.map { it.message }
+    val deletedOnPhone = MutableSharedFlow<Unit>(replay = 8)
 
     /** No wallet is set up. */
     private val noWallet = java.lang.reflect.Proxy.newProxyInstance(
@@ -236,8 +244,10 @@ internal class OwnListsPhone(
         "ownLists" to own, "scope" to scope, "getSigner" to { me as NostrSigner }, "getUserPubkey" to { signedIn },
         "_pendingFirstFollow" to pendingFollow, "pendingFirstFollow" to pendingFollow,
         "_firstFollowCheckDone" to followChecked, "firstFollowCheckDone" to followChecked,
-        "_zapInProgress" to zapping, "zapInProgress" to zapping, "_zapError" to zapErrors, "zapError" to zapErrors,
-        "getWalletProvider" to { noWallet },
+        "_zapInProgress" to zapping, "zapInProgress" to zapping, "_zapFailures" to zapFailures, "zapFailures" to zapFailures,
+        "_zapSuccess" to zapsSent, "zapSuccess" to zapsSent,
+        "getWalletProvider" to { noWallet }, "deletedEventsRepo" to events.deletedEventsRepo,
+        "_deletedOnPhone" to deletedOnPhone, "deletedOnPhone" to deletedOnPhone,
         "metadataFetcher" to MetadataFetcher(pool, outbox, SubscriptionManager(pool), profiles, events, scope, Dispatchers.Default),
     )
 
@@ -246,6 +256,8 @@ internal class OwnListsPhone(
         ListCrudManager::class.java,
         "relayPool" to pool, "eventRepo" to events, "listRepo" to lists, "bookmarkSetRepo" to bookmarkSets, "bookmarkRepo" to bookmarks,
         "ownLists" to own, "scope" to scope, "getSigner" to { signer }, "getUserPubkey" to { signedIn },
+        "subManager" to SubscriptionManager(pool), "processingContext" to Dispatchers.Default,
+        "metadataFetcher" to MetadataFetcher(pool, outbox, SubscriptionManager(pool), profiles, events, scope, Dispatchers.Default),
     )
 
     init {
@@ -258,7 +270,7 @@ internal class OwnListsPhone(
         }
         scope.launch(start = CoroutineStart.UNDISPATCHED) { pool.invalidEvents.collect { events.removeBadCopy(it) } }
         scope.launch(start = CoroutineStart.UNDISPATCHED) { own.messages.collect { messages += it } }
-        scope.launch(start = CoroutineStart.UNDISPATCHED) { zapErrors.collect { zapMessages += it } }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { zapsSent.collect { sentZaps += it } }
     }
 
     /** One relay is asked for these kinds, as at a start, and everything it sends is handled. */

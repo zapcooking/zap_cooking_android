@@ -10,13 +10,24 @@ import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.SignerCancelledException
 import cooking.zap.app.nostr.toHex
+import cooking.zap.app.relay.FakeRelays
+import cooking.zap.app.relay.SubscriptionManager
+import cooking.zap.app.repo.DeletedEventsRepository
 import cooking.zap.app.repo.DmRepository
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.GiftWrapOpener
 import cooking.zap.app.repo.KeyRepository
+import cooking.zap.app.repo.MetadataFetcher
 import cooking.zap.app.repo.MuteRepository
+import cooking.zap.app.repo.NotificationRepository
 import cooking.zap.app.repo.ProfileRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -34,7 +45,13 @@ class SignerPrivateItemsTest {
     private val Keys.Keypair.hex get() = pubkey.toHex()
 
     private val dir: File = createTempDirectory("signer-items").toFile()
-    @After fun tearDown() { dir.deleteRecursively() }
+    private val relays = FakeRelays()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    @After fun tearDown() {
+        scope.cancel()
+        relays.close()
+        dir.deleteRecursively()
+    }
 
     /** Opens without asking only when [allows] says so. A tap is answered with [approves]. */
     private inner class SignerApp(val keys: Keys.Keypair = me) : NostrSigner by LocalSigner(keys.privkey, keys.pubkey) {
@@ -70,9 +87,17 @@ class SignerPrivateItemsTest {
         val keys = KeyRepository(storage.file("keys")) { storage.file(it) }.apply(signIn)
         val dms = DmRepository(context, me.hex)
         val mutes = MuteRepository(context)
-        val events = EventRepository(ProfileRepository(context), mutes)
+        private val profiles = ProfileRepository(context)
+        val deleted = DeletedEventsRepository(context, me.hex)
+        val events = EventRepository(profiles, mutes).also {
+            it.currentUserPubkey = me.hex
+            it.deletedEventsRepo = deleted
+        }
+        val notifications = NotificationRepository(context, me.hex, mutes, events)
         val router = withoutConstructor(
             EventRouter::class.java, "keyRepo" to keys, "dmRepo" to dms, "eventRepo" to events, "muteRepo" to mutes,
+            "notifRepo" to notifications, "getUserPubkey" to { me.hex },
+            "metadataFetcher" to MetadataFetcher(relays.pool, relays.outboxRouter(), SubscriptionManager(relays.pool), profiles, events, scope, Dispatchers.Default),
         )
         val opener = GiftWrapOpener(dms, router::showOpenedBySigner)
 
@@ -171,8 +196,9 @@ class SignerPrivateItemsTest {
         val storage = PhoneStorage()
         val phone = Phone(storage)
         val signer = SignerApp().apply { allows = { true } }
+        val post = "a".repeat(64)
         val items = arrayOf(
-            wrap("a private reply", kind = 1, tags = listOf(listOf("e", "a".repeat(64), "", "reply"))),
+            wrap("a private reply", kind = 1, tags = listOf(listOf("e", post, "", "root"), listOf("p", me.hex))),
             reaction("🍲", "b".repeat(64), "1"),
         )
         phone.receive(*items)
@@ -189,7 +215,160 @@ class SignerPrivateItemsTest {
             assertTrue(p.dms.conversationList.value.isEmpty())
             val reply = Nip17.rumorFromJson(p.dms.openedBefore(items[0].id)!!)!!
             assertEquals("a private reply", reply.content)
-            assertNull(p.events.getEvent(Nip17.computeRumorId(reply)))
+            val id = Nip17.computeRumorId(reply)
+            assertEquals("under its post", "a private reply", p.events.getEvent(id)?.content)
+            assertEquals(1, p.events.getReplyCount(post))
+            assertTrue("and never as a public one", p.events.isPrivate(id))
+        }
+    }
+
+    /** What another app sends when somebody answers a comment privately. */
+    private fun privateComment(answered: String, from: Keys.Keypair = ann, text: String = "made-up private comment") = wrap(
+        text, from, kind = 1111,
+        tags = listOf(
+            listOf("E", "a".repeat(64), "", ben.hex), listOf("K", "1"), listOf("P", ben.hex),
+            listOf("e", answered, "", me.hex), listOf("k", "1111"), listOf("p", me.hex),
+        ),
+    )
+
+    private fun NostrEvent.rumorId() = Nip17.computeRumorId(Nip17.unwrapGiftWrap(me.privkey, this)!!)
+
+    @Test fun `a private answer to a comment shows under it, in both ways to sign in`() {
+        val comment = "c".repeat(64)
+        for (keyIsHere in listOf(false, true)) {
+            val phone = if (keyIsHere) Phone { saveKeypair(me) } else Phone()
+            val signer = SignerApp().apply { allows = { true } }
+            val answer = privateComment(comment)
+            val own = privateComment(comment, from = me, text = "sent on another phone")
+            phone.receive(answer, own, reaction("🍲", own.rumorId(), "1111"))
+            phone.open(signer)
+            for (id in listOf(answer.rumorId(), own.rumorId())) {
+                assertEquals("its own kind", 1111, phone.events.getEvent(id)?.kind)
+                assertTrue(phone.events.isPrivate(id))
+            }
+            assertEquals("both are counted", 2, phone.events.getReplyCount(comment))
+            assertEquals("in the thread", setOf(answer.rumorId(), own.rumorId()),
+                phone.events.getCachedCommentsRootedOn("a".repeat(64)).map { it.id }.toSet())
+            // Notifications put their list together in the background.
+            runBlocking { withTimeout(5_000) { phone.notifications.flatNotifications.first { it.isNotEmpty() } } }
+            assertEquals("the member's own isn't news", listOf(answer.rumorId()),
+                phone.notifications.flatNotifications.value.mapNotNull { it.replyEventId })
+            assertTrue(phone.notifications.flatNotifications.value.single { it.replyEventId != null }.isPrivateReply)
+            assertEquals("a reaction to it isn't a message", 1, phone.events.getReactionCount(own.rumorId()))
+            assertTrue("and none is in a chat", phone.dms.conversationList.value.isEmpty())
+            assertTrue("or in the feed", phone.events.feed.value.isEmpty())
+        }
+    }
+
+    @Test fun `ZC-SEC-127 a mention is in Notifications only with a good signature`() {
+        val phone = Phone()
+        fun mention(text: String) =
+            NostrEvent.create(ann.privkey, ann.pubkey, 1, text, listOf(listOf("p", me.hex)), 1_700_000_000)
+        for (request in listOf("notif", "notif-quotes-qtag", "engage-1")) {
+            val real = mention("real, by $request")
+            val bad = mention("bad, by $request").withSignature("0".repeat(128))
+            runBlocking {
+                for (event in listOf(bad, real.withSignature("0".repeat(128)), real)) {
+                    phone.router.processRelayEvent(event, "wss://relay.example.com", request)
+                }
+            }
+        }
+        // They are put together in the background.
+        val shown = runBlocking {
+            withTimeout(5_000) { phone.notifications.flatNotifications.first { it.size >= 3 } }
+        }
+        assertEquals(3, shown.size)
+        assertTrue(shown.all { phone.events.getEvent(it.referencedEventId)?.content.orEmpty().startsWith("real") })
+    }
+
+    @Test fun `a private comment is private without the mark, whatever asks`() {
+        val answer = Nip17.unwrapGiftWrap(me.privkey, privateComment("c".repeat(64)))!!
+        val saved = NostrEvent(Nip17.computeRumorId(answer), answer.pubkey, answer.createdAt, 1111, answer.tags, answer.content, "")
+        val restarted = Phone()
+        restarted.events.seedFromObjectBox(listOf(saved))
+        assertTrue(restarted.events.isPrivate(saved))
+        assertTrue(restarted.events.isPrivate(saved.id))
+        assertEquals(emptyList<String>(), restarted.events.withoutPrivate(listOf(saved.id)))
+        assertFalse("a signed one is public", restarted.events.isPrivate(saved.copy(id = "d".repeat(64), sig = "e".repeat(128))))
+    }
+
+    @Test fun `a private comment deleted here or from someone blocked stays away`() {
+        val phone = Phone { saveKeypair(me) }
+        val gone = privateComment("c".repeat(64))
+        val blocked = privateComment("c".repeat(64), from = ben)
+        phone.deleted.markDeletedHere(gone.rumorId())
+        phone.mutes.blockUser(ben.hex)
+        phone.receive(gone, blocked)
+        assertNull(phone.events.getEvent(gone.rumorId()))
+        assertNull(phone.events.getEvent(blocked.rumorId()))
+        assertEquals(0, phone.events.getReplyCount("c".repeat(64)))
+        assertTrue(phone.notifications.flatNotifications.value.isEmpty())
+    }
+
+    @Test fun `a comment an earlier version couldn't use is opened once more, and kept`() {
+        val storage = PhoneStorage()
+        val answer = privateComment("c".repeat(64))
+        storage.file("wisp_dm_opened_${me.hex}").edit().putString(answer.id, "").commit()
+        val phone = Phone(storage)
+        val signer = SignerApp().apply { allows = { true } }
+        phone.receive(answer)
+        phone.open(signer)
+        assertEquals(1111, phone.events.getEvent(answer.rumorId())?.kind)
+        val opened = signer.given.size
+        val restarted = Phone(storage)
+        restarted.router.showSavedPrivateReplies()
+        restarted.receive(answer)
+        restarted.open(signer)
+        assertEquals("shown again after a restart", 1111, restarted.events.getEvent(answer.rumorId())?.kind)
+        assertEquals(opened, signer.given.size)
+    }
+
+    @Test fun `private replies saved on the phone show without the relay`() {
+        val storage = PhoneStorage()
+        val phone = Phone(storage)
+        val signer = SignerApp().apply { allows = { true } }
+        val post = "a".repeat(64)
+        fun reply(text: String, from: Keys.Keypair = ann) =
+            wrap(text, from, kind = 1, tags = listOf(listOf("e", post, "", "root"), listOf("p", me.hex)))
+        fun NostrEvent.id() = Nip17.computeRumorId(Nip17.unwrapGiftWrap(me.privkey, this)!!)
+        val shown = reply("made-up reply")
+        val gone = reply("deleted here")
+        val muted = reply("from someone muted since", from = ben)
+        val items = arrayOf(reaction("🍲", shown.id(), "1"), shown, gone, muted, wrap("a message"))
+        phone.receive(*items)
+        phone.open(signer)
+        assertEquals("the reaction came first", 0, phone.events.getReactionCount(shown.id()))
+        val opened = signer.given.size
+        phone.deleted.markDeletedHere(gone.id())
+        phone.mutes.blockUser(ben.hex)
+
+        val restarted = Phone(storage)
+        repeat(2) { restarted.router.showSavedPrivateReplies() }
+        assertEquals("made-up reply", restarted.events.getEvent(shown.id())?.content)
+        assertTrue(restarted.events.isPrivate(shown.id()))
+        assertEquals("counted once", 1, restarted.events.getReplyCount(post))
+        assertEquals(1, restarted.events.getReactionCount(shown.id()))
+        assertNull(restarted.events.getEvent(gone.id()))
+        assertNull(restarted.events.getEvent(muted.id()))
+        assertEquals("the signer isn't asked", opened, signer.given.size)
+        assertTrue("messages have their own place", restarted.messages.isEmpty())
+    }
+
+    @Test fun `saved private replies stay with their account`() {
+        val storage = PhoneStorage()
+        val phone = Phone(storage)
+        val signer = SignerApp().apply { allows = { true } }
+        val reply = wrap("made-up reply", kind = 1, tags = listOf(listOf("e", "a".repeat(64), "", "root"), listOf("p", me.hex)))
+        phone.receive(reply)
+        phone.open(signer)
+        val id = Nip17.computeRumorId(Nip17.unwrapGiftWrap(me.privkey, reply)!!)
+        for (other in listOf(
+            Phone(storage) { savePubkeyReadOnly(me.hex) },
+            Phone(storage) { savePubkeyOnly(ben.hex, "signer.app") },
+            Phone(storage) { savePubkeyOnly(me.hex, "signer.app") }.also { it.dms.reload(ben.hex) },
+        )) {
+            other.router.showSavedPrivateReplies()
+            assertNull(other.events.getEvent(id))
         }
     }
 

@@ -85,7 +85,9 @@ import cooking.zap.app.viewmodel.CookingTimerViewModel
 fun CookingUtilitiesSheet(
     timerViewModel: CookingTimerViewModel,
     onMinimize: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    /** Opens on the timers instead of the tab last used. */
+    openOnTimers: Boolean = false,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     // Persist the last-viewed tab so reopening the sheet returns to it (the sheet
@@ -94,7 +96,8 @@ fun CookingUtilitiesSheet(
     val prefs = remember { context.getSharedPreferences("wisp_settings", Context.MODE_PRIVATE) }
     var activeTab by rememberSaveable {
         mutableStateOf(
-            runCatching { Tab.valueOf(prefs.getString("utilities_tab", null) ?: Tab.TIMER.name) }
+            if (openOnTimers) Tab.TIMER
+            else runCatching { Tab.valueOf(prefs.getString("utilities_tab", null) ?: Tab.TIMER.name) }
                 .getOrDefault(Tab.TIMER)
         )
     }

@@ -8,6 +8,7 @@ import cooking.zap.app.nostr.DmConversation
 import cooking.zap.app.nostr.DmMessage
 import cooking.zap.app.nostr.DmReaction
 import cooking.zap.app.nostr.DmZap
+import cooking.zap.app.nostr.Nip17
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.wipe
 import cooking.zap.app.nostr.FlatNotificationItem
@@ -30,6 +31,9 @@ class DmRepository(
 ) {
 
     companion object {
+        /** Saved for a gift wrap with nothing in it that the app takes. */
+        const val UNUSABLE = "unusable"
+
         /**
          * Stable conversation key computed from all participant pubkeys (including the
          * local user's own pubkey). Sort + join so the same set always produces the same key.
@@ -82,8 +86,8 @@ class DmRepository(
     val needsApproval: StateFlow<Boolean> = _needsApproval
 
     /**
-     * What the signer opened that isn't saved as a message, by gift wrap id: the content, or ""
-     * if it can't be used. Kept on the phone so the signer isn't asked for it again.
+     * What the signer opened that isn't saved as a message, by gift wrap id: the content, or
+     * [UNUSABLE]. Kept on the phone so the signer isn't asked for it again.
      */
     private var opened: SharedPreferences? = openedFile(pubkeyHex)
     private fun openedFile(pubkey: String?) =
@@ -293,6 +297,13 @@ class DmRepository(
     /** Look up which conversation/message owns a given rumorId (for associating 9735 receipts). */
     fun findByRumorId(rumorId: String): Pair<String, String>? = rumorIdIndex[rumorId]
 
+    /** The message a receipt with this e-tag is for: its sender, id and time, without the words. */
+    fun zapTarget(rumorId: String): NostrEvent? {
+        val (convKey, messageId) = findByRumorId(rumorId) ?: return null
+        val message = getConversation(convKey).firstOrNull { it.id == messageId || it.rumorId == rumorId } ?: return null
+        return NostrEvent(rumorId, message.senderPubkey, message.createdAt, 14, emptyList(), "", "")
+    }
+
     /**
      * Add a zap receipt to the DM message identified by [messageId] (rumorId or internal id)
      * in conversation [convKey].
@@ -492,8 +503,17 @@ class DmRepository(
         }
     }
 
-    /** What the signer opened earlier, "" if it can't be used, null if it isn't known. */
-    fun openedBefore(giftWrapId: String): String? = opened?.getString(giftWrapId, null)
+    /**
+     * What the signer opened earlier, [UNUSABLE], or null if it isn't known. Earlier versions
+     * saved "" for what they couldn't use, and comments were among those: opened once more.
+     */
+    fun openedBefore(giftWrapId: String): String? = opened?.getString(giftWrapId, null)?.takeIf { it.isNotEmpty() }
+
+    /** The private replies among them, oldest first, and then the reactions to such replies. */
+    fun openedReplies(): List<Nip17.Rumor> = opened?.all.orEmpty().values
+        .mapNotNull { Nip17.rumorFromJson(it as? String ?: return@mapNotNull null) }
+        .filter { it.kind in Nip17.PRIVATE_REPLY_KINDS || Nip17.isReactionToReply(it) }
+        .sortedWith(compareBy({ Nip17.isReaction(it) }, { it.createdAt }))
 
     fun isSavedMessage(giftWrapId: String): Boolean = seenGiftWraps.containsKey(giftWrapId)
 

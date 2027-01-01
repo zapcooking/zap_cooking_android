@@ -148,6 +148,15 @@ object Nip17 {
     /** The seal is the only signed layer that names the sender, so its id and signature have to hold. */
     private fun isSoundSeal(seal: NostrEvent): Boolean = seal.kind == 13 && seal.verifySignature()
 
+    /** A private reply under a post, and one under a comment. This app only sends the first. */
+    val PRIVATE_REPLY_KINDS = setOf(1, Nip22.KIND_COMMENT)
+
+    /**
+     * Private items that are saved among the posts: those replies, and reactions to them. Every
+     * check for whether something saved is private uses this list.
+     */
+    val PRIVATE_POST_KINDS = PRIVATE_REPLY_KINDS + 7
+
     /**
      * Reads the rumor inside [seal]. The rumor isn't signed, so its author has to be the
      * seal's author (NIP-17). Null otherwise, and for kinds the app doesn't take.
@@ -155,8 +164,8 @@ object Nip17 {
     private fun openRumor(seal: NostrEvent, rumorJson: String): Rumor? {
         val rumorObj = json.parseToJsonElement(rumorJson).jsonObject
         if (rumorObj["pubkey"]?.jsonPrimitive?.content != seal.pubkey) return null
-        val kind = rumorObj["kind"]?.jsonPrimitive?.content?.toIntOrNull()
-        if (kind != 14 && kind != 7 && kind != 15 && kind != 1) return null
+        val kind = rumorObj["kind"]?.jsonPrimitive?.content?.toIntOrNull() ?: return null
+        if (kind != 14 && kind != 15 && kind !in PRIVATE_POST_KINDS) return null
 
         val tags = rumorObj["tags"]?.jsonArray?.map { tagArr ->
             tagArr.jsonArray.map { it.jsonPrimitive.content }
@@ -367,6 +376,10 @@ object Nip17 {
      * A reaction has an e-tag pointing to the target message and short emoji content.
      */
     fun isReaction(rumor: Rumor): Boolean = rumor.kind == 7
+
+    /** To a private reply under a post, and not to a message. */
+    fun isReactionToReply(rumor: Rumor): Boolean = isReaction(rumor) &&
+        rumor.tags.firstOrNull { it.size >= 2 && it[0] == "k" }?.get(1)?.toIntOrNull() in PRIVATE_REPLY_KINDS
 
     fun isFileMessage(rumor: Rumor): Boolean = rumor.kind == 15
 

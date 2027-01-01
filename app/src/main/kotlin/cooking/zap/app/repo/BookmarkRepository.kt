@@ -25,6 +25,9 @@ class BookmarkRepository(private val context: Context, pubkeyHex: String? = null
     /** Whether the saved list came from a checked event, and its date. */
     val date = CheckedDate({ prefs }, "bookmark_updated", listOf("bookmark_ids", "bookmark_coords", "bookmark_hashtags")) { aside }
 
+    /** Told after the list changed. */
+    @Volatile var onChange: (() -> Unit)? = null
+
     /** The list as they signed it. Declared before it's loaded below. */
     private var signedList: SignedList? = null
 
@@ -128,6 +131,7 @@ class BookmarkRepository(private val context: Context, pubkeyHex: String? = null
             .putStringSet("bookmark_hashtags", hashtagSet.toSet())
             .putString("signed_bookmarks", signedList?.let { Json.encodeToString(it) })
             .apply()
+        onChange?.invoke()
     }
 
     private fun loadFromPrefs() {

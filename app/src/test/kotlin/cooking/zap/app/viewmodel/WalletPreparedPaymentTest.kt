@@ -9,6 +9,7 @@ import breez_sdk_spark.GetInfoRequest
 import breez_sdk_spark.GetInfoResponse
 import breez_sdk_spark.Payment
 import breez_sdk_spark.PaymentRequest
+import breez_sdk_spark.PaymentStatus
 import breez_sdk_spark.PrepareSendPaymentRequest
 import breez_sdk_spark.PrepareSendPaymentResponse
 import breez_sdk_spark.SendOnchainFeeQuote
@@ -16,6 +17,7 @@ import breez_sdk_spark.SendOnchainSpeedFeeQuote
 import breez_sdk_spark.SendPaymentMethod
 import breez_sdk_spark.SendPaymentRequest
 import breez_sdk_spark.SendPaymentResponse
+import cooking.zap.app.R
 import cooking.zap.app.repo.OnchainPayment
 import cooking.zap.app.repo.PreparedPayment
 import cooking.zap.app.repo.SparkRepository
@@ -64,8 +66,11 @@ class WalletPreparedPaymentTest {
     private val x = "bc1q" + "x".repeat(38)
     private val y = "bc1q" + "y".repeat(38)
     private lateinit var spark: MadeUpSpark
+
+    /** What is said elsewhere. A send that ends as an error may still have been paid. */
+    private fun told(works: Boolean) = if (works) R.string.wallet_onchain_payment_sent else R.string.payment_unconfirmed_elsewhere
     private lateinit var vm: WalletViewModel
-    private val elsewhere = Channel<Boolean>(Channel.UNLIMITED)
+    private val elsewhere = Channel<Int>(Channel.UNLIMITED)
 
     /** Prepares and sends as told by the test. Made without its constructor, which loads the real wallet. */
     private open class MadeUpSpark : BreezSdk(breez_sdk_spark.NoPointer) {
@@ -116,7 +121,7 @@ class WalletPreparedPaymentTest {
             sent = Collections.synchronizedList(mutableListOf())
             made = Collections.synchronizedMap(IdentityHashMap())
             held = ConcurrentHashMap()
-            paid = blank(Payment::class.java).also { put(it, "id", "made up") }
+            paid = blank(Payment::class.java).also { put(it, "id", "made up"); put(it, "status", PaymentStatus.COMPLETED) }
         }
         val repo = blank(SparkRepository::class.java)
         put(repo, "sdk", spark)
@@ -316,7 +321,7 @@ class WalletPreparedPaymentTest {
             open(b)
             until { flow("_feeState").value is FeeState.Estimated }
             answer.complete(works)
-            assertEquals(works, elsewhere.receive())
+            assertEquals(told(works), elsewhere.receive())
             settle()
             assertEquals(b, (page() as WalletPage.SendConfirm).invoice)
             assertEquals(if (works) 1 else 0, spark.balanceAsked - asked)
@@ -340,7 +345,7 @@ class WalletPreparedPaymentTest {
             ui { vm.navigateHome() }
             confirm(y, 2000)
             answer.complete(works)
-            assertEquals(works, elsewhere.receive())
+            assertEquals(told(works), elsewhere.receive())
             settle()
             assertEquals(y, (page() as WalletPage.OnchainSendConfirm).address)
             // Once for the wallet's own record, and once for the balance the pages show.
@@ -389,14 +394,14 @@ class WalletPreparedPaymentTest {
         until { "$x 1000" in spark.sent }
         ui { vm.navigateBack() }
         answer.complete(true)
-        assertEquals(true, elsewhere.receive())
+        assertEquals(told(true), elsewhere.receive())
         assertTrue(page() is WalletPage.OnchainSendAmount)
     }
 
     @Test fun `a payment that ends while the member is on another screen says so once`() = test {
         for (works in listOf(true, false)) for (onScreen in listOf(false, true)) {
             val what = "works=$works, wallet on screen=$onScreen"
-            val told = if (onScreen) emptyList() else listOf(works)
+            val told = if (onScreen) emptyList() else listOf(told(works))
             spark.sent.clear()
             val lightning = hold("send $a")
             open(a)
@@ -423,6 +428,46 @@ class WalletPreparedPaymentTest {
             assertEquals(works, (page() as WalletPage.OnchainSendResult).success)
             ui { vm.isOnScreen = true; vm.navigateHome() }
         }
+    }
+
+    @Test fun `a payment the wallet gives back as failed isn't shown as sent`() = test {
+        val repo = get(vm, "sparkRepo") as SparkRepository
+        for (status in PaymentStatus.entries) {
+            val sent = status != PaymentStatus.FAILED // a pending one may still arrive
+            put(spark.paid, "status", status)
+            hold("send $a").complete(true)
+            hold("send $x 1000").complete(true)
+
+            open(a)
+            until { flow("_feeState").value is FeeState.Estimated }
+            ui { vm.payInvoice(a) }
+            until { page() is WalletPage.SendResult }
+            val problem = if (sent) null else R.string.payment_not_sent
+            assertEquals("Lightning, $status", problem, (page() as WalletPage.SendResult).problem)
+            ui { vm.navigateHome() }
+
+            confirm(x, 1000)
+            ui { vm.sendOnchain(x, 1000) }
+            until { page() is WalletPage.OnchainSendResult }
+            assertEquals("on-chain, $status", problem, (page() as WalletPage.OnchainSendResult).problem)
+            ui { vm.navigateHome() }
+
+            // Zaps, the invoice card, offers and the note review pay this way.
+            assertEquals("from elsewhere, $status", sent, repo.payInvoice(a).isSuccess)
+        }
+    }
+
+    @Test fun `an error while it was sending doesn't say it wasn't paid`() = test {
+        open(a)
+        until { flow("_feeState").value is FeeState.Estimated }
+        ui { vm.payInvoice(a) } // "made up", from the send
+        until { page() is WalletPage.SendResult }
+        assertEquals(WalletPage.SendResult(R.string.payment_unconfirmed), page())
+        ui { vm.navigateHome() }
+        confirm(x, 1000)
+        ui { vm.sendOnchain(x, 1000) }
+        until { page() is WalletPage.OnchainSendResult }
+        assertEquals(WalletPage.OnchainSendResult(null, R.string.payment_unconfirmed), page())
     }
 
     @Test fun `a result goes on its own page under the one on top`() = test {
@@ -454,7 +499,7 @@ class WalletPreparedPaymentTest {
         ui { vm.payInvoice(a) }
         until { spark.sent.size == 2 }
         first.complete(false)
-        assertEquals(false, elsewhere.receive())
+        assertEquals(told(false), elsewhere.receive())
         assertTrue(page() is WalletPage.Sending)
         second.complete(true)
         until { page() is WalletPage.SendResult }

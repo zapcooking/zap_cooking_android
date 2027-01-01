@@ -73,7 +73,7 @@ class GiftWrapOpener(
         val id = wrap.event.id
         if (!dms.ifStill(signer.pubkeyHex, session) {}) return false
         if (dms.isSavedMessage(id) || dms.openedBefore(id) != null) {
-            dms.ifStill(signer.pubkeyHex, session) { dms.finishPendingGiftWrap(id, dms.openedBefore(id).orEmpty()) }
+            dms.ifStill(signer.pubkeyHex, session) { dms.finishPendingGiftWrap(id, dms.openedBefore(id)) }
             return true
         }
         val result = Nip17.openWithSigner(signer, wrap.event, ask, wrap.openedSeal)
@@ -86,7 +86,7 @@ class GiftWrapOpener(
                     // One that can't be shown doesn't hold up the others.
                     dms.finishPendingGiftWrap(id, null)
                 }
-                Nip17.Opened.Unusable -> dms.finishPendingGiftWrap(id, "")
+                Nip17.Opened.Unusable -> dms.finishPendingGiftWrap(id, DmRepository.UNUSABLE)
                 Nip17.Opened.Failed -> dms.finishPendingGiftWrap(id, null)
                 is Nip17.Opened.NotAllowed -> dms.postponePendingGiftWrap(wrap, result.sealJson)
             }

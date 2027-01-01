@@ -15,6 +15,7 @@ object FreshFeedLayout {
     /** Width of one recipe tile in the recipe row, in dp (iOS `FreshRecipeRow.tileWidth`). */
     const val RECIPE_TILE_WIDTH_DP = 148
 
+    const val KEY_MOVED_LINE = "fresh-moved-line"
     const val KEY_TEASER = "fresh-memories-teaser"
     const val KEY_DIVIDER = "fresh-divider"
     const val KEY_PAGING = "fresh-paging"
@@ -52,6 +53,12 @@ object FreshFeedLayout {
     sealed interface Item {
         val key: String
         val contentType: String
+
+        /** That the account's old feed is gone, above everything else. */
+        data object MovedLine : Item {
+            override val key get() = KEY_MOVED_LINE
+            override val contentType get() = "fresh-moved-line"
+        }
 
         /** The memories teaser, above the posts as on the other feeds. */
         data object Teaser : Item {
@@ -92,11 +99,12 @@ object FreshFeedLayout {
         state.finishLine.recipeRow && state.recipePicks.isNotEmpty()
 
     /**
-     * The list, top to bottom (iOS `freshList`): the teaser, the rows, the
+     * The list, top to bottom (iOS `freshList`): the moved line, the teaser, the rows, the
      * paging spinner, the caught-up card, the recipe row.
      */
-    fun items(state: FreshFeedState, showTeaser: Boolean): List<Item> {
-        val out = ArrayList<Item>(state.rows.size + 4)
+    fun items(state: FreshFeedState, showTeaser: Boolean, showMovedLine: Boolean = false): List<Item> {
+        val out = ArrayList<Item>(state.rows.size + 5)
+        if (showMovedLine) out += Item.MovedLine
         if (showTeaser) out += Item.Teaser
         state.rows.forEachIndexed { index, row ->
             out += when (row) {

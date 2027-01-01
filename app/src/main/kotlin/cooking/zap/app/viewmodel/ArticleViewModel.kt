@@ -19,6 +19,7 @@ import cooking.zap.app.repo.MetadataFetcher
 import cooking.zap.app.repo.RecipeRepository
 import cooking.zap.app.repo.RelayHintStore
 import cooking.zap.app.repo.RelayListRepository
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -29,6 +30,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class ArticleViewModel : ViewModel() {
     private val _article = MutableStateFlow<NostrEvent?>(null)
@@ -93,7 +95,7 @@ class ArticleViewModel : ViewModel() {
     ) {
         articleJob?.cancel()
         articleJob = viewModelScope.launch {
-            val event = eventRepo.findAddressableEvent(kind, author, dTag)
+            val event = inMemory(eventRepo, kind, author, dTag)
                 // Coming back to the app drops every request, so ask again after each reconnect
                 // until it's found, also when an earlier try already gave up.
                 ?: relayPool.reconnects.mapLatest {
@@ -104,6 +106,10 @@ class ArticleViewModel : ViewModel() {
             parseAndEmit(event)
         }
     }
+
+    /** The newest genuine one. */
+    private suspend fun inMemory(eventRepo: EventRepository, kind: Int, author: String, dTag: String): NostrEvent? =
+        withContext(Dispatchers.Default) { eventRepo.findAddressableEvent(kind, author, dTag, NostrEvent::verifySignature) }
 
     /** Asks the relays, and waits up to 8 seconds for the event. */
     private suspend fun requestArticle(
@@ -124,7 +130,7 @@ class ArticleViewModel : ViewModel() {
         while (event == null && elapsed < 8000) {
             delay(200)
             elapsed += 200
-            event = eventRepo.findAddressableEvent(kind, author, dTag)
+            event = inMemory(eventRepo, kind, author, dTag)
         }
         recipeRequest.cancel()
         event

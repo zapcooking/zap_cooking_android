@@ -12,11 +12,18 @@ import cooking.zap.app.R
 
 // Both fonts are variable (single TTF spanning weights 100–900). On API 26+ we
 // select a weight via the wght variation axis; minSdk is 26 so this always applies.
+//
+// Compose (1.7) applies the settings through one shared Paint, and Paint does nothing when
+// they equal the last ones. So the same weight of the other font, asked for right after,
+// would stay in its plain cut. [marker] is an axis neither font has: Android ignores it, but
+// it keeps the settings of the two fonts from ever being equal.
 @OptIn(androidx.compose.ui.text.ExperimentalTextApi::class)
-private fun variableFont(resId: Int, weight: FontWeight) = Font(
+private fun variableFont(resId: Int, weight: FontWeight, marker: String) = Font(
     resId = resId,
     weight = weight,
-    variationSettings = FontVariation.Settings(FontVariation.weight(weight.weight))
+    variationSettings = FontVariation.Settings(
+        FontVariation.weight(weight.weight), FontVariation.Setting(marker, 0f),
+    )
 )
 
 /**
@@ -24,10 +31,10 @@ private fun variableFont(resId: Int, weight: FontWeight) = Font(
  * Used for Material titles, headlines, and display styles.
  */
 val WispDisplayFont = FontFamily(
-    variableFont(R.font.geist_variable, FontWeight.Normal),
-    variableFont(R.font.geist_variable, FontWeight.Medium),
-    variableFont(R.font.geist_variable, FontWeight.SemiBold),
-    variableFont(R.font.geist_variable, FontWeight.Bold),
+    variableFont(R.font.geist_variable, FontWeight.Normal, "ZCdi"),
+    variableFont(R.font.geist_variable, FontWeight.Medium, "ZCdi"),
+    variableFont(R.font.geist_variable, FontWeight.SemiBold, "ZCdi"),
+    variableFont(R.font.geist_variable, FontWeight.Bold, "ZCdi"),
 )
 
 /**
@@ -35,11 +42,11 @@ val WispDisplayFont = FontFamily(
  * Used for body and label styles, and anywhere screens previously forced sans-serif.
  */
 val WispBodyFont = FontFamily(
-    variableFont(R.font.albert_sans, FontWeight.Light),
-    variableFont(R.font.albert_sans, FontWeight.Normal),
-    variableFont(R.font.albert_sans, FontWeight.Medium),
-    variableFont(R.font.albert_sans, FontWeight.SemiBold),
-    variableFont(R.font.albert_sans, FontWeight.Bold),
+    variableFont(R.font.albert_sans, FontWeight.Light, "ZCbo"),
+    variableFont(R.font.albert_sans, FontWeight.Normal, "ZCbo"),
+    variableFont(R.font.albert_sans, FontWeight.Medium, "ZCbo"),
+    variableFont(R.font.albert_sans, FontWeight.SemiBold, "ZCbo"),
+    variableFont(R.font.albert_sans, FontWeight.Bold, "ZCbo"),
 )
 
 // Web headings use Tailwind `tracking-tight` (-0.025em) + `font-semibold`.

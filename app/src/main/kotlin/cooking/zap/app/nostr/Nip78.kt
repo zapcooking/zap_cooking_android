@@ -12,6 +12,8 @@ import java.security.MessageDigest
 object Nip78 {
     const val KIND = 30078
     private const val D_TAG_PREFIX = "spark-wallet-backup"
+    /** The one backup of a connected (NWC) wallet. */
+    const val NWC_D_TAG = "zapcooking-nwc-backup"
 
     /** Normalize mnemonic: trim, lowercase, collapse whitespace. */
     fun normalizeMnemonic(mnemonic: String): String =
@@ -48,14 +50,34 @@ object Nip78 {
         return signer.signEvent(kind = KIND, content = encrypted, tags = tags)
     }
 
+    /** The newest backup of each wallet of [pubkeyHex] in [events], newest first. Other accounts' events don't count. */
+    fun newestWalletBackups(events: List<NostrEvent>, pubkeyHex: String): List<NostrEvent> =
+        events.filter { isWalletBackup(it, pubkeyHex) && !isDeletedBackup(it) }
+            .groupBy { extractDTag(it) }
+            .map { (_, copies) -> copies.maxBy { it.created_at } }
+            .sortedByDescending { it.created_at }
+
+    /** The newest connected-wallet backup of [pubkeyHex] in [events]. Other accounts' events don't count. */
+    fun newestNwcBackup(events: List<NostrEvent>, pubkeyHex: String): NostrEvent? =
+        events.filter { isNwcBackup(it, pubkeyHex) && !isDeletedBackup(it) }
+            .maxByOrNull { it.created_at }
+
+    /** The connection string in a backup, decrypted with the account's own key, or null. */
+    suspend fun decryptNwcBackup(signer: NostrSigner, event: NostrEvent): String? = try {
+        signer.nip44Decrypt(event.content, signer.pubkeyHex)
+            .takeIf { it.startsWith("nostr+walletconnect://") || it.startsWith("nostrwalletconnect://") }
+    } catch (_: Exception) {
+        null
+    }
+
     /**
-     * Decrypt a backup event's content and validate as a mnemonic.
+     * Decrypt a backup event's content with the account's own key and validate as a mnemonic.
      * Returns the mnemonic or null if decryption/validation fails.
      */
     suspend fun decryptBackup(signer: NostrSigner, event: NostrEvent): String? {
         if (isDeletedBackup(event)) return null
         return try {
-            val decrypted = signer.nip44Decrypt(event.content, event.pubkey)
+            val decrypted = signer.nip44Decrypt(event.content, signer.pubkeyHex)
             val words = decrypted.trim().split(Regex("\\s+"))
             if (words.size in listOf(12, 15, 18, 21, 24)) decrypted.trim() else null
         } catch (_: Exception) {
@@ -63,9 +85,13 @@ object Nip78 {
         }
     }
 
-    /** Whether a kind 30078 event is a wallet backup, and not a grocery list, meal plan or other app data. */
-    fun isWalletBackup(event: NostrEvent): Boolean =
-        extractDTag(event)?.startsWith(D_TAG_PREFIX) == true
+    /** Whether an event is a wallet backup of [pubkeyHex], and not a grocery list, meal plan or other app data. */
+    fun isWalletBackup(event: NostrEvent, pubkeyHex: String): Boolean =
+        event.kind == KIND && event.pubkey == pubkeyHex && extractDTag(event)?.startsWith(D_TAG_PREFIX) == true
+
+    /** Whether an event is the backup of [pubkeyHex]'s connected wallet. */
+    fun isNwcBackup(event: NostrEvent, pubkeyHex: String): Boolean =
+        event.kind == KIND && event.pubkey == pubkeyHex && extractDTag(event) == NWC_D_TAG
 
     /** Check if a backup event has been deleted. */
     fun isDeletedBackup(event: NostrEvent): Boolean {

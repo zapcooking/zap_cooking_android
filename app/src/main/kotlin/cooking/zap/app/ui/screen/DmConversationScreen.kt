@@ -625,23 +625,37 @@ fun DmConversationScreen(
         DmDebugDialog(message = msg, onDismiss = { debugMessage = null })
     }
 
-    if (zapTargetMessage != null) {
+    zapTargetMessage?.let { zapTarget ->
+        val zapsPrivately = rememberCanZapPrivately(socialActionManager, zapTarget.senderPubkey, zapTarget.rumorId)
         ZapDialog(
             isWalletConnected = isWalletConnected,
             onDismiss = { zapTargetMessage = null },
-            onZap = { amountMsats, message, isAnonymous, _ ->
+            onZap = { amountMsats, message, isAnonymous, isPrivate ->
                 val target = zapTargetMessage ?: return@ZapDialog
                 zapPendingSats = amountMsats
                 lastZappedMessage = target
                 zapTargetMessage = null
-                socialActionManager?.sendZapToPubkey(target.senderPubkey, amountMsats, message, isAnonymous, rumorId = target.rumorId.ifEmpty { null })
+                socialActionManager?.sendDmZap(target.senderPubkey, target.rumorId, amountMsats, message, isAnonymous, isPrivate)
             },
+            canPrivateZap = zapsPrivately,
+            preferPrivate = zapsPrivately,
             onGoToWallet = {
                 zapTargetMessage = null
                 onGoToWallet()
             }
         )
     }
+}
+
+/**
+ * Whether a zap to [pubkey] for the private message [rumorId] can be a private one. Turns true
+ * once their inbox list is found.
+ */
+@Composable
+internal fun rememberCanZapPrivately(actions: SocialActionManager?, pubkey: String, rumorId: String): Boolean {
+    var can by remember(actions, pubkey, rumorId) { mutableStateOf(actions?.knowsPrivateZapsWork(pubkey, rumorId) == true) }
+    LaunchedEffect(actions, pubkey, rumorId) { if (!can && actions != null) can = actions.canZapPrivately(pubkey, rumorId) }
+    return can
 }
 
 @Composable

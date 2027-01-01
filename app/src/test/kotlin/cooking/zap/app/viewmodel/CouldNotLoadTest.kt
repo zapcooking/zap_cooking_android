@@ -43,7 +43,8 @@ class CouldNotLoadTest {
     private val ownWork = OwnWork(this)
     private val keys = Keys.generate()
     private val me = keys.pubkey.toHex()
-    private val cook = "cd".repeat(32)
+    private val cookKeys = Keys.generate()
+    private val cook = cookKeys.pubkey.toHex()
     private val week = "2026-W29"
     private val pantry = RelayConfig.MEMBERS_RELAY.removePrefix("wss://")
     private val source = MealPlanGeneration.RecipeSource.ALL
@@ -84,7 +85,8 @@ class CouldNotLoadTest {
     }
 
     private fun event(kind: Int, author: String, content: String, vararg tags: List<String>) =
-        NostrEvent.createUnsigned(author, kind, content, tags.toList()).withSignature("0".repeat(128))
+        if (author == cook) NostrEvent.create(cookKeys.privkey, cookKeys.pubkey, kind, content, tags.toList())
+        else NostrEvent.createUnsigned(author, kind, content, tags.toList()).withSignature("0".repeat(128))
 
     private fun recipe(dTag: String, author: String = cook) = event(
         30023, author, "## Ingredients\n- pasta\n\n## Directions\n1. Boil.",
@@ -127,6 +129,13 @@ class CouldNotLoadTest {
     fun cheffy_usesARecipeWithAColonInItsDTag() {
         relays.events += "*" to recipe("https://example.com/pasta")
         assertEquals(listOf("30023:$cook:https://example.com/pasta"), plan())
+    }
+
+    @Test
+    fun cheffy_leavesOutARecipeWithABadSignature() {
+        relays.events += "*" to recipe("pasta")
+        relays.events += "*" to recipe("soup").withSignature("0".repeat(128))
+        assertEquals(listOf("30023:$cook:pasta"), plan(MealPlanGeneration.RecipeSource.EXPLORE))
     }
 
     // ---- 2. Recipes that couldn't be loaded ----------------------------------
@@ -272,12 +281,62 @@ class CouldNotLoadTest {
         relays.events += "*" to list("weeknights", org)
         relays.events += "*" to list("lets-explore-soup", cook, "zap-cooking", "recipe-pack")
 
-        val packs = RecipePackRepository(relays.pool, relays.outboxRouter(org), events, subs, scope)
+        val packs = RecipePackRepository(relays.pool, relays.outboxRouter(org), events, subs, scope, isGenuine = { it.pubkey == org || it.verifySignature() })
         packs.loadDiscover()
         withTimeout(60_000) {
             packs.isDiscoverLoading.first { it }
             packs.isDiscoverLoading.first { !it }
         }
         assertEquals(setOf("weeknights", "lets-explore-soup"), packs.discoverPacks.value.map { it.dTag }.toSet())
+    }
+
+    // ---- ZC-SEC-127: only a pack with a good signature counts -------------------
+
+    private fun packTags(title: String) = listOf(
+        listOf("d", "soups"), listOf("title", title), listOf("a", "30023:$cook:pasta"),
+        listOf("t", "zap-cooking"), listOf("t", "recipe-pack"),
+    )
+    private val pack = NostrEvent.create(cookKeys.privkey, cookKeys.pubkey, 30004, "", packTags("Soups"), 1_000)
+    private val badPack = NostrEvent.createUnsigned(cook, 30004, "", packTags("Sand"), 2_000).withSignature("0".repeat(128))
+
+    private fun packs() = RecipePackRepository(relays.pool, relays.outboxRouter(cook), events, subs, scope)
+
+    private suspend fun RecipePackRepository.discovered(): List<String> {
+        loadDiscover()
+        withTimeout(60_000) {
+            isDiscoverLoading.first { it }
+            isDiscoverLoading.first { !it }
+        }
+        return discoverPacks.value.map { it.title }
+    }
+
+    @Test
+    fun packs_newerCopyWithABadSignature_theRealPackIsUsed() = runBlocking {
+        relays.events += listOf("nos.lol" to badPack, "relay.primal.net" to pack)
+        assertEquals(pack.id, packs().requestPackEvent(cook, "soups")?.id)
+        assertEquals(pack.id, events.findAddressableEvent(30004, cook, "soups")?.id)
+    }
+
+    @Test
+    fun packs_newerCopyWithABadSignature_theRealPackIsListed() = runBlocking {
+        relays.events += listOf("nos.lol" to badPack, "relay.primal.net" to pack)
+        assertEquals(listOf("Soups"), packs().discovered())
+        assertEquals(pack.id, events.findAddressableEvent(30004, cook, "soups")?.id)
+    }
+
+    @Test
+    fun packs_badCopyInMemory_theRealPackIsUsed() = runBlocking {
+        events.cacheEvent(badPack)
+        relays.events += "nos.lol" to pack
+        assertEquals(pack.id, packs().requestPackEvent(cook, "soups")?.id)
+    }
+
+    @Test
+    fun packs_onlyACopyWithABadSignature_isNotFound() = runBlocking {
+        relays.events += "*" to badPack
+        val packs = packs()
+        assertEquals(null, packs.requestPackEvent(cook, "soups"))
+        assertEquals(emptyList<String>(), packs.discovered())
+        assertEquals(null, events.findAddressableEvent(30004, cook, "soups"))
     }
 }

@@ -69,6 +69,7 @@ import cooking.zap.app.fresh.FreshFeedState
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.RecipeParser
 import cooking.zap.app.ui.component.RecipeCard
+import cooking.zap.app.viewmodel.FeedType
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 
@@ -88,6 +89,8 @@ import kotlinx.coroutines.flow.filterNotNull
  * @param onRowAppeared a post row of [FreshFeedState.rows] is on screen (paging).
  * @param onVisiblePosts the visible posts, as positions in [FreshFeedState.posts].
  * @param teaser the memories teaser, or null to leave it out.
+ * @param movedLine the line that the account's old feed is gone, or null. Only over what
+ *   Fresh loaded, so not over the failure message.
  * @param post one post row: the feed's own item for notes, polls and articles.
  */
 @Composable
@@ -102,6 +105,7 @@ internal fun FreshFeedBody(
     onVisiblePosts: (first: Int, last: Int) -> Unit,
     onRecipeClick: (NostrEvent) -> Unit,
     teaser: (@Composable () -> Unit)?,
+    movedLine: (@Composable () -> Unit)?,
     post: @Composable (NostrEvent) -> Unit,
 ) {
     when (FreshFeedLayout.screen(state)) {
@@ -119,6 +123,7 @@ internal fun FreshFeedBody(
             onRefresh = onRefresh,
             showRetry = true,
             teaser = teaser,
+            movedLine = null,
         )
         FreshFeedLayout.Screen.EMPTY -> FreshMessage(
             title = stringResource(R.string.fresh_empty_title),
@@ -128,6 +133,7 @@ internal fun FreshFeedBody(
             onRefresh = onRefresh,
             showRetry = false,
             teaser = teaser,
+            movedLine = movedLine,
         )
         FreshFeedLayout.Screen.LIST -> FreshFeedList(
             state = state,
@@ -140,6 +146,7 @@ internal fun FreshFeedBody(
             onVisiblePosts = onVisiblePosts,
             onRecipeClick = onRecipeClick,
             teaser = teaser,
+            movedLine = movedLine,
             post = post,
         )
     }
@@ -160,6 +167,7 @@ private fun FreshMessage(
     onRefresh: () -> Unit,
     showRetry: Boolean,
     teaser: (@Composable () -> Unit)?,
+    movedLine: (@Composable () -> Unit)?,
 ) {
     PullToRefreshBox(
         isRefreshing = isRefreshing,
@@ -173,6 +181,7 @@ private fun FreshMessage(
                 .padding(top = topPadding),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            movedLine?.invoke()
             teaser?.invoke()
             Spacer(Modifier.height(64.dp))
             Text("🍳", fontSize = 40.sp, modifier = Modifier.clearAndSetSemantics { })
@@ -214,11 +223,13 @@ private fun FreshFeedList(
     onVisiblePosts: (first: Int, last: Int) -> Unit,
     onRecipeClick: (NostrEvent) -> Unit,
     teaser: (@Composable () -> Unit)?,
+    movedLine: (@Composable () -> Unit)?,
     post: @Composable (NostrEvent) -> Unit,
 ) {
     val showTeaser = teaser != null
-    val items = remember(state.rows, state.isPaging, state.finishLine, state.recipePicks, showTeaser) {
-        FreshFeedLayout.items(state, showTeaser)
+    val showMovedLine = movedLine != null
+    val items = remember(state.rows, state.isPaging, state.finishLine, state.recipePicks, showTeaser, showMovedLine) {
+        FreshFeedLayout.items(state, showTeaser, showMovedLine)
     }
 
     // Paging and engagement, from what is on screen. The list's indexes also
@@ -271,6 +282,7 @@ private fun FreshFeedList(
         ) {
             items(items = items, key = { it.key }, contentType = { it.contentType }) { item ->
                 when (item) {
+                    FreshFeedLayout.Item.MovedLine -> movedLine?.invoke()
                     FreshFeedLayout.Item.Teaser -> teaser?.invoke()
                     is FreshFeedLayout.Item.Post -> post(item.event)
                     is FreshFeedLayout.Item.Divider -> FreshNewSinceDivider(item.newCount)
@@ -300,6 +312,34 @@ private fun FreshFeedList(
                 .align(Alignment.TopCenter)
                 .padding(top = topPadding + 8.dp),
         )
+    }
+}
+
+/** Why [from], OnlyFood or Trending, opened Fresh, with a visible Close button. [onShown] once it is drawn. */
+@Composable
+internal fun FreshMovedLine(from: FeedType, onShown: () -> Unit, onClose: () -> Unit, modifier: Modifier = Modifier) {
+    LaunchedEffect(Unit) { onShown() }
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+            .padding(start = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            stringResource(if (from == FeedType.TRENDING) R.string.feed_trending_moved else R.string.feed_onlyfood_moved),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f).padding(vertical = 12.dp),
+        )
+        IconButton(onClick = onClose) {
+            Icon(
+                Icons.Default.Close,
+                contentDescription = stringResource(R.string.cd_close),
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }
 

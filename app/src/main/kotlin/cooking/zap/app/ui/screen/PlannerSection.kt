@@ -997,7 +997,10 @@ private fun RecipeSlotContent(
         val recipe = withContext(Dispatchers.Default) {
             val event = recipeRepo.findRecipeEventByCoordinate(30023, author, dTag)
                 ?: recipeRepo.requestRecipeEventByCoordinate(30023, author, dTag)
-            event?.let { RecipeFormats.forEvent(it)?.parse(it) }
+            event?.let {
+                recipeRepo.keepOnPhone(it)
+                RecipeFormats.forEvent(it)?.parse(it)
+            }
         }
         resolvedTitle = recipe?.title
         resolvedImage = recipe?.image

@@ -191,6 +191,8 @@ object NourishDiscovery {
             val recipePubkey = parts[1]
             val recipeDTag = parts.drop(2).joinToString(":")
             if (recipePubkey.isBlank() || recipeDTag.isBlank()) continue
+            // Before the ranking is cut to its top, so other cooks take the places.
+            if (RecipeDiscoveryHoldOut.contains(recipePubkey)) continue
             val key = recipeCoordKey(recipePubkey, recipeDTag)
             val row = AnalysisRow(
                 score = parsed,

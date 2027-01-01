@@ -104,7 +104,9 @@ class FeedSubscriptionManager(
         relayPool.registerDedupBypass("trending-feed-")
     }
 
-    private val _feedType = MutableStateFlow(FeedType.FOR_YOU)
+    // Until [subscribeFeed] knows where the account lands. Fresh, because no request for
+    // posts goes out while it is selected and its own socket opens only at the landing.
+    private val _feedType = MutableStateFlow(FeedChoiceStore.fallback())
     val feedType: StateFlow<FeedType> = _feedType
 
     private val _selectedRelay = MutableStateFlow<String?>(null)
@@ -173,12 +175,18 @@ class FeedSubscriptionManager(
     private var viewportEngagementJob: Job? = null
     private var hasResolvedInitialFeed = false
 
+    /** Whether [feedType] is this account's feed yet, not the starting value. */
+    val landed: Boolean get() = hasResolvedInitialFeed
+
     // For You supplementary fetches (trending + hashtags)
     private var forYouSupplementaryJob: Job? = null
     private var forYouGeneration = 0L
 
     /** Fresh's controller, bound by FeedViewModel. Null: Fresh can't be shown. */
     var freshHooks: FreshFeedHooks? = null
+
+    /** For an account whose saved feed was OnlyFood or Trending. */
+    val movedToFreshLine = MovedToFreshLine(feedChoice)
 
     /**
      * The author feed has no live subscription: closed for Fresh, or never
@@ -270,7 +278,7 @@ class FeedSubscriptionManager(
         type == FeedType.RELAY || type == FeedType.TRENDING || type == FeedType.ONLY_FOOD
 
     fun setFeedType(type: FeedType) {
-        if (!FreshFeedSwitch.selectable(type, FeatureFlags.FRESH_FEED_ENABLED)) return
+        if (!FreshFeedSwitch.selectable(type)) return
         val prev = _feedType.value
         Log.d("RLC", "[FeedSub] setFeedType $prev → $type feedSize=${eventRepo.feed.value.size}")
         _feedType.value = type
@@ -390,8 +398,8 @@ class FeedSubscriptionManager(
     fun subscribeFeed() {
         // On the very first subscribe, resolve the landing feed (explicit saved
         // choice, else the default) BEFORE any REQ fires, then subscribe to
-        // it directly — no FOR_YOU bootstrap that gets swapped out post-hoc. This
-        // kills the cold-start flash, the wasted/leaked FOR_YOU subscription, and the
+        // it directly — no other feed that gets swapped out post-hoc. This
+        // kills the cold-start flash, the wasted/leaked subscription, and the
         // scroll reset, and lets the landing feed own the loading-Done handoff.
         if (!hasResolvedInitialFeed) {
             hasResolvedInitialFeed = true
@@ -453,10 +461,10 @@ class FeedSubscriptionManager(
 
     /**
      * Resolve the landing feed ONCE, before the first subscription fires, so we can
-     * subscribe directly to the right feed instead of booting FOR_YOU and swapping.
+     * subscribe directly to the right feed instead of booting another one and swapping.
      *
      * An explicit saved choice wins, for the account signed in now; an account that
-     * never picked one gets [FeedChoiceStore]'s default (Fresh for a new sign-in).
+     * never picked one, or whose relay or list is gone, gets [FeedChoiceStore.fallback].
      * Landing on the default saves no choice, so "never chose" stays distinct from
      * "chose it"; only [setFeedType] → [persistFeedSelection] saves one. Sets
      * [_feedType] (plus relay / list state) directly, without persisting or triggering
@@ -464,7 +472,8 @@ class FeedSubscriptionManager(
      */
     private fun resolveInitialFeedType(): FeedType {
         val choice = feedChoice.landing(keyRepo.getPubkeyHex())
-        var landing = choice.type
+        movedToFreshLine.landed(keyRepo.getPubkeyHex())
+        val landing = FeedChoiceStore.opens(choice) { pubkey, dTag -> listRepo.getList(pubkey, dTag) != null }
 
         when (landing) {
             FeedType.RELAY -> {
@@ -473,16 +482,11 @@ class FeedSubscriptionManager(
                 } else if (choice.relaySetName == null) {
                     _selectedRelay.value = choice.relayUrl
                 }
-                // No restorable relay target → fall back.
-                if (_selectedRelaySet.value == null && _selectedRelay.value == null) {
-                    landing = FeedChoiceStore.LEGACY_DEFAULT
-                }
             }
             FeedType.LIST -> {
-                val list = if (choice.listPubkey != null && choice.listDTag != null) {
-                    listRepo.getList(choice.listPubkey, choice.listDTag)
-                } else null
-                if (list != null) listRepo.selectList(list) else landing = FeedChoiceStore.LEGACY_DEFAULT
+                if (choice.listPubkey != null && choice.listDTag != null) {
+                    listRepo.getList(choice.listPubkey, choice.listDTag)?.let(listRepo::selectList)
+                }
             }
             else -> {}
         }
@@ -706,7 +710,10 @@ class FeedSubscriptionManager(
             Log.d("RLC", "[FeedSub] EOSE received, feed loaded")
             eventRepo.getNewestFeedEventTimestamp()?.let { ts ->
                 val now = System.currentTimeMillis() / 1000
-                val safeTsVal = minOf(ts, now)
+                // The next start asks from here on. Posts that aren't saved have to come again.
+                val unsaved = eventRepo.eventPersistence?.unsaved
+                    ?.oldest(since = sinceTimestamp, authors = contactRepo.getFollowList().mapTo(HashSet()) { it.pubkey })
+                val safeTsVal = minOf(ts, now, unsaved ?: now)
                 prefs.edit().putLong("latest_follows_feed_ts", safeTsVal).apply()
                 Log.d("RLC", "[FeedSub] saved latest_follows_feed_ts=$safeTsVal (raw=$ts, now=$now)")
             }
@@ -1406,31 +1413,31 @@ class FeedSubscriptionManager(
 
     private fun subscribeNotifEngagementInner(eventIds: List<String>) {
         val eventsByAuthor = mutableMapOf<String, MutableList<String>>()
-        for (id in eventIds) {
+        // Only the message relays, at the end, may be asked about a private reply.
+        val publicIds = eventRepo.withoutPrivate(eventIds)
+        for (id in publicIds) {
             val event = eventRepo.getEvent(id)
             val author = event?.pubkey ?: "fallback"
             eventsByAuthor.getOrPut(author) { mutableListOf() }.add(id)
         }
         val safetyNet = relayScoreBoard.getScoredRelays().take(5).map { it.url }
         val since = notifRepo.getLatestNotifTimestamp()?.let { it - 5 * 60 }
-        outboxRouter.subscribeEngagementByAuthors("engage-notif", eventsByAuthor, activeEngagementSubIds, safetyNet, since)
-
-        val zapSubId = "engage-notif-zap"
-        activeEngagementSubIds.add(zapSubId)
-        val zapFilters = eventIds.chunked(OutboxRouter.MAX_ETAGS_PER_FILTER).map { chunk ->
+        fun zapFilters(ids: List<String>) = ids.chunked(OutboxRouter.MAX_ETAGS_PER_FILTER).map { chunk ->
             Filter(kinds = listOf(9735), eTags = chunk, since = since)
         }
-        val zapMsg = if (zapFilters.size == 1) ClientMessage.req(zapSubId, zapFilters[0])
-        else ClientMessage.req(zapSubId, zapFilters)
-        relayPool.sendToReadRelays(zapMsg)
+        if (publicIds.isNotEmpty()) {
+            outboxRouter.subscribeEngagementByAuthors("engage-notif", eventsByAuthor, activeEngagementSubIds, safetyNet, since)
+
+            val zapSubId = "engage-notif-zap"
+            activeEngagementSubIds.add(zapSubId)
+            relayPool.sendToReadRelays(ClientMessage.req(zapSubId, zapFilters(publicIds)))
+        }
 
         // Also fetch private zap receipts from DM relays
         if (relayPool.hasDmRelays()) {
             val dmZapSubId = "engage-notif-zap-dm"
             activeEngagementSubIds.add(dmZapSubId)
-            val dmZapMsg = if (zapFilters.size == 1) ClientMessage.req(dmZapSubId, zapFilters[0])
-            else ClientMessage.req(dmZapSubId, zapFilters)
-            relayPool.sendToDmRelays(dmZapMsg)
+            relayPool.sendToDmRelays(ClientMessage.req(dmZapSubId, zapFilters(eventIds)))
         }
     }
 
@@ -1439,6 +1446,8 @@ class FeedSubscriptionManager(
         feedEoseJob?.cancel()
         viewportEngagementJob?.cancel()
         freshHooks?.reset()
+        movedToFreshLine.landed(null)
+        _feedType.value = FeedChoiceStore.fallback()
         mainFeedSuspended = false
         unsubscribeRelayFeed()
         relayPool.closeOnAllRelays(feedSubId)

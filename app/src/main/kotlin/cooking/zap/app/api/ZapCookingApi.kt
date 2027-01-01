@@ -1,5 +1,6 @@
 package cooking.zap.app.api
 
+import cooking.zap.app.bites.HiddenBites
 import cooking.zap.app.mealplan.MealPlanGeneration
 import cooking.zap.app.nostr.Nip98
 import cooking.zap.app.nostr.Nip98HeaderCache
@@ -9,6 +10,8 @@ import cooking.zap.app.nostr.SignerCancelledException
 import cooking.zap.app.nostr.SignerRejectedException
 import cooking.zap.app.nostr.NourishParser
 import cooking.zap.app.nostr.NourishScore
+import cooking.zap.app.report.ReportSaved
+import cooking.zap.app.report.SiteReport
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import cooking.zap.app.relay.HttpClientFactory
@@ -129,6 +132,20 @@ class ZapCookingApi(
         return getJson(url, RecipesByWeekResponse.serializer()).weeks
     }
 
+    /** `GET /api/bites/hidden`: clips taken out of Bites, public and the same for everyone. */
+    suspend fun getHiddenBites(): HiddenBites =
+        getJson(baseUrl.toHttpUrl().newBuilder().addPathSegments("api/bites/hidden").build(), HiddenBites.serializer())
+
+    /**
+     * `GET /api/reads/moderation`: the site's block lists, public and the same for
+     * everyone. The request says nothing about the account or what it's reading.
+     */
+    suspend fun getBlockLists(): BlockLists =
+        getJson(
+            baseUrl.toHttpUrl().newBuilder().addPathSegments("api/reads/moderation").build(),
+            BlockLists.serializer(),
+        )
+
     /**
      * `POST /api/membership/check-status` — NIP-98 verified owner lookup.
      * Signs the request with [signer]; the backend returns the full
@@ -143,6 +160,29 @@ class ZapCookingApi(
             CheckStatusRequest(pubkey = signer.pubkeyHex)
         )
         return authedPost("/api/membership/check-status", bodyString, signer, MembershipStatus.serializer())
+    }
+
+    /**
+     * `POST /api/reads/moderation/report`: a report for our own review page. Deliberately without
+     * a signature or an account. Only a 200 that says `ok: true` means it was stored. The app's
+     * name goes along for the review page; the server ignores fields it doesn't know.
+     */
+    suspend fun sendReport(report: SiteReport): ReportSaved = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(
+            ReportRequest.serializer(),
+            ReportRequest(report.pubkey, report.eventId, report.reason, report.note, app = "android"),
+        )
+        val request = Request.Builder()
+            .url("$baseUrl/api/reads/moderation/report")
+            .post(body.toRequestBody(jsonMediaType))
+            .build()
+        try {
+            client.newCall(request).execute().use { resp ->
+                mapReportResponse(resp.code, resp.body?.string().orEmpty())
+            }
+        } catch (_: java.io.IOException) {
+            ReportSaved.NOT_STORED
+        }
     }
 
     // --- Request spine (shared by membership today + the AI endpoints in Phase 2) ---
@@ -882,6 +922,12 @@ class ZapCookingApi(
         /** Companion-scope decoder for the pure response-mapping helpers below. */
         private val lenientJson = Json { ignoreUnknownKeys = true }
 
+        internal fun mapReportResponse(code: Int, body: String): ReportSaved = when {
+            code == 429 -> ReportSaved.TOO_MANY
+            code == 200 && decodeOrNull(ReportResponse.serializer(), body)?.ok == true -> ReportSaved.STORED
+            else -> ReportSaved.NOT_STORED
+        }
+
         private fun <T> decodeOrNull(deserializer: DeserializationStrategy<T>, body: String): T? =
             try {
                 lenientJson.decodeFromString(deserializer, body)
@@ -1113,6 +1159,18 @@ internal data class PublicMembershipEntry(
 )
 
 @Serializable
+private data class ReportRequest(
+    val pubkey: String,
+    val eventId: String? = null,
+    val reason: String,
+    val details: String? = null,
+    val app: String,
+)
+
+@Serializable
+private data class ReportResponse(val ok: Boolean = false)
+
+@Serializable
 private data class CheckStatusRequest(val pubkey: String)
 
 @Serializable
@@ -1241,15 +1299,15 @@ data class NormalizedRecipe(
             publishedAt = 0L,
             hashtags = tags,
             categories = emptyList(),
-            content = cooking.zap.app.nostr.RecipeParser.RecipeContent(
+            content = cooking.zap.app.nostr.RecipeParser.contentFromLines(
                 chefNotes = chefsnotes.ifBlank { null },
                 details = cooking.zap.app.nostr.RecipeParser.RecipeDetails(
                     prepTime = preptime.ifBlank { null },
                     cookTime = cooktime.ifBlank { null },
                     servings = servings.ifBlank { null },
                 ),
-                ingredients = ingredients,
-                directions = directions,
+                ingredientLines = ingredients,
+                directionLines = directions,
                 additionalMarkdown = null,
             ),
         )
@@ -1285,6 +1343,14 @@ data class MembershipStatus(
 /** Non-2xx response from the zap.cooking backend. */
 class ZapCookingApiException(val code: Int, val body: String) :
     Exception("zap.cooking API error $code: $body")
+
+/**
+ * The site's block lists (`GET /api/reads/moderation`), without its keywords and article
+ * addresses, which don't apply to comments. No defaults on purpose: an answer without
+ * these lists is a failure, not an empty list.
+ */
+@Serializable
+data class BlockLists(val blockedPubkeys: List<String>, val blockedEventIds: List<String>)
 
 // --- Weekly new-recipe stats (`GET /api/pantry/recipes-by-week`) ---
 

@@ -20,6 +20,17 @@ import kotlinx.coroutines.withContext
 object PrivateReplyPublisher {
     data class Result(val sentCount: Int, val rumorId: String?)
 
+    /**
+     * Who gets a private answer to [post]. On the member's own private reply that's the person
+     * that one went to. Null when it isn't certain: then nothing may be sent.
+     */
+    fun recipientOf(post: NostrEvent, me: String, events: EventRepository?): String? {
+        // One brought back with a draft has no tags.
+        val known = events?.getEvent(post.id) ?: post
+        if (known.pubkey != me || !events.holdsPrivately(known)) return known.pubkey
+        return PrivateReactionPublisher.otherPerson(known, me, events)
+    }
+
     suspend fun send(
         signer: NostrSigner,
         relayPool: RelayPool,
@@ -27,6 +38,8 @@ object PrivateReplyPublisher {
         relayListRepo: RelayListRepository?,
         eventRepo: EventRepository?,
         replyTo: NostrEvent,
+        /** From [recipientOf]. Not always the author of [replyTo]. */
+        recipient: String,
         content: String,
         baseTags: List<List<String>>,
         targetDifficulty: Int = 0,
@@ -58,7 +71,7 @@ object PrivateReplyPublisher {
 
         val recipientWrap = Nip17.createGiftWrapRemote(
             signer = signer,
-            recipientPubkeyHex = replyTo.pubkey,
+            recipientPubkeyHex = recipient,
             message = content,
             replyTags = rumorTags,
             rumorKind = 1,
@@ -77,13 +90,13 @@ object PrivateReplyPublisher {
         // inbox (read) relays. The recipient never queries our write relays, so we don't
         // fall back to those: a wrap there would be silently lost.
         val recipientRelays: List<String> = run {
-            val dmRelays = DmRelayLookup.fetch(replyTo.pubkey, relayPool, dmRepo)
+            val dmRelays = DmRelayLookup.fetch(recipient, relayPool, dmRepo)
             if (dmRelays.isNotEmpty()) return@run dmRelays
             if (relayListRepo != null) {
-                relayListRepo.getReadRelays(replyTo.pubkey)?.takeIf { it.isNotEmpty() }?.let { return@run it }
+                relayListRepo.getReadRelays(recipient)?.takeIf { it.isNotEmpty() }?.let { return@run it }
                 // Cache miss — fetch kind 10002 fresh from indexers, then re-check.
-                PeerRelayListLookup.fetch(replyTo.pubkey, relayPool, relayListRepo)
-                relayListRepo.getReadRelays(replyTo.pubkey)?.takeIf { it.isNotEmpty() }?.let { return@run it }
+                PeerRelayListLookup.fetch(recipient, relayPool, relayListRepo)
+                relayListRepo.getReadRelays(recipient)?.takeIf { it.isNotEmpty() }?.let { return@run it }
             }
             emptyList()
         }
@@ -118,7 +131,7 @@ object PrivateReplyPublisher {
             content = content,
             sig = ""
         )
-        eventRepo?.markPrivate(rumorId)
+        eventRepo?.markPrivate(rumorId, userPubkey)
         eventRepo?.cacheEvent(synthetic)
         eventRepo?.addReplyCount(replyTo.id, rumorId)
         Nip10.getRootId(replyTo)?.takeIf { it != replyTo.id }?.let { rootId ->

@@ -18,12 +18,15 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Text
@@ -35,14 +38,21 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import cooking.zap.app.R
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.ui.component.ActionBar
 import cooking.zap.app.ui.component.CollapsedRepliesRow
 import cooking.zap.app.ui.component.FullScreenVideoState
 import cooking.zap.app.ui.component.NoteActions
 import cooking.zap.app.ui.component.PostCard
+import cooking.zap.app.ui.component.LocalReporter
+import cooking.zap.app.ui.component.ReportOverflowMenu
+import cooking.zap.app.ui.component.ReportedNotice
+import cooking.zap.app.report.ReportTarget
+import cooking.zap.app.report.isIn
 import cooking.zap.app.ui.component.InlineVideoPlayerWithFullscreen
 import cooking.zap.app.ui.component.MediaMeta
 import cooking.zap.app.ui.component.ProfilePicture
@@ -83,7 +93,12 @@ fun VideoScreen(
     userPubkey: String? = null,
     resolvedEmojis: Map<String, String> = emptyMap(),
     unicodeEmojis: List<String> = emptyList(),
-    onOpenEmojiLibrary: (() -> Unit)? = null
+    onOpenEmojiLibrary: (() -> Unit)? = null,
+    /** For a Bite: its recipe, once found, and the feed it belongs to. */
+    onViewRecipe: (() -> Unit)? = null,
+    onMoreBites: (() -> Unit)? = null,
+    /** For the cook's own Bite. */
+    onDelete: (() -> Unit)? = null,
 ) {
     val video by viewModel.video.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
@@ -99,6 +114,8 @@ fun VideoScreen(
     val zapVersion by eventRepo.zapVersion.collectAsState()
     val repostVersion by eventRepo.repostVersion.collectAsState()
     val profileVersion by eventRepo.profileVersion.collectAsState()
+    val hiddenHere by LocalReporter.current.reported.hidden.collectAsState()
+    val isReported = video?.isIn(hiddenHere) == true
 
     val authorPubkey = video?.pubkey
     val profile = remember(authorPubkey, profileVersion) { authorPubkey?.let { eventRepo.getProfileData(it) } }
@@ -109,7 +126,7 @@ fun VideoScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = title ?: "Video",
+                        text = title?.takeUnless { isReported } ?: "Video",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -119,6 +136,14 @@ fun VideoScreen(
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
+                actions = {
+                    video?.let { ReportOverflowMenu(ReportTarget.of(it)) }
+                    if (onDelete != null) {
+                        IconButton(onClick = onDelete) {
+                            Icon(Icons.Outlined.Delete, contentDescription = stringResource(R.string.btn_delete))
+                        }
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background
                 )
@@ -126,6 +151,7 @@ fun VideoScreen(
         }
     ) { padding ->
         when {
+            isReported -> ReportedNotice(Modifier.padding(padding))
             isLoading -> {
                 Box(
                     modifier = Modifier.fillMaxSize().padding(padding),
@@ -259,6 +285,23 @@ fun VideoScreen(
                         }
                     }
 
+                    if (onViewRecipe != null || onMoreBites != null) {
+                        item(key = "bite-links") {
+                            FlowRow(modifier = Modifier.padding(horizontal = 16.dp)) {
+                                if (onViewRecipe != null) {
+                                    Button(onClick = onViewRecipe, modifier = Modifier.padding(end = 8.dp)) {
+                                        Text(stringResource(R.string.bites_view_recipe))
+                                    }
+                                }
+                                if (onMoreBites != null) {
+                                    OutlinedButton(onClick = onMoreBites) {
+                                        Text(stringResource(R.string.bites_more_bites))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Action bar
                     if (video != null) {
                         item(key = "action-bar") {
@@ -289,6 +332,7 @@ fun VideoScreen(
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                             ActionBar(
                                 onReply = { onReply(videoEvent) },
+                                mayRepost = { !eventRepo.staysInPantry(videoEvent) },
                                 onReact = { emoji -> onReact(videoEvent, emoji) },
                                 userReactionEmojis = userEmojis,
                                 onRepost = { onRepost(videoEvent) },

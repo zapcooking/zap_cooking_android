@@ -64,10 +64,10 @@ fun RecipeTagFeedScreen(
 
     LaunchedEffect(gridState) {
         snapshotFlow {
-            val info = gridState.layoutInfo
-            val total = info.totalItemsCount
-            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
-            total > 0 && lastVisible >= total - TAG_LOAD_MORE_PREFETCH
+            val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            // Counts the recipes, not the loading footer: when that goes away it isn't a scroll,
+            // and a relay that always refuses would be asked again and again.
+            recipes.isNotEmpty() && lastVisible >= recipes.size - TAG_LOAD_MORE_PREFETCH
         }
             .distinctUntilChanged()
             .filter { it }

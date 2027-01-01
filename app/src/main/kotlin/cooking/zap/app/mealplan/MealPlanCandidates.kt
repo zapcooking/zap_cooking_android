@@ -32,6 +32,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 object MealPlanCandidates {
 
     const val EXPLORE_LIMIT = 150
+    /** Asked for, since most of the newest recipes may be held out of discovery. */
+    const val EXPLORE_FETCH_LIMIT = 500
     const val MY_RECIPES_LIMIT = 200
     const val SAVED_NETWORK_CAP = 64
     const val SAVED_AT_ONCE = 8
@@ -156,7 +158,7 @@ object MealPlanCandidates {
      */
     suspend fun resolveSaved(
         lists: List<CookbookList>,
-        cacheLookup: (kind: Int, author: String, dTag: String) -> NostrEvent?,
+        cacheLookup: suspend (kind: Int, author: String, dTag: String) -> NostrEvent?,
         networkFetch: suspend (kind: Int, author: String, dTag: String, noAnswer: () -> Unit) -> NostrEvent?,
         isUsable: (NostrEvent) -> Boolean = { true },
         networkCap: Int = SAVED_NETWORK_CAP,

@@ -200,6 +200,8 @@ class MetadataFetcher(
     fun requestQuotedEvent(eventId: String, relayHints: List<String> = emptyList()) {
         synchronized(pendingOnDemandQuotes) {
             if (eventRepo.getEvent(eventId) != null) return
+            // Deleted on this phone, or by somebody who is muted. No public relay has it.
+            if (eventRepo.isPrivate(eventId)) return
             if (eventId in inFlightQuotes) return
             val failedAt = failedQuoteFetches[eventId]
             if (failedAt != null && System.currentTimeMillis() - failedAt < QUOTE_RETRY_MS) return
@@ -228,7 +230,7 @@ class MetadataFetcher(
      * Sends a single-event REQ directly — no batching or ephemeral connections needed.
      */
     fun requestOwnEvent(eventId: String) {
-        if (eventRepo.getEvent(eventId) != null) return
+        if (eventRepo.getEvent(eventId) != null || eventRepo.isPrivate(eventId)) return
         val subId = "own-${onDemandQuoteBatchCounter++}"
         val msg = ClientMessage.req(subId, Filter(ids = listOf(eventId)))
         relayPool.sendToWriteRelays(msg)
@@ -343,7 +345,7 @@ class MetadataFetcher(
     }
 
     /**
-     * Waits for an event [wanted] accepts, or for one relay to say it's done and every relay in
+     * Waits for a genuine event [wanted] accepts, or for one relay to say it's done and every relay in
      * [hinted] to answer: a link's relay is often still connecting when the others are done.
      * [onDone] runs when the first one is done and only [hinted] is still waited for.
      */
@@ -365,7 +367,8 @@ class MetadataFetcher(
                 }
                 val event = answer.event
                 if (event != null) {
-                    if (wanted(event)) break
+                    // Only a genuine one ends the wait.
+                    if (wanted(event) && event.verifySignature()) break
                     continue
                 }
                 hinted -= answer.relayUrl

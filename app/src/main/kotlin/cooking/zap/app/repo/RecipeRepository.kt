@@ -53,7 +53,7 @@ import kotlin.time.TimeSource
  * persistent live tail is held.
  */
 /**
- * Grace window kept open after a tag, author or single-recipe query reaches EOSE
+ * Grace window kept open after an author or single-recipe query reaches EOSE
  * (or times out) — lets a slow aggregator's recent recipes still land before the
  * collector is cancelled. Collection-window only; does NOT affect paging or
  * exhaustion.
@@ -86,6 +86,19 @@ interface RecipeFeedSource {
     fun loadMore(pageSize: Int = 100)
 }
 
+/** What a tag page reads from [RecipeRepository]. Tests stand in for it. */
+interface RecipeTagFeedSource {
+    val tagRecipes: StateFlow<List<RecipeParser.Recipe>>
+    val isTagLoading: StateFlow<Boolean>
+    val isTagLoadingMore: StateFlow<Boolean>
+    val isTagRefreshing: StateFlow<Boolean>
+    val tagExhausted: StateFlow<Boolean>
+
+    fun loadTagFeed(tag: String, limit: Int = 100)
+    fun refreshTagFeed(limit: Int = 100)
+    fun loadMoreTagFeed(pageSize: Int = 50)
+}
+
 /** How a page ended. */
 enum class PageEnd {
     /** Older events came back. They may all be recipes we had. */
@@ -114,7 +127,7 @@ class RecipeRepository internal constructor(
     private val timeouts: FeedTimeouts = FeedTimeouts(),
     private val now: () -> Long = { System.currentTimeMillis() / 1000 },
     private val isGenuine: (NostrEvent) -> Boolean = NostrEvent::verifySignature,
-) : RecipeFeedSource {
+) : RecipeFeedSource, RecipeTagFeedSource {
     internal data class FeedTimeouts(
         /** How long a page waits for relays that haven't answered. */
         val newestMs: Long = 10_000,
@@ -212,18 +225,20 @@ class RecipeRepository internal constructor(
     private val tagByCoordinate = LinkedHashMap<String, NostrEvent>()
     private val tagCoordMutex = Mutex()
     private val _tagRecipes = MutableStateFlow<List<RecipeParser.Recipe>>(emptyList())
-    val tagRecipes: StateFlow<List<RecipeParser.Recipe>> = _tagRecipes.asStateFlow()
+    override val tagRecipes: StateFlow<List<RecipeParser.Recipe>> = _tagRecipes.asStateFlow()
     private val _isTagLoading = MutableStateFlow(false)
-    val isTagLoading: StateFlow<Boolean> = _isTagLoading.asStateFlow()
+    override val isTagLoading: StateFlow<Boolean> = _isTagLoading.asStateFlow()
     private val _isTagLoadingMore = MutableStateFlow(false)
-    val isTagLoadingMore: StateFlow<Boolean> = _isTagLoadingMore.asStateFlow()
+    override val isTagLoadingMore: StateFlow<Boolean> = _isTagLoadingMore.asStateFlow()
     private val _isTagRefreshing = MutableStateFlow(false)
-    val isTagRefreshing: StateFlow<Boolean> = _isTagRefreshing.asStateFlow()
+    override val isTagRefreshing: StateFlow<Boolean> = _isTagRefreshing.asStateFlow()
     private val _tagExhausted = MutableStateFlow(false)
-    val tagExhausted: StateFlow<Boolean> = _tagExhausted.asStateFlow()
+    override val tagExhausted: StateFlow<Boolean> = _tagExhausted.asStateFlow()
     @Volatile
     private var tagEpoch = 0L
     private var activeTag: String? = null
+    /** How far down pages went whose recipes were all left out. The next page starts there. */
+    private var tagReached: Long? = null
     private var tagLoadJob: Job? = null
     private var tagLoadMoreJob: Job? = null
     private var tagRefreshJob: Job? = null
@@ -262,7 +277,7 @@ class RecipeRepository internal constructor(
      * De-duplicated (trailing slash normalized) so no relay is queried twice.
      * Only WHERE we read widens — paging, dedup, and display are unchanged.
      */
-    private fun readRelays(): List<String> {
+    internal fun readRelays(): List<String> {
         val union = LinkedHashSet<String>()
         fun add(url: String) { union.add(url.trim().trimEnd('/')) }
         RelayConfig.ARTICLES_RELAYS.forEach(::add)
@@ -354,6 +369,23 @@ class RecipeRepository internal constructor(
             store.coverage.atLaunch(fillFloor, now()).also { covered = it }
         }
 
+    /** What one relay sent for a page, by id. */
+    private class Sent {
+        /** Checked ones, without any newer than was asked for. */
+        val genuine = HashSet<String>()
+        /** The date of the oldest of those. */
+        var oldest: Long? = null
+        /** Failed the check. Each still fills a place in the relay's page. */
+        val bad = HashSet<String>()
+        /**
+         * A few bad copies can happen. A relay that sends mostly those says nothing about the page.
+         * One alone doesn't count against it: below its last recipe, nothing genuine comes with it.
+         */
+        val isUsable get() = bad.size <= maxOf(genuine.size, 1)
+
+        fun isFull(limit: Int) = isUsable && (genuine + bad).size >= limit
+    }
+
     /** How [fetchPage] ended, and whether every relay said it had sent everything. */
     private class Page(val end: PageEnd, val everyRelayAnswered: Boolean)
 
@@ -379,12 +411,10 @@ class RecipeRepository internal constructor(
         val subId = "$subIdPrefix-${subCounter.getAndIncrement()}"
         // Checked ones only.
         val events = LinkedHashMap<String, NostrEvent>()
-        // By relay: the ids it sent, checked or not, and the date of its oldest checked event.
-        val sent = HashMap<String, HashSet<String>>()
-        val oldest = HashMap<String, Long>()
         val recipes = ArrayList<NostrEvent>()
         val finished = HashSet<String>()
         val answered = HashSet<String>()
+        val sent = HashMap<String, Sent>()
         val filters = RecipeFormats.active.map { it.feedFilter(limit, until) }
         val union = readRelays()
         val answers = relayPool.watchSubscription(subId)
@@ -393,18 +423,24 @@ class RecipeRepository internal constructor(
 
         suspend fun take(answer: RelayPool.RelayAnswer) {
             val event = answer.event
+            val relay = sent.getOrPut(answer.relayUrl) { Sent() }
             if (event == null) {
                 finished += answer.relayUrl
-                if (!answer.refused) answered += answer.relayUrl
+                if (!answer.refused && relay.isUsable) answered += answer.relayUrl
                 return
             }
-            val inPage = until == null || event.created_at <= until
-            if (inPage) sent.getOrPut(answer.relayUrl) { HashSet() } += event.id
-            // A copy that fails the check doesn't stand for its id, so another relay's still can,
+            // A copy that fails the check doesn't stand for its id, so another copy still can,
             // and its date says nothing. It only fills a place in its relay's page.
             val known = events[event.id]
-            val checked = known ?: event.takeIf(isGenuine) ?: return
-            if (inPage) oldest[answer.relayUrl] = minOf(oldest[answer.relayUrl] ?: checked.created_at, checked.created_at)
+            val checked = known ?: event.takeIf(isGenuine)
+            if (checked == null) {
+                relay.bad += event.id
+                return
+            }
+            if (until == null || checked.created_at <= until) {
+                relay.genuine += checked.id
+                relay.oldest = minOf(relay.oldest ?: checked.created_at, checked.created_at)
+            }
             if (known != null) return
             events[event.id] = event
             if (RecipeFormats.forEvent(event) == null) return
@@ -442,7 +478,7 @@ class RecipeRepository internal constructor(
         runCatching { store.store(recipes) }.onFailure { storeFailed = true }
         // Some relays ignore `until` and send their newest again. Those say nothing about this page.
         val dates = events.values.map { it.created_at }.filter { until == null || it <= until }
-        val fullTo = sent.filterValues { it.size >= limit }.keys.mapNotNull { oldest[it] }.maxOrNull()
+        val fullTo = sent.values.filter { it.isFull(limit) }.mapNotNull { it.oldest }.maxOrNull()
         val reach = pageReach(dates, until, limit, fullTo)
         coordMutex.withLock {
             if (!filling) {
@@ -556,6 +592,7 @@ class RecipeRepository internal constructor(
      */
     suspend fun requestRecipe(author: String, dTag: String): RecipeParser.Recipe? {
         if (HiddenRecipes.isHidden(30023, author, dTag)) return null
+        if (RecipeFormats.active.any { isReported(it.kind, author, dTag) }) return null
         findRecipeEvent(author, dTag)?.let { cached ->
             return RecipeFormats.forEvent(cached)?.parse(cached)
         }
@@ -570,7 +607,7 @@ class RecipeRepository internal constructor(
             relayPool.relayEvents.collect { relayEvent ->
                 if (relayEvent.subscriptionId != subId) return@collect
                 val event = relayEvent.event
-                if (!isWanted(event)) return@collect
+                if (!isWanted(event) || !isGenuine(event)) return@collect
                 eventRepo.cacheEvent(event)
                 matches.add(event)
             }
@@ -580,7 +617,7 @@ class RecipeRepository internal constructor(
         val answers = relayPool.watchSubscription(subId)
         val asked = RelayConfig.ARTICLES_RELAYS.filter { relayPool.askRelay(it, subId, filters) }.toSet()
         try {
-            subManager.awaitEachDone(answers, asked, timeoutMs = 8_000, settleMs = NEWER_VERSION_MS, wanted = isWanted)
+            subManager.awaitEachDone(answers, asked, timeoutMs = 8_000, settleMs = NEWER_VERSION_MS, isGenuine = isGenuine, wanted = isWanted)
             // The collector runs on its own: let it keep an event that came just before the end.
             delay(200)
         } finally {
@@ -598,26 +635,34 @@ class RecipeRepository internal constructor(
     /**
      * Cache-first coordinate lookup for one concrete recipe kind.
      * Falls back to ObjectBox author+kind scan to recover cold-start events.
+     * Only a genuine one counts.
      */
-    fun findRecipeEventByCoordinate(kind: Int, author: String, dTag: String): NostrEvent? {
+    suspend fun findRecipeEventByCoordinate(
+        kind: Int, author: String, dTag: String,
+    ): NostrEvent? = withContext(processingContext) {
         val normalizedAuthor = author.trim()
         val normalizedDTag = dTag.trim()
-        if (normalizedAuthor.isBlank() || normalizedDTag.isBlank()) return null
-        if (RecipeFormats.active.none { it.kind == kind }) return null
-        if (HiddenRecipes.isHidden(kind, normalizedAuthor, normalizedDTag)) return null
+        if (normalizedAuthor.isBlank() || normalizedDTag.isBlank()) return@withContext null
+        if (RecipeFormats.active.none { it.kind == kind }) return@withContext null
+        if (HiddenRecipes.isHidden(kind, normalizedAuthor, normalizedDTag)) return@withContext null
 
-        eventRepo.findAddressableEvent(kind, normalizedAuthor, normalizedDTag)?.let { cached ->
+        eventRepo.findAddressableEvent(kind, normalizedAuthor, normalizedDTag, isGenuine)?.let { cached ->
             if (RecipeFormats.forEvent(cached) != null &&
                 eventRepo.deletedEventsRepo?.isEventDeleted(cached) != true
             ) {
-                return cached
+                return@withContext cached
             }
         }
-        val persistence = eventRepo.eventPersistence ?: return null
+        val persistence = eventRepo.eventPersistence ?: return@withContext null
         val fromDb = persistence.getEventsByAuthorAndKind(normalizedAuthor, kind, limit = 200)
             .filter { eventHasDTag(it, normalizedDTag) }
             .withoutDeleted().withoutHidden()
-        return dedupeNewestPerCoordinate(fromDb).firstOrNull()
+        dedupeNewestPerCoordinate(fromDb).firstOrNull()
+    }
+
+    /** [event] is in a meal plan or a grocery list, so it has to be there offline too. */
+    fun keepOnPhone(event: NostrEvent) {
+        eventRepo.eventPersistence?.unsaved?.keep(event)
     }
 
     /**
@@ -636,6 +681,7 @@ class RecipeRepository internal constructor(
         if (normalizedAuthor.isBlank() || normalizedDTag.isBlank()) return null
         if (RecipeFormats.active.none { it.kind == kind }) return null
         if (HiddenRecipes.isHidden(kind, normalizedAuthor, normalizedDTag)) return null
+        if (isReported(kind, normalizedAuthor, normalizedDTag)) return null
 
         val cached = findRecipeEventByCoordinate(kind, normalizedAuthor, normalizedDTag)
         if (cached != null) return cached
@@ -651,7 +697,7 @@ class RecipeRepository internal constructor(
             relayPool.relayEvents.collect { relayEvent ->
                 if (relayEvent.subscriptionId != subId) return@collect
                 val event = relayEvent.event
-                if (!isWanted(event)) return@collect
+                if (!isWanted(event) || !isGenuine(event)) return@collect
                 eventRepo.cacheEvent(event)
                 eventRepo.requestProfileIfMissing(event.pubkey)
                 matches.add(event)
@@ -668,12 +714,11 @@ class RecipeRepository internal constructor(
         var answered = false
         val answers = relayPool.watchSubscription(subId)
         val asked = readRelays().filter { relayPool.askRelay(it, subId, listOf(filter)) }.toSet()
-        var found = false
         try {
             if (asked.isNotEmpty()) {
-                subManager.awaitEachDone(answers, asked, timeoutMs = 8_000, settleMs = NEWER_VERSION_MS) { event ->
-                    isWanted(event).also { if (it) found = true }
-                }
+                val found = subManager.awaitEachDone(
+                    answers, asked, timeoutMs = 8_000, settleMs = NEWER_VERSION_MS, isGenuine = isGenuine, wanted = isWanted,
+                )
                 // Once it came, the others have had their time to send a newer version. The collector
                 // runs on its own: let it keep an event that came just before the end.
                 delay(if (found) 200 else EOSE_GRACE_MS)
@@ -698,11 +743,12 @@ class RecipeRepository internal constructor(
      * event; a future second-format recipe must resolve here too, not just in
      * the feed). Canonical-pick when the coordinate exists in more than one
      * format. Identical to a single NIP-23 cache lookup while one format is active.
+     * Only a genuine one counts.
      */
-    fun findRecipeEvent(author: String, dTag: String): NostrEvent? {
-        if (HiddenRecipes.isHidden(30023, author, dTag)) return null
-        val cached = RecipeFormats.active.mapNotNull { eventRepo.findAddressableEvent(it.kind, author, dTag) }
-        return dedupeAcrossFormats(cached) { RecipeFormats.rankOf(it) }.firstOrNull()
+    suspend fun findRecipeEvent(author: String, dTag: String): NostrEvent? = withContext(processingContext) {
+        if (HiddenRecipes.isHidden(30023, author, dTag)) return@withContext null
+        val cached = RecipeFormats.active.mapNotNull { eventRepo.findAddressableEvent(it.kind, author, dTag, isGenuine) }
+        dedupeAcrossFormats(cached) { RecipeFormats.rankOf(it) }.firstOrNull()
     }
 
     /**
@@ -834,7 +880,7 @@ class RecipeRepository internal constructor(
                         val event = relayEvent.event
                         if (event.id in seenIds) return@collect
                         if (event.pubkey != target) return@collect
-                        if (RecipeFormats.forEvent(event) == null) return@collect
+                        if (RecipeFormats.forEvent(event) == null || !isGenuine(event)) return@collect
                         seenIds.add(event.id)
                         eventRepo.cacheEvent(event)
                         eventRepo.requestProfileIfMissing(event.pubkey)
@@ -882,6 +928,7 @@ class RecipeRepository internal constructor(
         private fun accept(author: String, event: NostrEvent): Boolean {
             if (event.pubkey != author) return false
             val key = recipeCoordinate(event)
+            if (isReported(key)) return false
             val current = byCoordinate[key]
             val winner = if (current == null) event else preferNewer(current, event)
             if (winner === current) return false
@@ -994,7 +1041,7 @@ class RecipeRepository internal constructor(
      * chips/search tag taps. Results are recipe cards only and dedup newest-wins
      * by replaceable coordinate, then canonicalized across formats.
      */
-    fun loadTagFeed(tag: String, limit: Int = 100) {
+    override fun loadTagFeed(tag: String, limit: Int) {
         val normalizedTag = tag.trim().lowercase()
         if (normalizedTag.isBlank()) return
 
@@ -1007,6 +1054,7 @@ class RecipeRepository internal constructor(
         _isTagRefreshing.value = false
         _tagExhausted.value = false
         _isTagLoading.value = true
+        tagReached = null
         tagByCoordinate.clear()
         _tagRecipes.value = emptyList()
 
@@ -1025,7 +1073,7 @@ class RecipeRepository internal constructor(
     }
 
     /** Pull-to-refresh for the active tag feed. */
-    fun refreshTagFeed(limit: Int = 100) {
+    override fun refreshTagFeed(limit: Int) {
         val tag = activeTag ?: return
         if (_isTagRefreshing.value) return
         tagLoadJob?.cancel()
@@ -1034,65 +1082,142 @@ class RecipeRepository internal constructor(
         tagEpoch++
         _isTagLoadingMore.value = false
         _tagExhausted.value = false
+        tagReached = null
         tagRefreshJob = launchTagNewestWindowQuery(tag, limit, _isTagRefreshing)
     }
 
     /** Backward pagination for the active tag feed. */
-    fun loadMoreTagFeed(pageSize: Int = 50) {
+    override fun loadMoreTagFeed(pageSize: Int) {
         val tag = activeTag ?: return
         if (_isTagLoading.value || _isTagRefreshing.value || _isTagLoadingMore.value || _tagExhausted.value) return
         _isTagLoadingMore.value = true
         val startedEpoch = tagEpoch
-        val subId = "recipe-tag-more-${subCounter.getAndIncrement()}"
 
         tagLoadMoreJob = scope.launch(processingContext) {
-            val oldest = tagCoordMutex.withLock { tagByCoordinate.values.minOfOrNull { it.created_at } }
-            if (oldest == null) {
+            val until = tagCoordMutex.withLock {
+                listOfNotNull(tagByCoordinate.values.minOfOrNull { it.created_at }?.minus(1), tagReached).minOrNull()
+            }
+            if (until == null) {
                 _isTagLoadingMore.value = false
                 return@launch
             }
 
-            val until = oldest - 1
-            var newCoordinates = 0
-            val seenIds = mutableSetOf<String>()
-            val collector = launch {
-                relayPool.relayEvents.collect { relayEvent ->
-                    if (relayEvent.subscriptionId != subId) return@collect
-                    val event = relayEvent.event
-                    if (event.id in seenIds) return@collect
-                    if (RecipeFormats.forEvent(event) == null) return@collect
-                    if (!eventMatchesCategoryTag(event, tag)) return@collect
-                    seenIds.add(event.id)
-                    eventRepo.cacheEvent(event)
-                    eventRepo.requestProfileIfMissing(event.pubkey)
-                    tagCoordMutex.withLock {
-                        if (acceptTagEvent(event)) {
-                            newCoordinates++
-                            emitTagRecipes()
-                        }
-                    }
-                }
-            }
-
-            val filters = RecipeFormats.active.map { it.tagFeedFilter(tag, pageSize, until) }
-            val req = ClientMessage.req(subId, filters)
-            var sent = 0
-            for (url in readRelays()) {
-                if (relayPool.sendToRelayOrEphemeral(url, req)) sent++
-            }
             try {
-                if (sent > 0) {
-                    val eoseCount = subManager.awaitEoseCount(subId, expectedCount = sent, timeoutMs = 8_000)
-                    if (tagEpoch == startedEpoch && eoseCount >= sent && newCoordinates == 0) {
-                        _tagExhausted.value = true
-                    }
+                val page = fetchTagPages("recipe-tag-more", tag, until, pageSize)
+                // One that refused, or didn't finish in time, may have more: the next scroll asks again.
+                if (tagEpoch == startedEpoch && page.everyRelayAnswered && page.added == 0 && page.reach == null) {
+                    _tagExhausted.value = true
                 }
             } finally {
-                collector.cancel()
-                subManager.closeSubscription(subId)
                 _isTagLoadingMore.value = false
             }
         }
+    }
+
+    /**
+     * How many recipes a page added, how many of its recipes aren't left out, how far down it
+     * went ([pageReach]), and whether every relay said it had sent everything.
+     */
+    private class TagPage(val added: Int, val shown: Int, val reach: Long?, val everyRelayAnswered: Boolean)
+
+    /**
+     * [fetchTagPage], and older pages while nothing comes of them. A whole page can be recipes that
+     * are left out, by blocked accounts or reported here. That isn't the end, and with no new
+     * recipe to show, nobody would scroll to ask for the next page.
+     */
+    private suspend fun fetchTagPages(subIdPrefix: String, tag: String, until: Long?, limit: Int): TagPage {
+        val startedEpoch = tagEpoch
+        var page = fetchTagPage(subIdPrefix, tag, until, limit)
+        var pages = 1
+        while (page.everyRelayAnswered) {
+            // The newest page adds nothing when the phone had its recipes already.
+            val isLeftOut = if (until == null) page.shown == 0 else page.added == 0
+            val reach = page.reach?.takeIf { isLeftOut } ?: break
+            tagCoordMutex.withLock { if (tagEpoch == startedEpoch) tagReached = reach }
+            if (pages++ >= FILL_PAGE_LIMIT) break
+            page = fetchTagPage(subIdPrefix, tag, reach, limit)
+        }
+        return page
+    }
+
+    /**
+     * Fetch one page of [tag]'s recipes over the [readRelays] union into [tagRecipes].
+     *
+     * Reads each relay's own answer, like [fetchPage]. The fill before a search asks for the
+     * same recipes at the same time, and [RelayPool.relayEvents] passes each one on only once,
+     * to whichever asked first. Each answer is checked here.
+     */
+    private suspend fun fetchTagPage(subIdPrefix: String, tag: String, until: Long?, limit: Int): TagPage {
+        val subId = "$subIdPrefix-${subCounter.getAndIncrement()}"
+        val startedEpoch = tagEpoch
+        val filters = RecipeFormats.active.map { it.tagFeedFilter(tag, limit, until) }
+        val seen = HashSet<String>()
+        /** Of every checked event that was asked for, also of those left out. */
+        val dates = ArrayList<Long>()
+        val finished = HashSet<String>()
+        /** Relays that refused or sent a bad copy: they may have more. */
+        val unsure = HashSet<String>()
+        val recipes = ArrayList<NostrEvent>()
+        val answers = relayPool.watchSubscription(subId)
+        var asked = 0
+        var added = 0
+        var changed = false
+
+        suspend fun take(answer: RelayPool.RelayAnswer) {
+            val event = answer.event
+            if (event == null) {
+                finished += answer.relayUrl
+                if (answer.refused) unsure += answer.relayUrl
+                return
+            }
+            if (event.id in seen) return
+            if (!isGenuine(event)) {
+                unsure += answer.relayUrl
+                return
+            }
+            seen += event.id
+            if (until == null || event.created_at <= until) dates += event.created_at
+            if (MuteRepository.isAppBlocked(event) || !eventMatchesCategoryTag(event, tag)) return
+            if (RecipeFormats.forEvent(event) == null) return
+            recipes += event
+            eventRepo.cacheEvent(event)
+            eventRepo.requestProfileIfMissing(event.pubkey)
+            tagCoordMutex.withLock {
+                // Another tag may have been opened.
+                if (tagEpoch == startedEpoch && acceptTagEvent(event)) {
+                    added++
+                    changed = true
+                }
+            }
+        }
+
+        suspend fun emitIfChanged() {
+            if (changed) tagCoordMutex.withLock { if (tagEpoch == startedEpoch) emitTagRecipes() }
+            changed = false
+        }
+
+        try {
+            for (url in readRelays()) if (relayPool.askRelay(url, subId, filters)) asked++
+            withTimeoutOrNull(if (until == null) timeouts.newestMs else timeouts.olderMs) {
+                while (finished.size < asked) {
+                    // Emit once per burst: each emit parses and sorts the whole list.
+                    take(answers.tryReceive().getOrNull() ?: run { emitIfChanged(); answers.receive() })
+                }
+            }
+            while (true) take(answers.tryReceive().getOrNull() ?: break)
+            tagCoordMutex.withLock {
+                // All of them again: running out of time can interrupt one being added.
+                val late = if (tagEpoch == startedEpoch) recipes.count(::acceptTagEvent) else 0
+                added += late
+                if (late > 0) changed = true
+            }
+            emitIfChanged()
+        } finally {
+            relayPool.unwatchSubscription(subId)
+            subManager.closeSubscription(subId)
+        }
+        val shown = recipes.count { !isReported(recipeCoordinate(it)) }
+        return TagPage(added, shown, pageReach(dates, until, limit), everyRelayAnswered = asked > 0 && finished.size >= asked && unsure.isEmpty())
     }
 
     /**
@@ -1113,41 +1238,11 @@ class RecipeRepository internal constructor(
         limit: Int,
         loadingFlag: MutableStateFlow<Boolean>,
     ): Job {
-        val subId = "recipe-tag-feed-${subCounter.getAndIncrement()}"
         loadingFlag.value = true
         return scope.launch(processingContext) {
-            val seenIds = mutableSetOf<String>()
-            val collector = launch {
-                relayPool.relayEvents.collect { relayEvent ->
-                    if (relayEvent.subscriptionId != subId) return@collect
-                    val event = relayEvent.event
-                    if (event.id in seenIds) return@collect
-                    if (RecipeFormats.forEvent(event) == null) return@collect
-                    if (!eventMatchesCategoryTag(event, tag)) return@collect
-                    seenIds.add(event.id)
-                    eventRepo.cacheEvent(event)
-                    eventRepo.requestProfileIfMissing(event.pubkey)
-                    tagCoordMutex.withLock {
-                        if (acceptTagEvent(event)) emitTagRecipes()
-                    }
-                }
-            }
-
-            val filters = RecipeFormats.active.map { it.tagFeedFilter(tag, limit) }
-            val req = ClientMessage.req(subId, filters)
-            var sent = 0
-            for (url in readRelays()) {
-                if (relayPool.sendToRelayOrEphemeral(url, req)) sent++
-            }
-
             try {
-                if (sent > 0) {
-                    subManager.awaitEoseCount(subId, expectedCount = sent, timeoutMs = 8_000)
-                    delay(EOSE_GRACE_MS)
-                }
+                fetchTagPages("recipe-tag-feed", tag, until = null, limit)
             } finally {
-                collector.cancel()
-                subManager.closeSubscription(subId)
                 loadingFlag.value = false
             }
         }
@@ -1193,8 +1288,20 @@ class RecipeRepository internal constructor(
         return hashtags.any { it != root && it != slugTag && it == expected }
     }
 
+    /** Ids and addresses of what was reported on this phone. It only ever grows. */
+    val reportedHere: StateFlow<Set<String>>
+        get() = eventRepo.deletedEventsRepo?.reported?.hidden ?: MutableStateFlow(emptySet())
+
+    /** Reported on this phone, so a relay's copy doesn't bring it back. */
+    private fun isReported(coordinate: String): Boolean =
+        eventRepo.deletedEventsRepo?.reported?.isHidden(coordinate) == true
+
+    private fun isReported(kind: Int, author: String, dTag: String): Boolean =
+        isReported(DeletedEventsRepository.addressCoord(kind, author, dTag))
+
     private fun acceptTagEvent(event: NostrEvent): Boolean {
         val key = recipeCoordinate(event)
+        if (isReported(key)) return false
         val current = tagByCoordinate[key]
         val winner = if (current == null) event else preferNewer(current, event)
         if (winner === current) return false
@@ -1292,7 +1399,7 @@ class RecipeRepository internal constructor(
     /** Merge [event] into [byCoordinate]; return true iff it became the winner. */
     private fun acceptEvent(event: NostrEvent): Boolean {
         val key = recipeCoordinate(event)
-        if (HiddenRecipes.isHidden(key)) {
+        if (HiddenRecipes.isHidden(key) || isReported(key)) {
             // Drop permanently hidden coords (and any prior winner) so a
             // replaceable revision can't reappear after a hide-list update.
             return byCoordinate.remove(key) != null

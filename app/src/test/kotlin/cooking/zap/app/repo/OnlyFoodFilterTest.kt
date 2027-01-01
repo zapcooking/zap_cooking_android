@@ -60,7 +60,7 @@ class OnlyFoodFilterTest {
             return mutedWords.any { lower.contains(it) }
         }
         fun isThreadMuted(root: String) = root in mutedThreads
-        fun isDeleted(id: String) = id in deletedIds
+        fun isDeleted(event: NostrEvent) = event.id in deletedIds
 
         /** Mirrors EventRepository.isOnlyFoodWotFiltered verbatim, including the no-op guard. */
         fun isWotFiltered(pk: String): Boolean {
@@ -113,7 +113,7 @@ class OnlyFoodFilterTest {
         if (event.created_at > NOW + 30) return Outcome(false, false)
         if (event.pubkey in cfg.blocked) return Outcome(false, false)
         if (cfg.isUserBlocked(event.pubkey)) return Outcome(false, false)
-        if (cfg.isDeleted(event.id)) return Outcome(false, false)
+        if (cfg.isDeleted(event)) return Outcome(false, false)
         // kind-1 branch
         if (cfg.containsMutedWord(event.content)) return Outcome(false, false)
         val threadRoot = Nip10.getRootId(event) ?: Nip10.getReplyTarget(event) ?: event.id
