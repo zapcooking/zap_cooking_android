@@ -17,7 +17,7 @@ class LightningAddressRemoval(
         object Done : Result
         /** Nothing was changed. [message] is for the member, when there is one. */
         class NotRemoved(val message: String?) : Result
-        /** The address is gone, but the profile couldn't be changed and still shows it. */
+        /** The address is gone, but the profile couldn't be changed and may still show it. */
         object StillInProfile : Result
     }
 

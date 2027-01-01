@@ -606,6 +606,22 @@ class SignedListsTest {
         assertTrue(remove(phone, "me@sats.example", refuses).first is LightningAddressRemoval.Result.StillInProfile)
     }
 
+    @Test fun `a connection lost after the wallet said yes only delays the profile`() = runBlocking {
+        val phone = phone()
+        have(phone.me.signEvent(0, """{"name":"me","lud16":"me@sats.example"}""", emptyList(), now - 100))
+        val result = LightningAddressRemoval(phone.own, phone.events, phone.me).remove("me@sats.example") {
+            relays.all = Mode.DOWN
+            relays.pool.reconnectAll()
+            kotlin.Result.success(Unit)
+        }
+        assertTrue(result is LightningAddressRemoval.Result.Done)
+        delay(300)
+        assertEquals("nothing is out yet", emptyList<NostrEvent>(), sent(0))
+        relays.all = Mode.ANSWERS
+        relays.pool.connectNow()
+        assertEquals("""{"name":"me"}""", awaitSent(0).content)
+    }
+
     @Test fun `a changed Lightning address takes its older form with it`() = runBlocking {
         val signed = signer().signEvent(0, """{"name":"me","lud06":"lnurl1old","lud16":"me@example.com"}""", emptyList(), now)
         fun after(vararg changes: Pair<String, String?>) =
