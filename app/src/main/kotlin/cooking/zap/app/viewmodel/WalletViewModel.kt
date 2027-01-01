@@ -32,6 +32,7 @@ import cooking.zap.app.repo.PaymentProblem
 import cooking.zap.app.repo.paymentProblem
 import cooking.zap.app.ui.util.paymentErrorText
 import cooking.zap.app.R
+import cooking.zap.app.repo.LightningAddressRemoval
 import cooking.zap.app.repo.ProfileContent
 import cooking.zap.app.repo.OnchainPayment
 import cooking.zap.app.repo.PreparedPayment
@@ -333,6 +334,10 @@ class WalletViewModel(
     private val _lightningAddressError = MutableStateFlow<String?>(null)
     val lightningAddressError: StateFlow<String?> = _lightningAddressError
 
+    /** Why an address wasn't removed, or only from the wallet. Shown in wallet settings. */
+    private val _addressRemovalProblem = MutableStateFlow<LightningAddressRemoval.Result?>(null)
+    val addressRemovalProblem: StateFlow<LightningAddressRemoval.Result?> = _addressRemovalProblem
+
     // NWC node info (alias + supported methods) — fetched once post-connect.
     val nwcNodeAlias: StateFlow<String?> = nwcRepo.nodeAlias
     val nwcSupportedMethods: StateFlow<List<String>> = nwcRepo.supportedMethods
@@ -433,6 +438,7 @@ class WalletViewModel(
         _hasMoreTransactions.value = true
         _lightningAddress.value = null
         _lightningAddressError.value = null
+        _addressRemovalProblem.value = null
         _lightningAddressLoading.value = false
         // Reset the seed-backup ack flag — sparkRepo.saveMnemonic clears
         // the underlying prefs key, but the ViewModel-side StateFlow
@@ -609,6 +615,7 @@ class WalletViewModel(
         _receiveAmount.value = ""
         _restoreMnemonic.value = ""
         _lightningAddressError.value = null
+        _addressRemovalProblem.value = null
         _addressAvailable.value = null
     }
 
@@ -1271,17 +1278,20 @@ class WalletViewModel(
 
     fun deleteLightningAddress() {
         _lightningAddressLoading.value = true
-        _lightningAddressError.value = null
+        _addressRemovalProblem.value = null
         viewModelScope.launch {
-            val result = sparkRepo.deleteLightningAddress()
-            result.fold(
-                onSuccess = {
-                    _lightningAddress.value = null
-                },
-                onFailure = { e ->
-                    _lightningAddressError.value = e.message ?: "Failed to delete address"
-                }
-            )
+            val address = _lightningAddress.value
+            val signer = buildSigner()
+            val result = if (address != null && signer != null && ownLists != null) {
+                LightningAddressRemoval(ownLists, eventRepo, signer).remove(address) { sparkRepo.deleteLightningAddress() }
+            } else {
+                sparkRepo.deleteLightningAddress().fold(
+                    onSuccess = { LightningAddressRemoval.Result.Done },
+                    onFailure = { LightningAddressRemoval.Result.NotRemoved(it.message) },
+                )
+            }
+            if (result !is LightningAddressRemoval.Result.NotRemoved) _lightningAddress.value = null
+            if (result != LightningAddressRemoval.Result.Done) _addressRemovalProblem.value = result
             _lightningAddressLoading.value = false
         }
     }
@@ -1290,6 +1300,7 @@ class WalletViewModel(
         _addressAvailable.value = null
         _addressCheckLoading.value = false
         _lightningAddressError.value = null
+        _addressRemovalProblem.value = null
     }
 
     // --- Send flow ---

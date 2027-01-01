@@ -182,6 +182,7 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import cooking.zap.app.BuildConfig
 import cooking.zap.app.R
+import cooking.zap.app.repo.LightningAddressRemoval
 import cooking.zap.app.repo.BalanceUnit
 import cooking.zap.app.repo.WalletBalanceDisplayMode
 import cooking.zap.app.repo.CurrencyPreferences
@@ -604,6 +605,12 @@ isSyncing = viewModel.isSyncing.collectAsState().value,
                         },
                         onShowAddressQR = { viewModel.navigateTo(WalletPage.LightningAddressQR) },
                         onDeleteAddress = { viewModel.deleteLightningAddress() },
+                        addressError = when (val problem = viewModel.addressRemovalProblem.collectAsState().value) {
+                            is LightningAddressRemoval.Result.NotRemoved -> problem.message ?: "Failed to delete address"
+                            LightningAddressRemoval.Result.StillInProfile ->
+                                stringResource(R.string.wallet_removed_address_still_in_profile)
+                            else -> null
+                        },
                         onBackupMnemonic = { viewModel.showMnemonicBackup() },
                         onBackupToRelay = {
                             viewModel.resetBackupStatus()
@@ -4349,6 +4356,7 @@ private fun WalletSettingsContent(
     onSetupAddress: () -> Unit,
     onShowAddressQR: () -> Unit,
     onDeleteAddress: () -> Unit = {},
+    addressError: String? = null,
     onBackupMnemonic: () -> Unit,
     onBackupToRelay: () -> Unit = {},
     onDeleteWallet: () -> Unit,
@@ -4477,6 +4485,14 @@ private fun WalletSettingsContent(
                     Spacer(Modifier.width(8.dp))
                     Text("Set Up Lightning Address")
                 }
+            }
+            if (addressError != null) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    addressError,
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall
+                )
             }
         }
 

@@ -10,6 +10,7 @@ import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.FakeRelays.Mode
 import cooking.zap.app.relay.RelayConfig
+import cooking.zap.app.repo.LightningAddressRemoval
 import cooking.zap.app.repo.OwnLists
 import cooking.zap.app.repo.OwnLists.Draft
 import cooking.zap.app.repo.OwnLists.Result
@@ -548,6 +549,61 @@ class SignedListsTest {
         assertEquals(Json.parseToJsonElement(profile).jsonObject - "lud16", fields(sent) - "lud16")
         assertEquals("\"new@example.com\"", fields(sent)["lud16"].toString())
         assertEquals(profileTags, sent.tags)
+    }
+
+    /** What happened, and how often the wallet was told. */
+    private suspend fun remove(phone: OwnListsPhone, address: String, signer: NostrSigner = phone.me, answer: kotlin.Result<Unit> = kotlin.Result.success(Unit)): Pair<LightningAddressRemoval.Result, Int> {
+        var told = 0
+        val result = LightningAddressRemoval(phone.own, phone.events, signer).remove(address) { told++; answer }
+        return result to told
+    }
+
+    @Test fun `a removed Lightning address leaves the profile, and the rest stays`() = runBlocking {
+        val phone = phone()
+        have(phone.me.signEvent(0, """{"name":"me","website":"w","lud06":"lnurl1old","lud16":"Me@sats.example"}""", profileTags, now - 100))
+        val (result, told) = remove(phone, "me@sats.example")
+        assertTrue(result is LightningAddressRemoval.Result.Done)
+        assertEquals(1, told)
+        val sent = awaitSent(0)
+        assertEquals("""{"name":"me","website":"w"}""", sent.content)
+        assertEquals(profileTags, sent.tags)
+    }
+
+    @Test fun `another Lightning address in the profile stays`() = runBlocking {
+        for (profile in listOf("""{"lud16":"me@other.example"}""", """{"name":"me"}""")) {
+            sentLists.nextCase(phones)
+            val phone = phone()
+            have(phone.me.signEvent(0, profile, emptyList(), now - 100))
+            val (result, told) = remove(phone, "me@sats.example")
+            assertTrue(profile, result is LightningAddressRemoval.Result.Done)
+            assertEquals(1, told)
+            delay(300)
+            assertEquals(profile, emptyList<NostrEvent>(), sent(0))
+        }
+    }
+
+    @Test fun `the address isn't removed while the profile can't be read, or when the wallet says no`() = runBlocking {
+        val phone = phone()
+        have(phone.me.signEvent(0, """{"lud16":"me@sats.example"}""", emptyList(), now - 100))
+        val no = remove(phone, "me@sats.example", answer = kotlin.Result.failure(Exception("no")))
+        assertEquals("no", (no.first as LightningAddressRemoval.Result.NotRemoved).message)
+        sentLists.nextCase(phones)
+        val other = phone()
+        relays.all = Mode.SILENT
+        val (result, told) = remove(other, "me@sats.example")
+        assertEquals(OwnLists.messageFor(0, Result.NOT_LOADED), (result as LightningAddressRemoval.Result.NotRemoved).message)
+        assertEquals(0, told)
+        delay(300)
+        assertEquals(emptyList<NostrEvent>(), sent(0))
+    }
+
+    @Test fun `a profile that still shows the removed address is said`() = runBlocking {
+        val phone = phone()
+        have(phone.me.signEvent(0, """{"lud16":"me@sats.example"}""", emptyList(), now - 100))
+        val refuses = object : NostrSigner by phone.me {
+            override suspend fun signEvent(kind: Int, content: String, tags: List<List<String>>, createdAt: Long): NostrEvent = error("refused")
+        }
+        assertTrue(remove(phone, "me@sats.example", refuses).first is LightningAddressRemoval.Result.StillInProfile)
     }
 
     @Test fun `a changed Lightning address takes its older form with it`() = runBlocking {
