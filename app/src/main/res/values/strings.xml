@@ -714,6 +714,7 @@
     <string name="wallet_set_up_another">Set up another wallet</string>
     <string name="wallet_set_up_another_note">If you set up another wallet, this one\'s recovery phrase stays on this phone, but the app can\'t show it to you yet.</string>
     <string name="wallet_cant_open_body">The app can\'t open the wallet saved on this phone.</string>
+    <string name="wallet_removed_address_still_in_profile">Your Lightning address was removed, but we couldn\'t update your profile. If the old address is still there, delete it in Edit Profile. Zaps sent to it will fail.</string>
     <string name="wallet_lightning_address_setup">Set up your Lightning Address</string>
     <string name="wallet_get_username">Get a username@sats.zap.cooking address</string>
     <string name="wallet_tap_to_reveal">Tap to reveal</string>
