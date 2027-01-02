@@ -164,7 +164,7 @@
     <string name="auth_or_log_in_with_key">Or log in with your key</string>
     <string name="auth_nsec_or_npub">nsec, ncryptsec, or npub…</string>
     <string name="auth_wisp">Zap Cooking</string>
-    <string name="auth_tagline">Food is Open Source</string>
+    <string name="auth_tagline" translatable="false">Food is Open Source</string>
     <string name="auth_hide_key">Hide key</string>
     <string name="auth_show_key">Show key</string>
 
@@ -2112,6 +2112,22 @@
     <string name="bites_delete_not_signed">Your Bite wasn\'t deleted.</string>
     <string name="bites_page_deleted">This Bite was deleted.</string>
     <string name="bites_page_deleted_by_creator">This Bite was deleted by its creator.</string>
+    <!-- Under a chat message of your own. -->
+    <string name="message_sending">Sending…</string>
+    <string name="message_not_sent">Not sent</string>
+    <string name="message_not_sent_again">Not sent. Try again</string>
+    <string name="message_not_sent_to">Not sent to %1$s</string>
+    <string name="message_not_sent_to_again">Not sent to %1$s. Try again</string>
+    <plurals name="message_not_sent_to_people">
+        <item quantity="one">Not sent to %d person</item>
+        <item quantity="other">Not sent to %d people</item>
+    </plurals>
+    <plurals name="message_not_sent_to_people_again">
+        <item quantity="one">Not sent to %d person. Try again</item>
+        <item quantity="other">Not sent to %d people. Try again</item>
+    </plurals>
+    <string name="message_copy_text">Copy text</string>
+    <string name="message_delete_unsent">Delete this message from your phone? It may already have reached someone.</string>
     <!-- For screen readers, when a clip has no title. -->
     <string name="bites_video_by">Video by %1$s</string>
 </resources>

@@ -278,6 +278,8 @@ class RelayPool {
             "thread-", "user", "quote-", "editprofile", "notif", "dms", "search-", "hashtag-", "drafts", "compose_latest_draft",
             "wallet-backup-", "auto-check-", "relay-backup-status-", "nwc-restore-", "delete-backup-",
             "authread-", "nourish-pub-", "nourish-recipes-",
+            // Where to send something private: a list the app saw before still counts.
+            "dm_relay_", "rl_",
         )
     }
 
@@ -285,6 +287,9 @@ class RelayPool {
     private val unsupportedCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** Chat messages, until a relay has them. */
+    val messageSends by lazy { MessageSends(this, scope) }
     val subscriptionTracker = SubscriptionTracker()
     private val copies = EventCopies()
     @Volatile private var feedEventCounter = 0
@@ -426,7 +431,8 @@ class RelayPool {
     /** Emits the relay URL after successful NIP-42 AUTH. */
     val authCompleted: SharedFlow<String> = _authCompleted
 
-    private val _publishResults = MutableSharedFlow<PublishResult>(extraBufferCapacity = 64)
+    // A message to a large group gets this many at once, and one that's lost makes it look unsent.
+    private val _publishResults = MutableSharedFlow<PublishResult>(extraBufferCapacity = 4096)
     val publishResults: SharedFlow<PublishResult> = _publishResults
 
     private val _broadcastState = MutableStateFlow<BroadcastState?>(null)
@@ -581,7 +587,7 @@ class RelayPool {
         val subId = extractSubId(message)
         for (relay in dmRelays) {
             if (subId != null) trackSubscription(relay.config.url, subId, message)
-            relay.send(message)
+            relay.tell(message)
         }
     }
 
@@ -902,7 +908,7 @@ class RelayPool {
         for (relay in relays) {
             if (connectedOnly && !relay.isConnected) continue
             if (relay.config.write && RelayConfig.normalizeForCompare(relay.config.url) !in excludeNormalized) {
-                if (relay.send(message)) sentCount++
+                if (relay.tell(message)) sentCount++
                 if (isEvent && appIsActive) healthTracker?.onEventSent(relay.config.url, message.length)
             }
         }
@@ -913,7 +919,7 @@ class RelayPool {
     fun sendToAllRelays(message: String): Int {
         var sentCount = 0
         for (relay in relays) {
-            if (relay.send(message)) sentCount++
+            if (relay.tell(message)) sentCount++
         }
         return sentCount
     }
@@ -1056,7 +1062,7 @@ class RelayPool {
                     subscriptionTracker.track(relay.config.url, subId)
                     trackSubscription(relay.config.url, subId, message)
                 }
-                relay.send(message)
+                relay.tell(message)
                 sentCount++
             }
         }
@@ -1075,7 +1081,7 @@ class RelayPool {
                 subscriptionTracker.track(relay.config.url, subId)
                 trackSubscription(relay.config.url, subId, message)
             }
-            relay.send(message)
+            relay.tell(message)
             sentCount++
         }
         if (subId != null) {
@@ -1107,7 +1113,7 @@ class RelayPool {
                     subscriptionTracker.track(relay.config.url, subId)
                     trackSubscription(relay.config.url, subId, message)
                 }
-                relay.send(message)
+                relay.tell(message)
                 sentCount++
             }
         }
@@ -1120,7 +1126,7 @@ class RelayPool {
                     subscriptionTracker.track(relay.config.url, subId)
                     trackSubscription(relay.config.url, subId, message)
                 }
-                relay.send(message)
+                relay.tell(message)
                 sentCount++
             }
         }
@@ -1141,6 +1147,7 @@ class RelayPool {
             subscriptionTracker.track(url, subId)
             trackSubscription(url, subId, message)
         }
+        freePlace(url, message)
         val relay = relayIndex[url]
         if (relay == null) {
             Log.d("RLC", "[Pool] sendToRelay($url) SKIPPED — not in relayIndex")
@@ -1154,9 +1161,11 @@ class RelayPool {
     }
 
     /** Extracts subscription ID from a REQ message: ["REQ","subId",...] */
-    private fun extractSubId(message: String): String? {
-        if (!message.startsWith("[\"REQ\",\"")) return null
-        val start = 8 // after ["REQ","
+    private fun extractSubId(message: String): String? = idAfter("[\"REQ\",\"", message)
+
+    private fun idAfter(type: String, message: String): String? {
+        if (!message.startsWith(type)) return null
+        val start = type.length
         val end = message.indexOf('"', start)
         return if (end > start) message.substring(start, end) else null
     }
@@ -1174,6 +1183,24 @@ class RelayPool {
         activeSubscriptions.getOrPut(relayUrl) {
             java.util.concurrent.ConcurrentHashMap()
         }[subId] = message
+    }
+
+    /**
+     * When [message] closes a request, [url] has a place for another one, and isn't asked again when
+     * it reconnects. Call this for each relay a message goes to: others may still use the same name.
+     * @return whether it was a close.
+     */
+    private fun freePlace(url: String, message: String): Boolean {
+        val subId = idAfter("[\"CLOSE\",\"", message) ?: return false
+        activeSubscriptions[url]?.remove(subId)
+        subscriptionTracker.untrack(url, subId)
+        return true
+    }
+
+    /** Sends [message], see [freePlace]. */
+    private fun Relay.tell(message: String): Boolean {
+        freePlace(config.url, message)
+        return send(message)
     }
 
     /** End one request on one relay, so that it isn't asked again when the relay reconnects. */
@@ -1211,6 +1238,8 @@ class RelayPool {
         write: Boolean = false,
         autoReconnect: Boolean = false
     ): Boolean {
+        // Nothing to close on a relay the app has no connection to, so it doesn't make one.
+        if (freePlace(url, message)) return relayIndex[url]?.send(message) == true
         if (url in blockedUrls) return false
         if (!skipBadCheck && healthTracker?.isBad(url) == true) return false
         if (!RelayConfig.isValidUrl(url)) return false

@@ -2,7 +2,6 @@ package cooking.zap.app.viewmodel
 
 import android.app.Application
 import android.content.SharedPreferences
-import androidx.lifecycle.viewModelScope
 import cooking.zap.app.bites.BiteDeletion
 import cooking.zap.app.bites.BitePage
 import cooking.zap.app.bites.PoolBiteRelays
@@ -22,11 +21,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -40,6 +37,7 @@ import java.io.File
 /** A link to a kind 22 Bite, opened with nothing saved, on made-up relays and accounts. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ThreadClipLinkTest {
+    private val ownWork = OwnWork(this)
     private val ana = Keys.generate()
     private val now = System.currentTimeMillis() / 1000 - 1000
     private val hint = "wss://hint.example"
@@ -61,11 +59,12 @@ class ThreadClipLinkTest {
     @Before fun up() = Dispatchers.setMain(Dispatchers.Unconfined)
 
     @After fun down() {
-        thread.viewModelScope.cancel()
-        scope.cancel()
+        ownWork.of(thread)
+        ownWork.of("scope", scope)
+        ownWork.cancel()
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private fun event(kind: Int, tags: List<List<String>>, at: Long = now) =

@@ -33,15 +33,12 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -63,14 +60,13 @@ import java.util.concurrent.CopyOnWriteArrayList
 @OptIn(ExperimentalCoroutinesApi::class)
 class PrivateReplyKeptTest {
     @get:Rule val limit: Timeout = Timeout.seconds(120)
+    private val ownWork = OwnWork(this)
 
     private val inboxHost = "inbox.example.com"
     private val inbox = "wss://$inboxHost"
     private val top = "wss://top.example.com"
     private val relays = FakeRelays()
     private val dir = kotlin.io.path.createTempDirectory("private-kept").toFile()
-    private val phones = ArrayList<OwnListsPhone>()
-    private val composers = ArrayList<ComposeViewModel>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val now = System.currentTimeMillis() / 1000 - 1000
     private val me = Keys.generate().let { LocalSigner(it.privkey, it.pubkey) }
@@ -84,15 +80,15 @@ class PrivateReplyKeptTest {
     }
 
     @After fun tearDown() {
-        scope.cancel()
-        composers.forEach { it.viewModelScope.cancel() }
-        phones.forEach { it.close() }
+        ownWork.of("scope", scope)
+        ownWork.cancel()
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
-    private fun phone(storage: PhoneStorage = PhoneStorage()) = OwnListsPhone(relays, me, storage, dir).also { phones += it }
+    private fun phone(storage: PhoneStorage = PhoneStorage()) =
+        OwnListsPhone(relays, me, storage, dir).also { ownWork.of("OwnListsPhone", it.scope) }
 
     private suspend fun waitFor(what: String, check: suspend () -> Boolean) = try {
         withTimeout(15_000) { while (!check()) delay(20) }
@@ -236,7 +232,7 @@ class PrivateReplyKeptTest {
         MetadataFetcher(pool, outbox, SubscriptionManager(pool), profiles, events, scope, Dispatchers.Default)
 
     private suspend fun OwnListsPhone.openThread(id: String): ThreadViewModel = withContext(Dispatchers.Main) {
-        ThreadViewModel().also {
+        ownWork.of(ThreadViewModel()).also {
             it.loadThread(id, events, pool, outbox, SubscriptionManager(pool), fetcher(), topRelayUrls = listOf(top))
         }
     }
@@ -381,9 +377,8 @@ class PrivateReplyKeptTest {
 
     /** The app's composer. Its texts are their numbers here. */
     private fun OwnListsPhone.composer(saved: SavedStateHandle = SavedStateHandle()): ComposeViewModel =
-        ComposeViewModel(app, saved, keys, blossom, noStore) { id, _ -> "$id" }.also {
+        ownWork.of(ComposeViewModel(app, saved, keys, blossom, noStore) { id, _ -> "$id" }).also {
             it.init(profiles, contacts, pool, events, relayListRepo = relayLists)
-            composers += it
         }
 
     @Suppress("UNCHECKED_CAST")
@@ -593,9 +588,8 @@ class PrivateReplyKeptTest {
 
     /** Opens the draft as the Drafts screen does, on a phone without the post, and sends it. */
     private suspend fun OwnListsPhone.answerFrom(draft: Nip37.Draft): ComposeViewModel {
-        val composer = ComposeViewModel(app, SavedStateHandle(), keys, blossom, noStore) { id, _ -> "$id" }.also {
+        val composer = ownWork.of(ComposeViewModel(app, SavedStateHandle(), keys, blossom, noStore) { id, _ -> "$id" }).also {
             it.init(profiles, contacts, pool, events, dmRepo = DmRepository(pubkeyHex = me.pubkeyHex), relayListRepo = relayLists)
-            composers += it
         }
         composer.answered.replyTo = Nip37.extractReplyTargetContext(draft)!!.stubEvent
         composer.loadDraft(draft)
@@ -604,13 +598,7 @@ class PrivateReplyKeptTest {
         return composer
     }
 
-    /** How many parts of the app listen to what relays send. */
-    private val listeners get() = (relays.pool.relayEvents as MutableSharedFlow<*>).subscriptionCount
-    /** [listeners] just before an answer is sent. */
-    @Volatile private var listenersBefore = 0
-
     private suspend fun OwnListsPhone.send(composer: ComposeViewModel) {
-        listenersBefore = listeners.value
         withContext(Dispatchers.Main) { composer.publish(pool, composer.answered.replyTo, signer = me, outboxRouter = outbox) }
         withTimeout(40_000) { composer.publishing.first { !it } }
     }
@@ -620,14 +608,6 @@ class PrivateReplyKeptTest {
     )
 
     private fun authorHasAnInbox() {
-        // DmRelayLookup asks before it listens, and only the first copy of an event is passed on.
-        // So the relays wait until it listens, for 10 seconds at most.
-        relays.sendsFirst = { name ->
-            if (name.startsWith("dm_relay_")) runBlocking {
-                withTimeoutOrNull(10_000) { listeners.first { it > listenersBefore } }
-            }
-            emptyList()
-        }
         relays.events += "*" to NostrEvent.create(author.privkey, author.pubkey, 10050, "", listOf(listOf("relay", inbox)), now)
     }
 
@@ -675,6 +655,18 @@ class PrivateReplyKeptTest {
         delay(1_000)
         assertEquals(setOf(inboxHost), arrivals().map { it.first }.toSet())
         assertEquals("nothing public", emptyList<NostrEvent>(), sent(1) + sent(1111))
+    }
+
+    @Test fun `a private answer stays in the composer when no relay is found for the other person`() = runBlocking {
+        val post = post()
+        relays.events += "*" to post
+        val composer = phone().answerFrom(oldDraft(post, post.pubkey))
+        assertEquals("the member is told", "${R.string.error_no_relays_connected}", composer.error.value)
+        assertEquals("made-up answer", composer.content.value.text)
+        assertEquals("the post it answers", post.id, composer.answered.replyTo?.id)
+        assertTrue("it's still private", composer.privateReply.value)
+        delay(500)
+        assertEquals(emptyList<NostrEvent>(), sent(1059) + sent(1) + sent(1111))
     }
 
     @Test fun `an older draft whose post is nowhere isn't sent privately`() = runBlocking {
@@ -733,6 +725,7 @@ class PrivateReplyKeptTest {
 
     @Test fun `on another phone it stays private, asks no relay for the post, and goes only to the person saved`() = runBlocking {
         authorHasAnInbox()
+        relays.takes = { _, event -> if (event.kind == 1059) true else null }
         val first = phone()
         val post = post()
         val targets = listOf("someone else's reply" to received(post), "the member's own" to ownAnswer(post))

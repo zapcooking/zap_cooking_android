@@ -7,7 +7,6 @@ import cooking.zap.app.nostr.RecipeParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -22,6 +21,7 @@ import org.junit.Test
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class NourishExploreViewModelTest {
+    private val ownWork = OwnWork(this)
 
     private val dispatcher = UnconfinedTestDispatcher()
 
@@ -33,14 +33,14 @@ class NourishExploreViewModelTest {
 
     @After
     fun tearDown() {
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
         NourishDiscovery.resetSessionCaches()
     }
 
     @Test
     fun toggleChip_invokesFetchWithNewFilterLabels() {
         val seenFilters = mutableListOf<List<String>>()
-        val vm = NourishExploreViewModel()
+        val vm = ownWork.of(NourishExploreViewModel())
         vm.initForTest(
             fetch = { _, _, filters ->
                 seenFilters.add(filters)
@@ -62,7 +62,7 @@ class NourishExploreViewModelTest {
     @Test
     fun toggleChip_andComposition_passesAllLabelsInChipOrder() {
         val seenFilters = mutableListOf<List<String>>()
-        val vm = NourishExploreViewModel()
+        val vm = ownWork.of(NourishExploreViewModel())
         vm.initForTest(
             fetch = { _, _, filters ->
                 seenFilters.add(filters)
@@ -84,7 +84,7 @@ class NourishExploreViewModelTest {
     @Test
     fun toggleChip_off_refetchesUnfiltered() {
         val seenFilters = mutableListOf<List<String>>()
-        val vm = NourishExploreViewModel()
+        val vm = ownWork.of(NourishExploreViewModel())
         vm.initForTest(
             fetch = { _, _, filters ->
                 seenFilters.add(filters)
@@ -105,7 +105,7 @@ class NourishExploreViewModelTest {
     fun setSort_doesNotRefetch() {
         val seenFilters = mutableListOf<List<String>>()
         val seenSorts = mutableListOf<NourishDiscovery.SortDimension>()
-        val vm = NourishExploreViewModel()
+        val vm = ownWork.of(NourishExploreViewModel())
         vm.initForTest(
             fetch = { sortBy, _, filters ->
                 seenSorts.add(sortBy)
@@ -129,7 +129,7 @@ class NourishExploreViewModelTest {
     @Test
     fun loadRecipes_passesActiveSortDimension() {
         val seenSorts = mutableListOf<NourishDiscovery.SortDimension>()
-        val vm = NourishExploreViewModel()
+        val vm = ownWork.of(NourishExploreViewModel())
         vm.initForTest(
             fetch = { sortBy, _, _ ->
                 seenSorts.add(sortBy)

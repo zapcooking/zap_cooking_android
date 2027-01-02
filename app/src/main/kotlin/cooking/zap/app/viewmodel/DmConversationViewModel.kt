@@ -18,29 +18,31 @@ import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Nip13
 import cooking.zap.app.nostr.Nip17
 import cooking.zap.app.nostr.Nip19
-import cooking.zap.app.nostr.Nip51
+import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.hexToByteArray
 import cooking.zap.app.nostr.toHex
-import cooking.zap.app.relay.RelayConfig
-import cooking.zap.app.relay.RelayEvent
 import cooking.zap.app.relay.RelayPool
+import cooking.zap.app.repo.DmRelayLookup
 import cooking.zap.app.repo.DmRepository
 import cooking.zap.app.repo.BlossomRepository
 import cooking.zap.app.repo.KeyRepository
+import cooking.zap.app.repo.PeerRelayListLookup
+import cooking.zap.app.repo.PrivateMessages
+import cooking.zap.app.repo.messageRelaysOf
 import cooking.zap.app.repo.PowPreferences
 import cooking.zap.app.repo.RelayListRepository
 import cooking.zap.app.ui.util.GifToMp4Converter
 import cooking.zap.app.ui.util.MediaCompressor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 
 private val DM_BARE_BECH32_REGEX = Regex("(?<!nostr:)(?<![a-z0-9/.:#])((note1|nevent1|npub1|nprofile1)[a-z0-9]{10,})")
 
@@ -301,151 +303,46 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
             dimensions = dimensions
         )
 
-        val dmPowEnabled = powPrefs?.isDmPowEnabled() == true
-        val dmDifficulty = if (dmPowEnabled) powPrefs?.getDmDifficulty() ?: 0 else 0
-        val rumorCreatedAt = System.currentTimeMillis() / 1000
-
-        val rumor = Nip17.buildRumor(
-            senderPubkeyHex = signer?.pubkeyHex ?: keyRepo.getKeypair()?.pubkey?.toHex() ?: return,
-            message = uploadResult.url,
-            pTag = peerPubkey,
-            replyTags = fileTags,
+        val messages = privateMessages(relayPool) ?: return
+        messages.send(
+            signer = signer ?: localSigner() ?: return,
+            people = deliveryRelays(relayPool),
+            content = uploadResult.url,
+            tags = fileTags,
             kind = 15,
-            createdAt = rumorCreatedAt
+            difficulty = dmDifficulty(),
+            file = EncryptedMedia.EncryptedFileMetadata(
+                fileUrl = uploadResult.url,
+                mimeType = mimeType,
+                algorithm = EncryptedMedia.ALGORITHM,
+                keyHex = uploadResult.keyHex,
+                nonceHex = uploadResult.nonceHex,
+                encryptedHash = uploadResult.encryptedSha256Hex,
+                originalHash = uploadResult.originalSha256Hex,
+                size = originalSize,
+                dimensions = dimensions,
+                thumbhash = null,
+                blurhash = null
+            ),
         )
-        val rumorId = Nip17.computeRumorId(rumor)
+    }
 
-        if (signer != null) {
-            // Remote signer path
-            val recipientDmRelays = fetchRecipientDmRelays(relayPool)
-            val deliveryRelays = resolveRecipientRelaysWithSource(recipientDmRelays, relayPool).urls
+    private fun localSigner(): NostrSigner? = keyRepo.getKeypair()?.let { LocalSigner(it.privkey, it.pubkey) }
 
-            for (recipient in participants) {
-                val wrap = Nip17.createGiftWrapRemote(
-                    signer = signer,
-                    recipientPubkeyHex = recipient,
-                    message = uploadResult.url,
-                    replyTags = fileTags,
-                    rumorPTag = peerPubkey,
-                    rumorKind = 15,
-                    targetDifficulty = if (recipient == peerPubkey) dmDifficulty else 0,
-                    createdAt = rumorCreatedAt
-                )
-                val recipientRelays = if (recipient == peerPubkey) {
-                    deliveryRelays
-                } else {
-                    val dmRelays = fetchRelaysForParticipant(recipient, relayPool)
-                    dmRelays.ifEmpty { resolveRelaysForParticipant(recipient, relayPool) }
-                }
-                sendToDeliveryRelays(relayPool, recipientRelays, ClientMessage.event(wrap))
+    private fun privateMessages(relayPool: RelayPool) = dmRepo?.let { PrivateMessages(relayPool, it, relayListRepo) }
+
+    private fun dmDifficulty(): Int = powPrefs?.takeIf { it.isDmPowEnabled() }?.getDmDifficulty() ?: 0
+
+    /** Everyone in this conversation, the first one first, with the relays their copy goes to. */
+    private suspend fun deliveryRelays(relayPool: RelayPool): Map<String, List<String>> = coroutineScope {
+        // Side by side: one lookup takes some seconds, and the message only shows once all are done.
+        listOf(peerPubkey).plus(participants).distinct().map { person ->
+            async {
+                person to if (person == peerPubkey) {
+                    resolveRecipientRelaysWithSource(fetchRecipientDmRelays(relayPool), relayPool).urls
+                } else relaysOf(person, relayPool)
             }
-
-            val selfWrap = Nip17.createGiftWrapRemote(
-                signer = signer,
-                recipientPubkeyHex = signer.pubkeyHex,
-                message = uploadResult.url,
-                replyTags = fileTags,
-                rumorPTag = peerPubkey,
-                rumorKind = 15,
-                targetDifficulty = dmDifficulty,
-                createdAt = rumorCreatedAt
-            )
-            val selfMsg = ClientMessage.event(selfWrap)
-            if (relayPool.hasDmRelays()) relayPool.sendToDmRelays(selfMsg) else relayPool.sendToWriteRelays(selfMsg)
-
-            val fileMetadata = EncryptedMedia.EncryptedFileMetadata(
-                fileUrl = uploadResult.url,
-                mimeType = mimeType,
-                algorithm = EncryptedMedia.ALGORITHM,
-                keyHex = uploadResult.keyHex,
-                nonceHex = uploadResult.nonceHex,
-                encryptedHash = uploadResult.encryptedSha256Hex,
-                originalHash = uploadResult.originalSha256Hex,
-                size = originalSize,
-                dimensions = dimensions,
-                thumbhash = null,
-                blurhash = null
-            )
-            val dmMsg = DmMessage(
-                id = "${selfWrap.id}:$rumorCreatedAt",
-                senderPubkey = signer.pubkeyHex,
-                content = uploadResult.url,
-                createdAt = rumorCreatedAt,
-                giftWrapId = selfWrap.id,
-                rumorId = rumorId,
-                participants = participants,
-                encryptedFileMetadata = fileMetadata
-            )
-            dmRepo?.addMessage(dmMsg, conversationKey)
-            dmRepo?.markGiftWrapSeen(selfWrap.id, dmMsg.id)
-        } else {
-            // Local signer path
-            val keypair = keyRepo.getKeypair() ?: return
-            val recipientDmRelays = fetchRecipientDmRelays(relayPool)
-            val deliveryRelays = resolveRecipientRelaysWithSource(recipientDmRelays, relayPool).urls
-
-            for (recipient in participants) {
-                val wrap = Nip17.createGiftWrap(
-                    senderPrivkey = keypair.privkey,
-                    senderPubkey = keypair.pubkey,
-                    recipientPubkey = recipient.hexToByteArray(),
-                    message = uploadResult.url,
-                    replyTags = fileTags,
-                    rumorPTag = peerPubkey,
-                    rumorKind = 15,
-                    targetDifficulty = if (recipient == peerPubkey) dmDifficulty else 0,
-                    createdAt = rumorCreatedAt
-                )
-                val recipientRelays = if (recipient == peerPubkey) {
-                    deliveryRelays
-                } else {
-                    val dmRelays = fetchRelaysForParticipant(recipient, relayPool)
-                    dmRelays.ifEmpty { resolveRelaysForParticipant(recipient, relayPool) }
-                }
-                sendToDeliveryRelays(relayPool, recipientRelays, ClientMessage.event(wrap))
-            }
-
-            val selfWrap = Nip17.createGiftWrap(
-                senderPrivkey = keypair.privkey,
-                senderPubkey = keypair.pubkey,
-                recipientPubkey = keypair.pubkey,
-                message = uploadResult.url,
-                replyTags = fileTags,
-                rumorPTag = peerPubkey,
-                rumorKind = 15,
-                targetDifficulty = dmDifficulty,
-                createdAt = rumorCreatedAt
-            )
-            val selfMsg = ClientMessage.event(selfWrap)
-            if (relayPool.hasDmRelays()) relayPool.sendToDmRelays(selfMsg) else relayPool.sendToWriteRelays(selfMsg)
-
-            val senderPubkeyHex = keypair.pubkey.toHex()
-            val fileMetadata = EncryptedMedia.EncryptedFileMetadata(
-                fileUrl = uploadResult.url,
-                mimeType = mimeType,
-                algorithm = EncryptedMedia.ALGORITHM,
-                keyHex = uploadResult.keyHex,
-                nonceHex = uploadResult.nonceHex,
-                encryptedHash = uploadResult.encryptedSha256Hex,
-                originalHash = uploadResult.originalSha256Hex,
-                size = originalSize,
-                dimensions = dimensions,
-                thumbhash = null,
-                blurhash = null
-            )
-            val dmMsg = DmMessage(
-                id = "${selfWrap.id}:$rumorCreatedAt",
-                senderPubkey = senderPubkeyHex,
-                content = uploadResult.url,
-                createdAt = rumorCreatedAt,
-                giftWrapId = selfWrap.id,
-                rumorId = rumorId,
-                participants = participants,
-                encryptedFileMetadata = fileMetadata
-            )
-            dmRepo?.addMessage(dmMsg, conversationKey)
-            dmRepo?.markGiftWrapSeen(selfWrap.id, dmMsg.id)
-        }
+        }.awaitAll().toMap()
     }
 
     /**
@@ -455,7 +352,7 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
      */
     private suspend fun fetchRecipientDmRelays(relayPool: RelayPool, forceRefresh: Boolean = false): List<String> {
         val repo = dmRepo ?: return emptyList()
-        return cooking.zap.app.repo.DmRelayLookup.fetch(peerPubkey, relayPool, repo, forceRefresh)
+        return DmRelayLookup.fetch(peerPubkey, relayPool, repo, forceRefresh)
     }
 
     /**
@@ -492,52 +389,12 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
      * Fetch a pubkey's kind 10002 relay list from indexer relays.
      */
     private suspend fun fetchPeerRelayList(pubkeyHex: String, relayPool: RelayPool) {
-        val repo = relayListRepo ?: return
-
-        val subId = "rl_${pubkeyHex.take(8)}"
-        val filter = Filter(
-            kinds = listOf(10002),
-            authors = listOf(pubkeyHex),
-            limit = 1
-        )
-        val reqMsg = ClientMessage.req(subId, filter)
-        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-            relayPool.sendToRelayOrEphemeral(url, reqMsg, skipBadCheck = true)
-        }
-        relayPool.sendToAll(reqMsg)
-
-        // Collect all responses within 4s; pick the freshest (highest created_at)
-        val results = mutableListOf<RelayEvent>()
-        withTimeoutOrNull(4000L) {
-            relayPool.relayEvents
-                .filter { it.subscriptionId == subId }
-                .collect { results.add(it) }
-        }
-
-        val closeMsg = ClientMessage.close(subId)
-        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-            relayPool.sendToRelay(url, closeMsg)
-        }
-        relayPool.sendToAll(closeMsg)
-
-        val best = results.maxByOrNull { it.event.created_at }
-        if (best != null) {
-            repo.updateFromEvent(best.event)
-        }
+        relayListRepo?.let { PeerRelayListLookup.fetch(pubkeyHex, relayPool, it) }
     }
 
-    /**
-     * Full fallback relay resolution for any group participant.
-     * Used when kind 10050 fetch returns nothing: tries kind 10002 read → write → own write relays.
-     */
-    private suspend fun resolveRelaysForParticipant(pubkeyHex: String, relayPool: RelayPool): List<String> {
-        fetchPeerRelayList(pubkeyHex, relayPool)
-        val readRelays = relayListRepo?.getReadRelays(pubkeyHex)
-        if (!readRelays.isNullOrEmpty()) return readRelays
-        val writeRelays = relayListRepo?.getWriteRelays(pubkeyHex)
-        if (!writeRelays.isNullOrEmpty()) return writeRelays
-        return relayPool.getWriteRelayUrls()
-    }
+    /** As [resolveRecipientRelaysWithSource], for any participant. */
+    private suspend fun relaysOf(pubkeyHex: String, relayPool: RelayPool): List<String> =
+        dmRepo?.let { messageRelaysOf(pubkeyHex, relayPool, it, relayListRepo) } ?: relayPool.getWriteRelayUrls()
 
     fun sendMessage(relayPool: RelayPool, signer: NostrSigner? = null, resolvedEmojis: Map<String, String> = emptyMap()) {
         val text = _messageText.value.trim()
@@ -553,224 +410,44 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
             participants.drop(1).map { listOf("p", it) } // extra p-tags beyond the first
         } else emptyList()
 
-        // Remote signer mode: use signer, no keypair needed
-        if (signer != null) {
-            _messageText.value = ""
-            _sendError.value = null
-            _sending.value = true
-            viewModelScope.launch(Dispatchers.Default) {
-                try {
-                    val recipientDmRelays = fetchRecipientDmRelays(relayPool)
-                    val deliveryRelays = resolveRecipientRelaysWithSource(recipientDmRelays, relayPool).urls
-
-                    val dmPowEnabled = powPrefs?.isDmPowEnabled() == true
-                    val dmDifficulty = if (dmPowEnabled) powPrefs?.getDmDifficulty() ?: 0 else 0
-                    if (dmDifficulty > 0) {
-                        _miningStatus.value = PowStatus.Mining(1059, 0, dmDifficulty)
-                    }
-
-                    val emojiTags = cooking.zap.app.nostr.Nip30.buildEmojiTagsForContent(text, resolvedEmojis)
-                    val combinedTags = replyTags + allParticipantTags + emojiTags
-
-                    // Fix rumorId consistency: compute timestamp before any wraps so all recipients
-                    // decrypt the same rumor (identical tags + created_at → identical rumorId).
-                    val rumorCreatedAt = System.currentTimeMillis() / 1000
-                    val rumor = Nip17.buildRumor(
-                        senderPubkeyHex = signer.pubkeyHex,
-                        message = text,
-                        pTag = peerPubkey,
-                        replyTags = combinedTags,
-                        createdAt = rumorCreatedAt
-                    )
-                    val rumorId = Nip17.computeRumorId(rumor)
-
-                    var firstSentRelayUrls = emptySet<String>()
-
-                    // Send a separate gift wrap to each participant.
-                    // rumorPTag = peerPubkey so all wraps encode the same rumor (same ID).
-                    for (recipient in participants) {
-                        val wrap = Nip17.createGiftWrapRemote(
-                            signer = signer,
-                            recipientPubkeyHex = recipient,
-                            message = text,
-                            replyTags = combinedTags,
-                            rumorPTag = peerPubkey,
-                            targetDifficulty = if (recipient == peerPubkey) dmDifficulty else 0,
-                            onProgress = if (recipient == peerPubkey) { attempts ->
-                                _miningStatus.value = PowStatus.Mining(1059, attempts, dmDifficulty)
-                            } else null,
-                            createdAt = rumorCreatedAt
-                        )
-                        val recipientRelays = if (recipient == peerPubkey) {
-                            deliveryRelays
-                        } else {
-                            val dmRelays = fetchRelaysForParticipant(recipient, relayPool)
-                            dmRelays.ifEmpty { resolveRelaysForParticipant(recipient, relayPool) }
-                        }
-                        val sent = sendToDeliveryRelays(relayPool, recipientRelays, ClientMessage.event(wrap))
-                        if (recipient == peerPubkey) firstSentRelayUrls = sent
-                    }
-
-                    if (firstSentRelayUrls.isEmpty() && participants.size == 1) {
-                        _messageText.value = text
-                        _sendError.value = "Failed to deliver — no relays accepted the message"
-                    }
-
-                    val selfWrap = Nip17.createGiftWrapRemote(
-                        signer = signer,
-                        recipientPubkeyHex = signer.pubkeyHex,
-                        message = text,
-                        replyTags = combinedTags,
-                        rumorPTag = peerPubkey,
-                        targetDifficulty = dmDifficulty,
-                        createdAt = rumorCreatedAt
-                    )
-                    val selfMsg = ClientMessage.event(selfWrap)
-                    if (relayPool.hasDmRelays()) {
-                        relayPool.sendToDmRelays(selfMsg)
-                    } else {
-                        relayPool.sendToWriteRelays(selfMsg)
-                    }
-
-                    val sentEmojiMap = cooking.zap.app.nostr.Nip30.buildEmojiTagsForContent(text, resolvedEmojis)
-                        .associate { it[1] to it[2] }
-                    val dmMsg = DmMessage(
-                        id = "${selfWrap.id}:$rumorCreatedAt",
-                        senderPubkey = signer.pubkeyHex,
-                        content = text,
-                        createdAt = rumorCreatedAt,
-                        giftWrapId = selfWrap.id,
-                        relayUrls = firstSentRelayUrls,
-                        rumorId = rumorId,
-                        replyToId = replyingTo?.rumorId,
-                        participants = participants,
-                        emojiMap = sentEmojiMap
-                    )
-                    dmRepo?.addMessage(dmMsg, conversationKey)
-                    dmRepo?.markGiftWrapSeen(selfWrap.id, dmMsg.id)
-                    clearReply()
-                } catch (e: Exception) {
-                    _messageText.value = text
-                    _sendError.value = "Failed to send message"
-                    Log.w("DmConversation", "Send failed", e)
-                } finally {
-                    _sending.value = false
-                    _miningStatus.value = PowStatus.Idle
-                }
-            }
-            return
-        }
-
-        // Local signer mode
-        val keypair = keyRepo.getKeypair() ?: return
-
+        val messages = privateMessages(relayPool) ?: return
+        val sender = signer ?: localSigner() ?: return
         _messageText.value = ""
         _sendError.value = null
         _sending.value = true
-
         viewModelScope.launch(Dispatchers.Default) {
             try {
-                val senderPubkeyHex = keypair.pubkey.toHex()
-                val emojiTags2 = cooking.zap.app.nostr.Nip30.buildEmojiTagsForContent(text, resolvedEmojis)
-                val combinedTags = replyTags + allParticipantTags + emojiTags2
-
-                val recipientDmRelays = fetchRecipientDmRelays(relayPool)
-                val deliveryRelays = resolveRecipientRelaysWithSource(recipientDmRelays, relayPool).urls
-
-                val dmPowEnabled = powPrefs?.isDmPowEnabled() == true
-                val dmDifficulty = if (dmPowEnabled) powPrefs?.getDmDifficulty() ?: 0 else 0
-                if (dmDifficulty > 0) {
-                    _miningStatus.value = PowStatus.Mining(1059, 0, dmDifficulty)
-                }
-
-                // Fix rumorId consistency: compute timestamp before any wraps so all recipients
-                // decrypt the same rumor (identical tags + created_at → identical rumorId).
-                val rumorCreatedAt = System.currentTimeMillis() / 1000
-                val rumor = Nip17.buildRumor(
-                    senderPubkeyHex = senderPubkeyHex,
-                    message = text,
-                    pTag = peerPubkey,
-                    replyTags = combinedTags,
-                    createdAt = rumorCreatedAt
-                )
-                val rumorId = Nip17.computeRumorId(rumor)
-
-                var firstSentRelayUrls = emptySet<String>()
-
-                // Send a separate gift wrap to each participant.
-                // rumorPTag = peerPubkey so all wraps encode the same rumor (same ID).
-                for (recipient in participants) {
-                    val wrap = Nip17.createGiftWrap(
-                        senderPrivkey = keypair.privkey,
-                        senderPubkey = keypair.pubkey,
-                        recipientPubkey = recipient.hexToByteArray(),
-                        message = text,
-                        replyTags = combinedTags,
-                        rumorPTag = peerPubkey,
-                        targetDifficulty = if (recipient == peerPubkey) dmDifficulty else 0,
-                        onProgress = if (recipient == peerPubkey) { attempts ->
-                            _miningStatus.value = PowStatus.Mining(1059, attempts, dmDifficulty)
-                        } else null,
-                        createdAt = rumorCreatedAt
-                    )
-                    val recipientRelays = if (recipient == peerPubkey) {
-                        deliveryRelays
-                    } else {
-                        val dmRelays = fetchRelaysForParticipant(recipient, relayPool)
-                        dmRelays.ifEmpty { resolveRelaysForParticipant(recipient, relayPool) }
-                    }
-                    val sent = sendToDeliveryRelays(relayPool, recipientRelays, ClientMessage.event(wrap))
-                    if (recipient == peerPubkey) firstSentRelayUrls = sent
-                }
-
-                if (firstSentRelayUrls.isEmpty() && participants.size == 1) {
-                    _messageText.value = text
-                    _sendError.value = "Failed to deliver — no relays accepted the message"
-                }
-
-                val selfWrap = Nip17.createGiftWrap(
-                    senderPrivkey = keypair.privkey,
-                    senderPubkey = keypair.pubkey,
-                    recipientPubkey = keypair.pubkey,
-                    message = text,
-                    replyTags = combinedTags,
-                    rumorPTag = peerPubkey,
-                    targetDifficulty = dmDifficulty,
-                    createdAt = rumorCreatedAt
-                )
-                val selfMsg = ClientMessage.event(selfWrap)
-                if (relayPool.hasDmRelays()) {
-                    relayPool.sendToDmRelays(selfMsg)
-                } else {
-                    relayPool.sendToWriteRelays(selfMsg)
-                }
-
-                val sentEmojiMap = cooking.zap.app.nostr.Nip30.buildEmojiTagsForContent(text, resolvedEmojis)
-                    .associate { it[1] to it[2] }
-                val dmMsg = DmMessage(
-                    id = "${selfWrap.id}:$rumorCreatedAt",
-                    senderPubkey = senderPubkeyHex,
+                val people = deliveryRelays(relayPool)
+                val difficulty = dmDifficulty()
+                if (difficulty > 0) _miningStatus.value = PowStatus.Mining(1059, 0, difficulty)
+                val emojiTags = cooking.zap.app.nostr.Nip30.buildEmojiTagsForContent(text, resolvedEmojis)
+                messages.send(
+                    signer = sender,
+                    people = people,
                     content = text,
-                    createdAt = rumorCreatedAt,
-                    giftWrapId = selfWrap.id,
-                    relayUrls = firstSentRelayUrls,
-                    rumorId = rumorId,
+                    tags = replyTags + allParticipantTags + emojiTags,
+                    difficulty = difficulty,
+                    onProgress = { attempts -> _miningStatus.value = PowStatus.Mining(1059, attempts, difficulty) },
                     replyToId = replyingTo?.rumorId,
-                    participants = participants,
-                    emojiMap = sentEmojiMap
+                    emojiMap = emojiTags.associate { it[1] to it[2] },
                 )
-                dmRepo?.addMessage(dmMsg, conversationKey)
-                dmRepo?.markGiftWrapSeen(selfWrap.id, dmMsg.id)
                 clearReply()
             } catch (e: Exception) {
+                // It couldn't be signed, so there is no message yet.
                 _messageText.value = text
                 _sendError.value = "Failed to send message"
-                Log.w("DmConversation", "Send failed (local signer)", e)
+                Log.w("DmConversation", "Send failed", e)
             } finally {
                 _sending.value = false
                 _miningStatus.value = PowStatus.Idle
             }
         }
+    }
+
+    /** The member deletes an unsent message of their own. */
+    fun deleteUnsent(message: DmMessage, relayPool: RelayPool) {
+        relayPool.messageSends.forget(message.id)
+        dmRepo?.deleteOwn(conversationKey, message.id)
     }
 
     /**
@@ -793,8 +470,7 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
                 if (signer != null) {
                     for (recipient in participants) {
                         val wrap = Nip17.createDmReactionRemote(signer, recipient, targetRumorId, originalSenderPubkey, emoji, emojiUrl)
-                        val relays = fetchRelaysForParticipant(recipient, relayPool)
-                            .ifEmpty { resolveRelaysForParticipant(recipient, relayPool) }
+                        val relays = relaysOf(recipient, relayPool)
                         sendToDeliveryRelays(relayPool, relays, ClientMessage.event(wrap))
                     }
                     // Self-copy
@@ -805,8 +481,7 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
                     val keypair = keyRepo.getKeypair() ?: return@launch
                     for (recipient in participants) {
                         val wrap = Nip17.createDmReaction(keypair.privkey, keypair.pubkey, recipient.hexToByteArray(), targetRumorId, originalSenderPubkey, emoji, emojiUrl)
-                        val relays = fetchRelaysForParticipant(recipient, relayPool)
-                            .ifEmpty { resolveRelaysForParticipant(recipient, relayPool) }
+                        val relays = relaysOf(recipient, relayPool)
                         sendToDeliveryRelays(relayPool, relays, ClientMessage.event(wrap))
                     }
                     // Self-copy
@@ -825,37 +500,8 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
      * Always goes to the network (no cache short-circuit) and broadcasts to all connected
      * relays in addition to indexers, matching the aggressiveness of fetchRecipientDmRelays.
      */
-    private suspend fun fetchRelaysForParticipant(pubkey: String, relayPool: RelayPool): List<String> {
-        val subId = "dm_relay_${pubkey.take(8)}"
-        val filter = Filter(kinds = listOf(Nip51.KIND_DM_RELAYS), authors = listOf(pubkey), limit = 1)
-        val reqMsg = ClientMessage.req(subId, filter)
-        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-            relayPool.sendToRelayOrEphemeral(url, reqMsg, skipBadCheck = true)
-        }
-        relayPool.sendToAll(reqMsg)
-
-        // Collect all responses within 4s; pick the freshest (highest created_at)
-        val results = mutableListOf<RelayEvent>()
-        withTimeoutOrNull(4000L) {
-            relayPool.relayEvents
-                .filter { it.subscriptionId == subId }
-                .collect { results.add(it) }
-        }
-
-        val closeMsg = ClientMessage.close(subId)
-        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) relayPool.sendToRelay(url, closeMsg)
-        relayPool.sendToAll(closeMsg)
-
-        val best = results.maxByOrNull { it.event.created_at }
-        if (best != null) {
-            val urls = Nip51.parseRelaySet(best.event)
-            if (urls.isNotEmpty()) {
-                dmRepo?.cacheDmRelays(pubkey, urls)
-                return urls
-            }
-        }
-        return emptyList()
-    }
+    private suspend fun fetchRelaysForParticipant(pubkey: String, relayPool: RelayPool): List<String> =
+        dmRepo?.let { DmRelayLookup.fetch(pubkey, relayPool, it, forceRefresh = true) } ?: emptyList()
 
     /**
      * Send a message to delivery relays, awaiting ephemeral connections.
