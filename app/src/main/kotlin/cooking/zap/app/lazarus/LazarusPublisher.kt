@@ -85,7 +85,7 @@ class LazarusPublisher(
         signer: NostrSigner,
         activePubkey: () -> String?,
         localCopy: LazarusLocalCopy?,
-        respondingRelays: List<String>,
+        republishRelays: List<String>,
         allowUnconfirmed: Boolean = false,
         onStage: (LazarusRestoreStage) -> Unit = {}
     ): Result {
@@ -130,7 +130,7 @@ class LazarusPublisher(
         }
 
         onStage(LazarusRestoreStage.PUBLISHING)
-        val report = engine.publish(signed, pubkey, respondingRelays)
+        val report = engine.publish(signed, pubkey, republishRelays)
         return if (report.succeeded) Result.Published(report) else Result.NotAccepted(report)
     }
 }

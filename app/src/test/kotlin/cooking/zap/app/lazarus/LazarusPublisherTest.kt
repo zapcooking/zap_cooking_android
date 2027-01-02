@@ -10,7 +10,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The one write path (spec 0.6.1-draft "Recover"), with a scripted relay
+ * The one write path (spec 0.6.2-draft "Recover"), with a scripted relay
  * network and a fake signer: the pre-sign re-read (a newer version asks
  * again, an older copy doesn't, no answering write relay stops everything
  * short of the explicit override), dating after the reviewed version, the
@@ -35,7 +35,8 @@ class LazarusPublisherTest {
     private val engine = LazarusScanEngine(
         transport = transport,
         appRelayList = { appList },
-        defaultRelays = listOf("wss://default"),
+        defaultRelays = listOf("wss://default", "wss://default-read"),
+        defaultWriteRelays = listOf("wss://default"),
         verify = fakeVerify,
         backgroundScope = CoroutineScope(Dispatchers.Unconfined)
     )
@@ -62,7 +63,7 @@ class LazarusPublisherTest {
             signer = signer,
             activePubkey = { active },
             localCopy = localCopy,
-            respondingRelays = emptyList(),
+            republishRelays = emptyList(),
             allowUnconfirmed = allowUnconfirmed,
             onStage = { stages?.add(it) }
         )
