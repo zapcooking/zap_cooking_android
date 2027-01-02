@@ -34,6 +34,8 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.Timeout
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -143,6 +145,7 @@ class WaitingListsTest {
 
     private val follows = LIST_CASES.first { it.kind == 3 }
     private val friends = LIST_CASES.first { it.kind == 30000 }
+    private val hashtags = LIST_CASES.first { it.kind == 30015 }
     /** Not "Saved", which can't be deleted. */
     private val cookbook = ListCase(30001, "a", "cakes", LIST_CASES.first { it.kind == 30001 }.value) {
         recipes.lists.value.firstOrNull { it.dTag == "cakes" }?.coordinates.orEmpty().toSet()
@@ -679,40 +682,134 @@ class WaitingListsTest {
     private fun OwnLists.isHandingOut() =
         (OwnLists::class.java.getDeclaredField("handingOut").apply { isAccessible = true }.get(this) as Map<*, *>).isNotEmpty()
 
+    private val whyNot = listOf(
+        SignerRejectedException("declined"), SignerCancelledException("closed the signer app"), IllegalStateException("the signer app failed"),
+    )
+
+    /** The member does [action], and it isn't signed because of [reason]. The app mustn't crash. */
+    private suspend fun OwnListsPhone.cantSign(reason: Exception, action: () -> Unit) {
+        val asked = AtomicLong()
+        signer = object : NostrSigner by me {
+            override suspend fun signEvent(kind: Int, content: String, tags: List<List<String>>, createdAt: Long): NostrEvent {
+                asked.incrementAndGet()
+                throw reason
+            }
+        }
+        val crashes = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+        val handler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, e -> crashes += e }
+        try {
+            action()
+            until("asked to sign") { asked.get() == 1L }
+            delay(300)
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(handler)
+            signer = me
+        }
+        assertEquals("the app would crash: ${reason.message}", emptyList<Throwable>(), crashes)
+    }
+
     @Test fun `a list whose deletion isn't signed stays, with the change that waits`() = runBlocking {
         val (phone, _) = offlineSinceMonday(friends)
         phone.change(friends, 1, 2, 3)
         val event = phone.waitingEvents().single()
-        val whyNot = listOf(
-            SignerRejectedException("declined"), SignerCancelledException("closed the signer app"), IllegalStateException("the signer app failed"),
-        )
         for (reason in whyNot) {
-            val asked = AtomicLong()
-            phone.signer = object : NostrSigner by phone.me {
-                override suspend fun signEvent(kind: Int, content: String, tags: List<List<String>>, createdAt: Long): NostrEvent {
-                    asked.incrementAndGet()
-                    throw reason
-                }
-            }
-            val crashes = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
-            val handler = Thread.getDefaultUncaughtExceptionHandler()
-            Thread.setDefaultUncaughtExceptionHandler { _, e -> crashes += e }
-            try {
-                phone.crud.deleteList(friends.name)
-                until("asked to sign") { asked.get() == 1L }
-                delay(300)
-            } finally {
-                Thread.setDefaultUncaughtExceptionHandler(handler)
-            }
-            assertEquals("the app would crash: ${reason.message}", emptyList<Throwable>(), crashes)
+            phone.cantSign(reason) { phone.crud.deleteList(friends.name) }
             assertEquals(reason.message, friends.values(1, 2, 3), friends.shown(phone))
             assertEquals(reason.message, listOf(event), phone.waitingEvents())
         }
-        phone.signer = phone.me
         relays.takes = { _, _ -> true }
         backOnline()
         until("sent") { hostsWith(event) == defaults }
         assertTrue(relays.published.none { it.second.kind == 5 })
+    }
+
+    @Test fun `a hashtag set whose deletion isn't signed stays, also after a restart, and can still be changed`() = runBlocking {
+        for (reason in whyNot) for (afterRestart in listOf(false, true)) {
+            val case = "${reason.message}, restarted: $afterRestart"
+            relays.takes = { _, _ -> true }
+            val before = phone()
+            have(before.me.signEvent(hashtags.kind, "", hashtags.tags(1, 2), monday))
+            before.ask(hashtags.kind)
+            assertEquals(case, hashtags.values(1, 2), hashtags.shown(before))
+            before.cantSign(reason) { before.crud.deleteInterestSet(hashtags.name) }
+            assertEquals(case, hashtags.values(1, 2), hashtags.shown(before))
+
+            val phone = if (afterRestart) before.restarted() else before
+            assertEquals(case, hashtags.values(1, 2), hashtags.shown(phone))
+            phone.ask(hashtags.kind)
+            // The second one is added to what the first one made.
+            for (n in 3..4) {
+                phone.crud.followHashtag("topic$n", hashtags.name)
+                until("$case: $n is there") { "topic$n" in hashtags.shown(phone) }
+            }
+            until("$case: sent") { relays.published.any { (_, e) -> e.kind == hashtags.kind && hashtags.tags(1, 2, 3, 4).all { it in e.tags } } }
+            assertEquals(case, hashtags.values(1, 2, 3, 4), hashtags.shown(phone))
+            assertTrue(case, relays.published.none { it.second.kind == 5 })
+            val opened = phone.restarted()
+            assertEquals("$case, opened again", hashtags.values(1, 2, 3, 4), hashtags.shown(opened))
+            opened.close()
+            relays.events.clear()
+            relays.appRestarted()
+            connect()
+        }
+    }
+
+    @Test fun `a hashtag set that is deleted stays away, also when a relay still has it`() = runBlocking {
+        relays.takes = { _, _ -> true }
+        val phone = phone()
+        have(phone.me.signEvent(hashtags.kind, "", hashtags.tags(1, 2), monday))
+        phone.ask(hashtags.kind)
+        assertEquals(hashtags.values(1, 2), hashtags.shown(phone))
+        phone.crud.deleteInterestSet(hashtags.name)
+        until("deleted") { hashtags.shown(phone).isEmpty() && relays.published.any { it.second.kind == 5 } }
+        // Relays have the set, and none knows that it was deleted.
+        delay(300)
+        relays.events.removeIf { it.second.kind == 5 }
+        phone.ask(hashtags.kind)
+        assertEquals(emptySet<String>(), hashtags.shown(phone))
+        val opened = phone.restarted()
+        opened.ask(hashtags.kind)
+        assertEquals("opened again", emptySet<String>(), hashtags.shown(opened))
+    }
+
+    @Test fun `a recipe collection stays as it is when a change to it, or its deletion, isn't signed`() = runBlocking {
+        relays.takes = { _, _ -> true }
+        val phone = phone()
+        have(phone.me.signEvent(cookbook.kind, "", cookbook.tags(1, 2), monday))
+        phone.ask(cookbook.kind)
+        assertEquals(cookbook.values(1, 2), cookbook.shown(phone))
+        val screen = CookbookViewModel()
+        CookbookViewModel::class.java.getDeclaredField("bookmarkRepo").apply { isAccessible = true }.set(screen, phone.recipes)
+        val actions = listOf<Pair<String, () -> Unit>>(
+            "rename" to { screen.renameList(cookbook.name, "Pies") },
+            "description" to { screen.setDescription(cookbook.name, "For Sundays") },
+            "cover" to { screen.setCover(cookbook.name, cookbook.value(2)) },
+            "delete" to { screen.deleteList(cookbook.name) },
+        )
+        val before = phone.recipes.lists.value
+        for (reason in whyNot) for ((what, action) in actions) {
+            phone.cantSign(reason, action)
+            assertEquals("$what, ${reason.message}", before, phone.recipes.lists.value)
+        }
+        assertEquals(emptyList<Int>(), relays.published.map { it.second.kind })
+        assertEquals(emptyList<NostrEvent>(), phone.waitingEvents())
+        assertEquals(emptyList<String>(), phone.messages)
+
+        // The same actions work once they are signed.
+        fun collection() = phone.recipes.lists.value.firstOrNull { it.dTag == cookbook.name }
+        actions.forEach { (what, action) ->
+            action()
+            until(what) {
+                when (what) {
+                    "rename" -> collection()?.title == "Pies"
+                    "description" -> collection()?.summary == "For Sundays"
+                    "cover" -> collection()?.coverCoord == cookbook.value(2)
+                    else -> collection() == null
+                }
+            }
+        }
+        until("the deletion is sent") { relays.published.any { it.second.kind == 5 } }
     }
 
     @Test fun `on a connection that keeps dropping relays aren't asked over and over, and it stays unsent`() = runBlocking {
@@ -783,6 +880,73 @@ class WaitingListsTest {
         backOnline()
         until("taken") { phone.waitingEvents().isEmpty() }
         assertEquals(defaults, hostsWith(event))
+    }
+
+    /** Every relay loses its connection, and all are back. For a moment there is none. */
+    private suspend fun allLostAndBack(meanwhile: suspend () -> Unit) {
+        relays.all = Mode.DOWN
+        // The last one is where [OwnListsPhone.ask] asks.
+        (defaults + "relay.example.com").forEach(relays::drop)
+        withTimeout(10_000) { relays.pool.connectedCount.first { it == 0 } }
+        meanwhile()
+        backOnline()
+    }
+
+    /**
+     * The app is still giving one list to the relays when all connections are lost and back, so it can't
+     * see that there was none for a moment. Another list, which they refused before that, goes out again.
+     */
+    @Test fun `what was refused is tried again after a lost connection the app was too busy to see`() = runBlocking {
+        for (case in listOf("new account", "account with lists", "changed on another device")) {
+            val isNew = case == "new account"
+            relays.takes = { _, e -> if (e.kind == 3) false else null }
+            val phone = phone()
+            if (isNew) phone.own.startedNew(phone.pubkey) else {
+                have(phone.me.signEvent(3, "", follows.tags(1, 2), monday))
+                have(phone.me.signEvent(30000, "", friends.tags(1, 2), monday))
+                phone.ask(3, 30000)
+            }
+            phone.change(friends, 1, 2, 3)
+            val busyWith = phone.waitingEvents().single()
+            until("$case: sent") { hostsWith(busyWith) == defaults }
+            goOffline()
+            val isBusy = AtomicBoolean()
+            val goOn = CountDownLatch(1)
+            relays.beforeGiven(lastGiven, busyWith.id) {
+                isBusy.set(true)
+                goOn.await(60, TimeUnit.SECONDS)
+            }
+            try {
+                backOnline()
+                until("$case: busy") { isBusy.get() }
+                phone.change(follows, 1, 2, 3)
+                val refused = phone.waitingEvents().single { it.kind == 3 }
+                until("$case: refused") { hostsWith(refused) == defaults }
+                delay(500)
+                assertEquals(case, 1, times(refused, lastGiven))
+
+                var asked = 0
+                allLostAndBack {
+                    asked = relays.asks(3)
+                    if (case == "changed on another device") have(phone.me.signEvent(3, "", follows.tags(1, 2, 9), tuesday))
+                }
+                goOn.countDown()
+                if (case == "changed on another device") {
+                    until("$case: theirs stays") { follows.shown(phone) == follows.values(1, 2, 9) }
+                    assertNothingSent(follows)
+                } else {
+                    until("$case: sent again") { hostsWith(refused) == defaults }
+                    // Relays are asked first, unless nobody else can have changed anything.
+                    assertEquals(case, !isNew, relays.asks(3) > asked)
+                }
+            } finally {
+                goOn.countDown()
+            }
+            phone.close()
+            relays.events.clear()
+            relays.appRestarted()
+            connect()
+        }
     }
 
     @Test fun `a new account doesn't wait for an answer`() = runBlocking {
@@ -969,6 +1133,75 @@ class WaitingListsTest {
         relays.all = Mode.ANSWERS
         relays.pool.inBackground = false
         until("sent") { opened.waitingEvents().single().id in sentIds(follows) }
+        delay(2_000)
+        assertEquals(0, opened.toldStillWaits.get())
+    }
+
+    /** After half a minute away, every relay is connected anew as the member comes back. */
+    @Test fun `it isn't said to a member who is back when the new connections send it`() = runBlocking {
+        for (whileAsking in listOf(false, true)) {
+            val (phone, _) = offlineSinceMonday(follows)
+            phone.change(follows, 1, 2, 3)
+            val opened = phone.restarted(online = false)
+            relays.all = Mode.SILENT
+            connect()
+            opened.own.sendWaiting()
+            relays.pool.inBackground = true
+            // By now both tries of the app are over, and the next one is half a minute away.
+            delay(12_000)
+            assertNothingSent(follows)
+            relays.all = Mode.ANSWERS
+            if (whileAsking) relays.silentKind = 3
+            val asked = relays.asks(3)
+            relays.pool.inBackground = false
+            if (whileAsking) {
+                until("asked") { relays.asks(3) > asked }
+                relays.silentKind = null
+            }
+            relays.pool.forceReconnectAll()
+            until("sent") { opened.waitingEvents().single().id in sentIds(follows) }
+            delay(2_000)
+            assertEquals("while asking: $whileAsking", 0, opened.toldStillWaits.get())
+            opened.close()
+            relays.events.clear()
+            relays.appRestarted()
+            connect()
+        }
+    }
+
+    @Test fun `it's said to a member who is back when the new connections can't send it either`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 2, 3)
+        oneRelayBack()
+        relays.pool.inBackground = true
+        delay(12_000)
+        assertEquals("away", 0, phone.toldStillWaits.get())
+        relays.pool.inBackground = false
+        relays.pool.forceReconnectAll()
+        until("told") { phone.toldStillWaits.get() == 1 }
+        delay(3_000)
+        assertEquals(1, phone.toldStillWaits.get())
+        assertNothingSent(follows)
+    }
+
+    @Test fun `it isn't said when a relay comes back during the retry and gets it right after`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 2, 3)
+        val opened = phone.restarted(online = false)
+        val event = opened.waitingEvents().single()
+        relays.all = Mode.SILENT
+        connect()
+        opened.own.sendWaiting()
+        assertNothingSent(follows)
+        // The retry after 4 seconds passes the last relay over, as it has a new connection by then.
+        val isBack = AtomicBoolean()
+        relays.beforeGiven(firstGiven, event.id) {
+            runBlocking { reconnect(lastGiven) }
+            isBack.set(true)
+        }
+        relays.all = Mode.ANSWERS
+        until("the last relay is back") { isBack.get() }
+        until("sent to it too") { times(event, lastGiven) > 0 }
         delay(2_000)
         assertEquals(0, opened.toldStillWaits.get())
     }

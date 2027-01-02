@@ -608,13 +608,43 @@ class RelayPool {
         relay.onQueuedSent = { queuedEvents[it]?.out = true }
         relay.unanswered = UnansweredEvents()
         relay.onEvent = ::dropReplacedBy
-        relay.onLost = { lostAt[relay.config.url] = losses.incrementAndGet() }
+        relay.onOpened = { opened(relay) }
+        relay.onLost = {
+            lostAt[relay.config.url] = losses.incrementAndGet()
+            lost(relay)
+        }
         relay.holdBack = { message -> holdBack?.let { hold -> SentEvent.of(message)?.id?.let(hold) } == true }
         relay.onBytesReceived = { url, size ->
             if (appIsActive) healthTracker?.onBytesReceived(url, size)
         }
         relay.onBytesSent = { url, size ->
             if (appIsActive) healthTracker?.onBytesSent(url, size)
+        }
+    }
+
+    /** Relays with an open connection. Held to change it and the two below together. */
+    private val openRelays = HashSet<Relay>()
+
+    /** How often the last open connection was lost. */
+    @Volatile var timesOffline = 0L
+        private set
+
+    private val _onlineSince = MutableStateFlow<Long?>(null)
+    /**
+     * [timesOffline] while a relay is connected, otherwise null. Someone who is busy can miss that
+     * [connectedCount] was 0 for a moment. This one is different afterwards, so that is noticed.
+     */
+    val onlineSince: StateFlow<Long?> = _onlineSince
+
+    private fun opened(relay: Relay) = synchronized(openRelays) {
+        openRelays += relay
+        _onlineSince.value = timesOffline
+    }
+
+    private fun lost(relay: Relay) = synchronized(openRelays) {
+        if (openRelays.remove(relay) && openRelays.isEmpty()) {
+            timesOffline++
+            _onlineSince.value = null
         }
     }
 

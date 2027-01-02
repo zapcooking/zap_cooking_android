@@ -146,6 +146,8 @@ class Relay(
     var holdBack: ((message: String) -> Boolean)? = null
     /** An event is about to be sent or queued. */
     var onEvent: ((message: String) -> Unit)? = null
+    /** A connection opened. Called with a lock held, so it has to be quick. */
+    var onOpened: (() -> Unit)? = null
     /** An open connection is about to end. Called with a lock held, so it has to be quick. */
     var onLost: (() -> Unit)? = null
 
@@ -194,6 +196,7 @@ class Relay(
                                 reconnectWait.opened()
                                 synchronized(sendLock) {
                                     isConnected = true
+                                    onOpened?.invoke()
                                     val held = unanswered?.given().orEmpty().filter { holdBack?.invoke(it) == true }
                                     pendingMessages.addAll(held - pendingMessages.toSet())
                                     unanswered?.again(except = held)?.forEach { webSocket.send(it) }
