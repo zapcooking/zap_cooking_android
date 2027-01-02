@@ -32,6 +32,8 @@ import cooking.zap.app.repo.ProfileRepository
 import cooking.zap.app.repo.RecipeBookmarkRepository
 import cooking.zap.app.repo.RelayListRepository
 import cooking.zap.app.repo.RelaySetRepository
+import cooking.zap.app.repo.UnsentGroceryStore
+import cooking.zap.app.repo.WaitingLists
 import cooking.zap.app.repo.WalletProvider
 import cooking.zap.app.repo.oldRooms
 import cooking.zap.app.repo.ownRecords
@@ -58,6 +60,26 @@ internal class PhoneStorage {
 
     /** Where the app keeps files that aren't preferences. */
     val filesDir: File by lazy { kotlin.io.path.createTempDirectory("phone-files").toFile().also { it.deleteOnExit() } }
+
+    /** The encrypted file of what waits to be sent, by account. */
+    val waiting = ConcurrentHashMap<String, String>()
+    /** The phone can't write that file. */
+    @Volatile var isFull = false
+    /** How long reading that file takes. */
+    @Volatile var readMs = 0L
+    /** And writing it. */
+    @Volatile var writeMs = 0L
+    val waitingStore = object : UnsentGroceryStore {
+        override fun read(author: String): String? {
+            Thread.sleep(readMs)
+            return waiting[author]
+        }
+        override fun write(author: String, text: String?) {
+            check(!isFull) { "full" }
+            Thread.sleep(writeMs)
+            if (text == null) waiting.remove(author) else waiting[author] = text
+        }
+    }
 
     /** Names of the files that were written, as Android has them. */
     fun saved(): List<String> = files.filterValues { it.values.isNotEmpty() }.keys.map { "$it.xml" }
@@ -115,6 +137,36 @@ internal class SentLists(private val relays: FakeRelays) {
     }
 }
 
+/** One kind of list: its entries' tag, and what the app shows. */
+internal class ListCase(val kind: Int, val tag: String, val name: String = "", val value: (Int) -> String, val shown: OwnListsPhone.() -> Set<String>) {
+    fun tags(vararg n: Int) = (if (name.isEmpty()) emptyList() else listOf(listOf("d", name))) +
+        (if (kind == RecipeBookmarkRepository.LIST_KIND) listOf(listOf("title", "Saved"), listOf("t", "nostrcooking")) else emptyList()) +
+        n.map { listOf(tag, value(it)) }
+    fun values(vararg n: Int) = n.map(value).toSet()
+    override fun toString() = "kind $kind"
+}
+
+private fun id(n: Int) = n.toString().padStart(64, '0')
+private fun relayUrl(n: Int) = "wss://r$n.example.com"
+
+internal val LIST_CASES = listOf(
+    ListCase(3, "p", value = ::id) { contacts.getFollowList().map { it.pubkey }.toSet() },
+    ListCase(10001, "e", value = ::id) { pins.getPinnedIds() },
+    ListCase(10003, "e", value = ::id) { bookmarks.getBookmarkedIds() },
+    ListCase(10002, "r", value = ::relayUrl) { relayLists.getWriteRelays(pubkey).orEmpty().toSet() },
+    ListCase(10006, "relay", value = ::relayUrl) { keys.getBlockedRelays().toSet() },
+    ListCase(10007, "relay", value = ::relayUrl) { keys.getSearchRelays().toSet() },
+    ListCase(10050, "relay", value = ::relayUrl) { keys.getDmRelays().toSet() },
+    ListCase(10012, "relay", value = ::relayUrl) { relaySets.favoriteRelays.value.toSet() },
+    ListCase(30000, "p", "friends", ::id) { lists.getList(pubkey, "friends")?.members.orEmpty() },
+    ListCase(30002, "relay", "mine", ::relayUrl) { relaySets.getSet(pubkey, "mine")?.relays.orEmpty() },
+    ListCase(30003, "e", "later", ::id) { bookmarkSets.getSet(pubkey, "later")?.eventIds.orEmpty() },
+    ListCase(30015, "t", "food", { "topic$it" }) { interests.getSet("food")?.hashtags.orEmpty() },
+    ListCase(30001, "a", RecipeBookmarkRepository.DEFAULT_LIST_DTAG, { "30023:${"c".repeat(64)}:dish$it" }) {
+        recipes.bookmarkedCoordinates.value
+    },
+)
+
 /** An object as Android would make it, without running its constructor, which needs a phone. */
 @Suppress("UNCHECKED_CAST")
 internal fun <T : Any> withoutConstructor(type: Class<T>, vararg fields: Pair<String, Any?>): T {
@@ -165,7 +217,7 @@ internal class OwnListsPhone(
     val lists = ListRepository(app, pubkey).also { it.setOwner(pubkey) }
     val bookmarkSets = BookmarkSetRepository(app, pubkey).also { it.setOwner(pubkey) }
     val relaySets = RelaySetRepository(app, pubkey).also { it.setOwner(pubkey) }
-    val interests = InterestRepository(app, pubkey)
+    val interests = InterestRepository(app, pubkey, events.deletedEventsRepo)
     val emoji = CustomEmojiRepository(app, pubkey)
     val groups = GroupRepository(app, pubkey)
     val relayLists = RelayListRepository(app).also { it.isOwn = { p -> p == pubkey } }
@@ -188,23 +240,40 @@ internal class OwnListsPhone(
 
     val recipes: RecipeBookmarkRepository = RecipeBookmarkRepository(
         relayPool = pool, outboxRouter = outbox, eventRepo = events, subManager = SubscriptionManager(pool), scope = scope,
-        userPubkeyProvider = { signedIn }, signerProvider = { me }, ownLists = { own },
+        userPubkeyProvider = { signedIn }, signerProvider = { signer }, ownLists = { own },
     )
+
+    /** Runs when the app looks up the date of its saved follows: just before it asks relays about a change, and just before it sends one. */
+    @Volatile var onFollowsDate: () -> Unit = {}
+
+    /** Whether the app also handles every event by itself, apart from who asked for it. That looks up the date too. */
+    @Volatile var handlesEvents = true
 
     val records: Map<Int, OwnRecord> = ownRecords(
         events, contacts, mutes, pins, bookmarks, blossom, keys, relayLists, relaySets, lists, bookmarkSets,
         interests, emoji, recipes, pool,
         getUserPubkey = { signedIn }, getSigner = { signer },
         useInboxList = { event, certain -> router.useInboxList(event, certain) },
-    )
+    ).mapValues { (kind, r) ->
+        if (kind != 3) r else OwnRecord(
+            savedAt = { onFollowsDate(); r.savedAt(it) },
+            r.isChecked, r.unchecked, r.use, r.confirmNone, r.signed, r.isMixed, r.isOld, r.setAside, r.beforeReplacingOld, r.forgetCheck, r.remove,
+        )
+    }
+
+    val waiting = WaitingLists(storage.waitingStore)
 
     val own: OwnLists by lazy {
         OwnLists(
             pool, outbox, { emptyList() }, { signedIn }, records,
             mayBeAnothers = keys::mayBeAnothers, asideFile = keys::setAsideFile, oldRooms = oldRooms(groups, keys),
             onSigned = { events.cacheEvent(it) }, readTimeouts = timeouts, askOnceMs = 1_500,
+            waiting = waiting, onDropped = { events.removeEvent(it) }, againMs = listOf(4_000, 30_000),
         )
     }
+
+    /** How often the member was told that a change still waits. */
+    val toldStillWaits = java.util.concurrent.atomic.AtomicInteger()
 
     /** What the member was told. */
     val messages = CopyOnWriteArrayList<String>()
@@ -255,7 +324,7 @@ internal class OwnListsPhone(
     val crud: ListCrudManager = withoutConstructor(
         ListCrudManager::class.java,
         "relayPool" to pool, "eventRepo" to events, "listRepo" to lists, "bookmarkSetRepo" to bookmarkSets, "bookmarkRepo" to bookmarks,
-        "ownLists" to own, "scope" to scope, "getSigner" to { signer }, "getUserPubkey" to { signedIn },
+        "interestRepo" to interests, "ownLists" to own, "scope" to scope, "getSigner" to { signer }, "getUserPubkey" to { signedIn },
         "subManager" to SubscriptionManager(pool), "processingContext" to Dispatchers.Default,
         "metadataFetcher" to MetadataFetcher(pool, outbox, SubscriptionManager(pool), profiles, events, scope, Dispatchers.Default),
     )
@@ -266,10 +335,12 @@ internal class OwnListsPhone(
         // The same two listeners as StartupCoordinator. What the router does after the list is
         // saved needs parts that aren't here, so that may fail.
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            pool.relayEvents.collect { (event, url, sub) -> runCatching { router.processRelayEvent(event, url, sub) } }
+            pool.relayEvents.collect { (event, url, sub) -> if (handlesEvents) runCatching { router.processRelayEvent(event, url, sub) } }
         }
         scope.launch(start = CoroutineStart.UNDISPATCHED) { pool.invalidEvents.collect { events.removeBadCopy(it) } }
+        own.watch(scope)
         scope.launch(start = CoroutineStart.UNDISPATCHED) { own.messages.collect { messages += it } }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { own.stillWaits.collect { toldStillWaits.incrementAndGet() } }
         scope.launch(start = CoroutineStart.UNDISPATCHED) { zapsSent.collect { sentZaps += it } }
     }
 

@@ -1,5 +1,6 @@
 package cooking.zap.app.viewmodel
 
+import android.util.Log
 import cooking.zap.app.lazarus.getContentEncryption
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.CustomEmoji
@@ -23,6 +24,7 @@ import cooking.zap.app.repo.MetadataFetcher
 import cooking.zap.app.repo.OwnLists
 import cooking.zap.app.repo.OwnLists.Draft
 import cooking.zap.app.repo.SignedList
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -109,9 +111,18 @@ class ListCrudManager(
     private fun delete(kind: Int, dTag: String, remove: (pubkey: String) -> Unit) {
         val s = getSigner() ?: return
         scope.launch {
-            val event = s.signEvent(kind = 5, content = "", tags = Nip09.buildAddressableDeletionTags(kind, s.pubkeyHex, dTag))
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
+            val event = try {
+                s.signEvent(kind = 5, content = "", tags = Nip09.buildAddressableDeletionTags(kind, s.pubkeyHex, dTag))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Declined, or the signer app couldn't. The list stays.
+                Log.w("ListCrud", "deletion of kind $kind wasn't signed: ${e.javaClass.simpleName}")
+                return@launch
+            }
+            // First: a change that is being sent right now would come after the deletion otherwise.
             ownLists.deleted(event, kind, dTag)
+            relayPool.sendToWriteRelays(ClientMessage.event(event))
             remove(s.pubkeyHex)
         }
     }
@@ -217,11 +228,11 @@ class ListCrudManager(
         Draft(Nip51.buildInterestSetTags(dTag, existing.hashtags, title = newName.trim()))
     }
 
-    fun deleteInterestSet(dTag: String) {
-        val s = getSigner() ?: return
-        // Persist the deletion locally so any future event for this coord returned by a relay is silently dropped.
-        eventRepo.deletedEventsRepo?.markDeletedAddress(Nip51.KIND_INTEREST_SET, s.pubkeyHex, dTag)
-        delete(Nip51.KIND_INTEREST_SET, dTag) { interestRepo.removeSet(dTag) }
+    fun deleteInterestSet(dTag: String) = delete(Nip51.KIND_INTEREST_SET, dTag) { pubkey ->
+        // Kept on the phone, so that a copy a relay still has is ignored from now on. Only once the
+        // deletion is signed: the mark also takes the saved set away at the next start.
+        eventRepo.deletedEventsRepo?.markDeletedAddress(Nip51.KIND_INTEREST_SET, pubkey, dTag)
+        interestRepo.removeSet(dTag)
     }
 
     // -- Custom Emoji (NIP-30) CRUD --

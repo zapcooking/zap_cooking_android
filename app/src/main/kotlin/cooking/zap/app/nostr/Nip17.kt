@@ -491,7 +491,8 @@ object Nip17 {
         targetRumorId: String,
         originalSenderPubkey: String,
         emoji: String,
-        emojiUrl: String? = null
+        emojiUrl: String? = null,
+        createdAt: Long = System.currentTimeMillis() / 1000
     ): NostrEvent = createGiftWrappedReactionRemote(
         signer = signer,
         recipientPubkeyHex = recipientPubkeyHex,
@@ -499,7 +500,8 @@ object Nip17 {
         targetAuthor = originalSenderPubkey,
         targetKind = 14,
         emoji = emoji,
-        emojiUrl = emojiUrl
+        emojiUrl = emojiUrl,
+        createdAt = createdAt
     )
 
     private fun randomizeTimestamp(base: Long): Long {

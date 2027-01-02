@@ -337,6 +337,8 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
                             replyToId = replyToId,
                             emojiTags = Nip30.parseEmojiTags(event)
                         ))
+                        // After it's in the room, so one that is being shown again right now isn't left as unsent.
+                        pool.messageSends.cameBack(event.id, relayUrl)
                         // Route reply notifications: if this is a reply (q-tag) to one of our
                         // messages, feed it to NotificationRepository so it shows in notifications.
                         val pk = myPubkey

@@ -138,6 +138,10 @@ class ListRepository(private val context: Context, pubkeyHex: String? = null) {
         refreshOwnLists()
     }
 
+    /** The saved one isn't the newest after all, see [OwnRecord.forgetCheck]. */
+    @Synchronized
+    fun forgetCheck(dTag: String) = checked.unmark(dTag)
+
     private fun refreshOwnLists() {
         val owner = ownerPubkey ?: return
         val own = followSets.values.filter { it.pubkey == owner }.sortedBy { it.name }

@@ -127,6 +127,19 @@ class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = n
         saveOwnSetsToPrefs()
     }
 
+    /** The saved one isn't the newest after all, see [OwnRecord.forgetCheck]. */
+    @Synchronized
+    fun forgetSetCheck(dTag: String) = checked.unmark(dTag)
+
+    /** The member deleted this set of theirs. */
+    @Synchronized
+    fun removeOwnSet(dTag: String) {
+        emojiSets.remove("$ownerPubkey:$dTag")
+        _ownSets.value = _ownSets.value.filter { it.dTag != dTag }
+        saveOwnSetsToPrefs()
+        resolveEmojis()
+    }
+
     fun resolveEmojis() {
         val map = mutableMapOf<String, String>()
         // Direct emojis from user's kind 10030

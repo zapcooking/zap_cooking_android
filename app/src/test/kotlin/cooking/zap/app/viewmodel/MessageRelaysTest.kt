@@ -125,7 +125,7 @@ class MessageRelaysTest {
     @Test fun `also when the app has seen those relays before, as for a private zap`() {
         ann.publishesBoth()
         val asked = Filter(kinds = listOf(Nip51.KIND_DM_RELAYS), authors = listOf(ann.pubkey), limit = 1)
-        runBlocking { assertNotNull(relays.pool.newestAnswer("zap_dm_relay_${ann.pubkey.take(8)}", asked)) }
+        runBlocking { assertNotNull(relays.pool.newestAnswer("zap_dm_relay_${ann.pubkey.take(8)}", asked).event) }
         answerFromNotifications(ann)
         assertWentTo(ann.inbox, ann)
     }
