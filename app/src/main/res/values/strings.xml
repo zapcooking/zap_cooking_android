@@ -770,6 +770,8 @@
     <string name="settings_undo_duration">Duration</string>
     <string name="settings_undo_include_replies">Include replies</string>
     <string name="settings_undo_include_replies_description">Off by default — replies send immediately. Turn on to apply the same countdown to replies.</string>
+    <string name="settings_smart_quotes">Smart quotes</string>
+    <string name="settings_smart_quotes_description">Curl quotes and apostrophes as you type notes and replies.</string>
     <string name="settings_public_key">Public Key</string>
     <string name="settings_public_key_description">Share this freely — it\'s your Nostr identifier.</string>
     <string name="settings_private_key">Private Key</string>

@@ -752,6 +752,30 @@ fun InterfaceScreen(
                 }
             }
 
+            var smartQuotes by remember { mutableStateOf(interfacePrefs.isSmartQuotesEnabled()) }
+            Spacer(Modifier.height(16.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.settings_smart_quotes), style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        stringResource(R.string.settings_smart_quotes_description),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = smartQuotes,
+                    onCheckedChange = {
+                        smartQuotes = it
+                        interfacePrefs.setSmartQuotesEnabled(it)
+                    },
+                    colors = wispSwitchColors()
+                )
+            }
+
             Spacer(Modifier.height(16.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),

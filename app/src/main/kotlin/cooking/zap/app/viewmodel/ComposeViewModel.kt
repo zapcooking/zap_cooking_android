@@ -58,6 +58,7 @@ import cooking.zap.app.repo.RelayListRepository
 import cooking.zap.app.repo.WaitingDrafts
 import cooking.zap.app.FeatureFlags
 import cooking.zap.app.R
+import cooking.zap.app.ui.component.straightenQuotes
 import cooking.zap.app.ui.util.GifToMp4Converter
 import cooking.zap.app.ui.util.MediaCompressor
 import kotlinx.coroutines.Dispatchers
@@ -1479,7 +1480,7 @@ class ComposeViewModel internal constructor(
         }
 
         mentionStartIndex = atIndex
-        val query = text.substring(atIndex + 1, cursor)
+        val query = straightenQuotes(text.substring(atIndex + 1, cursor))
         _mentionQuery.value = query
         mentionSearchRepo?.search(query, viewModelScope)
     }

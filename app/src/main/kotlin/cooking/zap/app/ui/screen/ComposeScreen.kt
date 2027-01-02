@@ -851,7 +851,9 @@ fun ComposeScreen(
                             }),
                         enabled = enabled,
                         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                        inputTransformation = cooking.zap.app.ui.component.NsecPasteGuard.inputTransformation,
+                        inputTransformation = cooking.zap.app.ui.component.rememberWithSmartQuotes(
+                            cooking.zap.app.ui.component.NsecPasteGuard.inputTransformation
+                        ),
                         lineLimits = TextFieldLineLimits.MultiLine(),
                         outputTransformation = outputTransformation,
                         textStyle = MaterialTheme.typography.bodyLarge.copy(

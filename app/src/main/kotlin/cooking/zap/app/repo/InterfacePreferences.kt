@@ -187,6 +187,9 @@ class InterfacePreferences(context: Context) {
     fun isPostUndoTimerForReplies(): Boolean = prefs.getBoolean("post_undo_timer_for_replies", false)
     fun setPostUndoTimerForReplies(enabled: Boolean) = prefs.edit().putBoolean("post_undo_timer_for_replies", enabled).apply()
 
+    fun isSmartQuotesEnabled(): Boolean = prefs.getBoolean("smart_quotes_enabled", true)
+    fun setSmartQuotesEnabled(enabled: Boolean) = prefs.edit().putBoolean("smart_quotes_enabled", enabled).apply()
+
     // ── Instant (quick) zaps ────────────────────────────────────────────────
     // Long-press on the zap icon fires immediately at the configured amount
     // when enabled; tap still opens the composer. Keys are per-account via
@@ -306,6 +309,7 @@ class InterfacePreferences(context: Context) {
             .remove("post_undo_timer_enabled")
             .remove("post_undo_timer_seconds")
             .remove("post_undo_timer_for_replies")
+            .remove("smart_quotes_enabled")
             .remove("auto_translate")
             .remove("media_layout_style")
             .remove(KEY_NOTIFICATION_FEED_STYLE)
