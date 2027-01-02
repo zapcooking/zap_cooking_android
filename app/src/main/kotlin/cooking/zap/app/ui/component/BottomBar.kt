@@ -39,6 +39,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import cooking.zap.app.FeatureFlags
 import cooking.zap.app.R
 import cooking.zap.app.Routes
 
@@ -66,6 +67,7 @@ enum class BottomTab(
      * pair to mirror. [RECIPES] already reuses a single drawable the same way.
      */
     SEARCH(Routes.SEARCH, R.string.nav_search, Icons.Default.Search, Icons.Default.Search),
+    BITES(Routes.BITES, R.string.drawer_bites, null, null, R.drawable.ic_nav_bites, R.drawable.ic_nav_bites_outline),
     MESSAGES(Routes.DM_LIST, R.string.nav_messages, null, null, R.drawable.ic_nav_chat, R.drawable.ic_nav_chat_outline),
     NOTIFICATIONS(Routes.NOTIFICATIONS, R.string.nav_notifications, null, null, R.drawable.ic_nav_alert, R.drawable.ic_nav_alert_outline),
 
@@ -78,15 +80,19 @@ enum class BottomTab(
 
     companion object {
         /** The five tabs rendered in the bar, in display order. */
-        val bottomBarTabs = listOf(FEED, RECIPES, SEARCH, MESSAGES, NOTIFICATIONS)
+        val bottomBarTabs = bottomBarTabs(readOnly = false)
 
         /**
          * Read-only accounts hold no signing key and so cannot send DMs —
          * drop Messages, keep the rest. Mirrors iOS's
          * `bottomBarCases(watchOnly:)`.
+         *
+         * @param bites Bites is a tab, and Search opens from the top of Feed and Recipes.
          */
-        fun bottomBarTabs(readOnly: Boolean) =
-            if (readOnly) bottomBarTabs - MESSAGES else bottomBarTabs
+        fun bottomBarTabs(readOnly: Boolean, bites: Boolean = FeatureFlags.BITES_TAB_ENABLED): List<BottomTab> {
+            val all = listOf(FEED, RECIPES, if (bites) BITES else SEARCH, MESSAGES, NOTIFICATIONS)
+            return if (readOnly) all - MESSAGES else all
+        }
     }
 }
 
@@ -124,7 +130,7 @@ fun WispBottomBar(
     // Flat five-item row — Feed · Recipes · Search · Messages · Notifications,
     // matching iOS. The elevated wallet circle that used to occupy the middle
     // slot is gone: the wallet lives in the drawer on both platforms now, and
-    // Search takes the slot it vacated.
+    // Search takes the slot it vacated, or Bites once it's a tab.
     val visibleTabs = BottomTab.bottomBarTabs
 
     Column {

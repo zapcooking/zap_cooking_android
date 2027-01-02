@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -31,6 +30,7 @@ import cooking.zap.app.bites.BiteDeletion
 import cooking.zap.app.bites.BitePage
 import cooking.zap.app.bites.BiteRules
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.ui.component.BiteLoading
 import kotlinx.coroutines.flow.StateFlow
 
 /** What to show for a clip opened on its own. [byYou]: deleted on this phone just now. */
@@ -103,7 +103,7 @@ fun BitePageScreen(state: BitePageState, onBack: () -> Unit, onMoreBites: () -> 
             modifier = Modifier.fillMaxSize().padding(padding).padding(24.dp),
         ) {
             if (state.page == BitePage.CHECKING) {
-                CircularProgressIndicator()
+                BiteLoading(true)
             } else {
                 Text(
                     stringResource(if (state.byYou) R.string.bites_page_deleted else R.string.bites_page_deleted_by_creator),

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.ime
 import androidx.compose.ui.Alignment
@@ -41,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalDensity
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -201,6 +203,7 @@ import cooking.zap.app.viewmodel.SplashViewModel
 import cooking.zap.app.viewmodel.LiveStreamViewModel
 import cooking.zap.app.viewmodel.WalletViewModel
 import cooking.zap.app.viewmodel.underWay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -440,6 +443,30 @@ fun startupLandingRoute(context: Context): String =
         InterfacePreferences.StartupTab.RECIPES -> Routes.RECIPES
         InterfacePreferences.StartupTab.FEED -> Routes.FEED
     }
+
+/** Search is a tab, or with Bites as a tab, a screen on top of the one the cook is on. */
+private fun NavController.openSearch(tab: String) = navigate(Routes.SEARCH) {
+    if (!FeatureFlags.BITES_TAB_ENABLED) {
+        popUpTo(tab) { saveState = true }
+        restoreState = true
+    }
+    launchSingleTop = true
+}
+
+/** Every "More Bites". What the cook came from stays underneath, so Back returns to it. */
+private fun NavController.openBites() {
+    if (FeatureFlags.BITES_TAB_ENABLED && popBackStack(Routes.BITES, inclusive = false)) return
+    navigate(Routes.BITES) { launchSingleTop = true }
+}
+
+/**
+ * Whether the tab was still open underneath, and is on screen again as the cook left it. Only
+ * around Bites and Search: from any other screen, tapping a tab opens it anew, as always.
+ */
+private fun NavController.backToTab(tab: String, from: String?): Boolean =
+    FeatureFlags.BITES_TAB_ENABLED &&
+        (tab == Routes.BITES || from == Routes.BITES || from == Routes.SEARCH) &&
+        popBackStack(tab, inclusive = false)
 
 /** Whether a link may be opened on top of [currentRoute]. Until the app has [loaded], it's about to go to the loading screen. */
 internal fun canOpenLink(currentRoute: String?, nonAppRoutes: Set<String>, loaded: Boolean): Boolean =
@@ -955,9 +982,22 @@ fun WispNavHost(
 
     // Deleting a Bite: one dialog for every place that offers it.
     val biteDeletion = remember(feedViewModel) { if (FeatureFlags.BITES_ENABLED) BitesWiring.deletion(feedViewModel) else null }
-    val deleteBite: ((NostrEvent, List<String>) -> Unit)? = if (FeatureFlags.BITES_ENABLED) {
-        val biteDeleteViewModel: cooking.zap.app.viewmodel.BiteDeleteViewModel = viewModel()
-        val sources = remember(feedViewModel) { BitesWiring.deleteSources(feedViewModel) }
+    val biteDeleteViewModel: cooking.zap.app.viewmodel.BiteDeleteViewModel? =
+        if (FeatureFlags.BITES_ENABLED) viewModel<cooking.zap.app.viewmodel.BiteDeleteViewModel>() else null
+    // Making and posting a Bite, for every place that starts one.
+    val biteStudio: cooking.zap.app.ui.component.BiteStudio? = if (biteDeleteViewModel != null) {
+        val making: cooking.zap.app.viewmodel.BiteMakerViewModel = viewModel()
+        val posting: cooking.zap.app.viewmodel.BitePostingViewModel = viewModel()
+        remember(making, posting, feedViewModel, biteDeleteViewModel) {
+            cooking.zap.app.ui.component.BiteStudio(making, posting, feedViewModel, context) {
+                biteDeleteViewModel.ui.value != null
+            }
+        }
+    } else null
+    val deleteBite: ((NostrEvent, List<String>) -> Unit)? = if (biteDeleteViewModel != null && biteStudio != null) {
+        val sources = remember(feedViewModel, biteStudio) {
+            BitesWiring.deleteSources(context.applicationContext, feedViewModel, biteStudio.posting)
+        }
         cooking.zap.app.ui.component.BiteDeleteDialog(biteDeleteViewModel, activeSigner?.pubkeyHex)
         remember(biteDeleteViewModel, sources) {
             { clip: NostrEvent, seenOn: List<String> -> biteDeleteViewModel.open(clip, seenOn, sources) }
@@ -969,6 +1009,24 @@ fun WispNavHost(
         }
     }
     val canDeleteBites = signingMode != SigningMode.READ_ONLY
+    if (biteStudio != null) {
+        cooking.zap.app.ui.component.BiteStudioHost(biteStudio, activeSigner?.pubkeyHex) { onPick, onDismiss ->
+            val cookbookViewModel: CookbookViewModel = viewModel()
+            LaunchedEffect(Unit) {
+                cookbookViewModel.bind(feedViewModel.recipeBookmarkRepo, feedViewModel.recipeRepo) { feedViewModel.getUserPubkey() }
+            }
+            cooking.zap.app.ui.component.RecipePickerSheet(
+                cookbookViewModel = cookbookViewModel,
+                recipeRepo = feedViewModel.recipeRepo,
+                userPubkey = activeSigner?.pubkeyHex,
+                onSelect = { address, title -> onPick(cooking.zap.app.bites.BiteDraft.Recipe(address, title)) },
+                onDismiss = onDismiss,
+                // The Bite would have to be closed for these.
+                onBrowseRecipes = null,
+                onCreateRecipe = null,
+            )
+        }
+    }
 
     // Add Note to List dialog — shared across all screens
     if (addToListEventId != null) {
@@ -1043,7 +1101,9 @@ fun WispNavHost(
     val rootTabRoutes = remember {
         // SEARCH is a root tab since the bottom-bar parity change — without it
         // the drawer (Wallet's only entry) can't be edge-swiped open on Search.
-        setOf(Routes.RECIPES, Routes.FEED, Routes.SEARCH, Routes.WALLET, Routes.DM_LIST, Routes.NOTIFICATIONS)
+        // With Bites as a tab, Search opens on top of a tab and has a back arrow instead.
+        val middle = if (FeatureFlags.BITES_TAB_ENABLED) Routes.BITES else Routes.SEARCH
+        setOf(Routes.RECIPES, Routes.FEED, middle, Routes.WALLET, Routes.DM_LIST, Routes.NOTIFICATIONS)
     }
     val drawerPubkey = feedViewModel.getUserPubkey()
     val drawerProfileVersion by feedViewModel.eventRepo.profileVersion.collectAsState()
@@ -1116,11 +1176,7 @@ fun WispNavHost(
                 },
                 onSearch = {
                     drawerScope.launch { drawerState.close() }
-                    navController.navigate(Routes.SEARCH) {
-                        popUpTo(Routes.FEED) { saveState = true }
-                        launchSingleTop = true
-                        restoreState = true
-                    }
+                    navController.openSearch(tab = Routes.FEED)
                 },
                 onMessages = { closeDrawerAndNavigate(Routes.DM_LIST) },
                 onWallet = { closeDrawerAndNavigate(Routes.WALLET) },
@@ -1146,7 +1202,10 @@ fun WispNavHost(
                 onSousChef = { closeDrawerAndNavigate(Routes.SOUS_CHEF) },
                 onCheffy = { closeDrawerAndNavigate(Routes.CHEFFY) },
                 onMemories = { closeDrawerAndNavigate(Routes.MEMORIES) },
-                onBites = if (FeatureFlags.BITES_ENABLED) ({ closeDrawerAndNavigate(Routes.BITES) }) else null,
+                onBites = if (FeatureFlags.BITES_ENABLED && !FeatureFlags.BITES_TAB_ENABLED) ({ closeDrawerAndNavigate(Routes.BITES) }) else null,
+                hasWaitingBite = {
+                    biteStudio != null && feedViewModel.getUserPubkey()?.let { BitesWiring.isWaiting(context, it) } == true
+                },
                 onLists = { closeDrawerAndNavigate(Routes.LISTS_HUB) },
                 onDrafts = { closeDrawerAndNavigate(Routes.DRAFTS) },
                 onGadgets = {
@@ -1184,6 +1243,8 @@ fun WispNavHost(
                     // Capture the account being removed BEFORE clearSigner()/logOut() switch away,
                     // so we can drop exactly its draft cache (and never a remaining account's).
                     val removedPubkey = feedViewModel.getUserPubkey()
+                    // Before its folder goes: one that's being posted would put its draft back.
+                    biteStudio?.accountChanged(null)
                     groupListViewModel.reset()
                     feedViewModel.clearSigner()
                     feedViewModel.resetForAccountSwitch()
@@ -1205,6 +1266,11 @@ fun WispNavHost(
                         }
                     }
                     removedPubkey?.let { composeViewModel.keptPosts.forget(it) }
+                    removedPubkey?.let { left ->
+                        drawerScope.launch(Dispatchers.IO) {
+                            cooking.zap.app.bites.BiteShots.run { forget(root(context), left) }
+                        }
+                    }
                     if (hasRemaining) {
                         // logOut() already switched to the first remaining account
                         reloadForNewAccount()
@@ -1406,6 +1472,12 @@ fun WispNavHost(
     val barsVisible by feedViewModel.barsVisible.collectAsState()
     val bottomBarVisible = currentRoute != Routes.FEED || barsVisible
 
+    // Search opens on top of a tab, which stays selected in the bar.
+    var lastTab by rememberSaveable { mutableStateOf(Routes.FEED) }
+    LaunchedEffect(currentRoute) {
+        if (currentRoute != null && BottomTab.bottomBarTabs.any { it.route == currentRoute }) lastTab = currentRoute
+    }
+
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
@@ -1423,7 +1495,7 @@ fun WispNavHost(
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                     )
                     WispBottomBar(
-                        currentRoute = currentRoute,
+                        currentRoute = if (FeatureFlags.BITES_TAB_ENABLED && currentRoute == Routes.SEARCH) lastTab else currentRoute,
                         hasUnreadHome = newNoteCount > 0,
                         hasUnreadMessages = hasUnreadDms,
                         hasUnreadNotifications = hasUnreadNotifications,
@@ -1436,7 +1508,7 @@ fun WispNavHost(
                         onTabSelected = { tab ->
                             if (currentRoute == tab.route) {
                                 scrollToTopTrigger++
-                            } else {
+                            } else if (!navController.backToTab(tab.route, currentRoute)) {
                                 if (tab == BottomTab.WALLET) walletViewModel.navigateHome()
                                 navController.navigate(tab.route) {
                                     popUpTo(Routes.FEED) { inclusive = false }
@@ -1731,11 +1803,7 @@ fun WispNavHost(
                     navController.navigate(Routes.WALLET)
                 },
                 onSearch = {
-                    navController.navigate(Routes.SEARCH) {
-                        popUpTo(Routes.FEED) { saveState = true }
-                        launchSingleTop = true
-                        restoreState = true
-                    }
+                    navController.openSearch(tab = Routes.FEED)
                 },
                 onGadgets = { showCookingUtilitiesSheet = true },
                 gadgetsActive = showCookingUtilitiesSheet,
@@ -1859,7 +1927,8 @@ fun WispNavHost(
                 onNotePublished = { feedViewModel.refreshNotifRepliesEtag() },
                 powManager = feedViewModel.powManager,
                 powPrefs = feedViewModel.powPrefs,
-                resolvedEmojis = feedViewModel.customEmojiRepo.resolvedEmojis.collectAsState().value
+                resolvedEmojis = feedViewModel.customEmojiRepo.resolvedEmojis.collectAsState().value,
+                studio = biteStudio?.takeIf { activeSigner != null },
             )
         }
 
@@ -2089,11 +2158,7 @@ fun WispNavHost(
                     val authorProfile = userProfileViewModel.profile.value
                         ?: ProfileData(pubkey = pubkey, name = null, displayName = null, about = null, picture = null, nip05 = null, banner = null, lud16 = null, updatedAt = 0)
                     searchViewModel.prepareAuthorSearch(authorProfile)
-                    navController.navigate(Routes.SEARCH) {
-                        popUpTo(Routes.FEED) { saveState = true }
-                        launchSingleTop = true
-                        restoreState = true
-                    }
+                    navController.openSearch(tab = Routes.FEED)
                 },
                 onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
                 onZapInstead = feedViewModel.zapInsteadAction,
@@ -2260,7 +2325,8 @@ fun WispNavHost(
                     val ref = cooking.zap.app.nostr.Nip30.buildSetReference(pubkey, dTag)
                     feedViewModel.customEmojiRepo.userEmojiList.value?.setReferences?.contains(ref) ?: false
                 },
-                nip05Repo = feedViewModel.nip05Repo
+                nip05Repo = feedViewModel.nip05Repo,
+                onBack = if (FeatureFlags.BITES_TAB_ENABLED) ({ navController.popBackStack() }) else null,
             )
         }
 
@@ -3007,7 +3073,7 @@ fun WispNavHost(
                     cooking.zap.app.ui.screen.BitePageScreen(
                         bitePage,
                         onBack = { navController.popBackStack() },
-                        onMoreBites = { navController.navigate(Routes.BITES) { launchSingleTop = true } },
+                        onMoreBites = { navController.openBites() },
                     )
                     return@composable
                 }
@@ -3871,7 +3937,7 @@ fun WispNavHost(
                     cooking.zap.app.ui.screen.BitePageScreen(
                         bitePage,
                         onBack = { navController.popBackStack() },
-                        onMoreBites = { navController.navigate(Routes.BITES) { launchSingleTop = true } },
+                        onMoreBites = { navController.openBites() },
                     )
                     return@composable
                 }
@@ -3883,7 +3949,7 @@ fun WispNavHost(
             VideoScreen(
                 viewModel = videoViewModel,
                 onViewRecipe = biteRecipe?.let { { navController.navigate(Routes.recipe(it.pubkey, it.dTag)) } },
-                onMoreBites = if (isBite) ({ navController.navigate(Routes.BITES) { launchSingleTop = true } }) else null,
+                onMoreBites = if (isBite) ({ navController.openBites() }) else null,
                 onDelete = deleteBite?.let { delete ->
                     linkedBite?.takeIf { isBite && canDeleteBites && it.pubkey == feedViewModel.getUserPubkey() }
                         ?.let { clip -> { delete(clip, BitesWiring.seenOn(feedViewModel, clip, relayHint)) } }
@@ -4390,11 +4456,7 @@ fun WispNavHost(
                 onTagClick = { tag -> navController.navigate(Routes.recipeTag(tag)) },
                 onOpenDrawer = onOpenDrawer,
                 onSearch = {
-                    navController.navigate(Routes.SEARCH) {
-                        popUpTo(Routes.RECIPES) { saveState = true }
-                        launchSingleTop = true
-                        restoreState = true
-                    }
+                    navController.openSearch(tab = Routes.RECIPES)
                 },
                 onGadgets = { showCookingUtilitiesSheet = true },
                 gadgetsActive = showCookingUtilitiesSheet,
@@ -4830,9 +4892,25 @@ fun WispNavHost(
         }
 
         if (FeatureFlags.BITES_ENABLED) composable(Routes.BITES) {
-            val bitesViewModel: cooking.zap.app.viewmodel.BitesViewModel = viewModel()
-            LaunchedEffect(Unit) {
-                bitesViewModel.open(cooking.zap.app.bites.BitesWiring.sources(context, feedViewModel))
+            val asTab = FeatureFlags.BITES_TAB_ENABLED
+            // As a tab it's kept while the cook is on another one, to come back to the same clip.
+            val bitesViewModel: cooking.zap.app.viewmodel.BitesViewModel =
+                if (asTab) viewModel(viewModelStoreOwner = activity) else viewModel()
+            if (asTab) {
+                val bitesAccount = feedViewModel.getUserPubkey()
+                val visit = { bitesViewModel.visit(BitesWiring.sources(context, feedViewModel)) }
+                val newest = remember { intArrayOf(0) }
+                // In composition too, so clips from hours ago or another account are never drawn.
+                remember(bitesAccount) { visit().also { newest[0] = it } }
+                LifecycleResumeEffect(bitesAccount) {
+                    val resumed = visit().also { newest[0] = it }
+                    onPauseOrDispose { bitesViewModel.leave(resumed) }
+                }
+                DisposableEffect(Unit) { onDispose { bitesViewModel.leave(newest[0]) } }
+            } else {
+                LaunchedEffect(Unit) {
+                    bitesViewModel.open(cooking.zap.app.bites.BitesWiring.sources(context, feedViewModel))
+                }
             }
             cooking.zap.app.ui.screen.BitesScreen(
                 viewModel = bitesViewModel,
@@ -4845,6 +4923,15 @@ fun WispNavHost(
                 onDelete = deleteBite?.takeIf { canDeleteBites }?.let { delete ->
                     { bite: cooking.zap.app.bites.Bite -> delete(bite.event, bite.relays) }
                 },
+                studio = biteStudio?.takeIf { activeSigner != null },
+                tab = if (asTab) cooking.zap.app.ui.screen.BitesTab(
+                    picture = drawerProfile?.picture,
+                    onOpenDrawer = onOpenDrawer,
+                    covered = drawerOpening || showCookingUtilitiesSheet,
+                    tapped = scrollToTopTrigger,
+                    // "Ask to join Fresh" isn't built yet. It has to open here before the tab goes on.
+                    onAskToJoin = null,
+                ) else null,
             )
         }
 
@@ -5926,6 +6013,22 @@ fun WispNavHost(
                 )
             }
         }
+    }
+
+    // The composer has its own, under what's being written.
+    if (biteStudio != null && currentRoute != Routes.COMPOSE) {
+        cooking.zap.app.ui.component.BitePostingStrip(
+            posting = biteStudio.posting,
+            onView = { clip ->
+                navController.navigate(
+                    Routes.video(clip.kind, clip.pubkey, Nip71.dTagOf(clip), cooking.zap.app.bites.BiteDeletion.CONFIRM.first()),
+                )
+            },
+            // Under the buttons at the top of Bites.
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 68.dp),
+        )
     }
 
     FloatingVideoPlayer(

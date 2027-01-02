@@ -80,7 +80,8 @@ fun RecipePickerSheet(
     userPubkey: String?,
     onSelect: (a: String, title: String) -> Unit,
     onDismiss: () -> Unit,
-    onBrowseRecipes: () -> Unit,
+    /** Null leaves the button out. */
+    onBrowseRecipes: (() -> Unit)?,
     onCreateRecipe: (() -> Unit)?,
 ) {
     // Mid-session logout / store-clear while open → close gracefully.
@@ -200,9 +201,11 @@ fun RecipePickerSheet(
                         tabIndex = tabIndex,
                         hasRowsButFiltered = rows.isNotEmpty(),
                         search = search,
-                        onBrowseRecipes = {
-                            onDismiss()
-                            onBrowseRecipes()
+                        onBrowseRecipes = onBrowseRecipes?.let { browse ->
+                            {
+                                onDismiss()
+                                browse()
+                            }
                         },
                         onCreateRecipe = onCreateRecipe?.let { create ->
                             {
@@ -246,7 +249,7 @@ private fun PickerEmptyState(
     tabIndex: Int,
     hasRowsButFiltered: Boolean,
     search: String,
-    onBrowseRecipes: () -> Unit,
+    onBrowseRecipes: (() -> Unit)?,
     onCreateRecipe: (() -> Unit)?,
 ) {
     Column(
@@ -269,9 +272,11 @@ private fun PickerEmptyState(
                 color = MaterialTheme.colorScheme.onSurface,
                 textAlign = TextAlign.Center,
             )
-            Spacer(Modifier.height(8.dp))
-            TextButton(onClick = onBrowseRecipes) {
-                Text(stringResource(R.string.planner_recipe_picker_browse_cta))
+            if (onBrowseRecipes != null) {
+                Spacer(Modifier.height(8.dp))
+                TextButton(onClick = onBrowseRecipes) {
+                    Text(stringResource(R.string.planner_recipe_picker_browse_cta))
+                }
             }
         } else {
             Text(

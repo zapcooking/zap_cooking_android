@@ -73,6 +73,7 @@ import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.SmartDisplay
 import androidx.compose.material.icons.outlined.Tag
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.Warning
@@ -132,6 +133,7 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -156,6 +158,8 @@ import cooking.zap.app.repo.ProfileRepository
 import cooking.zap.app.repo.PowPreferences
 import cooking.zap.app.R
 import cooking.zap.app.ui.component.AltTextEditorSheet
+import cooking.zap.app.ui.component.BitePostingStrip
+import cooking.zap.app.ui.component.BiteStudio
 import cooking.zap.app.ui.component.FoodTagPickerSheet
 import cooking.zap.app.ui.component.ComposerMoreSheet
 import cooking.zap.app.ui.component.EmojiShortcodePopup
@@ -236,9 +240,13 @@ fun ComposeScreen(
     onNotePublished: (() -> Unit)? = null,
     powManager: PowManager? = null,
     powPrefs: PowPreferences? = null,
-    resolvedEmojis: Map<String, String> = emptyMap()
+    resolvedEmojis: Map<String, String> = emptyMap(),
+    /** Null when the account can't post a Bite, or Bites is off. */
+    studio: BiteStudio? = null,
 ) {
     val content by viewModel.content.collectAsState()
+    // Not in an answer or a quote: a Bite is a post of its own.
+    val bites = studio?.takeIf { replyTo == null && quoteTo == null }
     val publishing by viewModel.publishing.collectAsState()
     val foodTagSuggestions by viewModel.foodTagSuggestions.collectAsState()
     var showFoodTagPicker by remember { mutableStateOf(false) }
@@ -523,6 +531,8 @@ fun ComposeScreen(
                         ) {
                             Icon(Icons.Outlined.Image, contentDescription = stringResource(R.string.cd_attach_media))
                         }
+
+                        BiteEntry(bites.takeUnless { pollEnabled }, enabled = countdownSeconds == null)
 
                         Spacer(Modifier.weight(1f))
 
@@ -1047,6 +1057,8 @@ fun ComposeScreen(
                             Icon(Icons.Outlined.Image, contentDescription = stringResource(R.string.cd_attach_media))
                         }
 
+                        BiteEntry(bites.takeUnless { pollEnabled }, enabled = countdownSeconds == null)
+
                         // GIF search (gifs.nostr.build) — not offered in gallery mode,
                         // which has its own video-count constraints that a URL-attached
                         // GIF doesn't participate in.
@@ -1508,6 +1520,9 @@ fun ComposeScreen(
                     }
                 }
             }
+
+            // The one over the app isn't shown here: it would cover what's being written.
+            if (bites != null) BitePostingStrip(bites.posting, onView = null)
 
             // Bottom bar — always visible above keyboard (shared by both modes).
             // A small constant bottom pad lifts Publish clear of the bottom nav's
@@ -2428,5 +2443,21 @@ private fun FoodTagSuggestionRow(
                 color = MaterialTheme.colorScheme.error
             )
         }
+    }
+}
+
+/** The way to the camera for a Bite. The post stays as it is behind it. */
+@Composable
+private fun BiteEntry(studio: BiteStudio?, enabled: Boolean) {
+    if (studio == null) return
+    val focus = LocalFocusManager.current
+    IconButton(
+        onClick = {
+            focus.clearFocus()
+            studio.make()
+        },
+        enabled = enabled,
+    ) {
+        Icon(Icons.Outlined.SmartDisplay, contentDescription = stringResource(R.string.bites_make))
     }
 }

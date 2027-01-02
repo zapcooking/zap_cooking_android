@@ -91,8 +91,29 @@ object FeatureFlags {
 
     /**
      * Bites, short cooking clips: the side menu entry, the screen, and "View recipe" and
-     * "More Bites" on a clip's own page. Off until Report, Delete, the camera and posting
-     * are in (PLANS: Bites in the iPhone and Android apps).
+     * "More Bites" on a clip's own page, the camera, and posting. Off until Seth says yes.
+     * Before that: a recording on a real phone, and a delete with a real signer app. The change
+     * that turns it on also moves RECORD_AUDIO from the debug manifest to the main one.
      */
     const val BITES_ENABLED = false
+
+    /**
+     * Bites as a tab. One switch for three things that go together: the tab in the bottom bar,
+     * Search moving out of the bar, and Bites showing only clips from cooks in Fresh. Off: the
+     * bar, the side menu and Search are as they were, and Bites is open to everyone.
+     *
+     * Off until Seth says yes. Before that: "Ask to join Fresh" exists (`onAskToJoin` in
+     * `BitesScreen`), and Seth has picked the text behind [BITES_LIMITED_ON_WEBSITE].
+     */
+    private const val BITES_TAB = false
+
+    /** The tab needs Bites itself. */
+    const val BITES_TAB_ENABLED = BITES_ENABLED && BITES_TAB
+
+    /**
+     * Whether Bites on zap.cooking also shows only cooks in Fresh, which decides what a creator
+     * who isn't in Fresh is told. False is how the website is today, NOT a decision: Seth
+     * answers this before the tab goes on (section 13.6 of the mobile spec).
+     */
+    const val BITES_LIMITED_ON_WEBSITE = false
 }

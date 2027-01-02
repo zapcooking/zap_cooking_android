@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -259,7 +258,7 @@ fun BitePlayer(
                 modifier = Modifier.fillMaxSize(),
             )
         }
-        if (waiting && spinner) CircularProgressIndicator(color = Color.White)
+        BiteLoading(waiting && spinner, color = Color.White)
         if (active && !play) {
             Box(
                 contentAlignment = Alignment.Center,

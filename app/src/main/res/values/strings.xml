@@ -2113,6 +2113,72 @@
     <string name="bites_delete_not_signed">Your Bite wasn\'t deleted.</string>
     <string name="bites_page_deleted">This Bite was deleted.</string>
     <string name="bites_page_deleted_by_creator">This Bite was deleted by its creator.</string>
+    <!-- Seen only by a creator whose clips aren't in the Bites tab for others. Never says why. -->
+    <string name="bites_not_in_fresh">Not in everyone\'s Bites yet</string>
+    <!-- One of these two, depending on whether the website shows only cooks in Fresh. -->
+    <string name="bites_not_in_fresh_link">The Bites tab shows clips from cooks in Fresh, and you aren\'t in Fresh yet. Anyone with the link can still watch this one.</string>
+    <string name="bites_not_in_fresh_website">The Bites tab in the app shows clips from cooks in Fresh, and you aren\'t in Fresh yet. People can still see this one in Bites on zap.cooking, or with the link.</string>
+    <string name="bites_ask_to_join">Ask to join Fresh</string>
     <!-- For screen readers, when a clip has no title. -->
     <string name="bites_video_by">Video by %1$s</string>
+    <string name="bites_loading">Loading</string>
+    <!-- Making a Bite. The same words as on the iPhone. -->
+    <string name="bites_make">Post a Bite</string>
+    <string name="bites_finish">Finish your Bite</string>
+    <string name="bites_record">Record</string>
+    <string name="bites_stop_recording">Stop recording</string>
+    <!-- For screen readers: how much of the time is used. -->
+    <string name="bites_recorded">Recorded</string>
+    <plurals name="bites_seconds">
+        <item quantity="one">%1$d second</item>
+        <item quantity="other">%1$d seconds</item>
+    </plurals>
+    <!-- Seconds, short. -->
+    <string name="bites_seconds_short">%1$ds</string>
+    <string name="bites_delete_shot">Delete last shot</string>
+    <string name="bites_delete_shot_again">Tap again to delete</string>
+    <string name="bites_flip">Flip camera</string>
+    <string name="bites_next">Next</string>
+    <string name="bites_open_settings">Open Settings</string>
+    <string name="bites_camera_refused">Zap Cooking can\'t use your camera. Allow it in Settings, or choose a video.</string>
+    <string name="bites_camera_taken">Another app is using your camera. Close it and try again.</string>
+    <string name="bites_camera_missing">You can\'t record a Bite here.</string>
+    <string name="bites_no_sound">No sound: the microphone is off.</string>
+    <string name="bites_phone_full">Your phone is almost full. Free up some space to record a Bite.</string>
+    <string name="bites_lost_shot">That shot didn\'t record. Try again.</string>
+    <string name="bites_making">Getting your Bite ready...</string>
+    <string name="bites_still_making">Still getting your Bite ready. Keep this page open.</string>
+    <string name="bites_not_made">We couldn\'t put your shots together. They\'re still here.</string>
+    <string name="bites_unread">We couldn\'t open your saved Bite. It may still be on this phone.</string>
+    <string name="bites_keep_title">Keep this Bite?</string>
+    <string name="bites_save_draft">Save draft</string>
+    <string name="bites_discard">Discard</string>
+    <string name="bites_not_discarded">We couldn\'t delete this Bite from your phone. Try again.</string>
+    <string name="bites_choose">Choose a video</string>
+    <string name="bites_checking">Checking your video...</string>
+    <!-- For screen readers. -->
+    <string name="bites_video">Video</string>
+    <string name="bites_caption">Caption</string>
+    <string name="bites_add_caption">Add a caption</string>
+    <string name="bites_link_recipe">Link a recipe</string>
+    <string name="bites_remove_recipe">Remove recipe</string>
+    <string name="bites_post">Post</string>
+    <string name="bites_unsaved">Your last change isn\'t saved on this phone. Post your Bite before you leave.</string>
+    <!-- Why a video can't be used. For its location: upload_video_not_clean. -->
+    <string name="bites_problem_not_taken">Your media server didn\'t accept the video. Your Bite is saved. Try again.</string>
+    <string name="bites_problem_missing">Your video isn\'t on this device anymore. Record or choose another one.</string>
+    <string name="bites_problem_unopened">We couldn\'t open that video. Try another one.</string>
+    <string name="bites_problem_type">Bites can be MP4 or MOV videos. Try another one.</string>
+    <string name="bites_problem_size">Bites can be up to 50 MB. Try a smaller video.</string>
+    <string name="bites_problem_length">Bites can be up to 60 seconds. Try a shorter video.</string>
+    <string name="bites_problem_unreadable">We couldn\'t read how long this video is. Try another one.</string>
+    <!-- Posting a Bite. -->
+    <string name="bites_posting">Posting your Bite... %1$d%%</string>
+    <string name="bites_live">Your Bite is live.</string>
+    <string name="bites_view">View Bite</string>
+    <string name="bites_still_posting">Your last Bite is still posting.</string>
+    <string name="bites_not_uploaded">Your video didn\'t upload. Try again.</string>
+    <string name="bites_not_published">Your video is uploaded, but your Bite wasn\'t published. Try again.</string>
+    <string name="bites_not_posted">Your Bite wasn\'t posted. Try again.</string>
+    <string name="bites_logout">You have a Bite that isn\'t posted. Logging out deletes it from this phone.</string>
 </resources>
