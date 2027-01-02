@@ -51,7 +51,8 @@ internal class PrivateReactions(private val pool: RelayPool, private val message
         var followed = false
         try {
             val now = System.currentTimeMillis() / 1000
-            if (now - reaction.createdAt > sends.retryForMs / 1000) {
+            // Nor one dated in the future, because the phone's clock was ahead.
+            if (now - reaction.createdAt !in -AHEAD_S..sends.retryForMs / 1000) {
                 reaction.signed.clear()
                 reaction.createdAt = now
             }
@@ -92,5 +93,10 @@ internal class PrivateReactions(private val pool: RelayPool, private val message
         } finally {
             if (!followed) messages.endReaction(me, reaction)
         }
+    }
+
+    private companion object {
+        /** How far a clock can be off without it mattering. */
+        const val AHEAD_S = 5 * 60L
     }
 }
