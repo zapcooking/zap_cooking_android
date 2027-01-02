@@ -89,17 +89,35 @@ class RoomChanges(
      * The relay's record of [kind] for a room, asked by [me]. Null when the relay doesn't say. A relay
      * can keep a record from someone who isn't logged in, so "none" only counts with an accepted login.
      * The relay isn't asked when that could start a login more than [logins] allows.
+     *
+     * When the connection is replaced meanwhile, this asks again on the new one, a few times at most.
      */
     suspend fun record(
         relayUrl: String, groupId: String, kind: Int, me: String, logins: Logins = Logins(1),
     ): RoomRecord? {
         pool.ensureGroupRelay(relayUrl)
-        val before = connection(relayUrl) ?: return null
-        if (logins.left == 0 && !pool.isLoginAccepted(relayUrl)) return null
-        val connection = logIn(relayUrl, groupId, me, logins) ?: before
-        if (pool.connectionTo(relayUrl) !== connection) return null
-        val loggedIn = pool.isLoginAccepted(relayUrl)
-        val said = ask(relayUrl, listOf(Filter(kinds = listOf(kind), dTags = listOf(groupId)))) ?: return null
+        repeat(RECORD_TRIES) {
+            val before = connection(relayUrl) ?: return null
+            val loginsLeft = logins.left
+            if (loginsLeft == 0 && !pool.isLoginAccepted(relayUrl)) return null
+            val connection = logIn(relayUrl, groupId, me, logins) ?: before
+            val loggedIn = pool.isLoginAccepted(relayUrl)
+            // Otherwise it was replaced just now, and nothing was asked on it.
+            if (pool.connectionTo(relayUrl) === connection) {
+                val said = ask(relayUrl, connection, listOf(Filter(kinds = listOf(kind), dTags = listOf(groupId))))
+                if (said != null) return recordIn(said, relayUrl, groupId, kind, loggedIn)
+                // No answer in time.
+                if (pool.connectionTo(relayUrl) === connection) return null
+                // Lost with the connection. This question may have started a login that isn't counted yet.
+                if (!loggedIn && logins.left == loginsLeft) logins.left--
+            }
+            // Nobody is logged in on the next connection, and nobody may be asked to.
+            if (logins.left == 0) return null
+        }
+        return null
+    }
+
+    private fun recordIn(said: Said, relayUrl: String, groupId: String, kind: Int, loggedIn: Boolean): RoomRecord? {
         if (said.refused != null) return null
         val newest = said.events
             .filter { it.kind == kind && listOf("d", groupId) == it.tags.firstOrNull { t -> t.firstOrNull() == "d" }?.take(2) }
@@ -155,7 +173,7 @@ class RoomChanges(
         // Asking can make the relay start a login, and the app answers that by itself.
         if (logins.left == 0) return false
         val old = Filter(kinds = listOf(Nip29.KIND_CHAT_MESSAGE), until = 1, limit = 1)
-        val said = ask(relayUrl, listOf(old.copy(hTags = listOf(groupId)), old.copy(authors = listOf(me))))
+        val said = ask(relayUrl, connection, listOf(old.copy(hTags = listOf(groupId)), old.copy(authors = listOf(me))))
         if (pool.isLoginAccepted(relayUrl)) {
             // The relay asked for it as well, and that login was quicker than its answer to us.
             logins.left--
@@ -207,18 +225,26 @@ class RoomChanges(
 
     private class Said(val events: List<NostrEvent>, val refused: String? = null)
 
-    /** Ask one thing and wait until the relay finished or refused. Null when it does neither. */
-    private suspend fun ask(relayUrl: String, filters: List<Filter>): Said? {
+    /**
+     * Ask one thing on [connection] and wait until the relay finished or refused. Null when it does
+     * neither in time, or as soon as the connection is gone.
+     *
+     * It's never asked again by itself: on the next connection it could start a login nobody counted.
+     */
+    private suspend fun ask(relayUrl: String, connection: Any, filters: List<Filter>): Said? {
         val id = "grp-ask-${asked.incrementAndGet()}"
         val answers = pool.watchSubscription(id)
         try {
-            if (!pool.askRelay(relayUrl, id, filters, skipBadCheck = true)) return null
+            if (!pool.sendOn(connection, relayUrl, ClientMessage.req(id, filters))) return null
             return withTimeoutOrNull(askMs) {
                 val events = ArrayList<NostrEvent>()
                 var said: Said? = null
                 while (said == null) {
-                    val answer = answers.receive()
+                    // Looked up first: what it said before the connection was lost still counts.
+                    val isOpen = pool.connectionTo(relayUrl) === connection
+                    val answer = answers.tryReceive().getOrNull()
                     when {
+                        answer == null -> if (isOpen) delay(ANSWER_LOOK_MS) else break
                         answer.relayUrl != relayUrl -> Unit
                         answer.refused -> said = Said(events, answer.reason)
                         answer.event != null -> events += answer.event
@@ -229,13 +255,15 @@ class RoomChanges(
             }
         } finally {
             pool.unwatchSubscription(id)
-            pool.closeOnRelay(relayUrl, id)
+            if (pool.connectionTo(relayUrl) === connection) pool.closeOnRelay(relayUrl, id)
         }
     }
 
     companion object {
         private val asked = AtomicInteger()
         private const val LOOK_MS = 250L
+        private const val ANSWER_LOOK_MS = 20L
+        private const val RECORD_TRIES = 3
         /** The longest a login waits for a member who is in another app. */
         private const val MAX_AWAY_MS = 5 * 60_000L
     }
