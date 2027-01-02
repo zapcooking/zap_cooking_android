@@ -43,18 +43,23 @@ object OnlyFoodCompose {
     fun overCap(content: String, hashtags: List<String>): Boolean =
         tagCount(content, hashtags) > MAX_TAGS
 
-    /** Put `#tag` at the end of the note and leave the rest as typed. One
-     *  space goes before it, also after a space the member typed, so that
-     *  [removing] takes out exactly what was added. An empty note, or one
-     *  that ends in a line break, needs no space. */
-    fun appending(tag: String, content: String): String =
-        if (content.isEmpty() || content.endsWith('\n')) "$content#$tag" else "$content #$tag"
+    /** Put `#tag` and a space at the end of the note, so what's typed next is
+     *  a new word, and leave the rest as typed. One space goes before it, also
+     *  after a space the member typed, so that [removing] takes out exactly
+     *  what was added. An empty note, or one that ends in a line break, needs
+     *  none, and after another tag its space does for both. */
+    fun appending(tag: String, content: String): String {
+        val startsWord = content.isEmpty() || content.endsWith('\n') || ENDS_IN_TAG_AND_SPACE.containsMatchIn(content)
+        return if (startsWord) "$content#$tag " else "$content #$tag "
+    }
 
     /** Take out every `#tag` (any case, whole tag only), each with at most
      *  one space next to it: the one before, or the one after when no space
      *  comes before. Only where the composer counts a tag: at the start of the
      *  note or after a space or line break, so `#soup` inside a link or in
-     *  `(#soup)` stays. So does the rest of the note. */
+     *  `(#soup)` stays. So does the rest of the note. At the end of the note
+     *  the space [appending] put after it goes too, unless what's left ends in
+     *  another tag, which still needs it. */
     fun removing(tag: String, content: String): String =
         removals(tag, content).asReversed().fold(content) { text, range -> text.removeRange(range) }
 
@@ -67,8 +72,16 @@ object OnlyFoodCompose {
                 "|(?<!\\S)$token(?![\\p{L}\\p{N}_])",
             RegexOption.IGNORE_CASE
         )
-        return pattern.findAll(content).map { it.range }.toList()
+        val found = pattern.findAll(content).map { it.range }.toList()
+        val last = found.lastOrNull() ?: return found
+        val spaceIsLeft = content[last.first] == ' ' && content.substring(last.last + 1) == " "
+        if (!spaceIsLeft) return found
+        val left = found.asReversed().fold(content) { text, range -> text.removeRange(range) }
+        return if (ENDS_IN_TAG_AND_SPACE.containsMatchIn(left)) found else found.dropLast(1) + listOf(last.first..last.last + 1)
     }
+
+    /** One space after something the composer counts as a tag. */
+    private val ENDS_IN_TAG_AND_SPACE = Regex("(?:^|(?<=\\s))#[\\p{L}\\p{M}0-9_]+ $")
 
     /** Web's and Fresh's pattern: anything after a `#` that starts a word. */
     private val COUNTED_TAG = Regex("(?:^|[\\s\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff])#([^\\s\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff#]+)")
