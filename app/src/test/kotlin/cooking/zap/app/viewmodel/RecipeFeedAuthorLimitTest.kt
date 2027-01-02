@@ -18,7 +18,6 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
@@ -32,6 +31,7 @@ import org.junit.Test
 /** The author limit in the Recipes tab, over a made-up catalog and relays. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RecipeFeedAuthorLimitTest {
+    private val ownWork = OwnWork(this)
 
     private val dispatcher = StandardTestDispatcher()
 
@@ -39,7 +39,11 @@ class RecipeFeedAuthorLimitTest {
     fun setUp() = Dispatchers.setMain(dispatcher)
 
     @After
-    fun tearDown() = Dispatchers.resetMain()
+    fun tearDown() {
+        ownWork.cancel()
+        dispatcher.scheduler.runCurrent() // what was cancelled ends on this clock
+        ownWork.endThenResetMain()
+    }
 
     private fun test(body: suspend TestScope.() -> Unit) = runTest(dispatcher, testBody = body)
 
@@ -161,7 +165,7 @@ class RecipeFeedAuthorLimitTest {
 
     private fun TestScope.tab(catalog: List<Entry>, setUp: Relays.() -> Unit = {}): Pair<RecipeFeedViewModel, Relays> {
         val relays = Relays(catalog, this).apply(setUp)
-        val vm = RecipeFeedViewModel()
+        val vm = ownWork.of(RecipeFeedViewModel())
         vm.load(relays)
         return vm to relays
     }

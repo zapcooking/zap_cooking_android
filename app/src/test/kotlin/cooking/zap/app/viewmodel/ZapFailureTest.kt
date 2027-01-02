@@ -32,7 +32,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonPrimitive
@@ -60,6 +59,7 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ZapFailureTest {
+    private val ownWork = OwnWork(this)
     @get:Rule val folder = TemporaryFolder()
     @get:Rule val limit: Timeout = Timeout.seconds(120)
     private val relays = FakeRelays()
@@ -73,9 +73,9 @@ class ZapFailureTest {
     }
 
     @After fun tearDown() {
-        if (::phone.isInitialized) phone.close()
+        ownWork.cancel()
         relays.close()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private fun signer() = Keys.generate().let { LocalSigner(it.privkey, it.pubkey) }
@@ -84,7 +84,7 @@ class ZapFailureTest {
     private suspend fun ready(signs: ((LocalSigner) -> NostrSigner)? = null, paid: () -> Result<String>): NostrEvent {
         val cook = signer()
         relays.events.clear()
-        phone = OwnListsPhone(relays, signer(), dir = folder.newFolder())
+        phone = OwnListsPhone(relays, signer(), dir = folder.newFolder()).also { ownWork.of("OwnListsPhone", it.scope) }
         relays.events += "*" to cook.signEvent(0, """{"name":"cook","lud16":"cook@lnurl.test"}""", emptyList(), now - 100)
         phone.askForEvents(0)
         val wallet = java.lang.reflect.Proxy.newProxyInstance(
