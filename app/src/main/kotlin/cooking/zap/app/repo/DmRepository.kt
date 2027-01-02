@@ -62,6 +62,17 @@ class DmRepository(
     private val seenGiftWraps = ConcurrentHashMap<String, String>()
     // giftWrapId → the message as saved, when some of its reactions or zaps are hidden
     private val hiddenExtras = ConcurrentHashMap<String, DmMessage>()
+    // Messages of the member's own that no relay has yet, by message id. They aren't saved.
+    private val unsent: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** The member's reaction [emoji] to the message with [rumorId], sent or tried since the app started. */
+    internal class OwnReaction(val rumorId: String, val emoji: String) {
+        /** Who it was sent to. */
+        val reached: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        @Volatile var sending = true
+        /** Whether the member's own copy was sent. */
+        @Volatile var copied = false
+    }
+    private val ownReactions = ConcurrentHashMap<Pair<String, String>, OwnReaction>()
     // Maps rumorId → (convKey, msgId) for associating 9735 receipts with DM messages
     private val rumorIdIndex = ConcurrentHashMap<String, Pair<String, String>>()
     private val dmRelayCache = LruCache<String, List<String>>(200)
@@ -168,8 +179,12 @@ class DmRepository(
         updateConversationList()
     }
 
-    /** [msg] with its hidden reactions and zaps put back, so saving it again doesn't erase them. */
-    internal fun forSaving(msg: DmMessage): DmMessage {
+    /** [shown] with its hidden reactions and zaps put back, so saving it again doesn't erase them. */
+    internal fun forSaving(shown: DmMessage): DmMessage {
+        // Nor is one of the member's own saved that reached nobody: after a start it would look sent.
+        val msg = shown.copy(reactions = shown.reactions.filterNot {
+            it.authorPubkey == myPubkey && ownReactions[shown.rumorId to it.emoji]?.reached?.isEmpty() == true
+        })
         val saved = hiddenExtras[msg.giftWrapId] ?: return msg
         return msg.copy(
             reactions = saved.reactions.filter { MuteRepository.isAppBlocked(it.authorPubkey) } + msg.reactions,
@@ -236,8 +251,10 @@ class DmRepository(
         }
     }
 
-    fun addMessage(msg: DmMessage, convKey: String) {
+    /** @param unsent no relay has it yet. It's saved with [markSent]. */
+    fun addMessage(msg: DmMessage, convKey: String, unsent: Boolean = false) {
         var isNewIncoming = false
+        if (unsent) this.unsent += msg.id
         synchronized(lock) {
             val existingMsgId = seenGiftWraps.get(msg.giftWrapId)
             if (existingMsgId != null) {
@@ -247,7 +264,7 @@ class DmRepository(
                 return
             }
             seenGiftWraps.put(msg.giftWrapId, msg.id)
-            if (msg.createdAt > lastReadDmTimestamp) {
+            if (msg.createdAt > lastReadDmTimestamp && !unsent) {
                 _hasUnreadDms.value = true
             }
 
@@ -287,12 +304,65 @@ class DmRepository(
             messages.add(msg)
             messages.sortBy { it.createdAt }
         }
-        myPubkey?.let { persistence?.queueMessage(it, msg) }
+        save(msg)
         if (isNewIncoming) {
             _dmReceived.tryEmit(Unit)
         }
         updateConversationList()
     }
+
+    private fun save(msg: DmMessage) {
+        if (msg.id !in unsent) myPubkey?.let { persistence?.queueMessage(it, msg) }
+    }
+
+    /** [relayUrl] has a message that was added as unsent. */
+    fun markSent(convKey: String, messageId: String, relayUrl: String) {
+        val message = synchronized(lock) {
+            unsent -= messageId
+            mergeRelayUrlsLocked(convKey, messageId, setOf(relayUrl))
+            conversations[convKey]?.firstOrNull { it.id == messageId }
+        } ?: return
+        save(forSaving(message))
+        updateConversationList()
+    }
+
+    /** The member deletes a message of their own from the phone. A copy on a relay doesn't bring it back. */
+    fun deleteOwn(convKey: String, messageId: String) {
+        val message = synchronized(lock) {
+            val messages = conversations[convKey] ?: return
+            val message = messages.firstOrNull { it.id == messageId && it.senderPubkey == myPubkey } ?: return
+            messages.remove(message)
+            unsent -= messageId
+            rumorIdIndex.remove(message.rumorId)
+            message
+        }
+        opened?.edit()?.putString(message.giftWrapId, UNUSABLE)?.apply()
+        myPubkey?.let { persistence?.delete(it, message.giftWrapId) }
+        updateConversationList()
+    }
+
+    /**
+     * The member reacts. Null when there is nothing to send: it's being sent, or it came back with the
+     * message after a start. Skip who it [OwnReaction.reached] before, and call [endReaction] afterwards.
+     */
+    internal fun startReaction(me: String, rumorId: String, emoji: String): OwnReaction? = synchronized(lock) {
+        val key = rumorId to emoji
+        val earlier = ownReactions[key]
+        if (earlier != null) {
+            if (earlier.sending) return null
+            return earlier.also { it.sending = true }
+        }
+        if (message(rumorId)?.reactions?.any { it.authorPubkey == me && it.emoji == emoji } == true) return null
+        OwnReaction(rumorId, emoji).also { ownReactions[key] = it }
+    }
+
+    internal fun endReaction(reaction: OwnReaction) {
+        reaction.sending = false
+        if (reaction.reached.isNotEmpty()) synchronized(lock) { message(reaction.rumorId) }?.let { save(forSaving(it)) }
+    }
+
+    private fun message(rumorId: String): DmMessage? =
+        rumorIdIndex[rumorId]?.let { (chat, id) -> conversations[chat]?.firstOrNull { it.id == id } }
 
     /** Look up which conversation/message owns a given rumorId (for associating 9735 receipts). */
     fun findByRumorId(rumorId: String): Pair<String, String>? = rumorIdIndex[rumorId]
@@ -342,7 +412,7 @@ class DmRepository(
                 }
             }
         }
-        updated?.let { msg -> myPubkey?.let { persistence?.queueMessage(it, forSaving(msg)) } }
+        updated?.let { save(forSaving(it)) }
         updateConversationList()
     }
 
@@ -388,7 +458,7 @@ class DmRepository(
                 }
             }
         }
-        updated?.let { msg -> myPubkey?.let { persistence?.queueMessage(it, forSaving(msg)) } }
+        updated?.let { save(forSaving(it)) }
         updateConversationList()
     }
 
@@ -462,7 +532,11 @@ class DmRepository(
 
     fun getCachedDmRelays(pubkey: String): List<String>? = dmRelayCache.get(pubkey)
 
+    /** Messages of the member's own were removed with their conversation, so they aren't sent any more either. */
+    @Volatile var onOwnRemoved: (ids: List<String>) -> Unit = {}
+
     fun purgeUser(pubkey: String) {
+        val own = ArrayList<String>()
         synchronized(lock) {
             // Remove all conversations that include this pubkey
             val keysToRemove = conversations.keys.filter { key -> key.split(",").contains(pubkey) }
@@ -470,11 +544,14 @@ class DmRepository(
                 conversations.remove(convKey)?.forEach { msg ->
                     seenGiftWraps.remove(msg.giftWrapId)
                     if (msg.rumorId.isNotEmpty()) rumorIdIndex.remove(msg.rumorId)
+                    if (msg.senderPubkey == myPubkey) own += msg.id
                 }
                 conversationParticipants.remove(convKey)
             }
             conversationKeyCache.remove(pubkey)
         }
+        // Before they're deleted: an answer that comes now would save one again.
+        onOwnRemoved(own)
         myPubkey?.let { persistence?.deleteConversationsWithPubkey(it, pubkey) }
         updateConversationList()
     }
@@ -569,7 +646,9 @@ class DmRepository(
             conversationKeyCache.evictAll()
             seenGiftWraps.clear()
             hiddenExtras.clear()
+            unsent.clear()
             rumorIdIndex.clear()
+            ownReactions.clear()
             dmRelayCache.evictAll()
             dmNotifItems.clear()
             dmNotifIds.clear()

@@ -15,6 +15,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import okhttp3.OkHttpClient
+import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.Dispatcher
@@ -53,6 +54,9 @@ internal class FakeRelays : AutoCloseable {
 
     /** Whether a host takes an event. Taken ones are kept in [events]. Null, the default, is no answer. */
     @Volatile var takes: (String, NostrEvent) -> Boolean? = { _, _ -> null }
+
+    /** A taken deletion takes what it names out of [events], as most relays do. */
+    @Volatile var appliesDeletions = false
 
     /** Honor a request's `since` too, and send newest first. `until` and `limit` count either way. */
     @Volatile var pages = false
@@ -116,6 +120,26 @@ internal class FakeRelays : AutoCloseable {
     /** Whether the connection drops once the event is in, before the app hears about it. */
     @Volatile var dropsAfter: (NostrEvent) -> Boolean = { false }
 
+    private val sockets = CopyOnWriteArrayList<Pair<String, WebSocket>>()
+
+    /** [host] ends its connections. */
+    fun drop(host: String) = sockets.filter { it.first == host }.forEach { it.second.close(1001, null) }
+
+    /** Runs [then] once, when the app is about to give [host] this event or to queue it for that relay. */
+    @Suppress("UNCHECKED_CAST")
+    fun beforeGiven(host: String, eventId: String, then: () -> Unit) {
+        val index = RelayPool::class.java.getDeclaredField("relayIndex").apply { isAccessible = true }.get(pool) as Map<String, Relay>
+        val relay = index.getValue("wss://$host")
+        val before = relay.onEvent
+        relay.onEvent = { message ->
+            before?.invoke(message)
+            if (SentEvent.of(message)?.id == eventId) {
+                relay.onEvent = before
+                then()
+            }
+        }
+    }
+
     /** How many connections a host was asked for. */
     val connections = CopyOnWriteArrayList<String>()
 
@@ -135,6 +159,10 @@ internal class FakeRelays : AutoCloseable {
                     private var loggedIn = false
                     private var lateRefusal: String? = null
 
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        sockets += host to webSocket
+                    }
+
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         val m = Json.parseToJsonElement(text).jsonArray
                         if (m[0].jsonPrimitive.content == "EVENT") {
@@ -150,7 +178,10 @@ internal class FakeRelays : AutoCloseable {
                             }
                             published += host to event
                             val taken = takes(host, event)
-                            if (taken == true) events += host to event
+                            if (taken == true) {
+                                events += host to event
+                                if (appliesDeletions && event.kind == 5) events.removeIf { (on, old) -> (on == host || on == "*") && event.deletes(old) }
+                            }
                             if (dropsAfter(event)) webSocket.cancel()
                             else if (taken != null) webSocket.send("""["OK","${event.id}",$taken,"${if (taken) "" else reason}"]""")
                         }
@@ -220,6 +251,11 @@ internal class FakeRelays : AutoCloseable {
         }.build()
         RelayPool::class.java.getDeclaredField("client").apply { isAccessible = true }.set(pool, client)
         return pool
+    }
+
+    private fun NostrEvent.deletes(old: NostrEvent): Boolean {
+        val address = "${old.kind}:${old.pubkey}:${old.tags.firstOrNull { it[0] == "d" }?.get(1).orEmpty()}"
+        return old.pubkey == pubkey && (listOf("e", old.id) in tags || old.created_at <= created_at && listOf("a", address) in tags)
     }
 
     private fun mode(host: String) = modes[host] ?: all
