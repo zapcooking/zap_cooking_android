@@ -98,7 +98,8 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
      * What this phone added and removed that the published list may not have, as "p:<pubkey>",
      * "word:<word>", "e:<thread>" or "t:<hashtag>". Blocking someone works here at once;
      * publishing waits until the list is known. So a list that arrives in between, or an old one,
-     * doesn't bring back someone unblocked here or drop someone blocked here.
+     * doesn't bring back someone unblocked here or drop someone blocked here. Removed words are
+     * in lowercase, for every way to write them.
      */
     private var added: Set<String> = emptySet()
     private var removed: Set<String> = emptySet()
@@ -197,14 +198,14 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
     private fun applyMutes(createdAt: Long, contents: MuteListContents, certain: Boolean, complete: Boolean = true) {
         val listed = contents.entries
         signed = contents.takeIf { complete }
-        use(listed + added - removed)
+        use((listed + added).filterNot { anyCase(it) in removed }.toSet())
         if (certain && complete) {
             // One of these may be a block of their own that was never published, so they're told.
             // Written first: if the app is closed in between, the list is read again.
             if ((guessed - listed - added).isNotEmpty()) SetAsideFile.tellLater(aside, SetAsideFile.SOME_BLOCKS)
             // Only the newest list says what is published. An old one may lack a block or still have it.
             added = added - listed
-            removed = removed intersect listed
+            removed = removed intersect listed.map(::anyCase).toSet()
             isCompared = true
             guessed = emptySet()
         }
@@ -306,11 +307,12 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
 
     @Synchronized
     private fun change(entry: String, add: Boolean, publish: Boolean = true) {
-        added = if (add) added + entry else added - entry
-        guessed = guessed - entry
-        removed = if (add) removed - entry else removed + entry
+        fun Set<String>.others() = filter { anyCase(it) != anyCase(entry) }.toSet()
+        added = if (add) added + entry else added.others()
+        guessed = guessed.others()
+        removed = if (add) removed.others() else removed + anyCase(entry)
         if (publish) changed = true
-        use(if (add) entries() + entry else entries() - entry)
+        use(if (add) entries() + entry else entries().others())
         save(date.note(prefs.edit()))
     }
 
@@ -321,9 +323,14 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
     /** Blocked by the member, or for everyone by the app ([APP_BLOCKED_PUBKEYS]). */
     fun isBlocked(pubkey: String): Boolean = blockedSet.contains(pubkey) || isAppBlocked(pubkey)
 
-    fun addMutedWord(word: String) = change("word:${word.lowercase()}", add = true)
+    /** One that is there already, in any letter case, stays as it is written. */
+    fun addMutedWord(word: String) {
+        val lower = word.lowercase()
+        change("word:${wordSet.find { it.lowercase() == lower } ?: lower}", add = true)
+    }
 
-    fun removeMutedWord(word: String) = change("word:${word.lowercase()}", add = false)
+    /** However it is written: other apps keep capitals. */
+    fun removeMutedWord(word: String) = change("word:$word", add = false)
 
     fun containsMutedWord(content: String): Boolean {
         // Snapshot the volatile reference once: the set is never mutated in place,
@@ -331,7 +338,7 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
         val words = wordSet
         if (words.isEmpty()) return false
         val lower = content.lowercase()
-        return words.any { lower.contains(it) }
+        return words.any { lower.contains(it.lowercase()) }
     }
 
     /** Muted threads are published with the next block or word, not by themselves. */
@@ -450,6 +457,9 @@ class MuteRepository(private val context: Context, pubkeyHex: String? = null) {
             "22cdf49c0c0b39ab4d7eafb500e1ca69efa7a0c91edf418d9a848b6f18997a67",
             "e859f7912433cf3d3551e07dc31f9c964d4b464e3ff1449ddf0c2fbf8abc8d7f",
         )
+
+        /** The same for every way to write a muted word. Other entries are exact. */
+        private fun anyCase(entry: String): String = if (entry.startsWith("word:")) entry.lowercase() else entry
 
         /** Keys are hex, so letter case doesn't matter. */
         fun isAppBlocked(pubkey: String): Boolean = pubkey.lowercase() in APP_BLOCKED_PUBKEYS

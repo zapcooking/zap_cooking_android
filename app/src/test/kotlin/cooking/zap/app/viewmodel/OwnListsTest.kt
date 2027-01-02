@@ -646,6 +646,51 @@ class OwnListsTest {
         assertEquals("after a restart", setOf("ads"), phone.restarted().mutes.getMutedWords())
     }
 
+    @Test fun `a muted word counts in any letter case, and is removed however it was written`() = runBlocking {
+        val kept = """["word","Ads"],["p","${id(1)}"],["odd",5,null]"""
+        val public = listOf(listOf("word", "sPam"), listOf("word", "Raw Liver"), listOf("alt", "my mutes"))
+        val phone = phone()
+        have(phone.me.signEvent(10000, phone.me.nip44Encrypt("""[["word","Spam"],["word","SPAM"],$kept]""", phone.pubkey), public, now - 100))
+        phone.ask(10000)
+        assertEquals(setOf("Spam", "SPAM", "sPam", "Ads", "Raw Liver"), phone.mutes.getMutedWords())
+        for (text in listOf("made-up spam", "SPAM!", "no ads", "raw liver", "RAW LIVER")) assertTrue(text, phone.mutes.containsMutedWord(text))
+        assertFalse(phone.mutes.containsMutedWord("Soup"))
+        phone.mutes.removeMutedWord("Spam")
+        phone.actions.updateMutedWords()
+        val sent = awaitSent(10000)
+        assertEquals("[$kept]", privateIn(sent, phone.me))
+        assertEquals(public.drop(1), sent.tags)
+        assertFalse(phone.mutes.containsMutedWord("made-up spam"))
+        assertEquals("after a restart", setOf("Ads", "Raw Liver"), phone.restarted().mutes.getMutedWords())
+    }
+
+    @Test fun `a word removed here doesn't come back with capitals from the published list`() = runBlocking {
+        val phone = phone()
+        // The published list isn't here yet.
+        phone.mutes.addMutedWord("spam")
+        phone.mutes.removeMutedWord("spam")
+        have(phone.me.signEvent(10000, "", listOf(listOf("word", "Spam"), listOf("word", "Ads")), now - 100))
+        phone.own.checkSaved()
+        assertEquals(setOf("Ads"), phone.mutes.getMutedWords())
+        phone.actions.publishWaitingMutes()
+        assertEquals(listOf(listOf("word", "Ads")), awaitSent(10000).tags)
+        // Muted again later on.
+        phone.mutes.addMutedWord("spam")
+        assertTrue(phone.mutes.containsMutedWord("SPAM"))
+    }
+
+    @Test fun `muting a word that is there with capitals publishes nothing`() = runBlocking {
+        val phone = phone()
+        have(phone.me.signEvent(10000, "", listOf(listOf("word", "Spam")), now - 100))
+        phone.ask(10000)
+        phone.own.checkSaved() // compared with the published list, as it usually is
+        phone.mutes.addMutedWord("spam")
+        phone.actions.publishWaitingMutes()
+        assertFalse(phone.mutes.hasUnpublished)
+        assertEquals(emptyList<NostrEvent>(), sent(10000))
+        assertEquals(setOf("Spam"), phone.mutes.getMutedWords())
+    }
+
     // ---- profile ---------------------------------------------------------------------
 
     private fun profile(about: String, address: String) = """{"name":"me","about":"$about","lud16":"$address"}"""
