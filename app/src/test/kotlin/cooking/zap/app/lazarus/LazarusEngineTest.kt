@@ -10,7 +10,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The relay orchestration (spec 0.6.1-draft "Scan" and "Relay outcomes"),
+ * The relay orchestration (spec 0.6.2-draft "Scan" and "Relay outcomes"),
  * against a scripted [FakeTransport]: the scan plan and the relay list —
  * found, missing or unknown — per-relay outcomes, validation of everything a
  * relay returns, paging, the retry of relays that didn't answer, the re-read
@@ -32,7 +32,8 @@ class LazarusEngineTest {
         transport = transport,
         appRelayList = { appList },
         appRelays = { appRelays },
-        defaultRelays = listOf("wss://default"),
+        defaultRelays = listOf("wss://default", "wss://default-read"),
+        defaultWriteRelays = listOf("wss://default"),
         verify = fakeVerify,
         maxConcurrent = maxConcurrent,
         backgroundScope = CoroutineScope(Dispatchers.Unconfined)

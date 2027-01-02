@@ -288,10 +288,12 @@ class Relay(
     /**
      * Sends [message] if this relay is connected. It never waits for a connection and isn't sent again
      * after a lost one: whoever sends it finds out in another way what came of it.
+     *
+     * @param on send it on this [connection] or not at all. Null is whichever is open.
      */
-    fun sendOnce(message: String): Boolean {
+    fun sendOnce(message: String, on: Any? = null): Boolean {
         if (isEvent(message)) onEvent?.invoke(message)
-        val sent = synchronized(sendLock) { webSocket?.takeIf { isConnected }?.send(message) == true }
+        val sent = synchronized(sendLock) { webSocket?.takeIf { isConnected && (on == null || it === on) }?.send(message) == true }
         if (sent) onBytesSent?.invoke(config.url, message.length)
         return sent
     }

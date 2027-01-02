@@ -75,6 +75,9 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import cooking.zap.app.viewmodel.CookingTimer
 import cooking.zap.app.viewmodel.CookingTimerViewModel
+import java.text.DecimalFormatSymbols
+import kotlin.math.abs
+import kotlin.math.roundToLong
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Entry point
@@ -626,9 +629,15 @@ private fun convert(amount: Double, from: MeasUnit, to: MeasUnit): Double? {
     return to.convertFromBase(from.convertToBase(amount))
 }
 
-internal fun formatResult(value: Double): String =
-    if (value == value.toLong().toDouble()) value.toLong().toString()
-    else "%.4g".format(value).trimEnd('0').trimEnd('.')
+/** From 1,000 up, the nearest whole number. Below that, up to four significant digits. */
+internal fun formatResult(value: Double): String {
+    if (value == value.toLong().toDouble()) return value.toLong().toString()
+    if (abs(value) >= 1000) return value.roundToLong().toString()
+    val text = "%.4g".format(value)
+    // Only zeros after the decimal separator can go: 999.96 rounds to "1000".
+    val separator = DecimalFormatSymbols.getInstance().decimalSeparator
+    return if (separator in text) text.trimEnd('0').trimEnd(separator) else text
+}
 
 private const val CONVERTER_DEFAULT_FROM = "cup"
 private const val CONVERTER_DEFAULT_TO = "mL"
