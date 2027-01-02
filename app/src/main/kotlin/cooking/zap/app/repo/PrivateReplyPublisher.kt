@@ -91,7 +91,7 @@ object PrivateReplyPublisher {
         // inbox (read) relays. The recipient never queries our write relays, so we don't
         // fall back to those: a wrap there would be silently lost.
         val recipientRelays: List<String> = run {
-            val dmRelays = DmRelayLookup.fetch(recipient, relayPool, dmRepo)
+            val dmRelays = DmRelayLookup.fetch(recipient, relayPool, dmRepo).orEmpty()
             if (dmRelays.isNotEmpty()) return@run dmRelays
             if (relayListRepo != null) {
                 relayListRepo.getReadRelays(recipient)?.takeIf { it.isNotEmpty() }?.let { return@run it }

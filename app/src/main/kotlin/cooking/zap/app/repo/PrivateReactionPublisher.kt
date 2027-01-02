@@ -52,7 +52,7 @@ object PrivateReactionPublisher {
         // last resort. Public write relays are never used — the recipient won't
         // poll there for kind-1059 wraps and the rumor would be silently lost.
         val recipientRelays: List<String> = run {
-            val dm = DmRelayLookup.fetch(recipient, relayPool, dmRepo)
+            val dm = DmRelayLookup.fetch(recipient, relayPool, dmRepo).orEmpty()
             if (dm.isNotEmpty()) return@run dm
             relayListRepo.getReadRelays(recipient)?.takeIf { it.isNotEmpty() }?.let { return@run it }
             PeerRelayListLookup.fetch(recipient, relayPool, relayListRepo)

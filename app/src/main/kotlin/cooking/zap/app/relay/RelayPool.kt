@@ -383,7 +383,7 @@ class RelayPool {
     private val _relayEvents = MutableSharedFlow<RelayEvent>(extraBufferCapacity = 4096)
     val relayEvents: SharedFlow<RelayEvent> = _relayEvents
 
-    private val _eoseSignals = MutableSharedFlow<String>(extraBufferCapacity = 64)
+    private val _eoseSignals = MutableSharedFlow<String>(extraBufferCapacity = 4096)
     val eoseSignals: SharedFlow<String> = _eoseSignals
 
     /** One thing a relay said about a watched subscription. No [event] means it finished, or [refused]. */

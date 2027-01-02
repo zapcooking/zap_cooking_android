@@ -10,6 +10,8 @@ import cooking.zap.app.relay.RelayPool
  * Shared by [cooking.zap.app.viewmodel.DmConversationViewModel] (peer DM send) and
  * [cooking.zap.app.viewmodel.ComposeViewModel] (private reply send) so both code paths
  * use the same indexer set, 4s collection window, and LRU cache via [DmRepository].
+ *
+ * Empty when they have none, and null when no relay answered: then nobody knows.
  */
 object DmRelayLookup {
     suspend fun fetch(
@@ -17,7 +19,7 @@ object DmRelayLookup {
         relayPool: RelayPool,
         dmRepo: DmRepository,
         forceRefresh: Boolean = false
-    ): List<String> {
+    ): List<String>? {
         if (!forceRefresh) {
             dmRepo.getCachedDmRelays(pubkey)?.let { return it }
         }
@@ -28,14 +30,14 @@ object DmRelayLookup {
             authors = listOf(pubkey),
             limit = 1
         )
-        val best = relayPool.newestAnswer(subId, filter)
-        if (best != null) {
-            val urls = Nip51.parseRelaySet(best)
+        val found = relayPool.newestAnswer(subId, filter)
+        if (found.event != null) {
+            val urls = Nip51.parseRelaySet(found.event)
             if (urls.isNotEmpty()) {
                 dmRepo.cacheDmRelays(pubkey, urls)
                 return urls
             }
         }
-        return emptyList()
+        return if (found.answered) emptyList() else null
     }
 }

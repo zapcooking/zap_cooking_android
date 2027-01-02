@@ -63,6 +63,8 @@ class UnsentMessagesTest {
     private val signer = LocalSigner(me.privkey, me.pubkey)
     private val ann = Person("ann")
     private val bob = Person("bob")
+    /** No relay has a list of his. */
+    private val cem = Person("cem")
     private val roomHost = "rooms.example.com"
     private val room = "wss://$roomHost"
     private val files = HashMap<String, SharedPreferences>()
@@ -130,6 +132,16 @@ class UnsentMessagesTest {
         assertNull(sendError.value)
         until("in the chat") { messages.value.isNotEmpty() }
         return messages.value.last()
+    }
+
+    private fun answersFromNotifications(person: Person): DmMessage {
+        val screen = ownWork.of(NotificationsViewModel(app))
+        for ((name, value) in listOf("relayPool" to pool, "dmRepo" to messages, "relayListRepo" to lists)) {
+            NotificationsViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.set(screen, value)
+        }
+        screen.sendDm(person.pubkey, "Soup?")
+        until("signed") { !screen.dmSending.value }
+        return messages.getConversation(DmRepository.conversationKey(listOf(person.pubkey, myKey))).single()
     }
 
     private fun state(id: String) = sends.states.value[id]
@@ -247,6 +259,118 @@ class UnsentMessagesTest {
         until("the member's own copy") { own().isNotEmpty() }
         assertEquals(listOf(ann.inbox), relays.published.filter { listOf("p", ann.pubkey) in it.second.tags }.map { it.first })
         assertNull(state(message.id))
+    }
+
+    /** The member's own relays take everything, and [cem] gets messages at his inbox once relays say so. */
+    private fun ownRelaysTakeAll() {
+        RelayConfig.DEFAULTS.forEach { says[it.url.removePrefix("wss://")] = true }
+        listOf(ann, bob, cem).forEach { says[it.inbox] = true }
+    }
+
+    private fun Person.chose(kind: Int = Nip51.KIND_DM_RELAYS, tag: String = "relay") {
+        relays.events += "*" to NostrEvent.create(keys.privkey, keys.pubkey, kind, "", listOf(listOf(tag, "wss://$inbox")), 1_700_000_000)
+    }
+
+    private fun Person.gotAt() = relays.published.filter { (_, e) -> e.kind == 1059 && listOf("p", pubkey) in e.tags }.map { it.first }.toSet()
+
+    @Test fun `when no relay says where someone gets messages it isn't sent, and trying again delivers it`() {
+        ownRelaysTakeAll()
+        relays.all = FakeRelays.Mode.SILENT
+        val chat = chat(cem)
+        val message = chat.says()
+        val state = untilNotSent(message.id)
+        assertEquals(listOf(cem.pubkey), state.missing)
+        assertTrue(state.canRetry())
+        until("the relay panel is ready") { cem.pubkey in chat.allParticipantRelays.value }
+        assertEquals("nor does the relay panel name the member's own", emptyList<String>(), chat.peerDeliveryRelays.value.urls)
+        assertEquals("nothing went out", emptyList<String>(), relays.published.map { it.first })
+        assertEquals(emptyList<DmMessage>(), saved())
+
+        sends.retry(message.id)
+        untilNotSent(message.id)
+        assertEquals("nor after another try", emptyList<String>(), relays.published.map { it.first })
+
+        relays.all = FakeRelays.Mode.ANSWERS
+        cem.chose()
+        sends.retry(message.id)
+        until("the member's own copy") { own().isNotEmpty() }
+        assertEquals(setOf(cem.inbox), cem.gotAt())
+        assertNull(state(message.id))
+        assertEquals(listOf(message.id), saved().map { it.id })
+    }
+
+    @Test fun `a relay that refuses to look says nothing about someone either`() {
+        ownRelaysTakeAll()
+        relays.all = FakeRelays.Mode.REFUSES
+        untilNotSent(chat(cem).says().id)
+        assertEquals(emptyList<String>(), relays.published.map { it.first })
+    }
+
+    @Test fun `when only one of the two questions gets an answer it isn't sent`() {
+        ownRelaysTakeAll()
+        for (kind in listOf(Nip51.KIND_DM_RELAYS, 10002)) {
+            relays.silentKind = kind
+            val someone = Person("someone")
+            val chat = chat(someone)
+            untilNotSent(chat.says("no answer about $kind").id)
+            until("the relay panel is ready") { someone.pubkey in chat.allParticipantRelays.value }
+            assertEquals("$kind", emptyList<String>(), chat.peerDeliveryRelays.value.urls)
+            assertEquals("$kind", emptyList<String>(), relays.published.map { it.first })
+        }
+    }
+
+    @Test fun `when relays say that someone has no list it goes to the member's own relays`() {
+        ownRelaysTakeAll()
+        val chat = chat(cem)
+        val message = chat.says()
+        until("sent") { own().isNotEmpty() }
+        assertEquals(RelayConfig.DEFAULTS.map { it.url.removePrefix("wss://") }.toSet(), cem.gotAt())
+        assertNull(state(message.id))
+        until("the relay panel is ready") { cem.pubkey in chat.allParticipantRelays.value }
+        assertEquals(DeliveryRelaySource.OWN_RELAYS, chat.peerDeliveryRelays.value.source)
+        assertEquals(RelayConfig.DEFAULTS.map { it.url }, chat.peerDeliveryRelays.value.urls)
+    }
+
+    @Test fun `without an answer the relays someone was known to read still count`() {
+        ownRelaysTakeAll()
+        lists.updateFromEvent(NostrEvent.create(cem.keys.privkey, cem.keys.pubkey, 10002, "", listOf(listOf("r", "wss://${cem.inbox}")), 1_700_000_000))
+        relays.all = FakeRelays.Mode.SILENT
+        chat(cem).says()
+        until("sent") { own().isNotEmpty() }
+        assertEquals(setOf(cem.inbox), cem.gotAt())
+    }
+
+    @Test fun `in a group only the one nobody knows about is missing`() {
+        ownRelaysTakeAll()
+        for (person in listOf(ann, bob)) messages.cacheDmRelays(person.pubkey, listOf("wss://${person.inbox}"))
+        relays.all = FakeRelays.Mode.SILENT
+        val message = chat(ann, cem, bob).says()
+        val state = untilNotSent(message.id)
+        assertEquals(listOf(cem.pubkey) to 3, state.missing to state.people)
+        until("the others have it") { own().isNotEmpty() && ann.got().isNotEmpty() && bob.got().isNotEmpty() }
+        assertEquals(emptySet<String>(), cem.gotAt())
+
+        relays.all = FakeRelays.Mode.ANSWERS
+        cem.chose(10002, "r")
+        sends.retry(message.id)
+        until("he has it") { cem.gotAt().isNotEmpty() }
+        delayed(500)
+        assertNull(state(message.id))
+        assertEquals(setOf(cem.inbox), cem.gotAt())
+        assertEquals("the others don't get it twice", listOf(1, 1), listOf(ann.got().size, bob.got().size))
+    }
+
+    @Test fun `an answer from notifications isn't sent either while nobody knows`() {
+        ownRelaysTakeAll()
+        relays.all = FakeRelays.Mode.SILENT
+        val message = answersFromNotifications(cem)
+        untilNotSent(message.id)
+        assertEquals(emptyList<String>(), relays.published.map { it.first })
+        relays.all = FakeRelays.Mode.ANSWERS
+        cem.chose()
+        sends.retry(message.id)
+        until("the member's own copy") { own().isNotEmpty() }
+        assertEquals(setOf(cem.inbox), cem.gotAt())
     }
 
     @Test fun `no answer is lost when a large group's relays all answer at once`() {
@@ -436,13 +560,7 @@ class UnsentMessagesTest {
 
     @Test fun `an answer from notifications that isn't sent says so in the chat`() {
         says[ann.inbox] = false
-        val screen = ownWork.of(NotificationsViewModel(app))
-        for ((name, value) in listOf("relayPool" to pool, "dmRepo" to messages, "relayListRepo" to lists)) {
-            NotificationsViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.set(screen, value)
-        }
-        screen.sendDm(ann.pubkey, "Soup?")
-        until("signed") { !screen.dmSending.value }
-        val message = messages.getConversation(DmRepository.conversationKey(listOf(ann.pubkey, myKey))).single()
+        val message = answersFromNotifications(ann)
         untilNotSent(message.id)
         assertEquals(0, own().size)
     }

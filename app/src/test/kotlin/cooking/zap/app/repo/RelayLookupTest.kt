@@ -12,8 +12,10 @@ import cooking.zap.app.relay.RelayEvent
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.relay.relayListsFor
 import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.FlowCollector
@@ -70,6 +72,43 @@ class RelayLookupTest {
         relays.events[1] = "relay.primal.net" to relays.events[1].second
         assertEquals(listOf(inbox), DmRelayLookup.fetch(pubkey, relays.pool, DmRepository(pubkeyHex = "a".repeat(64))))
         withTimeout(5_000) { while (relays.closed.none { it.second == "dm_relay_${pubkey.take(8)}" }) delay(20) }
+    }
+
+    @Test fun `no list and no answer are two things`() = runBlocking {
+        val messages = DmRepository(pubkeyHex = "a".repeat(64))
+        assertEquals(emptyList<String>(), DmRelayLookup.fetch(pubkey, relays.pool, messages))
+        assertEquals(true, PeerRelayListLookup.fetch(pubkey, relays.pool, relayListsFor()))
+        for (mode in listOf(FakeRelays.Mode.SILENT, FakeRelays.Mode.REFUSES)) {
+            relays.all = mode
+            assertEquals("$mode", null, DmRelayLookup.fetch(pubkey, relays.pool, messages))
+            assertEquals("$mode", false, PeerRelayListLookup.fetch(pubkey, relays.pool, relayListsFor()))
+        }
+        relays.all = FakeRelays.Mode.ANSWERS
+        relays.silentKind = Nip51.KIND_DM_RELAYS
+        val before = relays.asks(Nip51.KIND_DM_RELAYS)
+        val lookup = async { DmRelayLookup.fetch(pubkey, relays.pool, messages) }
+        withTimeout(5_000) { while (relays.asks(Nip51.KIND_DM_RELAYS) < before + 3) delay(20) }
+        relays.pool.sendToAll(ClientMessage.req("something-else", Filter(kinds = listOf(1))))
+        assertEquals("the answer to something else isn't one", null, lookup.await())
+        relays.silentKind = null
+        // One relay is enough.
+        relays.all = FakeRelays.Mode.SILENT
+        relays.modes["nos.lol"] = FakeRelays.Mode.ANSWERS
+        assertEquals(emptyList<String>(), DmRelayLookup.fetch(pubkey, relays.pool, messages))
+    }
+
+    @Test fun `an answer isn't missed while many other requests end`() = runBlocking {
+        // Someone who listens doesn't keep up at all.
+        val slow = launch(Dispatchers.Default) { relays.pool.eoseSignals.collect { awaitCancellation() } }
+        delay(100)
+        repeat(15) { n -> relays.pool.sendToAll(ClientMessage.req("else-$n", Filter(kinds = listOf(1)))) }
+        repeat(3) { n ->
+            val person = Keys.generate().pubkey.toHex()
+            val lookups = List(10) { async { DmRelayLookup.fetch(Keys.generate().pubkey.toHex(), relays.pool, DmRepository(pubkeyHex = "a".repeat(64))) } }
+            assertEquals("round $n", emptyList<String>(), DmRelayLookup.fetch(person, relays.pool, DmRepository(pubkeyHex = "a".repeat(64))))
+            assertEquals("round $n", List(10) { emptyList<String>() }, lookups.awaitAll())
+        }
+        slow.cancel()
     }
 
     private fun openRequests() = RelayConfig.DEFAULTS.map { relays.pool.subscriptionTracker.getCount(it.url) }

@@ -10,17 +10,25 @@ import cooking.zap.app.relay.RelayPool
 
 /**
  * Where [pubkey] gets private messages: the relays they chose for that, or else the ones they
- * read, or else the ones they write to, or else the member's own. Always looked up. Without an
- * answer, the ones this phone already knew they chose still count before any of the others.
+ * read, or else the ones they write to, or else the member's own. Without an answer, the ones
+ * this phone already knew they chose still count before any of the others.
+ *
+ * The member's own only count when relays answered that there are no others. Empty when no relay
+ * answered and nothing was known: then a message isn't sent, and can be tried again.
+ *
+ * @param savedIsEnough looks up only what this phone doesn't know yet.
  */
 internal suspend fun messageRelaysOf(
     pubkey: String, pool: RelayPool, messages: DmRepository, lists: RelayListRepository?,
-): List<String> = DmRelayLookup.fetch(pubkey, pool, messages, forceRefresh = true).ifEmpty {
+    savedIsEnough: Boolean = false,
+): List<String> {
+    val chosen = DmRelayLookup.fetch(pubkey, pool, messages, forceRefresh = !savedIsEnough)
+    if (!chosen.isNullOrEmpty()) return chosen
     messages.getCachedDmRelays(pubkey)?.let { return it }
-    lists?.let { PeerRelayListLookup.fetch(pubkey, pool, it) }
-    lists?.getReadRelays(pubkey)?.takeIf { it.isNotEmpty() }
+    val answered = lists == null || savedIsEnough && lists.hasRelayList(pubkey) || PeerRelayListLookup.fetch(pubkey, pool, lists)
+    return lists?.getReadRelays(pubkey)?.takeIf { it.isNotEmpty() }
         ?: lists?.getWriteRelays(pubkey)?.takeIf { it.isNotEmpty() }
-        ?: pool.getWriteRelayUrls()
+        ?: if (chosen != null && answered) pool.getWriteRelayUrls() else emptyList()
 }
 
 /** The member's own copy goes to their message relays, or to the ones they write to. */
