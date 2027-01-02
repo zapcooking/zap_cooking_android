@@ -2,7 +2,6 @@ package cooking.zap.app.viewmodel
 
 import android.app.Application
 import android.content.SharedPreferences
-import androidx.lifecycle.viewModelScope
 import cooking.zap.app.api.BlockLists
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.NostrEvent
@@ -17,11 +16,9 @@ import cooking.zap.app.viewmodel.RecipeCommentsViewModel.State
 import cooking.zap.app.viewmodel.RecipeCommentsViewModel.Status
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -32,6 +29,7 @@ import org.junit.Test
 /** The app's real relay pool against made-up relays. All comments are made up. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RecipeCommentsViewModelTest {
+    private val ownWork = OwnWork(this)
     private val cook = "c".repeat(64)
     private val recipe = "30023:$cook:pasta"
     private val ann = Keys.generate()
@@ -52,9 +50,10 @@ class RecipeCommentsViewModelTest {
     @Before fun up() = Dispatchers.setMain(Dispatchers.Default)
 
     @After fun down() {
-        vm.viewModelScope.cancel()
+        ownWork.of(vm)
+        ownWork.cancel()
         relays.close()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private fun comment(by: Keys.Keypair, text: String, at: Long, parent: NostrEvent? = null, root: String = recipe) =

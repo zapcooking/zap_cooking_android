@@ -3,7 +3,6 @@ package cooking.zap.app.viewmodel
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.SavedStateHandle
-import androidx.lifecycle.viewModelScope
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.Nip19
@@ -18,11 +17,9 @@ import cooking.zap.app.repo.UnsentGroceryStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -39,6 +36,7 @@ import java.util.concurrent.Executors
 /** The food tag row next to mentions, checked on the post that goes out: its text and its `p` tags. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class FoodTagMentionTest {
+    private val ownWork = OwnWork(this)
     @get:Rule val limit: Timeout = Timeout.seconds(120)
 
     private class Store : UnsentGroceryStore {
@@ -64,21 +62,20 @@ class FoodTagMentionTest {
         relays.takes = { _, _ -> true }
         relays.pool.updateRelays(RelayConfig.DEFAULTS)
         withTimeout(10_000) { relays.pool.connectedCount.first { it >= RelayConfig.DEFAULTS.size } }
-        phone = OwnListsPhone(relays, signer, PhoneStorage(), dir)
+        phone = OwnListsPhone(relays, signer, PhoneStorage(), dir).also { ownWork.of("OwnListsPhone", it.scope) }
         InterfacePreferences(phone.app).setPostUndoTimerEnabled(false)
         ui {
-            vm = ComposeViewModel(phone.app, SavedStateHandle(), phone.keys, phone.blossom, Store(), 10_000) { id, detail -> "$id $detail" }
+            vm = ownWork.of(ComposeViewModel(phone.app, SavedStateHandle(), phone.keys, phone.blossom, Store(), 10_000) { id, detail -> "$id $detail" })
             vm.init(phone.profiles, phone.contacts, relays.pool, phone.events, relayListRepo = phone.relayLists)
             vm.keptPosts.ready(signer.pubkeyHex)
         }
     }
 
     @After fun tearDown() {
-        vm.viewModelScope.cancel()
-        phone.close()
+        ownWork.cancel()
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
         main.close()
     }
 
