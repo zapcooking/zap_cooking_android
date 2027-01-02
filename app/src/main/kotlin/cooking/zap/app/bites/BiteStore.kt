@@ -10,6 +10,7 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheDataSink
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheKeyFactory
 import androidx.media3.datasource.cache.CacheSpan
 import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.ContentMetadataMutations
@@ -43,6 +44,7 @@ class BiteStore(folder: File, limit: Long, private val network: DataSource.Facto
 
     override fun createDataSource(): DataSource = CacheDataSource.Factory()
         .setCache(clips)
+        .setCacheKeyFactory(::keyOf)
         .setUpstreamDataSourceFactory { WholeSource(network.createDataSource()) }
         .setCacheWriteDataSinkFactory { SpareSink(CacheDataSink(clips, CacheDataSink.DEFAULT_FRAGMENT_SIZE)) }
         .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
@@ -71,7 +73,7 @@ private class Clips(private val cache: Cache) : Cache by cache {
     private val lengths = ConcurrentHashMap<String, Long>()
 
     override fun startReadWriteNonBlocking(key: String, position: Long, length: Long): CacheSpan? {
-        if (isPlaylist(key)) return null
+        if (key.startsWith(ASK_AGAIN)) return null
         return try {
             cache.startReadWriteNonBlocking(key, position, length).also { if (it?.isCached == false) keepLength(key) }
         } catch (_: Cache.CacheException) {
@@ -95,12 +97,23 @@ private class Clips(private val cache: Cache) : Cache by cache {
     private fun keepLength(key: String) {
         val length = lengths[key] ?: return
         if (ContentMetadata.getContentLength(cache.getContentMetadata(key)) != C.LENGTH_UNSET.toLong()) return
-        cache.applyContentMetadataMutations(key, ContentMetadataMutations().also { ContentMetadataMutations.setContentLength(it, length) })
+        // Not [cache]'s own: an error here would leave the clip locked, and it's never stored again.
+        applyContentMetadataMutations(key, ContentMetadataMutations().also { ContentMetadataMutations.setContentLength(it, length) })
     }
-
-    /** It can change while it plays. The pieces it lists don't. */
-    private fun isPlaylist(key: String) = key.substringBefore('?').substringBefore('#').endsWith(".m3u8", ignoreCase = true)
 }
+
+/**
+ * A stream's playlist can change while it plays, so it's asked for again. The pieces it lists
+ * don't change. Its address needn't say what it is, but the player allows compression only for
+ * playlists and keys, never for video.
+ */
+@OptIn(UnstableApi::class)
+private fun keyOf(request: DataSpec): String {
+    val key = CacheKeyFactory.DEFAULT.buildCacheKey(request)
+    return if (request.isFlagSet(DataSpec.FLAG_ALLOW_GZIP)) ASK_AGAIN + key else key
+}
+
+private const val ASK_AGAIN = "ask again "
 
 /** An end before the promised length is an error, which the player resumes from, not the end of the clip. */
 @OptIn(UnstableApi::class)

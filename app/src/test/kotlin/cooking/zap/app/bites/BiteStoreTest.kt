@@ -8,6 +8,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TeeDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.upstream.ParsingLoadable
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -188,21 +189,39 @@ class BiteStoreTest {
         assertEquals(2, asked.size)
     }
 
+    @Test fun `a clip is stored again once the store works again`() {
+        val store = store()
+        store.play("/a.mp4")
+        folder.deleteRecursively()
+        folder.writeText("a file where the folder should be")
+        repeat(2) { assertArrayEquals(clip("/a.mp4"), store.play("/a.mp4")) }
+        assertTrue(folder.delete())
+        asked.clear()
+        repeat(4) { assertArrayEquals(clip("/a.mp4"), store.play("/a.mp4")) }
+        assertEquals(1, asked.size)
+    }
+
     @Test fun `a playlist is asked for again, its pieces aren't`() {
         val store = store()
-        repeat(2) {
-            store.play("/live.m3u8?token=1")
-            store.play("/piece1.ts")
+        for (playlist in listOf("/live.m3u8", "/manifest?id=1")) {
+            asked.clear()
+            repeat(3) {
+                // As the player loads one.
+                val loaded = ParsingLoadable.load(store.createDataSource(), { _, body -> body.readBytes() }, uri(playlist), C.DATA_TYPE_MANIFEST)
+                assertArrayEquals(clip(playlist), loaded)
+                store.play("$playlist-piece1", flags = 0)
+            }
+            assertEquals(listOf(playlist, "$playlist-piece1", playlist, playlist), asked.map { it.path })
         }
-        assertEquals(listOf("/live.m3u8?token=1", "/piece1.ts", "/live.m3u8?token=1"), asked.map { it.path })
     }
 
     private fun store(limit: Long = LIMIT) = BiteStore(folder, limit, network)
 
     private fun stored(folder: File = this.folder) = folder.walk().filter { it.extension == "exo" }.sumOf { it.length() }
 
-    private fun spec(path: String, flags: Int = FILE) = DataSpec.Builder().setUri(Uri.parse(server.url(path).toString()))
-        .setFlags(flags).build()
+    private fun spec(path: String, flags: Int = FILE) = DataSpec.Builder().setUri(uri(path)).setFlags(flags).build()
+
+    private fun uri(path: String) = Uri.parse(server.url(path).toString())
 
     private fun BiteStore.play(path: String, upTo: Int = Int.MAX_VALUE, flags: Int = FILE) =
         createDataSource().readAll(spec(path, flags), upTo)
