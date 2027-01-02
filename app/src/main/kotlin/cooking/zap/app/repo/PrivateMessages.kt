@@ -83,29 +83,77 @@ internal class PrivateMessages(
         val copies = people.map { (person, relays) -> MessageCopy(person, copyFor(person), relays) }
         val own = copyFor(me)
 
-        val key = DmRepository.conversationKey(people.keys.toList() + me)
-        val message = DmMessage(
+        val message = WaitingMessage(
             id = "${own.id}:$createdAt",
-            senderPubkey = me,
-            content = content,
-            createdAt = createdAt,
-            giftWrapId = own.id,
-            rumorId = Nip17.computeRumorId(Nip17.buildRumor(me, content, first, tags, kind, createdAt)),
-            replyToId = replyToId,
-            participants = people.keys.toList(),
-            emojiMap = emojiMap,
-            encryptedFileMetadata = file,
+            copies = copies,
+            retryUntil = sends.retryUntil(),
+            chat = WaitingMessage.Chat(
+                own = own,
+                content = content,
+                createdAt = createdAt,
+                rumorId = Nip17.computeRumorId(Nip17.buildRumor(me, content, first, tags, kind, createdAt)),
+                replyToId = replyToId,
+                emojiMap = emojiMap,
+                file = file,
+            ),
         )
         return messages.ifStill(me, session) {
-            messages.addMessage(message, key, unsent = true)
-            // So the pool knows who may ask for a login.
-            people.values.flatten().forEach(pool::markDmDeliveryTarget)
-            pool.messageSends.send(message.id, copies, relaysNow = { person ->
-                messageRelaysOf(person, pool, messages, lists).onEach(pool::markDmDeliveryTarget)
-            }) { url, isFirst ->
-                messages.markSent(key, message.id, url)
-                if (isFirst) pool.sendOwnCopy(ClientMessage.event(own))
+            show(me, message, message.chat!!)
+            sends.kept?.add(me, message)
+            sends.send(message.id, copies, message.retryUntil, ::relaysOf, whenAccepted(me, message, message.chat))
+        }
+    }
+
+    /** Shows what still waited for [me] when the app was closed, as not sent. */
+    suspend fun restore(me: String) {
+        val kept = sends.kept ?: return
+        kept.ready(me)
+        val session = messages.session
+        // Messages that someone has are among the saved ones.
+        messages.awaitSaved()
+        messages.ifStill(me, session) {
+            for (message in kept.of(me)) {
+                val chat = message.chat ?: continue
+                if (sends.isFollowed(message.id) || message.copies.any { MuteRepository.isAppBlocked(it.person) }) continue
+                // Saved, so the one person it was for has it. The app was closed before that was noted.
+                if (message.copies.size == 1 && messages.isSavedMessage(chat.own.id)) {
+                    kept.remove(message.id)
+                    continue
+                }
+                show(me, message, chat)
+                sends.restore(message, ::relaysOf, whenAccepted(me, message, chat))
             }
         }
+    }
+
+    private val sends get() = pool.messageSends
+
+    private suspend fun relaysOf(person: String) =
+        messageRelaysOf(person, pool, messages, lists).onEach(pool::markDmDeliveryTarget)
+
+    private fun chatKey(me: String, message: WaitingMessage) =
+        DmRepository.conversationKey(message.copies.map { it.person } + me)
+
+    private fun show(me: String, message: WaitingMessage, chat: WaitingMessage.Chat) {
+        val shown = DmMessage(
+            id = message.id,
+            senderPubkey = me,
+            content = chat.content,
+            createdAt = chat.createdAt,
+            giftWrapId = chat.own.id,
+            rumorId = chat.rumorId,
+            replyToId = chat.replyToId,
+            participants = message.copies.map { it.person },
+            emojiMap = chat.emojiMap,
+            encryptedFileMetadata = chat.file,
+        )
+        messages.addMessage(shown, chatKey(me, message), unsent = message.reached.isEmpty())
+        // So the pool knows who may ask for a login.
+        message.copies.flatMap { it.relays }.forEach(pool::markDmDeliveryTarget)
+    }
+
+    private fun whenAccepted(me: String, message: WaitingMessage, chat: WaitingMessage.Chat) = { url: String, isFirst: Boolean ->
+        messages.markSent(chatKey(me, message), message.id, url)
+        if (isFirst) pool.sendOwnCopy(ClientMessage.event(chat.own))
     }
 }

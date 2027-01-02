@@ -67,6 +67,8 @@ internal class PhoneStorage {
     @Volatile var isFull = false
     /** How long reading that file takes. */
     @Volatile var readMs = 0L
+    /** And writing it. */
+    @Volatile var writeMs = 0L
     val waitingStore = object : UnsentGroceryStore {
         override fun read(author: String): String? {
             Thread.sleep(readMs)
@@ -74,6 +76,7 @@ internal class PhoneStorage {
         }
         override fun write(author: String, text: String?) {
             check(!isFull) { "full" }
+            Thread.sleep(writeMs)
             if (text == null) waiting.remove(author) else waiting[author] = text
         }
     }

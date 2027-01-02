@@ -27,6 +27,7 @@ object EncryptedMedia {
         val encryptedSha256Hex: String
     )
 
+    @kotlinx.serialization.Serializable
     data class EncryptedFileMetadata(
         val fileUrl: String,
         val mimeType: String,

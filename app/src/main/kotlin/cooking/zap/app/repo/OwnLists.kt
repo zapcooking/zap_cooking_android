@@ -264,6 +264,12 @@ class OwnLists(
         waiting.forget(author)
     }
 
+    /** What the member changed that no relay is known to have, for [signOutMessage]. */
+    suspend fun unsent(author: String): List<WaitingList> {
+        waiting.ready(author)
+        return waiting.of(author).filter { it.byMember }
+    }
+
     private fun key(author: String, kind: Int, name: String) = "$author:$kind:$name"
 
     private fun isCurrent(author: String) = getUserPubkey() == author
@@ -811,6 +817,21 @@ class OwnLists(
             val one = names.size == 1 && first.kind !in PLURAL
             return "Your ${joined(names)} ${if (one) "was" else "were"} changed somewhere else, so the changes you made on this phone " +
                 "weren't saved. If you still want them, please make them again."
+        }
+
+        /** What signing out would delete from the phone. Null when that's nothing. */
+        internal fun signOutMessage(messages: Int, lists: List<WaitingList>): String? {
+            val kinds = lists.map { it.event.kind }
+            val names = listOfNotNull("profile".takeIf { 0 in kinds }) + PLURAL.filterKeys { it in kinds }.values +
+                lists.filter { it.event.kind != 0 && it.event.kind !in PLURAL }.map { "list \"${it.title}\"" }
+            val unsent = if (messages == 1) "1 unsent message" else "$messages unsent messages"
+            return when {
+                messages == 0 && names.isEmpty() -> null
+                names.isEmpty() -> "You have $unsent. Signing out deletes ${if (messages == 1) "it" else "them"} from this phone."
+                messages == 0 -> "You have unsent changes to your ${joined(names)}. Signing out deletes those changes from this phone."
+                else -> "You have $unsent, and unsent changes to your ${joined(names)}. Signing out deletes " +
+                    "${if (messages == 1) "that message and those changes" else "those messages and changes"} from this phone."
+            }
         }
 
         private fun joined(names: List<String>) =

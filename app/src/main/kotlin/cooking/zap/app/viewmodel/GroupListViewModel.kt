@@ -329,7 +329,6 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
                         val replyToId = event.tags.firstOrNull { it.size >= 2 && it[0] == "q" }?.get(1)
                             ?: event.tags.firstOrNull { it.size >= 4 && it[0] == "e" && it[3] == "reply" }?.get(1)
                             ?: event.tags.lastOrNull { it.size >= 2 && it[0] == "e" }?.get(1)
-                        pool.messageSends.cameBack(event.id, relayUrl)
                         repo.addMessage(relayUrl, groupId, GroupMessage(
                             id = event.id,
                             senderPubkey = event.pubkey,
@@ -338,6 +337,8 @@ class GroupListViewModel(app: Application) : AndroidViewModel(app) {
                             replyToId = replyToId,
                             emojiTags = Nip30.parseEmojiTags(event)
                         ))
+                        // After it's in the room, so one that is being shown again right now isn't left as unsent.
+                        pool.messageSends.cameBack(event.id, relayUrl)
                         // Route reply notifications: if this is a reply (q-tag) to one of our
                         // messages, feed it to NotificationRepository so it shows in notifications.
                         val pk = myPubkey

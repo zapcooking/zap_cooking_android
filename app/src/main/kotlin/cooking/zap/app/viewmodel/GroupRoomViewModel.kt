@@ -8,11 +8,11 @@ import cooking.zap.app.nostr.Nip19
 import cooking.zap.app.nostr.Nip29
 import cooking.zap.app.nostr.NostrUriData
 import cooking.zap.app.nostr.NostrSigner
-import cooking.zap.app.relay.MessageCopy
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.GroupMessage
 import cooking.zap.app.repo.GroupRepository
 import cooking.zap.app.repo.GroupRoom
+import cooking.zap.app.repo.RoomMessages
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -223,21 +223,8 @@ class GroupRoomViewModel(app: Application) : AndroidViewModel(app) {
                     content = text,
                     tags = tags
                 )
-                val (room, id) = relayUrl to groupId
                 val repo = groupRepo ?: return@launch
-                // Not when the member changed accounts while it was signed.
-                repo.ifListOf(event.pubkey) {
-                    repo.addMessage(room, id, GroupMessage(
-                        id = event.id,
-                        senderPubkey = event.pubkey,
-                        content = event.content,
-                        createdAt = event.created_at,
-                        replyToId = replyId
-                    ), unsent = true)
-                    relayPool.messageSends.send(event.id, listOf(MessageCopy(id, event, listOf(room)))) { _, _ ->
-                        repo.markSent(room, id, event.id)
-                    }
-                }
+                RoomMessages(relayPool, repo).send(relayUrl, groupId, event, replyId)
                 _messageText.value = ""
                 _replyTarget.value = null
             } catch (e: Exception) {

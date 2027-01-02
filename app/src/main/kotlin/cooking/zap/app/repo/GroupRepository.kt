@@ -256,9 +256,13 @@ class GroupRepository(private val context: Context, pubkeyHex: String? = null) {
         dropRoom(relayUrl, groupId)
     }
 
+    /** Messages of the member's own were removed with their room, so they aren't sent any more either. */
+    @Volatile var onOwnRemoved: (ids: List<String>) -> Unit = {}
+
     private fun dropRoom(relayUrl: String, groupId: String) {
         val key = roomKey(relayUrl, groupId)
-        synchronized(roomsLock) { rooms.remove(key) }
+        val room = synchronized(roomsLock) { rooms.remove(key) }
+        onOwnRemoved(room?.messages.orEmpty().filter { it.senderPubkey == ownerPubkey }.map { it.id })
         prefs.edit().remove("local_name_$key").apply()
         persistRooms()
         ownerPubkey?.let { persistence?.deleteRoom(it, relayUrl, groupId) }
@@ -350,7 +354,12 @@ class GroupRepository(private val context: Context, pubkeyHex: String? = null) {
         // Update unread state for notified groups
         if (key in _notifiedGroups.value) {
             val lastSeen = lastSeenMessageIds[key]
-            if (lastSeen == null || lastSeen != message.id) {
+            if (unsent) {
+                // One that is shown again after a restart can be the last one that was seen.
+                if (lastSeen == message.id && rooms[key]?.messages?.lastOrNull()?.id == lastSeen) {
+                    _unreadGroups.value = _unreadGroups.value - key
+                }
+            } else if (lastSeen == null || lastSeen != message.id) {
                 _unreadGroups.value = _unreadGroups.value + key
             }
         }

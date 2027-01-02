@@ -29,6 +29,7 @@ import cooking.zap.app.repo.BookmarkRepository
 import cooking.zap.app.repo.BookmarkSetRepository
 import cooking.zap.app.repo.ContactRepository
 import cooking.zap.app.repo.DmRepository
+import cooking.zap.app.repo.EncryptedUnsentGroceryStore
 import cooking.zap.app.repo.GroupRepository
 import cooking.zap.app.db.EventPersistence
 import cooking.zap.app.db.WispObjectBox
@@ -44,9 +45,11 @@ import cooking.zap.app.repo.DeletedEventsRepository
 import cooking.zap.app.repo.LiveStreamRepository
 import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.NotificationRepository
+import cooking.zap.app.repo.OwnLists
 import cooking.zap.app.repo.OwnLists.Draft
 import cooking.zap.app.repo.PhoneRecipeFeedStore
 import cooking.zap.app.repo.PinRepository
+import cooking.zap.app.repo.PrivateMessages
 import cooking.zap.app.repo.PrivatePostAccounts
 import cooking.zap.app.repo.ProfileRepository
 import cooking.zap.app.repo.NwcRepository
@@ -64,8 +67,11 @@ import cooking.zap.app.repo.RelayInfoRepository
 import cooking.zap.app.repo.TranslationRepository
 import cooking.zap.app.repo.RelayListRepository
 import cooking.zap.app.repo.RelaySetRepository
+import cooking.zap.app.repo.RoomMessages
+import cooking.zap.app.repo.WaitingMessages
 import cooking.zap.app.repo.ZapSender
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Nip51
 import cooking.zap.app.nostr.Nip53
@@ -807,10 +813,34 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     fun markLoadingComplete() = feedSub.markLoadingComplete()
 
     // -- Startup delegates --
+    init {
+        relayPool.messageSends.kept = WaitingMessages(
+            EncryptedUnsentGroceryStore(getApplication<Application>(), file = "wisp_unsent_messages"),
+        )
+        dmRepo.onOwnRemoved = { ids -> ids.forEach(relayPool.messageSends::forget) }
+        groupRepo.onOwnRemoved = { ids -> ids.forEach(relayPool.messageSends::forget) }
+    }
+
+    /** Shows the messages that still waited when the app was closed or another account came in. */
+    private var restoringMessages: Job? = null
+
     fun initRelays() {
         interfacePrefs.reload(getUserPubkey())
         startup.initRelays()
+        val me = getUserPubkey() ?: return
+        restoringMessages = viewModelScope.launch(processingDispatcher) {
+            launch { RoomMessages(relayPool, groupRepo).restore(me) }
+            launch { PrivateMessages(relayPool, dmRepo, relayListRepo).restore(me) }
+        }
     }
+
+    /** What signing out would delete from this phone, for the member. Null when that's nothing. */
+    suspend fun signOutWarning(): String? {
+        val me = getUserPubkey() ?: return null
+        restoringMessages?.join()
+        return OwnLists.signOutMessage(relayPool.messageSends.unsent, ownLists.unsent(me))
+    }
+
     fun resetForAccountSwitch() {
         relayPool.clearLoginAnswers()
         startup.resetForAccountSwitch()

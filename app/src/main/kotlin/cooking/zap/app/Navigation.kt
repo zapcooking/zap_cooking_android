@@ -1207,6 +1207,7 @@ fun WispNavHost(
                     removedPubkey?.let {
                         composeViewModel.keptPosts.forget(it)
                         feedViewModel.ownLists.forget(it)
+                        feedViewModel.relayPool.messageSends.kept?.forget(it)
                     }
                     if (hasRemaining) {
                         // logOut() already switched to the first remaining account
@@ -1228,6 +1229,7 @@ fun WispNavHost(
                         }
                     }
                 },
+                unsentWarning = { feedViewModel.signOutWarning() },
                 hasEmbeddedWallet = drawerHasEmbeddedWallet,
                 userStatus = drawerStatusVersion.let {
                     drawerPubkey?.let { pk -> feedViewModel.eventRepo.getUserStatus(pk) }

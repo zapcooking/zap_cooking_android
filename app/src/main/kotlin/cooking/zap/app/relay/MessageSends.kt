@@ -2,6 +2,8 @@ package cooking.zap.app.relay
 
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.repo.WaitingMessage
+import cooking.zap.app.repo.WaitingMessages
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -13,10 +15,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 /** The signed copy of a message for one person. A chat room has one copy, for the room. */
+@Serializable
 class MessageCopy(val person: String, val event: NostrEvent, val relays: List<String>) {
-    internal val message = ClientMessage.event(event)
+    @Transient internal val message = ClientMessage.event(event)
 }
 
 /** What the chat says under a message. A message without one needs no words: it was sent a moment ago, or accepted. */
@@ -41,7 +46,8 @@ sealed interface MessageState {
  * still wait for a connection. From then on it only goes out when the member asks for it, as
  * the same signed event, so nobody gets it twice. A yes that comes late still counts.
  *
- * In memory only, for the account in use: [clear] it with the account.
+ * Only for the account in use: [clear] it with the account. What is in [kept] is shown again with
+ * [restore], as not sent.
  */
 class MessageSends internal constructor(
     private val pool: RelayPool,
@@ -54,6 +60,17 @@ class MessageSends internal constructor(
     private val _states = MutableStateFlow<Map<String, MessageState>>(emptyMap())
     /** By the id given to [send]. */
     val states: StateFlow<Map<String, MessageState>> = _states
+
+    /** Keeps messages on the phone until they arrive. The sender adds one here first, and it goes out once it's written. */
+    @Volatile var kept: WaitingMessages? = null
+
+    /** How many messages that the chat shows haven't reached everyone. */
+    val unsent: Int get() = synchronized(lock) { messages.values.count { it.shown } }
+
+    /** Until when a message that is sent now can be sent again. */
+    fun retryUntil() = now() + retryForMs
+
+    fun isFollowed(id: String) = synchronized(lock) { id in messages }
 
     private class Message(
         val id: String,
@@ -87,29 +104,43 @@ class MessageSends internal constructor(
     /**
      * Sends [copies] and says under [id] how it goes.
      *
+     * @param retryUntil see [retryUntil].
      * @param relaysNow looks up a person's relays once more before another try.
      * @param onAccepted for each yes, with [first] for the first one of all. It mustn't wait for anything.
      */
     fun send(
         id: String,
         copies: List<MessageCopy>,
+        retryUntil: Long = retryUntil(),
         relaysNow: (suspend (String) -> List<String>)? = null,
         onAccepted: (url: String, first: Boolean) -> Unit = { _, _ -> },
     ) = synchronized(lock) {
-        val message = follow(id, copies, shown = true, relaysNow, onAccepted)
+        val message = follow(id, copies, shown = true, retryUntil, relaysNow, onAccepted)
         attempt(message, again = false)
+    }
+
+    /** One that waited in [kept] when the app was closed. It's only sent when the member asks for it. */
+    fun restore(
+        waiting: WaitingMessage,
+        relaysNow: (suspend (String) -> List<String>)? = null,
+        onAccepted: (url: String, first: Boolean) -> Unit,
+    ) = synchronized(lock) {
+        val message = follow(waiting.id, waiting.copies, shown = true, waiting.retryUntil, relaysNow, onAccepted)
+        message.accepted += waiting.reached
+        message.ended = true
+        show(message)
     }
 
     /** Like [send] for something that its caller sends, and says something about, by itself. */
     fun follow(id: String, copy: MessageCopy, onAccepted: (url: String, first: Boolean) -> Unit) = synchronized(lock) {
-        val message = follow(id, listOf(copy), shown = false, null, onAccepted)
+        val message = follow(id, listOf(copy), shown = false, retryUntil(), null, onAccepted)
         message.job = scope.launch { endAfterWait(message) }
     }
 
     private fun follow(
-        id: String, copies: List<MessageCopy>, shown: Boolean,
+        id: String, copies: List<MessageCopy>, shown: Boolean, retryUntil: Long,
         relaysNow: (suspend (String) -> List<String>)?, onAccepted: (String, Boolean) -> Unit,
-    ) = Message(id, copies, shown, now() + retryForMs, relaysNow, onAccepted).also { message ->
+    ) = Message(id, copies, shown, retryUntil, relaysNow, onAccepted).also { message ->
         messages[id] = message
         copies.forEach { byEvent[it.event.id] = message }
     }
@@ -125,6 +156,8 @@ class MessageSends internal constructor(
         val message = messages[id] ?: return@synchronized
         takeBack(message)
         drop(message)
+        kept?.remove(id)
+        Unit
     }
 
     /** A relay sent us this event, so it has it. */
@@ -153,6 +186,7 @@ class MessageSends internal constructor(
                 delay(slowMs)
                 synchronized(lock) { if (!message.ended) { message.slow = true; show(message) } }
             }
+            if (!again) kept?.written(message.id)
             val relaysNow = message.relaysNow
             if (again && relaysNow != null) {
                 // Side by side: one lookup takes some seconds, and a group can be large.
@@ -225,6 +259,7 @@ class MessageSends internal constructor(
         else if (!message.ended) endIfHopeless(message)
         show(message)
         message.onAccepted(url, first)
+        if (message.missing.isEmpty()) kept?.remove(message.id) else kept?.reached(message.id, copy.person)
     }
 
     private fun endIfHopeless(message: Message) {

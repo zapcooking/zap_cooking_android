@@ -264,7 +264,7 @@ class DmRepository(
                 return
             }
             seenGiftWraps.put(msg.giftWrapId, msg.id)
-            if (msg.createdAt > lastReadDmTimestamp) {
+            if (msg.createdAt > lastReadDmTimestamp && !unsent) {
                 _hasUnreadDms.value = true
             }
 
@@ -532,7 +532,11 @@ class DmRepository(
 
     fun getCachedDmRelays(pubkey: String): List<String>? = dmRelayCache.get(pubkey)
 
+    /** Messages of the member's own were removed with their conversation, so they aren't sent any more either. */
+    @Volatile var onOwnRemoved: (ids: List<String>) -> Unit = {}
+
     fun purgeUser(pubkey: String) {
+        val own = ArrayList<String>()
         synchronized(lock) {
             // Remove all conversations that include this pubkey
             val keysToRemove = conversations.keys.filter { key -> key.split(",").contains(pubkey) }
@@ -540,11 +544,14 @@ class DmRepository(
                 conversations.remove(convKey)?.forEach { msg ->
                     seenGiftWraps.remove(msg.giftWrapId)
                     if (msg.rumorId.isNotEmpty()) rumorIdIndex.remove(msg.rumorId)
+                    if (msg.senderPubkey == myPubkey) own += msg.id
                 }
                 conversationParticipants.remove(convKey)
             }
             conversationKeyCache.remove(pubkey)
         }
+        // Before they're deleted: an answer that comes now would save one again.
+        onOwnRemoved(own)
         myPubkey?.let { persistence?.deleteConversationsWithPubkey(it, pubkey) }
         updateConversationList()
     }
