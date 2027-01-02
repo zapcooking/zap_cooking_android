@@ -23,6 +23,7 @@ import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.Nip10
+import cooking.zap.app.nostr.Nip13
 import cooking.zap.app.nostr.Nip22
 import cooking.zap.app.nostr.Nip30
 import cooking.zap.app.nostr.Nip89
@@ -2002,9 +2003,16 @@ class ComposeViewModel internal constructor(
         val recipeComment = recipeComments && replyTo != null && eventKind == Nip22.KIND_COMMENT &&
             isUnderRecipe(replyTo, tags) { kind, author, dTag -> eventRepo?.findAddressableEvent(kind, author, dTag) }
 
+        // The same post again, when a relay may have it already. Not one the member deleted since. Nor
+        // one with less proof of work than they want now: a relay may have turned it down for that.
+        fun canGoAgain(event: NostrEvent) = keptPosts.canGoAgain(event) &&
+            deletedEventsRepo?.isDeleted(event) != true &&
+            (!inputs.powEnabled || (Nip13.getCommittedDifficulty(event) ?: -1) >= (powPrefs?.getNoteDifficulty() ?: 0))
+        val again = owner.progress.again?.takeIf { it.kind == eventKind && canGoAgain(it) }
+
         // Hand off to PowManager for background mining if PoW enabled. Not a recipe comment: the
         // composer stays open until a relay has it, so it's mined here, below.
-        if (inputs.powEnabled && powManager != null && !recipeComment) {
+        if (inputs.powEnabled && powManager != null && !recipeComment && again == null) {
             powManager.submitNote(
                 signer = signer,
                 content = finalContent,
@@ -2026,7 +2034,8 @@ class ComposeViewModel internal constructor(
             return -1
         }
 
-        val unsent = unsentComment?.takeIf { recipeComment && it.isSame(signer.pubkeyHex, finalContent, tags) }?.event
+        val unsent = again ?: unsentComment
+            ?.takeIf { recipeComment && it.isSame(signer.pubkeyHex, finalContent, tags) && canGoAgain(it.event) }?.event
         val event = when {
             unsent != null -> unsent
             recipeComment && inputs.powEnabled && powManager != null ->
