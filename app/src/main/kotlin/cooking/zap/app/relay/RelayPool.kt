@@ -937,13 +937,9 @@ class RelayPool {
         }
     }
 
-    /**
-     * Send [message] to [url] now or not at all, and never again. False when it wasn't sent.
-     *
-     * @param on only on this connection, see [connectionTo].
-     */
-    fun sendOnce(url: String, message: String, on: Any? = null): Boolean =
-        url !in blockedUrls && relayIndex[url]?.sendOnce(message, on) == true
+    /** Send [message] to [url] now or not at all, and never again. False when it wasn't sent. */
+    fun sendOnce(url: String, message: String): Boolean =
+        url !in blockedUrls && relayIndex[url]?.sendOnce(message) == true
 
     /** Follow [message], which is about to be sent: a relay without a connection keeps it for later. */
     fun followQueued(message: String): QueuedEvent = Queued(message).also { queuedEvents[message] = it }
@@ -1682,6 +1678,10 @@ class RelayPool {
 
     /** The open connection to [url], to tell whether it's still the same one later. */
     fun connectionTo(url: String): Any? = relayIndex[url]?.connection
+
+    /** Like [sendOnce], but only on [connection], from [connectionTo], and never on the one after it. */
+    fun sendOn(connection: Any, url: String, message: String): Boolean =
+        url !in blockedUrls && relayIndex[url]?.sendOnce(message, on = connection) == true
 
     /**
      * Ensure the ephemeral read relay at [url] exists and its socket is open,

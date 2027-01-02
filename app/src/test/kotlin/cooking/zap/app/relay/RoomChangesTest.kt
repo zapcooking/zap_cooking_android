@@ -249,10 +249,10 @@ class RoomChangesTest {
         until("connection") { pool.connectionTo(url) != null }
         val first = pool.connectionTo(url)!!
         val question = """["REQ","mine",{"kinds":[39000]}]"""
-        assertTrue(pool.sendOnce(url, question, on = first))
+        assertTrue(pool.sendOn(first, url, question))
         pool.forceReconnectAll()
         until("new connection") { pool.connectionTo(url).let { it != null && it !== first } }
-        assertFalse(pool.sendOnce(url, question, on = first))
+        assertFalse(pool.sendOn(first, url, question))
         assertTrue(pool.sendOnce(url, question))
     }
 

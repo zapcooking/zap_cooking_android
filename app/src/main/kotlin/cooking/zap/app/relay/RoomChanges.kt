@@ -217,7 +217,7 @@ class RoomChanges(
         val id = "grp-ask-${asked.incrementAndGet()}"
         val answers = pool.watchSubscription(id)
         try {
-            if (!pool.sendOnce(relayUrl, ClientMessage.req(id, filters), on = connection)) return null
+            if (!pool.sendOn(connection, relayUrl, ClientMessage.req(id, filters))) return null
             return withTimeoutOrNull(askMs) {
                 val events = ArrayList<NostrEvent>()
                 var said: Said? = null
