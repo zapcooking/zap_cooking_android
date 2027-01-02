@@ -464,7 +464,14 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
             asideFile = keyRepo::setAsideFile,
             oldRooms = cooking.zap.app.repo.oldRooms(groupRepo, keyRepo),
             onSigned = { eventRepo.cacheEvent(it) },
-        )
+            waiting = cooking.zap.app.repo.WaitingLists(
+                cooking.zap.app.repo.EncryptedUnsentGroceryStore(getApplication<Application>(), file = "wisp_unsent_lists"),
+            ),
+            onDropped = {
+                eventRepo.eventPersistence?.removeEvent(it)
+                eventRepo.removeEvent(it)
+            },
+        ).also { it.watch(viewModelScope) }
     }
 
     init {
