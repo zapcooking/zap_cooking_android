@@ -438,6 +438,19 @@ class WaitingListsTest {
         relays.all = Mode.SILENT
         relays.pool.connectNow()
         until("sent") { hostsWith(event) == defaults }
+
+        // Nor for the next try, after they refused it.
+        goOffline()
+        relays.takes = { _, _ -> false }
+        relays.all = Mode.SILENT
+        relays.pool.connectNow()
+        until("refused") { defaults.all { times(event, it) >= 2 } }
+        delay(500)
+        goOffline()
+        relays.published.clear()
+        relays.all = Mode.SILENT
+        relays.pool.connectNow()
+        until("sent again") { hostsWith(event) == defaults }
     }
 
     @Test fun `it waits while another account is in use`() = runBlocking {

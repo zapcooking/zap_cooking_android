@@ -927,7 +927,7 @@ class RelayPool {
         override fun withdraw(): Boolean {
             relays.forEach { it.withdraw(message) }
             if (out) return false
-            forget(message)
+            relayIndex.values.forEach { it.forget(message) }
             return true
         }
 
@@ -945,8 +945,8 @@ class RelayPool {
     /** Relays that held [message] back can have it now. */
     fun sendHeld(message: String) = relayIndex.values.forEach { it.sendHeld(message) }
 
-    /** No relay is given [message] any more. */
-    fun forget(message: String) = relayIndex.values.forEach { it.forget(message) }
+    /** Don't send [message] any more, from any relay's queue or after a lost connection. */
+    fun takeBack(message: String) = relayIndex.values.forEach { it.forget(message) }
 
     /** Send [message] to [url] now or not at all, and never again. False when it wasn't sent. */
     fun sendOnce(url: String, message: String): Boolean =

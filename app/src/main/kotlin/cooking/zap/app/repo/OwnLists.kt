@@ -392,7 +392,7 @@ class OwnLists(
                 byMember = byMember || before?.byMember == true,
             )
             // Nobody checks that one once this one waits.
-            if (before != null) relayPool.forget(ClientMessage.event(before.event))
+            if (before != null) relayPool.takeBack(ClientMessage.event(before.event))
             // Before it's sent, as the app may be closed right after that.
             waiting.keep(list)
             draft.saved?.invoke(event) ?: record.use(event, true)
@@ -512,7 +512,7 @@ class OwnLists(
             if (newest?.id == event.id) confirmed(event.id) else send(list)
             return
         }
-        relayPool.forget(ClientMessage.event(event))
+        relayPool.takeBack(ClientMessage.event(event))
         for (id in list.earlier + event.id) onDropped(id)
         if (newest == null) {
             deletedAt.merge(key(author, kind, name), deleted, ::maxOf)
