@@ -65,8 +65,13 @@ internal class PhoneStorage {
     val waiting = ConcurrentHashMap<String, String>()
     /** The phone can't write that file. */
     @Volatile var isFull = false
+    /** How long reading that file takes. */
+    @Volatile var readMs = 0L
     val waitingStore = object : UnsentGroceryStore {
-        override fun read(author: String) = waiting[author]
+        override fun read(author: String): String? {
+            Thread.sleep(readMs)
+            return waiting[author]
+        }
         override fun write(author: String, text: String?) {
             check(!isFull) { "full" }
             if (text == null) waiting.remove(author) else waiting[author] = text

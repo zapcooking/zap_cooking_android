@@ -294,10 +294,12 @@ class OwnLists(
     }
 
     /** The member deleted a named list. What relays still have of it isn't used again. */
-    fun deleted(event: NostrEvent, kind: Int, name: String) = deleted(event.pubkey, kind, name, event.created_at)
+    suspend fun deleted(event: NostrEvent, kind: Int, name: String) = deleted(event.pubkey, kind, name, event.created_at)
 
-    fun deleted(author: String, kind: Int, name: String, at: Long) {
+    suspend fun deleted(author: String, kind: Int, name: String, at: Long) {
         deletedAt.merge(key(author, kind, name), at, ::maxOf)
+        // A change from before the app was closed would come back with what's still being read.
+        waiting.ready(author)
         waiting.deleted(author, kind, name, at)
     }
 

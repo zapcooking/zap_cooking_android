@@ -559,6 +559,24 @@ class WaitingListsTest {
         assertNull(opened.own.replacedNotice.value)
     }
 
+    @Test fun `a list deleted here right after the app was opened doesn't come back`() = runBlocking {
+        for (relaysHaveIt in listOf(false, true)) {
+            val (phone, _) = offlineSinceMonday(friends)
+            phone.change(friends, 1, 2, 3)
+            phone.storage.readMs = 500
+            val opened = phone.restarted(online = false)
+            opened.crud.deleteList("friends")
+            until("deleted") { opened.lists.getList(opened.pubkey, "friends") == null && opened.waitingEvents().isEmpty() }
+            if (relaysHaveIt) have(phone.me.signEvent(5, "", Nip09.buildAddressableDeletionTags(30000, phone.pubkey, "friends"), now))
+            backOnline()
+            opened.own.sendWaiting()
+            assertNothingSent(friends)
+            assertEquals("$relaysHaveIt", emptySet<String>(), friends.shown(opened))
+            assertNull("$relaysHaveIt", opened.own.replacedNotice.value)
+            opened.close()
+        }
+    }
+
     @Test fun `nothing is said about what the app did by itself, or when both are the same`() = runBlocking {
         val (phone, _) = offlineSinceMonday(follows)
         phone.change(follows, 1, 3, automatic = true)
