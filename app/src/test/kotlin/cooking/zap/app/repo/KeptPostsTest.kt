@@ -35,7 +35,7 @@ class KeptPostsTest {
     private val bob = "b".repeat(64)
     private var events = 0
 
-    private fun TestScope.app(show: String? = ann) = KeptPosts(phone, backgroundScope, 10_000, StandardTestDispatcher(testScheduler)).also { it.show(show); runCurrent() }
+    private fun TestScope.app(show: String? = ann) = KeptPosts(phone, backgroundScope, 10_000, disk = StandardTestDispatcher(testScheduler)).also { it.show(show); runCurrent() }
     private fun event(text: String = "") = NostrEvent.createUnsigned(ann, 1, text, emptyList(), 1_800_000_000L + events++)
 
     @Test fun `a post is told about when no relay answers, until it is dismissed`() = runTest {
@@ -156,6 +156,86 @@ class KeptPostsTest {
         assertNull("only one was kept", posts.forComposer(ann, null, null))
     }
 
+    /** Publishes [post] in place of the one the composer has, and no relay says it has it. */
+    private suspend fun TestScope.unanswered(posts: KeptPosts, post: KeptPost, event: NostrEvent, replaces: String? = null) {
+        posts.keep(ann, post, replaces).run { sending(event); sent() }
+        advanceTimeBy(11_000)
+    }
+
+    @Test fun `the same words in the same place are the same post again`() = runTest {
+        val (asked, other) = event("What did you cook?") to event("And you?")
+        val hinted = asked.copy(tags = emptyList()).toJson().replace(",", ", ")
+        val post = KeptPost(text = "Soup", replyTo = asked.toJson(), replyRelayHint = "wss://a.example.com", draftId = "1")
+        val sent = event("Soup")
+        for ((change, same) in listOf<Pair<KeptPost.() -> KeptPost, Boolean>>(
+            Pair({ this }, true),
+            Pair({ copy(replyTo = hinted, replyRelayHint = "", rootRelayHint = "wss://b.example.com", rootAuthor = bob, draftId = "2") }, true),
+            Pair({ copy(text = "Soup!") }, false),
+            Pair({ copy(replyTo = other.toJson()) }, false),
+            Pair({ copy(replyTo = null) }, false),
+            Pair({ copy(quoteTo = other.toJson()) }, false),
+            Pair({ copy(media = "https://example.com/soup.jpg") }, false),
+            Pair({ copy(mentions = listOf("0,4,$bob")) }, false),
+            Pair({ copy(explicit = true) }, false),
+            Pair({ copy(privateReply = true) }, false),
+            Pair({ copy(poll = true, pollOptions = listOf("Leek", "Pea")) }, false),
+        )) {
+            phone.files.clear()
+            unanswered(app(), post, sent)
+            // Also after the app was closed.
+            val posts = app()
+            val kept = posts.notice.value!!
+            val again = posts.keep(ann, post.change().copy(id = "again"), replaces = kept.id).again
+            assertEquals(post.change().toString(), sent.id.takeIf { same }, again?.id)
+        }
+    }
+
+    @Test fun `a post that no relay can have is signed anew`() = runTest {
+        val posts = app()
+        val first = posts.keep(ann, KeptPost(id = "1", text = "Soup"))
+        first.sending(event("Soup"))
+        first.notSent()
+        assertNull(posts.keep(ann, KeptPost(id = "2", text = "Soup"), replaces = "1").again)
+        assertNull("another post's words", posts.keep(ann, KeptPost(id = "3", text = "Soup")).again)
+    }
+
+    @Test fun `it's still the same post after a try that failed, or a change that was undone`() = runTest {
+        val posts = app()
+        val sent = event("Soup")
+        unanswered(posts, KeptPost(id = "1", text = "Soup"), sent)
+        val second = posts.keep(ann, KeptPost(id = "2", text = "Soup"), replaces = "1")
+        second.sending(second.again!!)
+        second.notSent()
+        // Changed words that no relay got.
+        val third = posts.keep(ann, KeptPost(id = "3", text = "Soup with dill"), replaces = "2")
+        assertNull(third.again)
+        third.sending(event("Soup with dill"))
+        third.notSent()
+        // Changed, and left.
+        posts.takeBack(ann, "3") { KeptPost(text = "Stew") }
+        posts.takeBack(ann, "3") { KeptPost(text = "Soup") }
+        assertEquals(sent.id, posts.keep(ann, KeptPost(id = "4", text = "Soup"), replaces = "3").again?.id)
+    }
+
+    @Test fun `after a day it's a new post`() = runTest {
+        var hours = 0
+        val posts = KeptPosts(
+            phone, backgroundScope, 10_000, now = { 1_800_000_000_000 + hours * 3_600_000L }, disk = StandardTestDispatcher(testScheduler),
+        ).also { it.show(ann); runCurrent() }
+        unanswered(posts, KeptPost(id = "1", text = "Soup"), event("Soup"))
+        hours = 23
+        assertNotNull(posts.keep(ann, KeptPost(id = "2", text = "Soup"), replaces = "1").again)
+        hours = 25
+        assertNull(posts.keep(ann, KeptPost(id = "3", text = "Soup"), replaces = "2").again)
+    }
+
+    @Test fun `a private reply isn't sent again as it was wrapped before`() = runTest {
+        val posts = app()
+        unanswered(posts, KeptPost(id = "1", text = "Soup", privateReply = true), event().copy(kind = 1059))
+        assertEquals(State.NOT_CONFIRMED, posts.notice.value?.state)
+        assertNull(posts.keep(ann, KeptPost(id = "2", text = "Soup", privateReply = true), replaces = "1").again)
+    }
+
     @Test fun `text changed since isn't removed by an answer about the old text`() = runTest {
         for (changed in listOf(false, true)) {
             phone.files.clear()
@@ -261,7 +341,7 @@ class KeptPostsTest {
 
     @Test fun `a post published before the file was read doesn't replace what was in it`() = runTest {
         app().keep(ann, KeptPost(text = "Old")).kept()
-        val posts = KeptPosts(phone, backgroundScope, 10_000, StandardTestDispatcher(testScheduler))
+        val posts = KeptPosts(phone, backgroundScope, 10_000, disk = StandardTestDispatcher(testScheduler))
         val new = posts.keep(ann, KeptPost(text = "New"))
         new.kept()
         new.notSent()
@@ -274,7 +354,7 @@ class KeptPostsTest {
 
     @Test fun `an account removed while its file is read stays removed`() = runTest {
         app().keep(ann, KeptPost(text = "Old")).kept()
-        val posts = KeptPosts(phone, backgroundScope, 10_000, StandardTestDispatcher(testScheduler))
+        val posts = KeptPosts(phone, backgroundScope, 10_000, disk = StandardTestDispatcher(testScheduler))
         posts.show(ann)
         posts.forget(ann)
         runCurrent()

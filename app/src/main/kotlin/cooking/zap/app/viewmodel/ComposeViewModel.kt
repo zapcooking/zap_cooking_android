@@ -2002,9 +2002,15 @@ class ComposeViewModel internal constructor(
         val recipeComment = recipeComments && replyTo != null && eventKind == Nip22.KIND_COMMENT &&
             isUnderRecipe(replyTo, tags) { kind, author, dTag -> eventRepo?.findAddressableEvent(kind, author, dTag) }
 
+        // The same post again, when a relay may have it already. Not without proof of work when the
+        // member wants that now: a relay may have turned it down for that.
+        val again = owner.progress.again?.takeIf {
+            it.kind == eventKind && (!inputs.powEnabled || it.tags.any { tag -> tag.firstOrNull() == "nonce" })
+        }
+
         // Hand off to PowManager for background mining if PoW enabled. Not a recipe comment: the
         // composer stays open until a relay has it, so it's mined here, below.
-        if (inputs.powEnabled && powManager != null && !recipeComment) {
+        if (inputs.powEnabled && powManager != null && !recipeComment && again == null) {
             powManager.submitNote(
                 signer = signer,
                 content = finalContent,
@@ -2026,7 +2032,7 @@ class ComposeViewModel internal constructor(
             return -1
         }
 
-        val unsent = unsentComment?.takeIf { recipeComment && it.isSame(signer.pubkeyHex, finalContent, tags) }?.event
+        val unsent = again ?: unsentComment?.takeIf { recipeComment && it.isSame(signer.pubkeyHex, finalContent, tags) }?.event
         val event = when {
             unsent != null -> unsent
             recipeComment && inputs.powEnabled && powManager != null ->

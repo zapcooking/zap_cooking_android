@@ -386,6 +386,56 @@ class KeepPostTextTest {
         assertEquals(2, posts().size)
     }
 
+    @Test fun `posting the same again after a lost answer can't publish it twice`() = runBlocking {
+        val cook = Keys.generate().let { LocalSigner(it.privkey, it.pubkey) }
+        val dish = cook.signEvent(1, "What did you cook?")
+        for (pow in listOf(true, false)) for (answer in listOf(null, dish)) {
+            val name = "$pow ${answer != null}"
+            relays.published.clear()
+            signer.asked.clear()
+            relays.takes = { _, _ -> null }
+            val app = app(confirmMs = 500)
+            app.open(replyTo = answer)
+            app.type("Leek soup, $name #soup")
+            app.publish(replyTo = answer, pow = pow)
+            assertEquals(name, KeptPost.State.NOT_CONFIRMED, app.awaitNotice().state)
+            val first = posts().single()
+            app.close()
+
+            // The member opens the app later, and posts it again. Now a relay answers.
+            relays.takes = { _, _ -> true }
+            val again = app()
+            delay(1_100) // signed now, it would be another event
+            assertEquals(name, "Leek soup, $name #soup", again.open(replyTo = answer)?.text)
+            again.publish(replyTo = answer, pow = pow)
+            until("$name: nothing kept") { store.files.isEmpty() }
+            assertEquals(name, listOf(first.id), posts().map { it.id })
+            assertTrue("$name: sent again", relays.published.count { it.second.id == first.id } > RelayConfig.DEFAULTS.size)
+            assertEquals("$name: signed once", listOf(1), signer.asked.toList())
+            until("$name: the composer is free") { !again.vm.publishing.value }
+            again.close()
+        }
+    }
+
+    @Test fun `another text, or proof of work after all, is another post`() = runBlocking {
+        relays.takes = { _, _ -> null }
+        val app = app(confirmMs = 500)
+        app.type("Leek soup")
+        app.publish(pow = false)
+        app.awaitNotice()
+        app.open()
+        app.type("Leek soup with dill")
+        app.publish(pow = false)
+        until("the new text") { posts().size == 2 }
+        app.awaitNotice()
+        app.open()
+        // A relay may have turned it down for that.
+        app.publish(pow = true)
+        until("the mined one") { posts().size == 3 }
+        assertEquals(listOf("Leek soup", "Leek soup with dill", "Leek soup with dill"), posts().map { it.content })
+        assertEquals(listOf(false, false, true), posts().map { post -> post.tags.any { it[0] == "nonce" } })
+    }
+
     @Test fun `a relay that says no doesn't count`() = runBlocking {
         relays.takes = { _, _ -> false }
         val app = app(confirmMs = 500)

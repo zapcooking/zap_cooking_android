@@ -19,6 +19,11 @@ import java.util.concurrent.ConcurrentHashMap
 
 /** How far one try to publish a post got. */
 interface PostProgress {
+    /**
+     * The same post as it was signed for an earlier try, when a relay may have it. Sending this one
+     * can't publish it twice.
+     */
+    val again: NostrEvent? get() = null
     /** Waits until its text is on the phone. Before the signer is asked, as that can close the app. */
     suspend fun kept()
     /** Signed, and about to be sent. */
@@ -36,6 +41,7 @@ data class KeptPost(
     val state: State = State.WAITING,
     /** The event that was sent, while it isn't known whether a relay has it. */
     val eventId: String? = null,
+    val sentAs: SentPost? = null,
     /** Whether the member was told what became of it. */
     val told: Boolean = false,
 
@@ -81,6 +87,14 @@ data class KeptPost(
         NOT_CONFIRMED,
     }
 
+    /** Only what the member decides: the words, the place and the options. */
+    internal fun said() = copy(
+        id = "", state = State.WAITING, eventId = null, sentAs = null, told = false, draftId = null,
+        // Relay hints can change between two tries, and so can how the same event is written down.
+        replyTo = replyEvent()?.id ?: replyTo, quoteTo = quoteEvent()?.id ?: quoteTo,
+        replyRelayHint = "", rootRelayHint = "", rootAuthor = null,
+    )
+
     /** Whether it can be offered in the composer again. */
     val ended get() = state == State.NOT_SENT || state == State.NOT_CONFIRMED
 
@@ -88,6 +102,10 @@ data class KeptPost(
     fun quoteEvent(): NostrEvent? = quoteTo?.let(::event)
     private fun event(json: String) = runCatching { NostrEvent.fromJson(json) }.getOrNull()
 }
+
+/** A signed post that a relay may have, though none said so. [said] is what the member had written then. */
+@Serializable
+data class SentPost(val event: NostrEvent, val said: KeptPost)
 
 /**
  * Posts that no relay is known to have, so the member doesn't lose the text. Kept on the phone for
@@ -99,6 +117,9 @@ class KeptPosts(
     private val scope: CoroutineScope,
     /** How long relays get to say they have a post. */
     private val confirmMs: Long = 10_000,
+    /** How long the same signed post can be sent again. It keeps its date, so later nobody would see it. */
+    private val sameForMs: Long = 24 * 60 * 60_000L,
+    private val now: () -> Long = System::currentTimeMillis,
     /** Reads and writes the files, one after the other. Never the main thread. */
     disk: CoroutineDispatcher = DISK,
 ) {
@@ -140,11 +161,16 @@ class KeptPosts(
     /** Keep [post], in place of the one it was made from, and follow this try to publish it. */
     @Synchronized
     fun keep(owner: String, post: KeptPost, replaces: String? = null): PostProgress {
-        save(owner, list(owner).filter { it.id != replaces } + post)
-        return Progress(owner, post.id)
+        val before = list(owner).firstOrNull { it.id == replaces }?.sentAs
+        save(owner, list(owner).filter { it.id != replaces } + post.copy(sentAs = before))
+        return Progress(owner, post.id, before, before?.event?.takeIf {
+            before.said == post.said() && now() - it.created_at * 1000 < sameForMs
+        })
     }
 
-    private inner class Progress(private val owner: String, private val id: String) : PostProgress {
+    private inner class Progress(
+        private val owner: String, private val id: String, private val before: SentPost?, override val again: NostrEvent?,
+    ) : PostProgress {
         @Volatile private var out = false
 
         override suspend fun kept() = written(owner)
@@ -152,7 +178,11 @@ class KeptPosts(
         override suspend fun sending(event: NostrEvent) {
             sentNow += event.id
             // Before it's sent, as the app may be closed right after that.
-            change(owner, id) { it.copy(state = KeptPost.State.SENT, eventId = event.id) }
+            change(owner, id) {
+                // Each try to send a private reply is wrapped anew.
+                val sentAs = if (event.kind == 1059) before else SentPost(event, it.said())
+                it.copy(state = KeptPost.State.SENT, eventId = event.id, sentAs = sentAs)
+            }
             written(owner)
         }
 
@@ -168,14 +198,15 @@ class KeptPosts(
 
         override fun notSent() {
             if (!out) change(owner, id) {
-                if (it.ended) it else it.copy(state = KeptPost.State.NOT_SENT, eventId = null, told = false)
+                // No relay got it this time. One may still have it from before.
+                if (it.ended) it else it.copy(state = KeptPost.State.NOT_SENT, eventId = null, told = false, sentAs = before)
             }
         }
     }
 
     /** The member stopped this post, or changed it since. There is nothing to tell. */
     fun takeBack(owner: String, id: String, changed: (KeptPost) -> KeptPost = { it }) = change(owner, id) {
-        val now = changed(it).copy(id = it.id, state = it.state, eventId = it.eventId, told = it.told)
+        val now = changed(it).copy(id = it.id, state = it.state, eventId = it.eventId, told = it.told, sentAs = it.sentAs)
         if (it.ended && now == it) it else now.copy(state = KeptPost.State.NOT_SENT, eventId = null, told = true)
     }
 
