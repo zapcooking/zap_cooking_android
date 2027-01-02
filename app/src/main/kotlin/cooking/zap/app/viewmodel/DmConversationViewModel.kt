@@ -18,16 +18,15 @@ import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Nip13
 import cooking.zap.app.nostr.Nip17
 import cooking.zap.app.nostr.Nip19
-import cooking.zap.app.nostr.Nip51
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.hexToByteArray
 import cooking.zap.app.nostr.toHex
-import cooking.zap.app.relay.RelayConfig
-import cooking.zap.app.relay.RelayEvent
 import cooking.zap.app.relay.RelayPool
+import cooking.zap.app.repo.DmRelayLookup
 import cooking.zap.app.repo.DmRepository
 import cooking.zap.app.repo.BlossomRepository
 import cooking.zap.app.repo.KeyRepository
+import cooking.zap.app.repo.PeerRelayListLookup
 import cooking.zap.app.repo.PowPreferences
 import cooking.zap.app.repo.RelayListRepository
 import cooking.zap.app.ui.util.GifToMp4Converter
@@ -36,11 +35,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 
 private val DM_BARE_BECH32_REGEX = Regex("(?<!nostr:)(?<![a-z0-9/.:#])((note1|nevent1|npub1|nprofile1)[a-z0-9]{10,})")
 
@@ -455,7 +451,7 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
      */
     private suspend fun fetchRecipientDmRelays(relayPool: RelayPool, forceRefresh: Boolean = false): List<String> {
         val repo = dmRepo ?: return emptyList()
-        return cooking.zap.app.repo.DmRelayLookup.fetch(peerPubkey, relayPool, repo, forceRefresh)
+        return DmRelayLookup.fetch(peerPubkey, relayPool, repo, forceRefresh)
     }
 
     /**
@@ -492,38 +488,7 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
      * Fetch a pubkey's kind 10002 relay list from indexer relays.
      */
     private suspend fun fetchPeerRelayList(pubkeyHex: String, relayPool: RelayPool) {
-        val repo = relayListRepo ?: return
-
-        val subId = "rl_${pubkeyHex.take(8)}"
-        val filter = Filter(
-            kinds = listOf(10002),
-            authors = listOf(pubkeyHex),
-            limit = 1
-        )
-        val reqMsg = ClientMessage.req(subId, filter)
-        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-            relayPool.sendToRelayOrEphemeral(url, reqMsg, skipBadCheck = true)
-        }
-        relayPool.sendToAll(reqMsg)
-
-        // Collect all responses within 4s; pick the freshest (highest created_at)
-        val results = mutableListOf<RelayEvent>()
-        withTimeoutOrNull(4000L) {
-            relayPool.relayEvents
-                .filter { it.subscriptionId == subId }
-                .collect { results.add(it) }
-        }
-
-        val closeMsg = ClientMessage.close(subId)
-        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-            relayPool.sendToRelay(url, closeMsg)
-        }
-        relayPool.sendToAll(closeMsg)
-
-        val best = results.maxByOrNull { it.event.created_at }
-        if (best != null) {
-            repo.updateFromEvent(best.event)
-        }
+        relayListRepo?.let { PeerRelayListLookup.fetch(pubkeyHex, relayPool, it) }
     }
 
     /**
@@ -825,37 +790,8 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
      * Always goes to the network (no cache short-circuit) and broadcasts to all connected
      * relays in addition to indexers, matching the aggressiveness of fetchRecipientDmRelays.
      */
-    private suspend fun fetchRelaysForParticipant(pubkey: String, relayPool: RelayPool): List<String> {
-        val subId = "dm_relay_${pubkey.take(8)}"
-        val filter = Filter(kinds = listOf(Nip51.KIND_DM_RELAYS), authors = listOf(pubkey), limit = 1)
-        val reqMsg = ClientMessage.req(subId, filter)
-        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-            relayPool.sendToRelayOrEphemeral(url, reqMsg, skipBadCheck = true)
-        }
-        relayPool.sendToAll(reqMsg)
-
-        // Collect all responses within 4s; pick the freshest (highest created_at)
-        val results = mutableListOf<RelayEvent>()
-        withTimeoutOrNull(4000L) {
-            relayPool.relayEvents
-                .filter { it.subscriptionId == subId }
-                .collect { results.add(it) }
-        }
-
-        val closeMsg = ClientMessage.close(subId)
-        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) relayPool.sendToRelay(url, closeMsg)
-        relayPool.sendToAll(closeMsg)
-
-        val best = results.maxByOrNull { it.event.created_at }
-        if (best != null) {
-            val urls = Nip51.parseRelaySet(best.event)
-            if (urls.isNotEmpty()) {
-                dmRepo?.cacheDmRelays(pubkey, urls)
-                return urls
-            }
-        }
-        return emptyList()
-    }
+    private suspend fun fetchRelaysForParticipant(pubkey: String, relayPool: RelayPool): List<String> =
+        dmRepo?.let { DmRelayLookup.fetch(pubkey, relayPool, it, forceRefresh = true) } ?: emptyList()
 
     /**
      * Send a message to delivery relays, awaiting ephemeral connections.
