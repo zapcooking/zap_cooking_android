@@ -19,12 +19,20 @@ import cooking.zap.app.relay.OwnRecords
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -59,6 +67,10 @@ class OwnRecord(
     val setAside: (name: String) -> SetAside = { SetAside.FAILED },
     /** Before the member's own list takes the place of such a copy. False when it has to wait. */
     val beforeReplacingOld: () -> Boolean = { true },
+    /** What's saved isn't the newest after all: the next certain version takes its place, also an older one. */
+    val forgetCheck: (name: String) -> Unit = {},
+    /** The list was deleted, so it goes from this phone too. Only for lists with a name. */
+    val remove: (name: String) -> Unit = {},
 ) {
     constructor(
         date: () -> CheckedDate,
@@ -67,6 +79,7 @@ class OwnRecord(
         signed: suspend (name: String) -> SignedList? = { null },
         isMixed: (name: String) -> Boolean = { false },
         confirmNone: () -> Unit = { date().confirmNone() },
+        forgetCheck: () -> Unit = { date().forgetCheck() },
         use: suspend (event: NostrEvent, certain: Boolean) -> Unit,
     ) : this(
         savedAt = { date().savedAt },
@@ -78,6 +91,7 @@ class OwnRecord(
         isMixed = isMixed,
         isOld = { isOld() },
         setAside = { setAside() },
+        forgetCheck = { forgetCheck() },
     )
 }
 
@@ -98,6 +112,11 @@ interface OldRooms {
  * Copies saved by app versions that didn't check are read again: at the first start
  * ([checkSaved]), and otherwise just before the first change. When relays can't say for
  * certain what the newest version is, nothing is signed, and the member is told.
+ *
+ * A new version waits in [waiting] until a relay has it. When the app was closed before that, it's
+ * only sent if the relays still have the version it was made from ([sendWaiting]). Its date says
+ * nothing about that: a list changed on a phone without a connection is newer than what another
+ * device published in the meantime, and would undo it.
  */
 class OwnLists(
     private val relayPool: RelayPool,
@@ -112,8 +131,13 @@ class OwnLists(
     private val oldRooms: OldRooms?,
     /** Keep an event the member just signed. */
     private val onSigned: (NostrEvent) -> Unit = {},
+    private val waiting: WaitingLists,
+    /** Forget an event that was signed here and won't be published. */
+    private val onDropped: (eventId: String) -> Unit = {},
     readTimeouts: OwnRecordReader.Timeouts = OwnRecordReader.Timeouts(),
     private val askOnceMs: Long = 6_000,
+    /** When to compare again what relays didn't say enough about, while the connection stays. */
+    private val againMs: List<Long> = listOf(30_000, 120_000, 600_000),
 ) {
     enum class Result {
         DONE,
@@ -192,12 +216,42 @@ class OwnLists(
         showSetAside(author)
     }
 
-    /** Another account is about to be used. */
     @Synchronized
-    fun hideSetAsideNotice() {
+    private fun hideSetAsideNotice() {
         noticeIsAbout = emptySet()
         _setAsideNotice.value = null
     }
+
+    private val _replacedNotice = MutableStateFlow<String?>(null)
+    /** Changes that weren't sent, for the member. Stays until [replacedNoticeSeen], also after a restart. */
+    val replacedNotice: StateFlow<String?> = _replacedNotice
+    private var replacedShown: List<ReplacedList> = emptyList()
+
+    @Synchronized
+    private fun showReplaced(author: String) {
+        if (!isCurrent(author)) return
+        replacedShown = nextReplaced(waiting.replaced(author))
+        _replacedNotice.value = replacedMessage(replacedShown)
+    }
+
+    @Synchronized
+    fun replacedNoticeSeen() {
+        val author = getUserPubkey() ?: return
+        waiting.told(author, replacedShown)
+        showReplaced(author)
+    }
+
+    /** Another account is about to be used. What waits for this one is checked again when it's back. */
+    @Synchronized
+    fun accountChanges() {
+        hideSetAsideNotice()
+        replacedShown = emptyList()
+        _replacedNotice.value = null
+        sentNow.clear()
+    }
+
+    /** Erase what waits for an account that is removed from the phone. */
+    fun forget(author: String) = waiting.forget(author)
 
     private fun key(author: String, kind: Int, name: String) = "$author:$kind:$name"
 
@@ -211,8 +265,9 @@ class OwnLists(
     private suspend fun use(event: NostrEvent, certain: Boolean) {
         val record = records.getValue(event.kind)
         record.use(event, certain)
+        nameOf(event, event.kind).let { if (record.savedAt(it) == event.created_at) waiting.has(event, it, certain) }
         if (event.kind !in WITH_PRIVATE_PART) return
-        val name = if (event.kind == Nip51.KIND_MUTE_LIST) "" else nameOf(event)
+        val name = nameOf(event, event.kind)
         if ((record.savedAt(name) ?: 0L) < event.created_at) {
             unreadable.merge(key(event.pubkey, event.kind, name), event.created_at, ::maxOf)
         }
@@ -242,6 +297,7 @@ class OwnLists(
 
     fun deleted(author: String, kind: Int, name: String, at: Long) {
         deletedAt.merge(key(author, kind, name), at, ::maxOf)
+        waiting.deleted(author, kind, name, at)
     }
 
     /**
@@ -271,6 +327,8 @@ class OwnLists(
      * @param automatic the member didn't ask for it. Then a date far ahead is never signed.
      * @param quiet the caller tells the member itself.
      * @param alsoTo relays to send it to besides the member's own.
+     * @param byMember false when nothing in it is the member's own change, so there is nothing to
+     *   tell them if it can't be sent later.
      */
     suspend fun edit(
         signer: NostrSigner,
@@ -279,11 +337,15 @@ class OwnLists(
         automatic: Boolean = false,
         quiet: Boolean = false,
         alsoTo: List<String> = emptyList(),
+        byMember: Boolean = !automatic,
         build: suspend (SignedList?) -> Draft?,
     ): Result {
         val author = signer.pubkeyHex
+        waiting.ready(author)
         val result = locks.getValue(kind).withLock {
             if (!isCurrent(author)) return@withLock Result.STOPPED
+            // One from before the app was closed: this change is made from whichever version stays.
+            settle(author, kind, name)
             if (!isReady(author, kind, name) && !load(author, kind, name)) {
                 return@withLock if (isCurrent(author)) Result.NOT_LOADED else Result.STOPPED
             }
@@ -293,8 +355,10 @@ class OwnLists(
             val now = System.currentTimeMillis() / 1000
             if (automatic && base > now + MAX_AHEAD_SECONDS) return@withLock Result.STOPPED
             if (base == Long.MAX_VALUE) return@withLock Result.CANT_REPLACE
+            var title: String? = null
             val (draft, event) = try {
                 val replaced = record.signed(name)
+                title = titleIn(replaced?.privateTags.orEmpty())
                 // Something is saved, but not at hand any more, as when the member adds an account
                 // while a signer app is open. Without it the new version would lose the rest.
                 if (replaced == null && savedAt != null && kind in KEPT_AS_SIGNED) return@withLock Result.NOT_LOADED
@@ -314,16 +378,122 @@ class OwnLists(
                 return@withLock Result.STOPPED
             }
             if (event.pubkey != author || !isCurrent(author)) return@withLock Result.STOPPED
+            val before = waiting.find(author, kind, name)
+            val list = WaitingList(
+                event, name,
+                title = titleIn(event.tags) ?: title ?: name,
+                base = if (before != null) before.base else savedAt?.takeIf { it > 0 }?.let { waiting.version(author, kind, name, it) },
+                deletedAt = before?.deletedAt ?: deletedAt[key(author, kind, name)] ?: 0L,
+                earlier = before?.let { it.earlier + it.event.id }.orEmpty(),
+                alsoTo = (before?.alsoTo.orEmpty() + alsoTo).distinct(),
+                byMember = byMember || before?.byMember == true,
+            )
+            // Before it's sent, as the app may be closed right after that.
+            waiting.keep(list)
             draft.saved?.invoke(event) ?: record.use(event, true)
             onSigned(event)
-            val message = ClientMessage.event(event)
-            relayPool.sendToWriteRelays(message)
-            for (url in alsoTo) relayPool.sendToRelayOrEphemeral(url, message)
+            // When the one before still has to be compared with the relays, so has this one.
+            if (before == null || before.event.id in sentNow) send(list) else again.trySend(Unit)
             Result.DONE
         }
+        showReplaced(author)
         showSetAside(author)
         if (!quiet && !automatic) tell(kind, result)
         return result
+    }
+
+    // ---- what no relay has yet ------------------------------------------------
+
+    /** Sent since the app was opened, or this account was: the relay pool sends these again when it has to. */
+    private val sentNow = ConcurrentHashMap.newKeySet<String>()
+
+    private fun send(list: WaitingList) {
+        sentNow += list.event.id
+        val message = ClientMessage.event(list.event)
+        relayPool.sendToWriteRelays(message)
+        for (url in list.alsoTo) relayPool.sendToRelayOrEphemeral(url, message)
+    }
+
+    /** Something still waits after it was compared. */
+    private val again = Channel<Unit>(Channel.CONFLATED)
+
+    /** Learn which versions relays have, and send what waits whenever the connection is back. */
+    fun watch(scope: CoroutineScope) {
+        val work = scope + Dispatchers.Default
+        work.launch(start = CoroutineStart.UNDISPATCHED) { relayPool.publishResults.collect { if (it.accepted) waiting.confirmed(it.eventId) } }
+        work.launch(start = CoroutineStart.UNDISPATCHED) { relayPool.relayEvents.collect { waiting.confirmed(it.event.id) } }
+        work.launch { relayPool.connectedCount.map { it > 0 }.distinctUntilChanged().collect { if (it) sendWaiting() } }
+        work.launch {
+            for (unused in again) for (wait in againMs) {
+                delay(wait)
+                if (!hasWaiting()) break
+                compareWaiting()
+            }
+        }
+    }
+
+    /** Send what was signed before the app was closed, as far as that undoes nothing from another device. */
+    suspend fun sendWaiting() {
+        compareWaiting()
+        if (hasWaiting()) again.trySend(Unit)
+    }
+
+    private suspend fun compareWaiting() {
+        val author = getUserPubkey() ?: return
+        waiting.ready(author)
+        showReplaced(author)
+        // These two say which relays the others are compared with.
+        val lists = waiting.of(author).sortedBy { it.event.kind != Nip51.KIND_BLOCKED_RELAYS && it.event.kind != RELAY_LIST }
+        for (list in lists) {
+            val kind = list.event.kind
+            locks[kind]?.withLock { settle(author, kind, list.name) }
+        }
+        showReplaced(author)
+    }
+
+    private fun hasWaiting(): Boolean = getUserPubkey()?.let(waiting::of).orEmpty().any { it.event.id !in sentNow }
+
+    /**
+     * Compare a list that waits since before the app was closed with what relays have. It's sent when
+     * they have the version it was made from. Any other version stays, whatever its date.
+     * While that can't be told, it keeps waiting.
+     */
+    private suspend fun settle(author: String, kind: Int, name: String) {
+        val list = waiting.find(author, kind, name) ?: return
+        val event = list.event
+        if (event.id in sentNow || relayPool.connectedCount.value == 0) return
+        val read = read(author, kind, name)?.takeIf { it.complete } ?: return
+        if (!isCurrent(author)) return
+        val record = records.getValue(kind)
+        val deleted = read.deletedAt[name] ?: 0L
+        val newest = read.events.firstOrNull { it.created_at > deleted }
+        val baseAt = list.base?.at ?: 0L
+        // A deletion from before that version, or that was known when it was made, isn't news.
+        val isDeleted = newest == null && deleted > list.deletedAt && deleted >= baseAt
+        // The relay that had the version it was made from may be the missing one.
+        if (!isDeleted && !read.allAnswered && (newest?.created_at ?: 0L) < baseAt) return
+        if (newest?.id == event.id || (newest == null && !isDeleted) ||
+            (newest != null && (newest.id in list.earlier || list.base?.isOf(newest) == true))
+        ) {
+            // Lists that aren't saved on the phone are shown again from here.
+            if ((record.savedAt(name) ?: 0L) < event.created_at) use(event, certain = true)
+            if (!isCurrent(author)) return
+            if (newest?.id == event.id) waiting.confirmed(event.id) else send(list)
+            return
+        }
+        for (id in list.earlier + event.id) onDropped(id)
+        if (newest == null) {
+            deletedAt.merge(key(author, kind, name), deleted, ::maxOf)
+            record.remove(name)
+            none += key(author, kind, name)
+        } else {
+            record.forgetCheck(name)
+            use(newest, certain = true)
+            // Its private part can't be read now. Until then this phone can't do without its own.
+            if (!isReady(author, kind, name)) return
+        }
+        val isSame = newest != null && newest.tags == event.tags && newest.content == event.content
+        waiting.drop(list, ReplacedList(kind, name, list.title, deleted = newest == null).takeIf { list.byMember && !isSame })
     }
 
     private fun tell(kind: Int, result: Result) {
@@ -520,8 +690,7 @@ class OwnLists(
         fun setAsideMessage(kinds: Collection<Int>): String? {
             val names = PLURAL.filterKeys { it in kinds }.values.toList()
             if (names.isEmpty()) return null
-            val all = if (names.size == 1) names[0] else names.dropLast(1).joinToString(", ") + " and " + names.last()
-            return "We couldn't find this account's $all on its relays, so they were reset. " +
+            return "We couldn't find this account's ${joined(names)} on its relays, so they were reset. " +
                 "The copy saved on this phone may have come from another account. We set it aside."
         }
 
@@ -547,6 +716,36 @@ class OwnLists(
         private const val PROFILE_CANT_REPLACE =
             "Your changes weren't saved. Your current profile is dated far in the future, so a new version can't replace it. " +
                 "Trying again won't help. Please email $SUPPORT_EMAIL."
+
+        /** What to tell at once: every list there is only one of, or one list with a name. */
+        internal fun nextReplaced(lists: List<ReplacedList>): List<ReplacedList> {
+            val (single, named) = lists.partition { !it.deleted && (it.kind == 0 || it.kind in PLURAL) }
+            return single.ifEmpty { named.take(1) }
+        }
+
+        /** What the member reads when changes weren't sent. Null for none. Takes what [nextReplaced] returns. */
+        internal fun replacedMessage(lists: List<ReplacedList>): String? {
+            val first = lists.firstOrNull() ?: return null
+            if (first.deleted) {
+                return "Your list \"${first.title}\" was deleted somewhere else, so the changes you made on this phone weren't saved."
+            }
+            val kinds = lists.map { it.kind }
+            val names = (listOfNotNull("profile".takeIf { 0 in kinds }) + PLURAL.filterKeys { it in kinds }.values)
+                .ifEmpty { listOf("list \"${first.title}\"") }
+            val one = names.size == 1 && first.kind !in PLURAL
+            return "Your ${joined(names)} ${if (one) "was" else "were"} changed somewhere else, so the changes you made on this phone " +
+                "weren't saved. If you still want them, please make them again."
+        }
+
+        private fun joined(names: List<String>) =
+            if (names.size == 1) names[0] else names.dropLast(1).joinToString(", ") + " and " + names.last()
+
+        private fun titleIn(tags: List<List<String>>) =
+            (tags.firstOrNull { it.size >= 2 && it[0] == "title" } ?: tags.firstOrNull { it.size >= 2 && it[0] == "name" })
+                ?.get(1)?.takeIf { it.isNotBlank() }
+
+        /** Empty for the kinds there is only one of, whatever such an event says. */
+        private fun nameOf(event: NostrEvent, kind: Int) = if (kind in 30_000..39_999) nameOf(event) else ""
 
         private fun nameOf(event: NostrEvent) = event.tags.firstOrNull { it.size >= 2 && it[0] == "d" }?.get(1).orEmpty()
 
@@ -653,6 +852,7 @@ fun ownRecords(
             },
             use = { event, certain -> eventRepo.useOwnProfile(event, certain) },
             confirmNone = { profiles.confirmNone(me()) },
+            forgetCheck = { profiles.forgetCheck(me()) },
         ),
         3 to OwnRecord({ contactRepo.date }, setAside = {
             keyRepo.isOnboardingComplete() // which goes by the saved follows for an account from long ago
@@ -673,6 +873,7 @@ fun ownRecords(
             isOld = { muteRepo.date.isOld || muteRepo.hasGuessed },
             setAside = { muteRepo.setAside() },
             beforeReplacingOld = { muteRepo.dropGuessed() },
+            forgetCheck = { muteRepo.date.forgetCheck() },
         ),
         Nip51.KIND_PIN_LIST to OwnRecord({ pinRepo.date }, { pinRepo.setAside() }) { event, certain -> pinRepo.loadFromEvent(event, certain) },
         Nip51.KIND_BOOKMARK_LIST to OwnRecord(
@@ -692,7 +893,10 @@ fun ownRecords(
             }
         },
         Blossom.KIND_SERVER_LIST to OwnRecord({ blossomRepo.date }, { blossomRepo.setAside() }) { event, certain -> blossomRepo.updateFromEvent(event, certain) },
-        10002 to OwnRecord({ keyRepo.relayListDate(10002) }, { keyRepo.setRelayListAside(10002) }) { event, certain ->
+        10002 to OwnRecord({ keyRepo.relayListDate(10002) }, { keyRepo.setRelayListAside(10002) }, forgetCheck = {
+            relayListRepo.forgetCheck(me(), 10002)
+            keyRepo.relayListDate(10002).forgetCheck()
+        }) { event, certain ->
             relayListRepo.updateFromEvent(event, certain)
             // The pool isn't changed here: that would replace its ~150 relays with these few and
             // end what's being loaded. The saved list is used from the next start.
@@ -705,6 +909,10 @@ fun ownRecords(
             },
             // An empty one has nothing to confirm, and having no inbox can be a choice.
             isOld = { keyRepo.relayListDate(Nip51.KIND_DM_RELAYS).isOld && !keyRepo.hasEmptiedInboxes() },
+            forgetCheck = {
+                relayListRepo.forgetCheck(me(), Nip51.KIND_DM_RELAYS)
+                keyRepo.relayListDate(Nip51.KIND_DM_RELAYS).forgetCheck()
+            },
         ) { event, certain ->
             useInboxList(event, certain)
         },
@@ -728,6 +936,8 @@ fun ownRecords(
             confirmNone = { listRepo.confirmNone(me(), it) },
             signed = { listRepo.signed(me(), it) },
             isMixed = { listRepo.getList(me(), it) != null && listRepo.signed(me(), it) == null },
+            forgetCheck = { listRepo.forgetCheck(it) },
+            remove = { listRepo.removeList(me(), it) },
         ),
         Nip51.KIND_BOOKMARK_SET to OwnRecord(
             savedAt = { bookmarkSetRepo.getSet(me(), it)?.createdAt },
@@ -737,6 +947,8 @@ fun ownRecords(
             confirmNone = { bookmarkSetRepo.confirmNone(me(), it) },
             signed = { bookmarkSetRepo.signed(me(), it) },
             isMixed = { bookmarkSetRepo.getSet(me(), it) != null && bookmarkSetRepo.signed(me(), it) == null },
+            forgetCheck = { bookmarkSetRepo.forgetCheck(it) },
+            remove = { bookmarkSetRepo.removeSet(me(), it) },
         ),
         Nip51.KIND_RELAY_SET to OwnRecord(
             savedAt = { name -> relaySetRepo.ownRelaySets.value.firstOrNull { it.dTag == name }?.createdAt },
@@ -744,6 +956,8 @@ fun ownRecords(
             unchecked = { relaySetRepo.unchecked(me()) },
             use = { event, certain -> relaySetRepo.updateRelaySetFromEvent(event, certain) },
             confirmNone = { relaySetRepo.confirmNone(me(), it) },
+            forgetCheck = { relaySetRepo.forgetCheck(it) },
+            remove = { relaySetRepo.removeRelaySet(it) },
         ),
         RecipeBookmarkRepository.LIST_KIND to recipeBookmarkRepo.ownRecord(),
         Nip51.KIND_INTEREST_SET to OwnRecord(
@@ -755,6 +969,8 @@ fun ownRecords(
             // The only named lists that aren't saved with their author.
             isOld = { it in interestRepo.unchecked() },
             setAside = { interestRepo.setAside(it) },
+            forgetCheck = { interestRepo.forgetCheck(it) },
+            remove = { interestRepo.removeSet(it) },
         ),
         Nip30.KIND_EMOJI_SET to OwnRecord(
             savedAt = { customEmojiRepo.getOwnSet(it)?.createdAt },
@@ -762,6 +978,8 @@ fun ownRecords(
             unchecked = { customEmojiRepo.uncheckedSets() },
             use = { event, certain -> customEmojiRepo.updateFromEvent(event, certain) },
             confirmNone = { customEmojiRepo.confirmNoSet(it) },
+            forgetCheck = { customEmojiRepo.forgetSetCheck(it) },
+            remove = { customEmojiRepo.removeOwnSet(it) },
         ),
     )
 }

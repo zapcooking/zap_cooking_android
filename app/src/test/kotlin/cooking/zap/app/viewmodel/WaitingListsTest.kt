@@ -1,0 +1,557 @@
+package cooking.zap.app.viewmodel
+
+import cooking.zap.app.nostr.Keys
+import cooking.zap.app.nostr.LocalSigner
+import cooking.zap.app.nostr.Nip09
+import cooking.zap.app.nostr.Nip51
+import cooking.zap.app.nostr.NostrEvent
+import cooking.zap.app.nostr.NostrSigner
+import cooking.zap.app.relay.FakeRelays
+import cooking.zap.app.relay.FakeRelays.Mode
+import cooking.zap.app.relay.RelayConfig
+import cooking.zap.app.repo.OwnLists
+import cooking.zap.app.repo.OwnLists.Draft
+import cooking.zap.app.repo.OwnLists.Result
+import cooking.zap.app.repo.ReplacedList
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.Timeout
+
+/**
+ * Changes to the member's own lists that no relay has when the app is closed, over the app's real
+ * relay pool, repositories and [OwnLists]. They go out later as the same signed event, and never
+ * over a version another device published in the meantime.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class WaitingListsTest {
+    private val ownWork = OwnWork(this)
+    @get:Rule val limit: Timeout = Timeout.seconds(120)
+
+    private val relays = FakeRelays()
+    private val dir = kotlin.io.path.createTempDirectory("waiting-lists").toFile()
+    private val phones = ArrayList<OwnListsPhone>()
+    private val now = System.currentTimeMillis() / 1000
+    private val monday = now - 200_000
+    private val tuesday = now - 100_000
+
+    @Before fun setUp() {
+        Dispatchers.setMain(Dispatchers.Default)
+        connect()
+    }
+
+    @After fun tearDown() {
+        phones.forEach { it.close() }
+        relays.close()
+        dir.deleteRecursively()
+        ownWork.endThenResetMain()
+    }
+
+    private fun connect() = runBlocking {
+        relays.pool.updateRelays(RelayConfig.DEFAULTS)
+        withTimeout(10_000) { relays.pool.connectedCount.first { it >= RelayConfig.DEFAULTS.size } }
+    }
+
+    private fun signer() = Keys.generate().let { LocalSigner(it.privkey, it.pubkey) }
+    private fun phone(me: LocalSigner = signer(), storage: PhoneStorage = PhoneStorage()) =
+        OwnListsPhone(relays, me, storage, dir).also { phones += it; ownWork.of("OwnListsPhone", it.scope) }
+
+    /** The app is closed, and opened with or without a connection. What it still had to send is gone. */
+    private fun OwnListsPhone.restarted(online: Boolean = true): OwnListsPhone {
+        close()
+        relays.all = if (online) Mode.ANSWERS else Mode.DOWN
+        relays.appRestarted()
+        relays.published.clear()
+        if (online) connect() else relays.pool.updateRelays(RelayConfig.DEFAULTS)
+        return phone(me, storage)
+    }
+
+    /** The connection is gone, and the app stays open. */
+    private suspend fun goOffline() {
+        relays.all = Mode.DOWN
+        relays.pool.disconnectAll()
+        withTimeout(5_000) { relays.pool.connectedCount.first { it == 0 } }
+    }
+
+    private fun have(event: NostrEvent) = event.also { relays.events += "*" to it }
+
+    private suspend fun OwnListsPhone.change(case: ListCase, vararg n: Int, automatic: Boolean = false) =
+        assertEquals("$case", Result.DONE, own.edit(me, case.kind, case.name, automatic = automatic) { Draft(case.tags(*n)) })
+
+    /** The list of Monday is on relays and on the phone, which then loses its connection. */
+    private suspend fun offlineSinceMonday(
+        case: ListCase, me: LocalSigner = signer(), storage: PhoneStorage = PhoneStorage(),
+    ): Pair<OwnListsPhone, NostrEvent> {
+        val phone = phone(me, storage)
+        val first = have(me.signEvent(case.kind, "", case.tags(1, 2), monday))
+        phone.ask(case.kind)
+        assertEquals("$case", case.values(1, 2), case.shown(phone))
+        goOffline()
+        return phone to first
+    }
+
+    private suspend fun OwnListsPhone.waitingEvents(): List<NostrEvent> {
+        waiting.ready(pubkey)
+        return waiting.of(pubkey).map { it.event }
+    }
+
+    private suspend fun until(what: String, condition: suspend () -> Boolean) = withTimeout(15_000) {
+        while (!condition()) delay(20)
+    }.also { println("ok: $what") }
+
+    private fun sentIds(case: ListCase) = relays.published.map { it.second }.filter { it.kind == case.kind }.map { it.id }.toSet()
+
+    /** An event that was sent would be there by now. */
+    private suspend fun assertNothingSent(case: ListCase) {
+        delay(300)
+        assertEquals("$case", emptySet<String>(), sentIds(case))
+    }
+
+    private fun eachCase(cases: List<ListCase> = LIST_CASES, test: suspend (ListCase) -> Unit) = runBlocking {
+        for (case in cases) {
+            relays.all = Mode.ANSWERS
+            relays.takes = { _, _ -> null }
+            relays.events.clear()
+            relays.appRestarted()
+            relays.published.clear()
+            connect()
+            test(case)
+            phones.forEach { it.close() }
+        }
+    }
+
+    private val follows = LIST_CASES.first { it.kind == 3 }
+    private val friends = LIST_CASES.first { it.kind == 30000 }
+
+    // ---- sent later -------------------------------------------------------------
+
+    @Test fun `what no relay has goes out after the app was closed, as the same event, until one has it`() = eachCase { case ->
+        val (phone, _) = offlineSinceMonday(case)
+        phone.change(case, 1, 2, 3)
+        val event = phone.waitingEvents().single()
+
+        var opened = phone.restarted(online = false)
+        opened.own.sendWaiting()
+        assertEquals("$case: no connection", listOf(event), opened.waitingEvents())
+
+        // Nobody answers, so it isn't known to be there.
+        opened = opened.restarted()
+        opened.own.sendWaiting()
+        until("$case sent") { event.id in sentIds(case) }
+        assertEquals("$case", setOf(event.id), sentIds(case))
+        assertEquals("$case", case.values(1, 2, 3), case.shown(opened))
+        assertEquals("$case", listOf(event), opened.waitingEvents())
+
+        relays.takes = { _, _ -> true }
+        opened = opened.restarted()
+        opened.own.sendWaiting()
+        until("$case accepted") { opened.waitingEvents().isEmpty() }
+
+        opened = opened.restarted()
+        opened.own.sendWaiting()
+        assertNothingSent(case)
+        assertNull("$case", opened.own.replacedNotice.value)
+    }
+
+    @Test fun `a refusal keeps it, and a relay that turns out to have it ends it`() = runBlocking {
+        relays.takes = { _, _ -> false }
+        val phone = phone()
+        have(phone.me.signEvent(3, "", follows.tags(1), monday))
+        phone.ask(3)
+        phone.change(follows, 1, 2)
+        val event = phone.waitingEvents().single()
+        until("refused") { event.id in sentIds(follows) }
+        delay(300)
+        assertEquals(listOf(event), phone.waitingEvents())
+
+        // One took it just before the app was closed.
+        have(event)
+        val opened = phone.restarted()
+        opened.own.sendWaiting()
+        until("found") { opened.waitingEvents().isEmpty() }
+        assertNothingSent(follows)
+        assertNull(opened.own.replacedNotice.value)
+    }
+
+    @Test fun `a late yes ends it`() = runBlocking {
+        val phone = phone()
+        have(phone.me.signEvent(3, "", follows.tags(1), monday))
+        phone.ask(3)
+        relays.takes = { _, _ -> Thread.sleep(1_500); true }
+        phone.change(follows, 1, 2)
+        assertEquals(1, phone.waitingEvents().size)
+        until("late yes") { phone.waitingEvents().isEmpty() }
+    }
+
+    @Test fun `two changes in a row keep the version the first was made from`() = eachCase(listOf(follows, friends)) { case ->
+        val (phone, monday) = offlineSinceMonday(case)
+        phone.change(case, 1, 2, 3)
+        val first = phone.waitingEvents().single()
+        // The second one is made after the app was closed, still without a connection.
+        var opened = phone.restarted(online = false)
+        opened.change(case, 1, 2, 3, 4)
+        val second = opened.waiting.of(opened.pubkey).single()
+        assertEquals("$case", monday.id, second.base?.id)
+        assertEquals("$case", listOf(first.id), second.earlier)
+
+        opened = opened.restarted()
+        opened.own.sendWaiting()
+        until("$case sent") { second.event.id in sentIds(case) }
+        assertEquals("$case: only the newest", setOf(second.event.id), sentIds(case))
+
+        // A relay had the first one after all.
+        have(first)
+        opened = opened.restarted()
+        opened.own.sendWaiting()
+        until("$case sent again") { second.event.id in sentIds(case) }
+        assertNull("$case", opened.own.replacedNotice.value)
+    }
+
+    @Test fun `a first version goes out when relays surely have none`() = runBlocking {
+        val phone = phone()
+        assertTrue(phone.own.learn(phone.pubkey, 3))
+        goOffline()
+        phone.change(follows, 5)
+        val event = phone.waitingEvents().single()
+        val opened = phone.restarted()
+        opened.own.sendWaiting()
+        until("sent") { event.id in sentIds(follows) }
+    }
+
+    // ---- changed somewhere else ---------------------------------------------------
+
+    @Test fun `a version from another device stays, also when this phone's is newer`() = eachCase { case ->
+        val (phone, _) = offlineSinceMonday(case)
+        phone.change(case, 1, 3)
+        have(phone.me.signEvent(case.kind, "", case.tags(1, 2, 9), tuesday))
+
+        var opened = phone.restarted()
+        opened.own.sendWaiting()
+        assertNothingSent(case)
+        assertEquals("$case", emptyList<NostrEvent>(), opened.waitingEvents())
+        assertEquals("$case", case.values(1, 2, 9), case.shown(opened))
+        val told = opened.own.replacedNotice.value
+        assertTrue("$case: $told", told!!.contains("changed somewhere else, so the changes you made on this phone weren't saved."))
+
+        if (case.kind == 30001) assertTrue("$case: $told", told.startsWith("Your list \"Saved\" was "))
+        if (case.kind == 30000) assertTrue("$case: $told", told.startsWith("Your list \"friends\" was "))
+
+        // It's told until OK is tapped.
+        opened = opened.restarted(online = false)
+        opened.own.sendWaiting()
+        assertEquals("$case", told, opened.own.replacedNotice.value)
+        opened.own.replacedNoticeSeen()
+        assertNull("$case", opened.own.replacedNotice.value)
+        opened = opened.restarted()
+        opened.own.sendWaiting()
+        assertNull("$case", opened.own.replacedNotice.value)
+        if (case.kind != 30001) assertEquals("$case: after a restart", case.values(1, 2, 9), case.shown(opened))
+
+        // And the next change is made from that version.
+        opened.ask(case.kind)
+        opened.change(case, 1, 2, 9, 3)
+        until("$case next") { sentIds(case).size == 1 }
+    }
+
+    @Test fun `a later version from another device stays too`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 3)
+        have(phone.me.signEvent(3, "", follows.tags(1, 2, 9), now + 500))
+        val opened = phone.restarted()
+        opened.ask(3)
+        opened.own.sendWaiting()
+        assertNothingSent(follows)
+        assertEquals(follows.values(1, 2, 9), follows.shown(opened))
+        assertTrue(opened.own.replacedNotice.value!!.startsWith("Your follows were changed"))
+    }
+
+    @Test fun `a change after the app was opened again is made from the version that stays`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 3)
+        // Another one without a connection doesn't go out by itself when that is back.
+        val offline = phone.restarted(online = false)
+        offline.change(follows, 1, 3, 4)
+        have(phone.me.signEvent(3, "", follows.tags(1, 2, 9), tuesday))
+        relays.all = Mode.ANSWERS
+        relays.pool.connectNow()
+        until("told") { offline.own.replacedNotice.value != null }
+        assertNothingSent(follows)
+
+        offline.actions.toggleFollow(follows.value(7))
+        until("sent") { sentIds(follows).size == 1 }
+        assertEquals(follows.values(1, 2, 9, 7), follows.shown(offline))
+    }
+
+    @Test fun `a change made before the waiting one was compared is made from the version that stays`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 3)
+        have(phone.me.signEvent(3, "", follows.tags(1, 2, 9), tuesday))
+        val opened = phone.restarted(online = false)
+        relays.all = Mode.SILENT
+        connect()
+        opened.own.sendWaiting()
+        assertEquals(follows.values(1, 3), follows.shown(opened))
+
+        relays.all = Mode.ANSWERS
+        opened.actions.toggleFollow(follows.value(7))
+        until("sent") { sentIds(follows).isNotEmpty() }
+        assertEquals(follows.values(1, 2, 9, 7), follows.shown(opened))
+        assertEquals(1, sentIds(follows).size)
+        assertTrue(opened.own.replacedNotice.value!!.startsWith("Your follows were changed"))
+    }
+
+    @Test fun `a list that was deleted somewhere else isn't sent`() = eachCase(LIST_CASES.filter { it.name.isNotEmpty() }) { case ->
+        val (phone, _) = offlineSinceMonday(case)
+        phone.change(case, 1, 2, 3)
+        have(phone.me.signEvent(5, "", Nip09.buildAddressableDeletionTags(case.kind, phone.pubkey, case.name), tuesday))
+        val opened = phone.restarted()
+        opened.own.sendWaiting()
+        assertNothingSent(case)
+        assertEquals("$case", emptyList<NostrEvent>(), opened.waitingEvents())
+        assertEquals("$case", emptySet<String>(), case.shown(opened))
+        assertTrue("$case", opened.own.replacedNotice.value!!.contains("was deleted somewhere else"))
+    }
+
+    @Test fun `a list the member deletes here doesn't go out any more`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(friends)
+        phone.change(friends, 1, 2, 3)
+        phone.crud.deleteList("friends")
+        until("gone") { phone.waitingEvents().isEmpty() }
+        val opened = phone.restarted()
+        opened.own.sendWaiting()
+        assertNothingSent(friends)
+        assertNull(opened.own.replacedNotice.value)
+    }
+
+    @Test fun `nothing is said about what the app did by itself, or when both are the same`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 3, automatic = true)
+        have(phone.me.signEvent(3, "", follows.tags(1, 2, 9), tuesday))
+        var opened = phone.restarted()
+        opened.own.sendWaiting()
+        assertEquals(emptyList<NostrEvent>(), opened.waitingEvents())
+        assertNull(opened.own.replacedNotice.value)
+
+        goOffline()
+        opened.change(follows, 1, 4)
+        have(phone.me.signEvent(3, "", follows.tags(1, 4), tuesday + 5))
+        opened = opened.restarted()
+        opened.own.sendWaiting()
+        assertEquals(emptyList<NostrEvent>(), opened.waitingEvents())
+        assertNull(opened.own.replacedNotice.value)
+        assertNothingSent(follows)
+    }
+
+    @Test fun `a profile changed on another device stays as it is`() = runBlocking {
+        fun about(text: String) = """{"name":"me","about":"$text"}"""
+        val phone = phone()
+        have(phone.me.signEvent(0, about("monday"), emptyList(), monday))
+        phone.ask(0)
+        goOffline()
+        assertEquals(Result.DONE, phone.own.edit(phone.me, 0) { Draft(emptyList(), about("wednesday")) })
+        have(phone.me.signEvent(0, about("tuesday"), emptyList(), tuesday))
+        val opened = phone.restarted()
+        opened.own.sendWaiting()
+        delay(300)
+        assertEquals(emptyList<String>(), relays.published.map { it.second.content })
+        assertEquals("tuesday", opened.profiles.get(opened.pubkey)?.about)
+        assertTrue(opened.own.replacedNotice.value!!.startsWith("Your profile was changed"))
+    }
+
+    // ---- while it can't be told ---------------------------------------------------
+
+    @Test fun `while relays don't say what they have it waits`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 2, 3)
+        val event = phone.waitingEvents().single()
+        val opened = phone.restarted(online = false)
+        relays.all = Mode.SILENT
+        connect()
+        opened.own.sendWaiting()
+        assertNothingSent(follows)
+        assertEquals(follows.values(1, 2, 3), follows.shown(opened))
+
+        // The connection stayed, so this is tried again by itself.
+        relays.all = Mode.ANSWERS
+        until("sent") { event.id in sentIds(follows) }
+    }
+
+    @Test fun `one relay with the version it was made from isn't enough while the others are missing`() = runBlocking {
+        // The phone knows which relays the account saves to, so only this list is in doubt.
+        val me = signer()
+        have(me.signEvent(10002, "", RelayConfig.DEFAULTS.map { listOf("r", it.url) }, monday))
+        val before = phone(me)
+        before.ask(10002)
+        before.close()
+        val (phone, first) = offlineSinceMonday(follows, me, before.storage)
+        phone.change(follows, 1, 2, 3)
+        relays.events.clear()
+        relays.events += "nos.lol" to first
+        for (host in listOf("relay.primal.net", "relay.nostr.net")) {
+            relays.events += host to phone.me.signEvent(3, "", follows.tags(1, 2, 9), tuesday)
+            relays.modes[host] = Mode.SILENT
+        }
+        val opened = phone.restarted(online = false)
+        relays.all = Mode.ANSWERS
+        connect()
+        opened.own.sendWaiting()
+        assertNothingSent(follows)
+        assertEquals(1, opened.waitingEvents().size)
+        assertNull(opened.own.replacedNotice.value)
+    }
+
+    @Test fun `an older version than it was made from doesn't count while a relay is missing`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 2, 3)
+        // Only the relay that doesn't answer has Monday's.
+        relays.events.clear()
+        have(phone.me.signEvent(3, "", follows.tags(8), monday - 50))
+        var opened = phone.restarted(online = false)
+        relays.all = Mode.ANSWERS
+        relays.modes["relay.nostr.net"] = Mode.SILENT
+        connect()
+        opened.own.sendWaiting()
+        assertNothingSent(follows)
+        assertEquals(1, opened.waitingEvents().size)
+        assertEquals(follows.values(1, 2, 3), follows.shown(opened))
+
+        relays.modes.clear()
+        opened = opened.restarted()
+        opened.own.sendWaiting()
+        assertEquals("any other version stays", follows.values(8), follows.shown(opened))
+    }
+
+    @Test fun `a version whose private part can't be read doesn't take the place of this one yet`() = runBlocking {
+        val phone = phone()
+        val me = phone.me
+        suspend fun private(vararg n: Int, at: Long) = me.signEvent(
+            30000, me.nip44Encrypt(Nip51.buildPrivateContent(n.map { listOf("p", friends.value(it)) }), me.pubkeyHex), listOf(listOf("d", "friends")), at,
+        )
+        have(private(1, 2, at = monday))
+        phone.ask(30000)
+        goOffline()
+        phone.crud.addToList("friends", friends.value(3))
+        until("changed") { phone.waitingEvents().isNotEmpty() }
+        until("shown") { friends.shown(phone) == friends.values(1, 2, 3) }
+        have(private(1, 9, at = tuesday))
+
+        var opened = phone.restarted(online = false)
+        opened.signer = object : NostrSigner by me { override suspend fun nip44Decrypt(ciphertext: String, peerPubkeyHex: String): String = error("declined") }
+        relays.all = Mode.ANSWERS
+        connect()
+        opened.own.sendWaiting()
+        assertEquals(friends.values(1, 2, 3), friends.shown(opened))
+        assertEquals(1, opened.waitingEvents().size)
+        assertNothingSent(friends)
+
+        opened = opened.restarted()
+        opened.own.sendWaiting()
+        assertEquals(friends.values(1, 9), friends.shown(opened))
+        assertEquals(emptyList<NostrEvent>(), opened.waitingEvents())
+        assertNothingSent(friends)
+    }
+
+    // ---- accounts and storage -------------------------------------------------------
+
+    @Test fun `nothing is sent or shown while another account is in use, and it's gone once this one is removed`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 2, 3)
+        val event = phone.waitingEvents().single()
+        val opened = phone.restarted(online = false)
+        opened.signedIn = signer().pubkeyHex
+        relays.all = Mode.ANSWERS
+        connect()
+        opened.own.sendWaiting()
+        assertNothingSent(follows)
+        assertEquals(1, opened.waitingEvents().size)
+
+        opened.own.accountChanges()
+        opened.signedIn = opened.pubkey
+        opened.own.sendWaiting()
+        until("sent") { event.id in sentIds(follows) }
+
+        opened.own.forget(opened.pubkey)
+        until("erased") { opened.storage.waiting.isEmpty() }
+        val again = opened.restarted()
+        again.own.sendWaiting()
+        assertNothingSent(follows)
+    }
+
+    @Test fun `a phone that can't keep it still sends it`() = runBlocking {
+        val phone = phone()
+        phone.storage.isFull = true
+        have(phone.me.signEvent(3, "", follows.tags(1), monday))
+        phone.ask(3)
+        phone.change(follows, 1, 2)
+        until("sent") { sentIds(follows).size == 1 }
+        assertEquals(emptyMap<String, String>(), phone.storage.waiting.toMap())
+    }
+
+    @Test fun `a file that can't be read is left alone`() = runBlocking {
+        val storage = PhoneStorage()
+        val me = signer()
+        storage.waiting[me.pubkeyHex] = "not ours"
+        val phone = phone(me, storage)
+        have(me.signEvent(3, "", follows.tags(1), monday))
+        phone.ask(3)
+        phone.change(follows, 1, 2)
+        until("sent") { sentIds(follows).size == 1 }
+        assertEquals("not ours", storage.waiting[me.pubkeyHex])
+    }
+
+    @Test fun `several lists at once are all kept`() = runBlocking {
+        val phone = phone()
+        // The blocked ones are the relays this account saves to, so those two can't go together here.
+        val kinds = LIST_CASES.filter { it.kind != 30001 && it.kind != 10006 }
+        for (case in kinds) have(phone.me.signEvent(case.kind, "", case.tags(1), monday))
+        phone.ask(*kinds.map { it.kind }.toIntArray())
+        goOffline()
+        kinds.map { async(Dispatchers.Default) { phone.change(it, 1, 2) } }.awaitAll()
+        val events = phone.waitingEvents().map { it.id }.toSet()
+        assertEquals(kinds.size, events.size)
+        val opened = phone.restarted()
+        opened.own.sendWaiting()
+        until("all sent") { relays.published.map { it.second.id }.toSet() == events }
+    }
+
+    // ---- what the member reads --------------------------------------------------------
+
+    @Test fun `what is said`() {
+        fun list(kind: Int, title: String = "", deleted: Boolean = false) = ReplacedList(kind, title, title, deleted)
+        fun said(vararg lists: ReplacedList): List<String> {
+            var left = lists.toList()
+            return generateSequence {
+                val next = OwnLists.nextReplaced(left)
+                left = left - next.toSet()
+                OwnLists.replacedMessage(next)
+            }.toList()
+        }
+        val rest = "changed somewhere else, so the changes you made on this phone weren't saved. If you still want them, please make them again."
+        assertEquals(listOf("Your follows were $rest"), said(list(3)))
+        assertEquals(listOf("Your profile was $rest"), said(list(0)))
+        assertEquals(listOf("Your list \"Bakers\" was $rest"), said(list(30000, "Bakers")))
+        assertEquals(listOf("Your profile, follows and bookmarks were $rest"), said(list(10003), list(0), list(3)))
+        assertEquals(
+            listOf("Your list \"Bakers\" was deleted somewhere else, so the changes you made on this phone weren't saved."),
+            said(list(30000, "Bakers", deleted = true)),
+        )
+        assertEquals(
+            listOf("Your follows were $rest", "Your list \"Bakers\" was $rest", "Your list \"Soups\" was $rest"),
+            said(list(30000, "Bakers"), list(3), list(30001, "Soups")),
+        )
+        assertEquals(emptyList<String>(), said())
+    }
+}

@@ -83,6 +83,11 @@ class RelayListRepository(context: Context) {
     /** The inbox list of [pubkey] came from a checked event. */
     fun isDmListChecked(pubkey: String): Boolean = "dm_$pubkey" in checked
 
+    /** The member's saved list isn't the newest after all, see [OwnRecord.forgetCheck]. */
+    fun forgetCheck(pubkey: String, kind: Int) {
+        checked -= if (kind == 10002) "rl_$pubkey" else "dm_$pubkey"
+    }
+
     /** created_at of the kind 10002 the cached list came from, or null when none is cached. */
     fun getUpdatedAt(pubkey: String): Long? = timestamps.get(pubkey)
 
