@@ -11,6 +11,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -156,6 +157,9 @@ import cooking.zap.app.ui.component.pendingEmojiReactCallback
 import cooking.zap.app.ui.component.MentionOutputTransformation
 import cooking.zap.app.ui.component.insertEmojiShortcode
 import cooking.zap.app.ui.component.NoteActions
+import cooking.zap.app.ui.component.MessageStatus
+import cooking.zap.app.ui.component.UnsentMessageMenu
+import cooking.zap.app.relay.MessageState
 import cooking.zap.app.ui.component.ProfilePicture
 import cooking.zap.app.ui.component.RichContent
 import cooking.zap.app.ui.theme.WispThemeColors
@@ -227,6 +231,7 @@ fun GroupRoomScreen(
     val messageText by viewModel.messageText.collectAsState()
     val sending by viewModel.sending.collectAsState()
     val sendError by viewModel.sendError.collectAsState()
+    val sendStates by relayPool.messageSends.states.collectAsState()
     val relayError by viewModel.relayError.collectAsState()
     val replyTarget by viewModel.replyTarget.collectAsState()
     LaunchedEffect(hiddenHere, replyTarget) {
@@ -665,64 +670,73 @@ fun GroupRoomScreen(
                         contentPadding = PaddingValues(bottom = with(density) { bottomBarHeightPx.toDp() })
                     ) {
                         items(items = visibleMessages, key = { it.id }) { message ->
-                            GroupMessageBubble(
-                                message = message,
-                                isSearchHighlighted = message.id == highlightedMessageId,
-                                allMessages = visibleMessages,
-                                eventRepo = eventRepo,
-                                myPubkey = myPubkey,
-                                isMuted = message.senderPubkey in mutedPubkeys,
-                                canModerate = isRoomAdmin,
-                                onReport = {
-                                    reporter.open(
-                                        ReportTarget(
-                                            pubkey = message.senderPubkey,
-                                            eventId = message.id,
-                                            group = ReportTarget.Group(
-                                                id = viewModel.groupId,
-                                                relayUrl = viewModel.relayUrl,
-                                                admins = effectiveRoom?.admins ?: emptyList(),
-                                            ),
+                            val sendState = sendStates[message.id]
+                            Column {
+                                GroupMessageBubble(
+                                    message = message,
+                                    isSearchHighlighted = message.id == highlightedMessageId,
+                                    allMessages = visibleMessages,
+                                    eventRepo = eventRepo,
+                                    myPubkey = myPubkey,
+                                    isMuted = message.senderPubkey in mutedPubkeys,
+                                    canModerate = isRoomAdmin,
+                                    onReport = {
+                                        reporter.open(
+                                            ReportTarget(
+                                                pubkey = message.senderPubkey,
+                                                eventId = message.id,
+                                                group = ReportTarget.Group(
+                                                    id = viewModel.groupId,
+                                                    relayUrl = viewModel.relayUrl,
+                                                    admins = effectiveRoom?.admins ?: emptyList(),
+                                                ),
+                                            )
                                         )
-                                    )
-                                },
-                                onMuteToggle = { viewModel.toggleMute(message.senderPubkey) },
-                                onRemoveUser = if (isRoomAdmin) onRemoveUser else null,
-                                reactionEmojiUrls = effectiveRoom?.reactionEmojiUrls ?: emptyMap(),
-                                resolvedEmojis = resolvedEmojis,
-                                unicodeEmojis = unicodeEmojis,
-                                zapVersion = zapVersion,
-                                isZapAnimating = message.id in zapAnimatingIds,
-                                isZapInProgress = message.id in zapInProgressIds,
-                                highlightTrigger = if (message.id == highlightedMessageId) highlightTrigger else 0,
-                                onProfileClick = onProfileClick,
-                                onNoteClick = onNoteClick,
-                                onReply = {
-                                    viewModel.setReplyTarget(it)
-                                    textFieldFocus.requestFocus()
-                                },
-                                onScrollToMessage = { targetId ->
-                                    val index = visibleMessages.indexOfFirst { it.id == targetId }
-                                    if (index >= 0) {
-                                        scrollScope.launch {
-                                            listState.animateScrollToItem(index)
-                                            highlightedMessageId = targetId
-                                            highlightTrigger++
+                                    },
+                                    onMuteToggle = { viewModel.toggleMute(message.senderPubkey) },
+                                    onRemoveUser = if (isRoomAdmin) onRemoveUser else null,
+                                    reactionEmojiUrls = effectiveRoom?.reactionEmojiUrls ?: emptyMap(),
+                                    resolvedEmojis = resolvedEmojis,
+                                    unicodeEmojis = unicodeEmojis,
+                                    zapVersion = zapVersion,
+                                    isZapAnimating = message.id in zapAnimatingIds,
+                                    isZapInProgress = message.id in zapInProgressIds,
+                                    highlightTrigger = if (message.id == highlightedMessageId) highlightTrigger else 0,
+                                    onProfileClick = onProfileClick,
+                                    onNoteClick = onNoteClick,
+                                    onReply = {
+                                        viewModel.setReplyTarget(it)
+                                        textFieldFocus.requestFocus()
+                                    },
+                                    onScrollToMessage = { targetId ->
+                                        val index = visibleMessages.indexOfFirst { it.id == targetId }
+                                        if (index >= 0) {
+                                            scrollScope.launch {
+                                                listState.animateScrollToItem(index)
+                                                highlightedMessageId = targetId
+                                                highlightTrigger++
+                                            }
                                         }
-                                    }
-                                },
-                                onReact = { msgId, pubkey, emoji ->
-                                    viewModel.sendReaction(msgId, pubkey, emoji, signer, relayPool, resolvedEmojis)
-                                    onEmojiUsed?.invoke(emoji)
-                                },
-                                onZap = onZap,
-                                onZapPreset = onZapPreset,
-                                onOpenEmojiLibrary = onOpenEmojiLibrary,
-                                onFollowAuthor = onFollowAuthor,
-                                onBlockAuthor = onBlockAuthor,
-                                isFollowing = isFollowing,
-                                noteActions = noteActions
-                            )
+                                    },
+                                    onReact = { msgId, pubkey, emoji ->
+                                        viewModel.sendReaction(msgId, pubkey, emoji, signer, relayPool, resolvedEmojis)
+                                        onEmojiUsed?.invoke(emoji)
+                                    },
+                                    onZap = onZap,
+                                    onZapPreset = onZapPreset,
+                                    onOpenEmojiLibrary = onOpenEmojiLibrary,
+                                    onFollowAuthor = onFollowAuthor,
+                                    onBlockAuthor = onBlockAuthor,
+                                    isFollowing = isFollowing,
+                                    noteActions = noteActions,
+                                    onDeleteUnsent = if (sendState is MessageState.NotSent) {{ viewModel.deleteUnsent(message.id, relayPool) }} else null
+                                )
+                                MessageStatus(
+                                    state = sendState,
+                                    nameOf = { it },
+                                    onRetry = { relayPool.messageSends.retry(message.id) }
+                                )
+                            }
                         }
                     }
 
@@ -1267,7 +1281,7 @@ fun GroupChatHorizontalChipStrip(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun GroupMessageBubble(
     message: GroupMessage,
@@ -1299,7 +1313,8 @@ private fun GroupMessageBubble(
     canModerate: Boolean = false,
     onReport: (() -> Unit)? = null,
     onMuteToggle: (() -> Unit)? = null,
-    onRemoveUser: ((pubkey: String) -> Unit)? = null
+    onRemoveUser: ((pubkey: String) -> Unit)? = null,
+    onDeleteUnsent: (() -> Unit)? = null
 ) {
     val profile = remember(message.senderPubkey) { eventRepo.getProfileData(message.senderPubkey) }
     val displayName = profile?.displayString ?: message.senderPubkey.toNpub().let { "${it.take(12)}...${it.takeLast(4)}" }
@@ -1310,6 +1325,7 @@ private fun GroupMessageBubble(
     var showEmojiPicker by remember(message.id) { mutableStateOf(false) }
     var showActionsSheet by remember(message.id) { mutableStateOf(false) }
     var showRemoveConfirm by remember(message.id) { mutableStateOf(false) }
+    var showUnsentMenu by remember(message.id) { mutableStateOf(false) }
     val actionsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val rowTapInteraction = remember { MutableInteractionSource() }
@@ -1438,9 +1454,10 @@ private fun GroupMessageBubble(
                         }
                     )
                 }
-                .clickable(
+                .combinedClickable(
                     interactionSource = rowTapInteraction,
-                    indication = null
+                    indication = null,
+                    onLongClick = if (onDeleteUnsent != null) {{ showUnsentMenu = true }} else null
                 ) { showActionsSheet = true },
             verticalAlignment = Alignment.Bottom
         ) {
@@ -1467,6 +1484,12 @@ private fun GroupMessageBubble(
                         .widthIn(min = 80.dp, max = maxWidth - 28.dp)
                         .wrapContentWidth(align = if (isOwnMessage) Alignment.End else Alignment.Start)
                 ) {
+                    if (onDeleteUnsent != null) UnsentMessageMenu(
+                        expanded = showUnsentMenu,
+                        onDismiss = { showUnsentMenu = false },
+                        text = message.content,
+                        onDelete = onDeleteUnsent
+                    )
                     Column(
                         modifier = Modifier
                             .width(IntrinsicSize.Max)

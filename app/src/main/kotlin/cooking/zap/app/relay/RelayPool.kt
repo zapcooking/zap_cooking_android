@@ -287,6 +287,9 @@ class RelayPool {
     private val unsupportedCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** Chat messages, until a relay has them. */
+    val messageSends by lazy { MessageSends(this, scope) }
     val subscriptionTracker = SubscriptionTracker()
     private val copies = EventCopies()
     @Volatile private var feedEventCounter = 0
@@ -428,7 +431,8 @@ class RelayPool {
     /** Emits the relay URL after successful NIP-42 AUTH. */
     val authCompleted: SharedFlow<String> = _authCompleted
 
-    private val _publishResults = MutableSharedFlow<PublishResult>(extraBufferCapacity = 64)
+    // A message to a large group gets this many at once, and one that's lost makes it look unsent.
+    private val _publishResults = MutableSharedFlow<PublishResult>(extraBufferCapacity = 4096)
     val publishResults: SharedFlow<PublishResult> = _publishResults
 
     private val _broadcastState = MutableStateFlow<BroadcastState?>(null)
@@ -938,6 +942,9 @@ class RelayPool {
             queuedEvents.remove(message, this)
         }
     }
+
+    /** Don't send [message] any more, from any relay's queue or after a lost connection. */
+    fun takeBack(message: String) = relayIndex.values.forEach { it.forget(message) }
 
     /** Send [message] to [url] now or not at all, and never again. False when it wasn't sent. */
     fun sendOnce(url: String, message: String): Boolean =
