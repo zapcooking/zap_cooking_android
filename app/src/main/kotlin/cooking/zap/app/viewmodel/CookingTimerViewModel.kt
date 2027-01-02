@@ -6,13 +6,15 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.media.AudioAttributes
-import android.media.RingtoneManager
+import android.media.AudioManager
+import android.media.MediaPlayer
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import cooking.zap.app.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -105,17 +107,14 @@ class CookingTimerViewModel(private val app: Application) : AndroidViewModel(app
     }
 
     private fun stopAlertAndDismiss() {
-        try {
-            activeRingtone?.stop()
-        } catch (_: Exception) {}
-        activeRingtone = null
+        stopBell()
         _completionEvent.value = null
     }
 
     private fun onTimerFinished(timer: CookingTimer) {
         _completionEvent.value = timer
         vibrate()
-        playAlarm()
+        ringBell()
         fireNotification(timer.label)
         // Auto-dismiss overlay and stop sound after 60 seconds if not manually dismissed.
         viewModelScope.launch {
@@ -124,47 +123,32 @@ class CookingTimerViewModel(private val app: Application) : AndroidViewModel(app
         }
     }
 
-    private fun playAlarm() {
+    /** Loops the egg timer bell on the alarm stream, at alarm volume, until [stopBell]. */
+    private fun ringBell() {
+        stopBell()
         try {
-            activeRingtone?.stop()
-            val uri = RingtoneManager.getActualDefaultRingtoneUri(app, RingtoneManager.TYPE_ALARM)
-                ?: RingtoneManager.getActualDefaultRingtoneUri(app, RingtoneManager.TYPE_NOTIFICATION)
-                ?: return
-            val ringtone = RingtoneManager.getRingtone(app, uri) ?: return
-
-            // Route through the alarm stream at full alarm volume.
-            val alarmAttrs = AudioAttributes.Builder()
+            val alarm = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_ALARM)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build()
-            ringtone.audioAttributes = alarmAttrs
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                ringtone.isLooping = true
-                ringtone.volume = 1.0f
-            }
-
-            activeRingtone = ringtone
-            ringtone.play()
-
-            // Pre-API-28: Ringtone.isLooping is unavailable; replay the ringtone every
-            // RINGTONE_REPLAY_INTERVAL_MS until the alert is dismissed or times out.
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-                viewModelScope.launch(Dispatchers.Main) {
-                    val endAt = System.currentTimeMillis() + ALERT_DURATION_MS
-                    while (System.currentTimeMillis() < endAt && activeRingtone === ringtone) {
-                        delay(RINGTONE_REPLAY_INTERVAL_MS)
-                        if (activeRingtone === ringtone) {
-                            try { ringtone.stop() } catch (_: Exception) {}
-                            try { ringtone.play() } catch (_: Exception) {}
-                        }
-                    }
-                }
+            bell = MediaPlayer.create(app, R.raw.timer_bell, alarm, AudioManager.AUDIO_SESSION_ID_GENERATE)?.apply {
+                isLooping = true
+                start()
             }
         } catch (_: Exception) {}
     }
 
-    private var activeRingtone: android.media.Ringtone? = null
+    private fun stopBell() {
+        bell?.release()
+        bell = null
+    }
+
+    private var bell: MediaPlayer? = null
+
+    override fun onCleared() {
+        // The timeout that would stop it is canceled along with this ViewModel.
+        stopBell()
+    }
 
     private fun vibrate() {
         try {
@@ -184,9 +168,12 @@ class CookingTimerViewModel(private val app: Application) : AndroidViewModel(app
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val mgr = app.getSystemService(NotificationManager::class.java) ?: return
+            // A channel's sound can't be changed once it exists. This one's played over the alarm.
+            mgr.deleteNotificationChannel(OLD_CHANNEL_ID)
             if (mgr.getNotificationChannel(CHANNEL_ID) == null) {
                 mgr.createNotificationChannel(
                     NotificationChannel(CHANNEL_ID, "Cooking Timers", NotificationManager.IMPORTANCE_HIGH).apply {
+                        setSound(null, null) // The bell rings on its own.
                         enableVibration(true)
                         setShowBadge(false)
                     }
@@ -213,9 +200,9 @@ class CookingTimerViewModel(private val app: Application) : AndroidViewModel(app
     }
 
     companion object {
-        private const val CHANNEL_ID = "cooking_timers"
+        private const val CHANNEL_ID = "cooking_timers_bell"
+        private const val OLD_CHANNEL_ID = "cooking_timers"
         private const val ALERT_DURATION_MS = 60_000L
-        private const val RINGTONE_REPLAY_INTERVAL_MS = 10_000L
         private val notifIdCounter = AtomicInteger(1_000)
     }
 }
