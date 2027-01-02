@@ -15,6 +15,7 @@ import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.FlowCollector
@@ -97,7 +98,8 @@ class RelayLookupTest {
     }
 
     @Test fun `an answer isn't missed while many other requests end`() = runBlocking {
-        val slow = launch(Dispatchers.Default) { relays.pool.eoseSignals.collect { delay(50) } }
+        // Someone who listens doesn't keep up at all.
+        val slow = launch(Dispatchers.Default) { relays.pool.eoseSignals.collect { awaitCancellation() } }
         delay(100)
         repeat(15) { n -> relays.pool.sendToAll(ClientMessage.req("else-$n", Filter(kinds = listOf(1)))) }
         repeat(3) { n ->

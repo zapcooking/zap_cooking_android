@@ -6,20 +6,18 @@ import android.content.SharedPreferences
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.FlatNotificationItem
-import cooking.zap.app.nostr.Nip17
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.nostr.NotificationGroup
 import cooking.zap.app.nostr.NotificationSummary
 import cooking.zap.app.nostr.NotificationType
 import cooking.zap.app.nostr.ProfileData
-import cooking.zap.app.nostr.hexToByteArray
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.messageRelaysOf
 import cooking.zap.app.repo.ContactRepository
 import cooking.zap.app.repo.DmRepository
 import cooking.zap.app.repo.PrivateMessages
+import cooking.zap.app.repo.PrivateReactions
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.InterfacePreferences
@@ -489,29 +487,15 @@ class NotificationsViewModel(app: Application) : AndroidViewModel(app) {
         val pool = relayPool ?: return
         val repo = dmRepo ?: return
 
+        val sender = signer ?: localSigner() ?: return
         viewModelScope.launch(Dispatchers.Default) {
-            try {
-                val deliveryRelays = messageRelaysOf(peerPubkey, pool, repo, relayListRepo, savedIsEnough = true)
-
-                if (signer != null) {
-                    val wrap = Nip17.createDmReactionRemote(signer, peerPubkey, rumorId, senderPubkey, emoji)
-                    sendToDeliveryRelays(pool, deliveryRelays, ClientMessage.event(wrap))
-                    val selfWrap = Nip17.createDmReactionRemote(signer, signer.pubkeyHex, rumorId, senderPubkey, emoji)
-                    if (pool.hasDmRelays()) pool.sendToDmRelays(ClientMessage.event(selfWrap))
-                    else pool.sendToWriteRelays(ClientMessage.event(selfWrap))
-                } else {
-                    val keypair = keyRepo.getKeypair() ?: return@launch
-                    val wrap = Nip17.createDmReaction(keypair.privkey, keypair.pubkey, peerPubkey.hexToByteArray(), rumorId, senderPubkey, emoji)
-                    sendToDeliveryRelays(pool, deliveryRelays, ClientMessage.event(wrap))
-                    val selfWrap = Nip17.createDmReaction(keypair.privkey, keypair.pubkey, keypair.pubkey, rumorId, senderPubkey, emoji)
-                    if (pool.hasDmRelays()) pool.sendToDmRelays(ClientMessage.event(selfWrap))
-                    else pool.sendToWriteRelays(ClientMessage.event(selfWrap))
-                }
-            } catch (e: Exception) {
-                Log.w("NotifVM", "DM reaction failed", e)
+            PrivateReactions(pool, repo).send(sender, rumorId, senderPubkey, listOf(peerPubkey), emoji) {
+                messageRelaysOf(it, pool, repo, relayListRepo, savedIsEnough = true)
             }
         }
     }
+
+    private fun localSigner(): NostrSigner? = keyRepo.getKeypair()?.let { LocalSigner(it.privkey, it.pubkey) }
 
     fun sendDm(peerPubkey: String, content: String, signer: NostrSigner? = null) {
         val text = content.trim()
@@ -530,7 +514,7 @@ class NotificationsViewModel(app: Application) : AndroidViewModel(app) {
 
                 // How it goes is shown in the conversation.
                 PrivateMessages(pool, repo, relayListRepo).send(
-                    signer = signer ?: keyRepo.getKeypair()?.let { LocalSigner(it.privkey, it.pubkey) } ?: return@launch,
+                    signer = signer ?: localSigner() ?: return@launch,
                     people = mapOf(peerPubkey to deliveryRelays),
                     content = text,
                     difficulty = dmDifficulty,
@@ -541,24 +525,5 @@ class NotificationsViewModel(app: Application) : AndroidViewModel(app) {
                 _dmSending.value = false
             }
         }
-    }
-
-    private suspend fun sendToDeliveryRelays(
-        pool: RelayPool,
-        deliveryRelays: List<String>,
-        message: String
-    ): Set<String> {
-        for (url in deliveryRelays) pool.markDmDeliveryTarget(url)
-        val sent = mutableSetOf<String>()
-        for (url in deliveryRelays) {
-            try {
-                if (pool.sendToRelayOrEphemeral(url, message, skipBadCheck = true)) {
-                    sent.add(url)
-                }
-            } catch (e: Exception) {
-                Log.w("NotifVM", "Failed to send DM to $url", e)
-            }
-        }
-        return sent
     }
 }
