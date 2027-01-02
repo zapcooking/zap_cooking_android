@@ -34,6 +34,8 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.Timeout
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -878,6 +880,73 @@ class WaitingListsTest {
         backOnline()
         until("taken") { phone.waitingEvents().isEmpty() }
         assertEquals(defaults, hostsWith(event))
+    }
+
+    /** Every relay loses its connection, and all are back. For a moment there is none. */
+    private suspend fun allLostAndBack(meanwhile: suspend () -> Unit) {
+        relays.all = Mode.DOWN
+        // The last one is where [OwnListsPhone.ask] asks.
+        (defaults + "relay.example.com").forEach(relays::drop)
+        withTimeout(10_000) { relays.pool.connectedCount.first { it == 0 } }
+        meanwhile()
+        backOnline()
+    }
+
+    /**
+     * The app is still giving one list to the relays when all connections are lost and back, so it can't
+     * see that there was none for a moment. Another list, which they refused before that, goes out again.
+     */
+    @Test fun `what was refused is tried again after a lost connection the app was too busy to see`() = runBlocking {
+        for (case in listOf("new account", "account with lists", "changed on another device")) {
+            val isNew = case == "new account"
+            relays.takes = { _, e -> if (e.kind == 3) false else null }
+            val phone = phone()
+            if (isNew) phone.own.startedNew(phone.pubkey) else {
+                have(phone.me.signEvent(3, "", follows.tags(1, 2), monday))
+                have(phone.me.signEvent(30000, "", friends.tags(1, 2), monday))
+                phone.ask(3, 30000)
+            }
+            phone.change(friends, 1, 2, 3)
+            val busyWith = phone.waitingEvents().single()
+            until("$case: sent") { hostsWith(busyWith) == defaults }
+            goOffline()
+            val isBusy = AtomicBoolean()
+            val goOn = CountDownLatch(1)
+            relays.beforeGiven(lastGiven, busyWith.id) {
+                isBusy.set(true)
+                goOn.await(60, TimeUnit.SECONDS)
+            }
+            try {
+                backOnline()
+                until("$case: busy") { isBusy.get() }
+                phone.change(follows, 1, 2, 3)
+                val refused = phone.waitingEvents().single { it.kind == 3 }
+                until("$case: refused") { hostsWith(refused) == defaults }
+                delay(500)
+                assertEquals(case, 1, times(refused, lastGiven))
+
+                var asked = 0
+                allLostAndBack {
+                    asked = relays.asks(3)
+                    if (case == "changed on another device") have(phone.me.signEvent(3, "", follows.tags(1, 2, 9), tuesday))
+                }
+                goOn.countDown()
+                if (case == "changed on another device") {
+                    until("$case: theirs stays") { follows.shown(phone) == follows.values(1, 2, 9) }
+                    assertNothingSent(follows)
+                } else {
+                    until("$case: sent again") { hostsWith(refused) == defaults }
+                    // Relays are asked first, unless nobody else can have changed anything.
+                    assertEquals(case, !isNew, relays.asks(3) > asked)
+                }
+            } finally {
+                goOn.countDown()
+            }
+            phone.close()
+            relays.events.clear()
+            relays.appRestarted()
+            connect()
+        }
     }
 
     @Test fun `a new account doesn't wait for an answer`() = runBlocking {

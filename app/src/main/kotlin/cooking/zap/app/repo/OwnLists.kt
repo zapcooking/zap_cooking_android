@@ -29,9 +29,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
 import kotlinx.coroutines.sync.Mutex
@@ -263,7 +261,7 @@ class OwnLists(
         hideSetAsideNotice()
         replacedShown = emptyList()
         _replacedNotice.value = null
-        sentNow.clear()
+        sentAt.clear()
     }
 
     /** Erase what waits for an account that is removed from the phone. */
@@ -430,7 +428,7 @@ class OwnLists(
             draft.saved?.invoke(event) ?: record.use(event, true)
             onSigned(event)
             // When the one before still has to be compared with the relays, so has this one.
-            if (before == null || before.event.id in sentNow) send(list) else again.trySend(Unit)
+            if (before == null || isSentNow(before.event.id)) send(list) else again.trySend(Unit)
             Result.DONE
         }
         showReplaced(author)
@@ -441,11 +439,16 @@ class OwnLists(
 
     // ---- what no relay has yet ------------------------------------------------
 
-    /** Given to the relay pool since there is a connection, in the account in use. */
-    private val sentNow = ConcurrentHashMap.newKeySet<String>()
+    /** What was given to the relay pool in the account in use, by event id, with [RelayPool.timesOffline] at that time. */
+    private val sentAt = ConcurrentHashMap<String, Long>()
+
+    /** Whether it was given to the relay pool since there is a connection. Once all are lost, it has to be sent again. */
+    private fun isSentNow(eventId: String) = sentAt[eventId] == relayPool.timesOffline
+
+    private val isOnline get() = relayPool.onlineSince.value != null
 
     private fun send(list: WaitingList) {
-        sentNow += list.event.id
+        sentAt[list.event.id] = relayPool.timesOffline
         val message = ClientMessage.event(list.event)
         relayPool.sendToWriteRelays(message)
         for (url in list.alsoTo) relayPool.sendToRelayOrEphemeral(url, message)
@@ -467,9 +470,9 @@ class OwnLists(
         // One that a relay accepted meanwhile doesn't wait any more, but the others still get it.
         fun isWanted() = stillWaits() || handingOut[event.id] == true && !isDeleted(event, list.name)
         // Before it's sent: a relay that connects now takes it out again.
-        sentNow += event.id
+        sentAt[event.id] = relayPool.timesOffline
         val given = relayPool.sendToAsked(message, list.alsoTo, asked, ::isWanted)
-        if (given != RelayPool.Given.SENT) sentNow -= event.id
+        if (given != RelayPool.Given.SENT) sentAt -= event.id
         if (given == RelayPool.Given.ASK_AGAIN) compareSoon()
         // In this order: [confirmed] notes the answer before the list stops waiting.
         val waits = stillWaits()
@@ -524,7 +527,7 @@ class OwnLists(
     private fun holdBack(eventId: String): Boolean {
         val author = waiting.ownerOf(eventId) ?: return false
         if (author in newAccounts) return false
-        sentNow -= eventId
+        sentAt -= eventId
         compareSoon()
         return true
     }
@@ -544,7 +547,8 @@ class OwnLists(
         relayPool.holdBack = ::holdBack
         work.launch(start = CoroutineStart.UNDISPATCHED) { relayPool.publishResults.collect { if (it.accepted) confirmed(it.eventId) } }
         work.launch(start = CoroutineStart.UNDISPATCHED) { relayPool.relayEvents.collect { confirmed(it.event.id) } }
-        work.launch { relayPool.connectedCount.map { it > 0 }.distinctUntilChanged().collect { if (it) sendWaiting() else sentNow.clear() } }
+        // Also when all connections were lost and back while this was still comparing.
+        work.launch { relayPool.onlineSince.collect { if (it != null) sendWaiting() } }
         work.launch { for (unused in held) sendWaiting(wasDue = true) }
         work.launch { relayPool.inBackgroundChanges.collect { if (!it) backInFront() } }
         // All relays were connected anew, as when the member comes back after a while.
@@ -611,13 +615,13 @@ class OwnLists(
 
     /** What the member changed and no relay has, while there is a connection. */
     private fun waitingOnline(): Set<String> {
-        val author = getUserPubkey()?.takeIf { relayPool.connectedCount.value > 0 } ?: return emptySet()
-        return waiting.of(author).filter { it.byMember && it.event.id !in sentNow }.map { key(author, it.event.kind, it.name) }.toSet()
+        val author = getUserPubkey()?.takeIf { isOnline } ?: return emptySet()
+        return waiting.of(author).filter { it.byMember && !isSentNow(it.event.id) }.map { key(author, it.event.kind, it.name) }.toSet()
     }
 
     /** Tell the member about what is [late] and still waits, unless the next try may send it in a moment. */
     private fun tellStillWaiting() {
-        if (comparing.get() > 0 || isDue.get() || relayPool.connectedCount.value == 0) return
+        if (comparing.get() > 0 || isDue.get() || !isOnline) return
         val author = getUserPubkey() ?: return
         val stillWaits = waitingOnline().any { it in late }
         if (stillWaits && relayPool.inBackground) return
@@ -631,7 +635,7 @@ class OwnLists(
         if (late.isNotEmpty()) compareWaiting()
     }
 
-    private fun hasWaiting(): Boolean = getUserPubkey()?.let(waiting::of).orEmpty().any { it.event.id !in sentNow }
+    private fun hasWaiting(): Boolean = getUserPubkey()?.let(waiting::of).orEmpty().any { !isSentNow(it.event.id) }
 
     /**
      * Compare a list that waits with what relays have, unless it was sent on this connection. It's sent when
@@ -642,14 +646,14 @@ class OwnLists(
     private suspend fun settle(author: String, kind: Int, name: String, rightAway: Boolean) {
         val list = waiting.find(author, kind, name) ?: return
         val event = list.event
-        if (event.id in sentNow) return
+        if (isSentNow(event.id)) return
         // Nobody else can have changed anything yet.
         if (author in newAccounts) return send(list)
         val record = records.getValue(kind)
         // Recipe lists aren't saved on the phone. Without this, the next change would be made from
         // an older version while this one waits.
         if ((record.savedAt(name) ?: 0L) < event.created_at) use(event, certain = false)
-        if (relayPool.connectedCount.value == 0 || rightAway && !mayAskNow(event.id)) return
+        if (!isOnline || rightAway && !mayAskNow(event.id)) return
         asks(event.id)
         val read = read(author, kind, name)?.takeIf { it.complete } ?: return
         // The member can delete the list while it's read, here and below.
