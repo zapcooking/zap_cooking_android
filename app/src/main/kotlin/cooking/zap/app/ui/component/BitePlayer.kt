@@ -46,6 +46,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import coil3.compose.AsyncImage
 import cooking.zap.app.R
 import cooking.zap.app.bites.BiteRules
+import cooking.zap.app.bites.BiteStore
 import cooking.zap.app.bites.BiteVideo
 import cooking.zap.app.relay.HttpClientFactory
 import kotlinx.coroutines.delay
@@ -113,7 +114,7 @@ fun BitePlayer(
         if (!load) return@DisposableEffect onDispose {}
         failed = false
         val addresses = video.variants.iterator()
-        val created = HttpClientFactory.createExoPlayer(context)
+        val created = HttpClientFactory.createExoPlayer(context, BiteStore.of(context))
         fun next(from: Long): Boolean {
             if (!addresses.hasNext()) return false
             val variant = addresses.next()

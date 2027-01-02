@@ -154,10 +154,10 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The form's fields to change in the profile that's there: what the member edited, or all of it when there is none. */
     private fun changes(all: Boolean): Map<String, String> = buildMap {
-        fun change(field: MutableStateFlow<String>, vararg names: String, value: String = field.value) {
-            if (all || field in edited) for (name in names) put(name, value)
+        fun change(field: MutableStateFlow<String>, name: String, value: String = field.value) {
+            if (all || field in edited) put(name, value)
         }
-        change(_name, "display_name", "name")
+        change(_name, "display_name") // ProfileContent decides whether `name` follows.
         change(_about, "about")
         change(_picture, "picture")
         change(_nip05, "nip05")

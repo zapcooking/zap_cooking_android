@@ -1,6 +1,7 @@
 package cooking.zap.app.relay
 
 import android.content.Context
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -123,13 +124,13 @@ object HttpClientFactory {
         }
     }
 
-    fun createExoPlayer(context: Context): ExoPlayer {
-        val client = getMediaClient()
-        val dataSourceFactory = OkHttpDataSource.Factory(client)
-        return ExoPlayer.Builder(context)
+    fun createExoPlayer(
+        context: Context,
+        dataSourceFactory: DataSource.Factory = OkHttpDataSource.Factory(getMediaClient()),
+    ): ExoPlayer =
+        ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build()
-    }
 
     fun safeShutdownClient(client: OkHttpClient) {
         client.dispatcher.cancelAll()
