@@ -431,13 +431,36 @@ class OwnLists(
      * One that lost its connection may know of a newer version by now, so it's asked again first.
      */
     private fun sendToAsked(list: WaitingList, asked: Set<Any>) {
-        val id = list.event.id
+        val event = list.event
+        val message = ClientMessage.event(event)
+        fun stillWaits() = waiting.find(event.pubkey, event.kind, list.name)?.event?.id == event.id
+        handingOut[event.id] = false
+        if (!stillWaits()) {
+            handingOut -= event.id
+            return
+        }
         // Before it's sent: a relay that connects now takes it out again.
-        sentNow += id
-        val given = relayPool.sendToAsked(ClientMessage.event(list.event), list.alsoTo, asked)
-        if (given != RelayPool.Given.SENT) sentNow -= id
+        sentNow += event.id
+        val given = relayPool.sendToAsked(message, list.alsoTo, asked)
+        if (given != RelayPool.Given.SENT) sentNow -= event.id
         if (given == RelayPool.Given.ASK_AGAIN) held.trySend(Unit)
+        // In this order: [confirmed] notes the answer before the list stops waiting.
+        val waits = stillWaits()
+        val isAccepted = handingOut.remove(event.id) == true
+        if (waits && !isAccepted) return
+        // The relays that were passed over queued it after that answer, or after it was deleted, so
+        // nothing else gives it to them or takes it back.
+        if (isAccepted && isNewest(event, list.name)) relayPool.sendHeld(message) else relayPool.takeBack(message)
     }
+
+    /** Whether [event] is still the list of the account in use: not deleted, and no newer one took its place. */
+    private fun isNewest(event: NostrEvent, name: String): Boolean =
+        isCurrent(event.pubkey) &&
+            (deletedAt[key(event.pubkey, event.kind, name)] ?: 0L) < event.created_at &&
+            (records.getValue(event.kind).savedAt(name) ?: 0L) <= event.created_at
+
+    /** What is being given to one relay after the other right now, by event id, and whether one accepted it already. */
+    private val handingOut = ConcurrentHashMap<String, Boolean>()
 
     /** When relays were asked about a change that waits, by event id. */
     private val askedAt = ConcurrentHashMap<String, List<Long>>()
@@ -470,6 +493,7 @@ class OwnLists(
 
     /** A relay has it, so there's nothing left that the others could undo with it. */
     private fun confirmed(eventId: String) {
+        handingOut.computeIfPresent(eventId) { _, _ -> true }
         waiting.confirmed(eventId)?.let { relayPool.sendHeld(ClientMessage.event(it.event)) }
     }
 

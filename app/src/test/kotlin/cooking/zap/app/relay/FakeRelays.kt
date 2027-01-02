@@ -125,6 +125,21 @@ internal class FakeRelays : AutoCloseable {
     /** [host] ends its connections. */
     fun drop(host: String) = sockets.filter { it.first == host }.forEach { it.second.close(1001, null) }
 
+    /** Runs [then] once, when the app is about to give [host] this event or to queue it for that relay. */
+    @Suppress("UNCHECKED_CAST")
+    fun beforeGiven(host: String, eventId: String, then: () -> Unit) {
+        val index = RelayPool::class.java.getDeclaredField("relayIndex").apply { isAccessible = true }.get(pool) as Map<String, Relay>
+        val relay = index.getValue("wss://$host")
+        val before = relay.onEvent
+        relay.onEvent = { message ->
+            before?.invoke(message)
+            if (SentEvent.of(message)?.id == eventId) {
+                relay.onEvent = before
+                then()
+            }
+        }
+    }
+
     /** How many connections a host was asked for. */
     val connections = CopyOnWriteArrayList<String>()
 

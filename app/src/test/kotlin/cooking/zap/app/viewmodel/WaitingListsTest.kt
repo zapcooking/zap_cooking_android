@@ -32,6 +32,8 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.Timeout
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Changes to the member's own lists that no relay has when the app is closed, over the app's real
@@ -436,13 +438,24 @@ class WaitingListsTest {
     /** Every relay is asked, and [then] runs after they answered, just before the change is sent. */
     private suspend fun OwnListsPhone.comparedAndThen(then: suspend () -> Unit) {
         relays.requests.clear()
+        // Only the comparison looks at the date now. Otherwise the first relay's copy can set this off
+        // while the others are still answering.
+        handlesEvents = false
+        val askedAt = AtomicLong()
+        val sendsAfterMs = AtomicLong(-1)
         whileComparing(follows) {
+            askedAt.set(System.nanoTime())
             // They were asked, so the next look at the date is the one before it's sent.
             onFollowsDate = {
                 onFollowsDate = {}
+                val ms = (System.nanoTime() - askedAt.get()) / 1_000_000
                 runBlocking { then() }
+                sendsAfterMs.set(ms)
             }
         }
+        until("compared, and then that") { sendsAfterMs.get() >= 0 }
+        // Without enough answers the first round ends before that look, and the next one starts 4 seconds later.
+        assertTrue("the first round wasn't complete: ${sendsAfterMs.get()} ms", sendsAfterMs.get() < 3_000)
     }
 
     private suspend fun connectedTo(host: String) =
@@ -535,6 +548,61 @@ class WaitingListsTest {
         assertEquals(defaults - one, hostsWith(event))
         assertEquals(follows.values(1, 2, 9), follows.shown(phone))
     }
+
+    /**
+     * The app was closed with a change to [friends], and sends it once the relays were compared. The last
+     * relay has a new connection by then, so it's passed over. [then] runs when the others were given it.
+     */
+    private suspend fun passingOverTheLast(then: suspend (OwnListsPhone, NostrEvent) -> Unit): Pair<OwnListsPhone, NostrEvent> {
+        val (before, _) = offlineSinceMonday(friends)
+        before.change(friends, 1, 2, 3)
+        // No relay has it in its queue any more.
+        val phone = before.restarted(online = false)
+        val event = phone.waitingEvents().single()
+        val done = AtomicBoolean()
+        relays.beforeGiven(firstGiven, event.id) { runBlocking { reconnect(lastGiven) } }
+        relays.beforeGiven(lastGiven, event.id) {
+            runBlocking { then(phone, event) }
+            done.set(true)
+        }
+        whileComparing(friends) {}
+        until("given to the others") { done.get() }
+        return phone to event
+    }
+    private val firstGiven = RelayConfig.DEFAULTS.first().url.removePrefix("wss://")
+    private val lastGiven = RelayConfig.DEFAULTS.last().url.removePrefix("wss://")
+
+    @Test fun `a relay that was passed over gets it when another one accepts it meanwhile`() = runBlocking {
+        relays.takes = { _, _ -> true }
+        val (_, event) = passingOverTheLast { phone, _ ->
+            until("accepted") { phone.waitingEvents().isEmpty() }
+            // What the app does with that answer is over too.
+            delay(300)
+        }
+        until("the last one too") { hostsWith(event) == defaults }
+    }
+
+    /** The list is deleted while the change to it is given to the relays. */
+    private suspend fun deletedWhileGiven(isAccepted: Boolean) {
+        relays.takes = { _, e -> if (e.kind == 5 || isAccepted) true else null }
+        val (phone, event) = passingOverTheLast { phone, _ ->
+            if (isAccepted) until("accepted") { phone.waitingEvents().isEmpty() }
+            phone.crud.deleteList(friends.name)
+            until("deleted") { phone.waitingEvents().isEmpty() && friends.shown(phone).isEmpty() }
+            until("the deletion is sent") { relays.published.any { it.first == lastGiven && it.second.kind == 5 } }
+        }
+        delay(300)
+        reconnect(lastGiven)
+        delay(500)
+        assertEquals(0, times(event, lastGiven))
+        assertEquals(emptySet<String>(), friends.shown(phone))
+    }
+
+    @Test fun `a relay that was passed over doesn't get a list that was deleted meanwhile`() =
+        runBlocking { deletedWhileGiven(isAccepted = false) }
+
+    @Test fun `nor when another one accepted it before it was deleted`() =
+        runBlocking { deletedWhileGiven(isAccepted = true) }
 
     @Test fun `on a connection that keeps dropping relays aren't asked over and over, and it stays unsent`() = runBlocking {
         val (phone, _) = offlineSinceMonday(follows)

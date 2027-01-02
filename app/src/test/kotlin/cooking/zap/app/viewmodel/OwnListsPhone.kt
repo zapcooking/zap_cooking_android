@@ -243,6 +243,9 @@ internal class OwnListsPhone(
     /** Runs when the app looks up the date of its saved follows: just before it asks relays about a change, and just before it sends one. */
     @Volatile var onFollowsDate: () -> Unit = {}
 
+    /** Whether the app also handles every event by itself, apart from who asked for it. That looks up the date too. */
+    @Volatile var handlesEvents = true
+
     val records: Map<Int, OwnRecord> = ownRecords(
         events, contacts, mutes, pins, bookmarks, blossom, keys, relayLists, relaySets, lists, bookmarkSets,
         interests, emoji, recipes, pool,
@@ -326,7 +329,7 @@ internal class OwnListsPhone(
         // The same two listeners as StartupCoordinator. What the router does after the list is
         // saved needs parts that aren't here, so that may fail.
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            pool.relayEvents.collect { (event, url, sub) -> runCatching { router.processRelayEvent(event, url, sub) } }
+            pool.relayEvents.collect { (event, url, sub) -> if (handlesEvents) runCatching { router.processRelayEvent(event, url, sub) } }
         }
         scope.launch(start = CoroutineStart.UNDISPATCHED) { pool.invalidEvents.collect { events.removeBadCopy(it) } }
         own.watch(scope)
