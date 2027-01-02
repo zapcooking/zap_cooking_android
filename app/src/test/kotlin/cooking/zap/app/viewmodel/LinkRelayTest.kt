@@ -206,6 +206,6 @@ class LinkRelayTest {
         relays.events += linkHost to article
         pool.forceReconnectAll()
         assertEquals(article, runBlocking { withTimeout(6_000) { vm.article.first { it != null } } })
-        assertFalse(vm.isLoading.value)
+        until("loading ends") { !vm.isLoading.value } // a moment after the article is there
     }
 }
