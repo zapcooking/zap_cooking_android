@@ -14,6 +14,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 
 class RelayPoolListeningTest {
     /**
@@ -93,16 +94,18 @@ class RelayPoolListeningTest {
         val relays = FakeRelays()
         try {
             val own = "wss://own.example.com"
-            relays.dropsAfter = { true }
+            fun asks() = relays.requests.count { it.second == "recipes" }
+            // The pool can ask twice on a connection that just opened, so only what comes after the drop counts.
+            val beforeDrop = AtomicInteger(-1)
+            relays.dropsAfter = { beforeDrop.set(asks()); true }
             relays.pool.updateRelays(listOf(RelayConfig(own, read = true, write = true)))
             assertTrue(relays.pool.awaitRelayConnected(own, 5_000))
-            suspend fun asked(times: Int) =
-                withTimeoutOrNull(10_000) { while (relays.requests.count { it.second == "recipes" } < times) delay(10); true }
+            suspend fun waitFor(done: () -> Boolean) = withTimeoutOrNull(10_000) { while (!done()) delay(10); true }
             assertTrue(relays.pool.askRelay(own, "recipes", listOf(Filter(kinds = listOf(30023)))))
-            assertEquals("asked", true, asked(times = 1))
+            assertEquals("asked", true, waitFor { asks() > 0 })
             val event = NostrEvent("a".repeat(64), "b".repeat(64), 1_000_000, 1, emptyList(), "hello", "0".repeat(128))
             assertTrue(relays.pool.sendOnce(own, ClientMessage.event(event)))
-            assertEquals("asked again", true, asked(times = 2))
+            assertEquals("asked again", true, waitFor { relays.connections.size > 1 && beforeDrop.get() in 0 until asks() })
             assertEquals(2, relays.connections.size)
         } finally {
             relays.close()
