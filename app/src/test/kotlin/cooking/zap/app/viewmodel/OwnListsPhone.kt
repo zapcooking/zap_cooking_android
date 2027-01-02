@@ -217,7 +217,7 @@ internal class OwnListsPhone(
     val lists = ListRepository(app, pubkey).also { it.setOwner(pubkey) }
     val bookmarkSets = BookmarkSetRepository(app, pubkey).also { it.setOwner(pubkey) }
     val relaySets = RelaySetRepository(app, pubkey).also { it.setOwner(pubkey) }
-    val interests = InterestRepository(app, pubkey)
+    val interests = InterestRepository(app, pubkey, events.deletedEventsRepo)
     val emoji = CustomEmojiRepository(app, pubkey)
     val groups = GroupRepository(app, pubkey)
     val relayLists = RelayListRepository(app).also { it.isOwn = { p -> p == pubkey } }
@@ -240,7 +240,7 @@ internal class OwnListsPhone(
 
     val recipes: RecipeBookmarkRepository = RecipeBookmarkRepository(
         relayPool = pool, outboxRouter = outbox, eventRepo = events, subManager = SubscriptionManager(pool), scope = scope,
-        userPubkeyProvider = { signedIn }, signerProvider = { me }, ownLists = { own },
+        userPubkeyProvider = { signedIn }, signerProvider = { signer }, ownLists = { own },
     )
 
     /** Runs when the app looks up the date of its saved follows: just before it asks relays about a change, and just before it sends one. */
@@ -324,7 +324,7 @@ internal class OwnListsPhone(
     val crud: ListCrudManager = withoutConstructor(
         ListCrudManager::class.java,
         "relayPool" to pool, "eventRepo" to events, "listRepo" to lists, "bookmarkSetRepo" to bookmarkSets, "bookmarkRepo" to bookmarks,
-        "ownLists" to own, "scope" to scope, "getSigner" to { signer }, "getUserPubkey" to { signedIn },
+        "interestRepo" to interests, "ownLists" to own, "scope" to scope, "getSigner" to { signer }, "getUserPubkey" to { signedIn },
         "subManager" to SubscriptionManager(pool), "processingContext" to Dispatchers.Default,
         "metadataFetcher" to MetadataFetcher(pool, outbox, SubscriptionManager(pool), profiles, events, scope, Dispatchers.Default),
     )

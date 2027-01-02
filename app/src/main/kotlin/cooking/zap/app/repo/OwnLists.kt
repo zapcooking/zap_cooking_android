@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
@@ -39,6 +40,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * One kind of the signed-in member's own records, as this phone saves it. `name` is the d-tag
@@ -188,8 +191,11 @@ class OwnLists(
     private val _stillWaits = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     /** There is a connection, and a change by the member still waits after another try. Once, until none of them waits. */
     val stillWaits: SharedFlow<Unit> = _stillWaits
-    /** What was late while the member was in another app, where they couldn't read that. */
-    @Volatile private var lateWhileAway = emptySet<String>()
+    /**
+     * What already waited before the last try. The member isn't told yet while another try is under
+     * way or due, without a connection, or in another app, where they couldn't read it.
+     */
+    private val late = ConcurrentHashMap.newKeySet<String>()
     /** Accounts that were told so. */
     private val toldWaits = ConcurrentHashMap.newKeySet<String>()
 
@@ -464,7 +470,7 @@ class OwnLists(
         sentNow += event.id
         val given = relayPool.sendToAsked(message, list.alsoTo, asked, ::isWanted)
         if (given != RelayPool.Given.SENT) sentNow -= event.id
-        if (given == RelayPool.Given.ASK_AGAIN) held.trySend(Unit)
+        if (given == RelayPool.Given.ASK_AGAIN) compareSoon()
         // In this order: [confirmed] notes the answer before the list stops waiting.
         val waits = stillWaits()
         val isAccepted = handingOut.remove(event.id) == true
@@ -505,13 +511,21 @@ class OwnLists(
 
     /** A relay connected, and something waits that it can't be given yet. */
     private val held = Channel<Unit>(Channel.CONFLATED)
+    /** Whether a comparison is asked for in [held] that hasn't started yet. */
+    private val isDue = AtomicBoolean()
+    /** How many comparisons are under way. */
+    private val comparing = AtomicInteger()
+
+    private fun compareSoon() {
+        if (isDue.compareAndSet(false, true)) held.trySend(Unit)
+    }
 
     /** A change that no relay has is compared again before a relay that just connected gets it. */
     private fun holdBack(eventId: String): Boolean {
         val author = waiting.ownerOf(eventId) ?: return false
         if (author in newAccounts) return false
         sentNow -= eventId
-        held.trySend(Unit)
+        compareSoon()
         return true
     }
 
@@ -531,8 +545,10 @@ class OwnLists(
         work.launch(start = CoroutineStart.UNDISPATCHED) { relayPool.publishResults.collect { if (it.accepted) confirmed(it.eventId) } }
         work.launch(start = CoroutineStart.UNDISPATCHED) { relayPool.relayEvents.collect { confirmed(it.event.id) } }
         work.launch { relayPool.connectedCount.map { it > 0 }.distinctUntilChanged().collect { if (it) sendWaiting() else sentNow.clear() } }
-        work.launch { for (unused in held) sendWaiting() }
+        work.launch { for (unused in held) sendWaiting(wasDue = true) }
         work.launch { relayPool.inBackgroundChanges.collect { if (!it) backInFront() } }
+        // All relays were connected anew, as when the member comes back after a while.
+        work.launch { relayPool.reconnects.drop(1).collect { if (late.isNotEmpty()) compareSoon() } }
         work.launch {
             for (unused in again) {
                 var round = 0
@@ -545,8 +561,7 @@ class OwnLists(
                         continue
                     }
                     if (!hasWaiting()) break
-                    compareWaiting()
-                    tellStillWaiting(since)
+                    compareWaiting(since = since)
                     round++
                 }
             }
@@ -554,12 +569,34 @@ class OwnLists(
     }
 
     /** Send what no relay has since the connection was lost or the app was closed, as far as that undoes nothing from another device. */
-    suspend fun sendWaiting() {
-        compareWaiting(rightAway = true)
+    suspend fun sendWaiting() = sendWaiting(wasDue = false)
+
+    private suspend fun sendWaiting(wasDue: Boolean) {
+        compareWaiting(rightAway = true, wasDue = wasDue)
         if (hasWaiting()) again.trySend(Unit)
     }
 
-    private suspend fun compareWaiting(rightAway: Boolean = false) {
+    /**
+     * @param wasDue this is the one that [compareSoon] asked for.
+     * @param since what waited before this try: a change that is made during it isn't late yet.
+     */
+    private suspend fun compareWaiting(rightAway: Boolean = false, wasDue: Boolean = false, since: Set<String> = emptySet()) {
+        comparing.incrementAndGet()
+        // In this order, so that there is no moment in between when nothing seems to be coming.
+        if (wasDue) isDue.set(false)
+        late += since
+        val reconnects = relayPool.reconnects.value
+        try {
+            compareAll(rightAway)
+        } finally {
+            comparing.decrementAndGet()
+        }
+        // When all relays were connected anew meanwhile, answers may have been lost with the old
+        // connections. What waits is compared once more after that.
+        if (relayPool.reconnectGeneration == reconnects) tellStillWaiting()
+    }
+
+    private suspend fun compareAll(rightAway: Boolean) {
         val author = getUserPubkey() ?: return
         waiting.ready(author)
         showReplaced(author)
@@ -578,23 +615,20 @@ class OwnLists(
         return waiting.of(author).filter { it.byMember && it.event.id !in sentNow }.map { key(author, it.event.kind, it.name) }.toSet()
     }
 
-    /** @param since what waited before the last try: a change that was made during it isn't late yet. */
-    private fun tellStillWaiting(since: Set<String>) {
+    /** Tell the member about what is [late] and still waits, unless the next try may send it in a moment. */
+    private fun tellStillWaiting() {
+        if (comparing.get() > 0 || isDue.get() || relayPool.connectedCount.value == 0) return
         val author = getUserPubkey() ?: return
-        if (waitingOnline().none { it in since }) return
-        lateWhileAway = since
-        if (relayPool.inBackground) return
-        lateWhileAway = emptySet()
-        if (_stillWaits.subscriptionCount.value == 0) return
+        val stillWaits = waitingOnline().any { it in late }
+        if (stillWaits && relayPool.inBackground) return
+        late.clear()
+        if (!stillWaits || _stillWaits.subscriptionCount.value == 0) return
         if (toldWaits.add(author)) _stillWaits.tryEmit(Unit)
     }
 
     /** What was late while they were away is tried once more, and they are told if it still waits. */
     private suspend fun backInFront() {
-        val late = lateWhileAway.ifEmpty { return }
-        lateWhileAway = emptySet()
-        compareWaiting()
-        tellStillWaiting(late)
+        if (late.isNotEmpty()) compareWaiting()
     }
 
     private fun hasWaiting(): Boolean = getUserPubkey()?.let(waiting::of).orEmpty().any { it.event.id !in sentNow }

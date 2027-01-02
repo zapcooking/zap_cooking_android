@@ -228,11 +228,11 @@ class ListCrudManager(
         Draft(Nip51.buildInterestSetTags(dTag, existing.hashtags, title = newName.trim()))
     }
 
-    fun deleteInterestSet(dTag: String) {
-        val s = getSigner() ?: return
-        // Persist the deletion locally so any future event for this coord returned by a relay is silently dropped.
-        eventRepo.deletedEventsRepo?.markDeletedAddress(Nip51.KIND_INTEREST_SET, s.pubkeyHex, dTag)
-        delete(Nip51.KIND_INTEREST_SET, dTag) { interestRepo.removeSet(dTag) }
+    fun deleteInterestSet(dTag: String) = delete(Nip51.KIND_INTEREST_SET, dTag) { pubkey ->
+        // Kept on the phone, so that a copy a relay still has is ignored from now on. Only once the
+        // deletion is signed: the mark also takes the saved set away at the next start.
+        eventRepo.deletedEventsRepo?.markDeletedAddress(Nip51.KIND_INTEREST_SET, pubkey, dTag)
+        interestRepo.removeSet(dTag)
     }
 
     // -- Custom Emoji (NIP-30) CRUD --
