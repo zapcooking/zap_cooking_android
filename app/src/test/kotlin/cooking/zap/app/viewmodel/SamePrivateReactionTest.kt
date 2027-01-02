@@ -364,6 +364,28 @@ class SamePrivateReactionTest {
         assertEquals(1 to 0, ann.sent().size to told.get())
     }
 
+    @Test fun `trying again sends the same one, unless it's over a day old or dated in the future`() {
+        arrived(ann)
+        says(ann, false)
+        val chat = chat(ann)
+        val minute = 60L
+        for ((n, age) in listOf(23 * 60 * minute, 25 * 60 * minute, -4 * minute, -6 * minute).withIndex()) {
+            val emoji = "$n"
+            told.set(0)
+            chat.react(emoji)
+            until("$n: the member is told") { told.get() == 1 }
+            // As if the phone's clock said something else when they reacted.
+            messages.startReaction(myKey, rumorId, emoji)!!.let {
+                it.createdAt -= age
+                messages.endReaction(myKey, it)
+            }
+            val before = ann.sent().size
+            chat.react(emoji)
+            until("$n: it's sent again") { ann.sent().size == before + 1 && told.get() == 3 }
+            assertEquals("$n: the same one", n % 2 == 0, ann.sent()[before] == ann.sent()[before - 1])
+        }
+    }
+
     @Test fun `it isn't sent when another account came in while it was looked up`() {
         val messages = withoutPersistence()
         messages.addMessage(message(ann), chatKey(ann))
