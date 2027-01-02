@@ -12,16 +12,12 @@ import cooking.zap.app.media.MediaNotCleanException
 import cooking.zap.app.media.uploadErrorText
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.DmMessage
-import cooking.zap.app.nostr.DmReaction
 import cooking.zap.app.nostr.EncryptedMedia
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.Nip13
-import cooking.zap.app.nostr.Nip17
 import cooking.zap.app.nostr.Nip19
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.NostrSigner
-import cooking.zap.app.nostr.hexToByteArray
-import cooking.zap.app.nostr.toHex
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.DmRelayLookup
 import cooking.zap.app.repo.DmRepository
@@ -29,6 +25,7 @@ import cooking.zap.app.repo.BlossomRepository
 import cooking.zap.app.repo.KeyRepository
 import cooking.zap.app.repo.PeerRelayListLookup
 import cooking.zap.app.repo.PrivateMessages
+import cooking.zap.app.repo.PrivateReactions
 import cooking.zap.app.repo.messageRelaysOf
 import cooking.zap.app.repo.PowPreferences
 import cooking.zap.app.repo.RelayListRepository
@@ -451,47 +448,20 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Send a private DM reaction (gift-wrapped kind 14) to all conversation participants.
+     * Send a private DM reaction (gift-wrapped kind 7) to all conversation participants, once.
      */
     fun sendReaction(targetRumorId: String, emoji: String, relayPool: RelayPool, signer: NostrSigner? = null, resolvedEmojis: Map<String, String> = emptyMap()) {
         val originalSenderPubkey = _messages.value.firstOrNull { it.rumorId == targetRumorId }?.senderPubkey
             ?: return
 
+        val messages = dmRepo ?: return
+        val sender = signer ?: localSigner() ?: return
+        // Resolve custom emoji URL if this is a shortcode reaction
+        val emojiUrl = if (emoji.startsWith(":") && emoji.endsWith(":")) resolvedEmojis[emoji.removeSurrounding(":")] else null
         viewModelScope.launch(Dispatchers.Default) {
-            try {
-                val myPubkey = signer?.pubkeyHex ?: keyRepo.getKeypair()?.pubkey?.toHex() ?: return@launch
-                // Resolve custom emoji URL if this is a shortcode reaction
-                val emojiUrl = if (emoji.startsWith(":") && emoji.endsWith(":")) {
-                    resolvedEmojis[emoji.removeSurrounding(":")]
-                } else null
-                // Optimistic local update — show the reaction immediately
-                dmRepo?.addReaction(conversationKey, targetRumorId, DmReaction(myPubkey, emoji, System.currentTimeMillis() / 1000))
-
-                if (signer != null) {
-                    for (recipient in participants) {
-                        val wrap = Nip17.createDmReactionRemote(signer, recipient, targetRumorId, originalSenderPubkey, emoji, emojiUrl)
-                        val relays = relaysOf(recipient, relayPool)
-                        sendToDeliveryRelays(relayPool, relays, ClientMessage.event(wrap))
-                    }
-                    // Self-copy
-                    val selfWrap = Nip17.createDmReactionRemote(signer, signer.pubkeyHex, targetRumorId, originalSenderPubkey, emoji, emojiUrl)
-                    if (relayPool.hasDmRelays()) relayPool.sendToDmRelays(ClientMessage.event(selfWrap))
-                    else relayPool.sendToWriteRelays(ClientMessage.event(selfWrap))
-                } else {
-                    val keypair = keyRepo.getKeypair() ?: return@launch
-                    for (recipient in participants) {
-                        val wrap = Nip17.createDmReaction(keypair.privkey, keypair.pubkey, recipient.hexToByteArray(), targetRumorId, originalSenderPubkey, emoji, emojiUrl)
-                        val relays = relaysOf(recipient, relayPool)
-                        sendToDeliveryRelays(relayPool, relays, ClientMessage.event(wrap))
-                    }
-                    // Self-copy
-                    val selfWrap = Nip17.createDmReaction(keypair.privkey, keypair.pubkey, keypair.pubkey, targetRumorId, originalSenderPubkey, emoji, emojiUrl)
-                    if (relayPool.hasDmRelays()) relayPool.sendToDmRelays(ClientMessage.event(selfWrap))
-                    else relayPool.sendToWriteRelays(ClientMessage.event(selfWrap))
-                }
-            } catch (e: Exception) {
-                Log.w("DmConversation", "sendReaction failed", e)
-            }
+            PrivateReactions(relayPool, messages).send(
+                sender, targetRumorId, originalSenderPubkey, participants, emoji, emojiUrl,
+            ) { relaysOf(it, relayPool) }
         }
     }
 
@@ -502,31 +472,4 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
      */
     private suspend fun fetchRelaysForParticipant(pubkey: String, relayPool: RelayPool): List<String> =
         dmRepo?.let { DmRelayLookup.fetch(pubkey, relayPool, it, forceRefresh = true) } ?: emptyList()
-
-    /**
-     * Send a message to delivery relays, awaiting ephemeral connections.
-     * Skips health checks since these are the recipient's chosen relays.
-     * Tries all relays independently — failure on one doesn't block others.
-     */
-    private suspend fun sendToDeliveryRelays(
-        relayPool: RelayPool,
-        deliveryRelays: List<String>,
-        message: String
-    ): Set<String> {
-        // Tag each delivery relay so RelayPool knows it's tier 2 for AUTH
-        for (url in deliveryRelays) {
-            relayPool.markDmDeliveryTarget(url)
-        }
-        val sentRelayUrls = mutableSetOf<String>()
-        for (url in deliveryRelays) {
-            try {
-                if (relayPool.sendToRelayOrEphemeral(url, message, skipBadCheck = true)) {
-                    sentRelayUrls.add(url)
-                }
-            } catch (e: Exception) {
-                Log.w("DmConversation", "Failed to send to relay $url", e)
-            }
-        }
-        return sentRelayUrls
-    }
 }

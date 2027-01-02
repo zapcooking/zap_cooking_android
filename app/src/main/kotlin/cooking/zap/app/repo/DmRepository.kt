@@ -64,6 +64,15 @@ class DmRepository(
     private val hiddenExtras = ConcurrentHashMap<String, DmMessage>()
     // Messages of the member's own that no relay has yet, by message id. They aren't saved.
     private val unsent: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** The member's reaction [emoji] to the message with [rumorId], sent or tried since the app started. */
+    internal class OwnReaction(val rumorId: String, val emoji: String) {
+        /** Who it was sent to. */
+        val reached: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        @Volatile var sending = true
+        /** Whether the member's own copy was sent. */
+        @Volatile var copied = false
+    }
+    private val ownReactions = ConcurrentHashMap<Pair<String, String>, OwnReaction>()
     // Maps rumorId → (convKey, msgId) for associating 9735 receipts with DM messages
     private val rumorIdIndex = ConcurrentHashMap<String, Pair<String, String>>()
     private val dmRelayCache = LruCache<String, List<String>>(200)
@@ -170,8 +179,12 @@ class DmRepository(
         updateConversationList()
     }
 
-    /** [msg] with its hidden reactions and zaps put back, so saving it again doesn't erase them. */
-    internal fun forSaving(msg: DmMessage): DmMessage {
+    /** [shown] with its hidden reactions and zaps put back, so saving it again doesn't erase them. */
+    internal fun forSaving(shown: DmMessage): DmMessage {
+        // Nor is one of the member's own saved that reached nobody: after a start it would look sent.
+        val msg = shown.copy(reactions = shown.reactions.filterNot {
+            it.authorPubkey == myPubkey && ownReactions[shown.rumorId to it.emoji]?.reached?.isEmpty() == true
+        })
         val saved = hiddenExtras[msg.giftWrapId] ?: return msg
         return msg.copy(
             reactions = saved.reactions.filter { MuteRepository.isAppBlocked(it.authorPubkey) } + msg.reactions,
@@ -327,6 +340,29 @@ class DmRepository(
         myPubkey?.let { persistence?.delete(it, message.giftWrapId) }
         updateConversationList()
     }
+
+    /**
+     * The member reacts. Null when there is nothing to send: it's being sent, or it came back with the
+     * message after a start. Skip who it [OwnReaction.reached] before, and call [endReaction] afterwards.
+     */
+    internal fun startReaction(me: String, rumorId: String, emoji: String): OwnReaction? = synchronized(lock) {
+        val key = rumorId to emoji
+        val earlier = ownReactions[key]
+        if (earlier != null) {
+            if (earlier.sending) return null
+            return earlier.also { it.sending = true }
+        }
+        if (message(rumorId)?.reactions?.any { it.authorPubkey == me && it.emoji == emoji } == true) return null
+        OwnReaction(rumorId, emoji).also { ownReactions[key] = it }
+    }
+
+    internal fun endReaction(reaction: OwnReaction) {
+        reaction.sending = false
+        if (reaction.reached.isNotEmpty()) synchronized(lock) { message(reaction.rumorId) }?.let { save(forSaving(it)) }
+    }
+
+    private fun message(rumorId: String): DmMessage? =
+        rumorIdIndex[rumorId]?.let { (chat, id) -> conversations[chat]?.firstOrNull { it.id == id } }
 
     /** Look up which conversation/message owns a given rumorId (for associating 9735 receipts). */
     fun findByRumorId(rumorId: String): Pair<String, String>? = rumorIdIndex[rumorId]
@@ -605,6 +641,7 @@ class DmRepository(
             hiddenExtras.clear()
             unsent.clear()
             rumorIdIndex.clear()
+            ownReactions.clear()
             dmRelayCache.evictAll()
             dmNotifItems.clear()
             dmNotifIds.clear()
