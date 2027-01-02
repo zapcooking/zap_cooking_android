@@ -671,8 +671,8 @@ class PlannerLoadTest {
         vm.refreshHoldMs = 200
         save(plan(1_760_000_100, me, "mon" to "Pizza"))
         val unlocked = slowRefresh(vm)
-        withTimeout(5_000) { vm.refreshingWeeks.first { it.isEmpty() } }
-        assertTrue(week in vm.staleWeeks.value)
+        withTimeout(5_000) { vm.staleWeeks.first { week in it } } // a moment after the refresh lets go
+        assertTrue(vm.refreshingWeeks.value.isEmpty())
         // The newer version has arrived, so this can't replace it.
         assertTrue(add(vm, "tue", "Soup"))
         me.encrypting = CompletableDeferred()

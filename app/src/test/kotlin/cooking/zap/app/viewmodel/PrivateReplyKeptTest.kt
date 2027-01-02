@@ -36,7 +36,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -61,14 +60,13 @@ import java.util.concurrent.CopyOnWriteArrayList
 @OptIn(ExperimentalCoroutinesApi::class)
 class PrivateReplyKeptTest {
     @get:Rule val limit: Timeout = Timeout.seconds(120)
+    private val ownWork = OwnWork(this)
 
     private val inboxHost = "inbox.example.com"
     private val inbox = "wss://$inboxHost"
     private val top = "wss://top.example.com"
     private val relays = FakeRelays()
     private val dir = kotlin.io.path.createTempDirectory("private-kept").toFile()
-    private val phones = ArrayList<OwnListsPhone>()
-    private val composers = ArrayList<ComposeViewModel>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val now = System.currentTimeMillis() / 1000 - 1000
     private val me = Keys.generate().let { LocalSigner(it.privkey, it.pubkey) }
@@ -82,15 +80,15 @@ class PrivateReplyKeptTest {
     }
 
     @After fun tearDown() {
-        scope.cancel()
-        composers.forEach { it.viewModelScope.cancel() }
-        phones.forEach { it.close() }
+        ownWork.of("scope", scope)
+        ownWork.cancel()
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
-    private fun phone(storage: PhoneStorage = PhoneStorage()) = OwnListsPhone(relays, me, storage, dir).also { phones += it }
+    private fun phone(storage: PhoneStorage = PhoneStorage()) =
+        OwnListsPhone(relays, me, storage, dir).also { ownWork.of("OwnListsPhone", it.scope) }
 
     private suspend fun waitFor(what: String, check: suspend () -> Boolean) = try {
         withTimeout(15_000) { while (!check()) delay(20) }
@@ -234,7 +232,7 @@ class PrivateReplyKeptTest {
         MetadataFetcher(pool, outbox, SubscriptionManager(pool), profiles, events, scope, Dispatchers.Default)
 
     private suspend fun OwnListsPhone.openThread(id: String): ThreadViewModel = withContext(Dispatchers.Main) {
-        ThreadViewModel().also {
+        ownWork.of(ThreadViewModel()).also {
             it.loadThread(id, events, pool, outbox, SubscriptionManager(pool), fetcher(), topRelayUrls = listOf(top))
         }
     }
@@ -379,9 +377,8 @@ class PrivateReplyKeptTest {
 
     /** The app's composer. Its texts are their numbers here. */
     private fun OwnListsPhone.composer(saved: SavedStateHandle = SavedStateHandle()): ComposeViewModel =
-        ComposeViewModel(app, saved, keys, blossom, noStore) { id, _ -> "$id" }.also {
+        ownWork.of(ComposeViewModel(app, saved, keys, blossom, noStore) { id, _ -> "$id" }).also {
             it.init(profiles, contacts, pool, events, relayListRepo = relayLists)
-            composers += it
         }
 
     @Suppress("UNCHECKED_CAST")
@@ -591,9 +588,8 @@ class PrivateReplyKeptTest {
 
     /** Opens the draft as the Drafts screen does, on a phone without the post, and sends it. */
     private suspend fun OwnListsPhone.answerFrom(draft: Nip37.Draft): ComposeViewModel {
-        val composer = ComposeViewModel(app, SavedStateHandle(), keys, blossom, noStore) { id, _ -> "$id" }.also {
+        val composer = ownWork.of(ComposeViewModel(app, SavedStateHandle(), keys, blossom, noStore) { id, _ -> "$id" }).also {
             it.init(profiles, contacts, pool, events, dmRepo = DmRepository(pubkeyHex = me.pubkeyHex), relayListRepo = relayLists)
-            composers += it
         }
         composer.answered.replyTo = Nip37.extractReplyTargetContext(draft)!!.stubEvent
         composer.loadDraft(draft)
