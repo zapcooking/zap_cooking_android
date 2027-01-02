@@ -705,8 +705,8 @@ private fun ConverterTabContent() {
             }
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
-                value = amountText,
-                onValueChange = { amountText = it.filter { c -> c.isDigit() || c == '.' }.take(12) },
+                value = amountForField(amountText),
+                onValueChange = { amountText = amountFromInput(it) },
                 placeholder = { Text("0") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                 singleLine = true,
