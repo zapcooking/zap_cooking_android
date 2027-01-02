@@ -62,7 +62,8 @@ class EncryptedUnsentGroceryStore internal constructor(
      */
     private fun takeOver(earlier: String, own: SharedPreferences) {
         if (MOVED !in own) {
-            if (KEY in own) return
+            // Not `in`: the entry stays there without a value once nothing waits any more.
+            if (own.getString(KEY, null) != null) return
             val text = try {
                 files.open(earlier).getString(KEY, null)
             } catch (e: Exception) {
@@ -117,11 +118,14 @@ internal class EncryptedPhoneFiles(private val context: Context) : PhoneFiles {
     }
 }
 
-/** Made once and kept in [dir], which Android never copies. Throws when it can't be kept. */
+/**
+ * Made once and kept in [dir], which Android never copies. A new one is made when it was damaged, as
+ * when the phone lost power. Throws when it can't be kept.
+ */
 @Synchronized
 internal fun phoneId(dir: File): String {
     val file = File(dir, "phone_id")
-    if (file.exists()) return file.readText().also { check(it.isNotEmpty()) { "no phone id" } }
+    if (file.exists()) file.readText().takeIf(PHONE_ID::matches)?.let { return it }
     val id = UUID.randomUUID().toString().replace("-", "")
     // Renamed once it's complete, so half an id is never read.
     val part = File(dir, "phone_id.part")
@@ -129,6 +133,8 @@ internal fun phoneId(dir: File): String {
     check(part.renameTo(file)) { "phone id not kept" }
     return id
 }
+
+private val PHONE_ID = Regex("[0-9a-f]{32}")
 
 /** One list with changes that no relay is known to have. */
 data class UnsentList(

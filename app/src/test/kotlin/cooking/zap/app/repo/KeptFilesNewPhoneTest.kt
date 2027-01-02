@@ -19,7 +19,7 @@ import kotlin.concurrent.thread
  * was made with.
  */
 class KeptFilesNewPhoneTest {
-    private class Stored(val key: String) { val prefs = FakeSharedPreferences() }
+    private class Stored(val key: String) { val prefs = FakeSharedPreferences(keepsNulls = true) }
 
     private class Phone(private val name: String, copyOf: Phone? = null) : PhoneFiles {
         private val dir = kotlin.io.path.createTempDirectory("phone").toFile()
@@ -157,6 +157,20 @@ class KeptFilesNewPhoneTest {
             assertEquals(ids.single(), phoneId(dir))
             File(dir, "phone_id").delete()
             assertNotEquals("another phone has another", ids.single(), phoneId(dir))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun `a phone whose name was lost or only half written gets a new one, and keeps that`() {
+        val dir = kotlin.io.path.createTempDirectory("phone-id").toFile()
+        try {
+            for (damaged in listOf("", "\n", "0123", "\u0000".repeat(32))) {
+                File(dir, "phone_id").writeText(damaged)
+                val id = phoneId(dir)
+                assertEquals(32, id.trim { it <= ' ' }.length)
+                assertEquals(id, phoneId(dir))
+            }
         } finally {
             dir.deleteRecursively()
         }
