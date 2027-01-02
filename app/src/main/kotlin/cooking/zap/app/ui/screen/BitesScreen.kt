@@ -2,6 +2,7 @@ package cooking.zap.app.ui.screen
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -39,7 +40,6 @@ import androidx.compose.material.icons.outlined.Restaurant
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -59,6 +59,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
@@ -91,6 +93,7 @@ import cooking.zap.app.relay.ConnectivityStatus
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.report.ReportTarget
 import cooking.zap.app.ui.component.BiteButton
+import cooking.zap.app.ui.component.BiteLoading
 import cooking.zap.app.ui.component.BitePlayer
 import cooking.zap.app.ui.component.BiteStudio
 import cooking.zap.app.ui.component.LocalReporter
@@ -98,9 +101,14 @@ import cooking.zap.app.ui.component.PipController
 import cooking.zap.app.ui.component.ProfilePicture
 import cooking.zap.app.ui.component.ReportMenuItem
 import cooking.zap.app.ui.component.findHostActivity
+import cooking.zap.app.ui.component.rememberScreenReader
 import cooking.zap.app.ui.component.shareBite
 import cooking.zap.app.viewmodel.BitesViewModel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.map
+
+/** A screen reader picks its own place first when the clip changes. */
+private const val READER_WAIT_MS = 300L
 
 /** What's different when Bites is a tab: the cook's picture instead of the back arrow, and more ways to leave. */
 class BitesTab(
@@ -175,6 +183,23 @@ fun BitesScreen(
     }
     LightStatusBarIcons()
 
+    // With a screen reader on, the next clip starts at the clip itself. Otherwise the reader
+    // lands on its last button, and the cook and the text are easy to miss.
+    val reader = rememberScreenReader()
+    val start = remember { FocusRequester() }
+    val inView = if (keys.isEmpty()) null else keys.getOrNull(pager.settledPage) ?: "end"
+    val before = remember { arrayOf(inView) }
+    LaunchedEffect(inView, reader, onScreen) {
+        if (inView == before[0]) return@LaunchedEffect
+        val turned = before[0] != null && inView != null
+        if (turned && reader && onScreen) {
+            delay(READER_WAIT_MS)
+            // Fails when that page is gone already.
+            runCatching { start.requestFocus() }
+        }
+        before[0] = inView
+    }
+
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         VerticalPager(
             state = pager,
@@ -183,6 +208,7 @@ fun BitesScreen(
             modifier = Modifier.fillMaxSize(),
         ) { index ->
             val bite = ui.bites.getOrNull(index)
+            val first = if (reader && index == pager.settledPage) Modifier.focusRequester(start).focusable() else Modifier
             if (bite == null) {
                 EndMessage(
                     text = when {
@@ -193,6 +219,7 @@ fun BitesScreen(
                     },
                     spinner = online || ui.bites.isNotEmpty(),
                     onRetry = viewModel::tryAgain.takeIf { ui.failed },
+                    first = first,
                 )
             } else {
                 val profile = remember(profileVersion, bite.event.pubkey) { eventRepo.getProfileData(bite.event.pubkey) }
@@ -222,6 +249,7 @@ fun BitesScreen(
                     onDelete = onDelete?.takeIf { bite.event.pubkey == userPubkey }?.let { { it(bite) } },
                     onlyInMine = tab != null && ui.notInFresh && bite.event.pubkey == userPubkey,
                     onAskToJoin = tab?.onAskToJoin,
+                    modifier = first,
                 )
             }
         }
@@ -296,6 +324,7 @@ private fun BiteCard(
     onDelete: (() -> Unit)?,
     onlyInMine: Boolean,
     onAskToJoin: (() -> Unit)?,
+    modifier: Modifier,
 ) {
     val event = bite.event
     val video = remember(event.id) { BiteVideo.of(event) } ?: return
@@ -304,7 +333,7 @@ private fun BiteCard(
     val heading = remember(event.id) { BiteRules.titleToShow(title, caption) }
     val label = title.ifEmpty { stringResource(R.string.bites_video_by, name) }
 
-    BoxWithConstraints(Modifier.fillMaxSize().semantics { contentDescription = label }) {
+    BoxWithConstraints(modifier.fillMaxSize().semantics { contentDescription = label }) {
         // A phone on its side has little height left for words.
         val low = maxHeight < 480.dp
         if (load) {
@@ -467,16 +496,16 @@ private fun BiteButtons(
     }
 }
 
-/** After the last clip. No [text] while more is being read. */
+/** After the last clip. No [text] while more is being read. [first] goes on what a screen reader says first. */
 @Composable
-private fun EndMessage(text: Int?, spinner: Boolean, onRetry: (() -> Unit)?) {
+private fun EndMessage(text: Int?, spinner: Boolean, onRetry: (() -> Unit)?, first: Modifier) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
         modifier = Modifier.fillMaxSize().padding(24.dp),
     ) {
-        if (text != null) Text(stringResource(text), color = Color.White, textAlign = TextAlign.Center)
-        else if (spinner) CircularProgressIndicator()
+        if (text != null) Text(stringResource(text), color = Color.White, textAlign = TextAlign.Center, modifier = first)
+        else if (spinner) BiteLoading(true, first)
         if (onRetry != null) Button(onClick = onRetry) { Text(stringResource(R.string.bites_try_again)) }
     }
 }
