@@ -59,8 +59,14 @@ internal class UnansweredEvents(private val now: () -> Long = System::currentTim
         return entries.values.filter { it.sends > 0 }.map { it.message }
     }
 
-    /** What to send first on a new connection, in the old order. */
-    @Synchronized fun again(except: List<String> = emptyList()): List<String> = takeAgain { it.sends > 0 && it.message !in except }
+    /**
+     * What to send first on a new connection, in the old order. A login there is about what was
+     * refused there, so [except] doesn't go out with it.
+     */
+    @Synchronized fun again(except: List<String> = emptyList()): List<String> {
+        entries.values.forEach { it.waitsForLogin = false }
+        return takeAgain { it.sends > 0 && it.message !in except }
+    }
 
     /** What to send once the relay accepted a login. */
     @Synchronized fun afterLogin(): List<String> = takeAgain { it.waitsForLogin }

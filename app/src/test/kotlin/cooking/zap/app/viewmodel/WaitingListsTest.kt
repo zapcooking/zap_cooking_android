@@ -137,6 +137,10 @@ class WaitingListsTest {
 
     private val follows = LIST_CASES.first { it.kind == 3 }
     private val friends = LIST_CASES.first { it.kind == 30000 }
+    /** Not "Saved", which can't be deleted. */
+    private val cookbook = ListCase(30001, "a", "cakes", LIST_CASES.first { it.kind == 30001 }.value) {
+        recipes.lists.value.firstOrNull { it.dTag == "cakes" }?.coordinates.orEmpty().toSet()
+    }
 
     // ---- sent later -------------------------------------------------------------
 
@@ -392,6 +396,37 @@ class WaitingListsTest {
         assertEquals(setOf(event.id), relays.refused.map { it.second.id }.toSet())
     }
 
+    @Test fun `a login that is done before the relays were compared doesn't send it yet`() = runBlocking {
+        val phone = phone()
+        have(phone.me.signEvent(3, "", follows.tags(1, 2), monday))
+        phone.ask(3)
+        phone.change(follows, 1, 3)
+        val event = phone.waitingEvents().single()
+        until("given") { hostsWith(event).size == defaults.size }
+        goOffline()
+        val host = defaults.first()
+        relays.asksOnWrite += host
+        relays.loginAnswer = null
+        relays.pool.autoApproveRelayAuth("wss://$host")
+        relays.pool.setAuthSigner { url, challenge -> phone.me.signEvent(22242, "", listOf(listOf("relay", url), listOf("challenge", challenge))) }
+        backOnline()
+        until("refused, and the login never ends") { relays.refused.any { it.second.id == event.id } && relays.logins.isNotEmpty() }
+        goOffline()
+
+        // This time that relay asks for the login first.
+        have(phone.me.signEvent(3, "", follows.tags(1, 2, 9), tuesday))
+        relays.loginAnswer = true
+        relays.wantsLogin += host
+        relays.logins.clear()
+        whileComparing(follows) {
+            until("logged in") { relays.logins.isNotEmpty() }
+            assertNothingSent(follows)
+        }
+        until("told") { phone.own.replacedNotice.value != null }
+        assertNothingSent(follows)
+        assertEquals(follows.values(1, 2, 9), follows.shown(phone))
+    }
+
     @Test fun `a second change takes the place of one that is held back`() = runBlocking {
         val (phone, _) = offlineSinceMonday(follows)
         phone.change(follows, 1, 2, 3)
@@ -587,6 +622,83 @@ class WaitingListsTest {
             assertEquals("$relaysHaveIt", emptySet<String>(), friends.shown(opened))
             assertNull("$relaysHaveIt", opened.own.replacedNotice.value)
             opened.close()
+        }
+    }
+
+    /** Does [meanwhile] once the relays were asked what they have of [case], before they answer. */
+    private suspend fun whileComparing(case: ListCase, meanwhile: suspend () -> Unit) {
+        relays.silentKind = case.kind
+        relays.asked.clear()
+        backOnline()
+        until("$case asked") { defaults.all { relays.asks(case.kind, it) > 0 } }
+        meanwhile()
+        relays.silentKind = null
+        defaults.forEach { relays.answerOpen(it, "own-${case.kind}-") }
+    }
+
+    @Test fun `a list the member deletes while it's compared doesn't come back`() = eachCase(listOf(friends, cookbook)) { case ->
+        relays.appliesDeletions = true
+        for (afterRestart in listOf(false, true)) {
+            val (before, _) = offlineSinceMonday(case)
+            before.change(case, 1, 2, 3)
+            val event = before.waitingEvents().single()
+            val phone = if (afterRestart) before.restarted(online = false) else before
+            relays.takes = { _, e -> e.kind == 5 }
+            whileComparing(case) {
+                assertEquals("$case", listOf(event), phone.waitingEvents())
+                if (case.kind == 30000) phone.crud.deleteList(case.name) else assertTrue(phone.recipes.deleteList(case.name))
+                until("$case deleted") { phone.waitingEvents().isEmpty() && case.shown(phone).isEmpty() }
+            }
+            delay(1_000)
+            assertNothingSent(case)
+            assertEquals("$case, $afterRestart", emptySet<String>(), case.shown(phone))
+            assertNull("$case, $afterRestart", phone.own.replacedNotice.value)
+
+            // Nor when the app is opened the next time.
+            val opened = phone.restarted()
+            opened.ask(case.kind)
+            opened.own.sendWaiting()
+            assertNothingSent(case)
+            assertEquals("$case, $afterRestart: opened again", emptySet<String>(), case.shown(opened))
+            opened.close()
+            relays.events.clear()
+            relays.takes = { _, _ -> null }
+            relays.appRestarted()
+            connect()
+        }
+    }
+
+    @Test fun `a list deleted while another device's version is read isn't shown again`() = runBlocking {
+        for (isNew in listOf(false, true)) {
+            val phone = if (isNew) phone().also { assertTrue(it.own.learn(it.pubkey, 30000, "friends")); goOffline() } else offlineSinceMonday(friends).first
+            phone.change(friends, 1, 2, 3)
+            val me = phone.me
+            val private = me.nip44Encrypt(Nip51.buildPrivateContent(listOf(listOf("p", friends.value(9)))), me.pubkeyHex)
+            have(me.signEvent(30000, private, listOf(listOf("d", "friends")), tuesday))
+            val reads = java.util.concurrent.atomic.AtomicInteger()
+            phone.signer = object : NostrSigner by me {
+                override suspend fun nip44Decrypt(ciphertext: String, peerPubkeyHex: String): String {
+                    reads.incrementAndGet()
+                    delay(1_500)
+                    return me.nip44Decrypt(ciphertext, peerPubkeyHex)
+                }
+            }
+            backOnline()
+            until("read") { reads.get() > 0 }
+            phone.crud.deleteList("friends")
+            until("deleted") { phone.waitingEvents().isEmpty() }
+            delay(2_500)
+            assertNothingSent(friends)
+            assertEquals("$isNew", emptySet<String>(), friends.shown(phone))
+            assertNull("$isNew", phone.own.replacedNotice.value)
+
+            // A relay that still has it changes nothing, and a signer app isn't asked about it.
+            val before = reads.get()
+            have(me.signEvent(30000, private, listOf(listOf("d", "friends")), tuesday - 60))
+            phone.ask(30000)
+            assertEquals("$isNew", before, reads.get())
+            assertEquals("$isNew", emptySet<String>(), friends.shown(phone))
+            phone.close()
         }
     }
 

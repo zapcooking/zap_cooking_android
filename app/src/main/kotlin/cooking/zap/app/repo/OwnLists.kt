@@ -265,10 +265,17 @@ class OwnLists(
 
     private suspend fun use(event: NostrEvent, certain: Boolean) {
         val record = records.getValue(event.kind)
-        record.use(event, certain)
-        nameOf(event, event.kind).let { if (record.savedAt(it) == event.created_at) waiting.has(event, it, certain) }
-        if (event.kind !in WITH_PRIVATE_PART) return
         val name = nameOf(event, event.kind)
+        fun isDeleted() = event.created_at <= (deletedAt[key(event.pubkey, event.kind, name)] ?: 0L)
+        if (isDeleted()) return
+        record.use(event, certain)
+        // Deleted while its private part was read: that must not show it again.
+        if (isDeleted()) {
+            if (record.savedAt(name) == event.created_at) record.remove(name)
+            return
+        }
+        if (record.savedAt(name) == event.created_at) waiting.has(event, name, certain)
+        if (event.kind !in WITH_PRIVATE_PART) return
         if ((record.savedAt(name) ?: 0L) < event.created_at) {
             unreadable.merge(key(event.pubkey, event.kind, name), event.created_at, ::maxOf)
         }
@@ -495,7 +502,9 @@ class OwnLists(
         if ((record.savedAt(name) ?: 0L) < event.created_at) use(event, certain = false)
         if (relayPool.connectedCount.value == 0) return
         val read = read(author, kind, name)?.takeIf { it.complete } ?: return
-        if (!isCurrent(author)) return
+        // The member can delete the list while it's read, here and below.
+        fun stillWaits() = isCurrent(author) && waiting.find(author, kind, name)?.event?.id == event.id
+        if (!stillWaits()) return
         val deleted = read.deletedAt[name] ?: 0L
         val newest = read.events.firstOrNull { it.created_at > deleted }
         val baseAt = list.base?.at ?: 0L
@@ -508,7 +517,7 @@ class OwnLists(
         ) {
             // Lists that aren't saved on the phone are shown again from here.
             if ((record.savedAt(name) ?: 0L) < event.created_at) use(event, certain = true)
-            if (!isCurrent(author)) return
+            if (!stillWaits()) return
             if (newest?.id == event.id) confirmed(event.id) else send(list)
             return
         }
@@ -522,7 +531,7 @@ class OwnLists(
             record.forgetCheck(name)
             use(newest, certain = true)
             // Its private part can't be read now. Until then this phone can't do without its own.
-            if (!isReady(author, kind, name)) return
+            if (!stillWaits() || !isReady(author, kind, name)) return
         }
         val isSame = newest != null && newest.tags == event.tags && newest.content == event.content
         waiting.drop(list, ReplacedList(kind, name, list.title, deleted = newest == null).takeIf { list.byMember && !isSame })

@@ -137,7 +137,7 @@ internal class SentLists(private val relays: FakeRelays) {
 /** One kind of list: its entries' tag, and what the app shows. */
 internal class ListCase(val kind: Int, val tag: String, val name: String = "", val value: (Int) -> String, val shown: OwnListsPhone.() -> Set<String>) {
     fun tags(vararg n: Int) = (if (name.isEmpty()) emptyList() else listOf(listOf("d", name))) +
-        (if (kind == RecipeBookmarkRepository.LIST_KIND) listOf(listOf("title", "Saved")) else emptyList()) +
+        (if (kind == RecipeBookmarkRepository.LIST_KIND) listOf(listOf("title", "Saved"), listOf("t", "nostrcooking")) else emptyList()) +
         n.map { listOf(tag, value(it)) }
     fun values(vararg n: Int) = n.map(value).toSet()
     override fun toString() = "kind $kind"
