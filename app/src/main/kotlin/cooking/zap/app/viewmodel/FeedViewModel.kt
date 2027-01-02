@@ -808,6 +808,8 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         relayPool.clearLoginAnswers()
         startup.resetForAccountSwitch()
         groupRepo.clear()
+        // Again: a message that finished signing before the two above were cleared is in there too.
+        relayPool.messageSends.clear()
         liveStreamRepo.clear()
         recipeBookmarkRepo.reset()
         groceryRepo.reset()

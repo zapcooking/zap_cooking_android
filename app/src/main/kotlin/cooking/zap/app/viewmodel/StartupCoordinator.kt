@@ -150,6 +150,7 @@ class StartupCoordinator(
 
         // Stop lifecycle manager and disconnect relays
         lifecycleManager.stop()
+        relayPool.messageSends.clear()
         relayPool.disconnectAll()
         nwcRepo.disconnect()
 

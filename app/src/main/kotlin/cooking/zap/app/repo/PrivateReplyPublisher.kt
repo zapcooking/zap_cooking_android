@@ -6,6 +6,7 @@ import cooking.zap.app.nostr.Nip13
 import cooking.zap.app.nostr.Nip17
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
+import cooking.zap.app.relay.MessageCopy
 import cooking.zap.app.relay.RelayPool
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -90,7 +91,7 @@ object PrivateReplyPublisher {
         // inbox (read) relays. The recipient never queries our write relays, so we don't
         // fall back to those: a wrap there would be silently lost.
         val recipientRelays: List<String> = run {
-            val dmRelays = DmRelayLookup.fetch(recipient, relayPool, dmRepo)
+            val dmRelays = DmRelayLookup.fetch(recipient, relayPool, dmRepo).orEmpty()
             if (dmRelays.isNotEmpty()) return@run dmRelays
             if (relayListRepo != null) {
                 relayListRepo.getReadRelays(recipient)?.takeIf { it.isNotEmpty() }?.let { return@run it }
@@ -106,6 +107,11 @@ object PrivateReplyPublisher {
         val recipientMsg = ClientMessage.event(recipientWrap)
         var sentCount = 0
         progress?.sending(recipientWrap)
+        // The member's own copy goes out once a relay of the other person has the reply. Without that
+        // it isn't sent any later either: [KeptPosts] tells the member.
+        relayPool.messageSends.follow(recipientWrap.id, MessageCopy(recipient, recipientWrap, recipientRelays)) { _, first ->
+            if (first) relayPool.sendOwnCopy(ClientMessage.event(selfWrap))
+        }
         val queued = relayPool.followQueued(recipientMsg)
         for (url in recipientRelays) {
             if (relayPool.sendToRelayOrEphemeral(url, recipientMsg, skipBadCheck = true)) sentCount++
@@ -114,12 +120,11 @@ object PrivateReplyPublisher {
         // It must not go out later once the member heard that it wasn't sent.
         if (sentCount == 0 && !queued.withdraw()) sentCount = 1
         queued.done()
-        if (sentCount == 0) return Result(0, null)
+        if (sentCount == 0) {
+            relayPool.messageSends.forget(recipientWrap.id)
+            return Result(0, null)
+        }
         progress?.sent()
-
-        val selfMsg = ClientMessage.event(selfWrap)
-        if (relayPool.hasDmRelays()) relayPool.sendToDmRelays(selfMsg)
-        else relayPool.sendToWriteRelays(selfMsg)
 
         val rumorId = NostrEvent.computeId(userPubkey, rumorCreatedAt, 1, rumorTags, content)
         val synthetic = NostrEvent(
