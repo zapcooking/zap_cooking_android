@@ -12,6 +12,7 @@ import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.MadeUpInvoice
 import cooking.zap.app.nostr.Nip10
+import cooking.zap.app.nostr.Nip17
 import cooking.zap.app.nostr.Nip51
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
@@ -31,6 +32,7 @@ import cooking.zap.app.repo.MetadataFetcher
 import cooking.zap.app.repo.NoteReviewReplyPublisher
 import cooking.zap.app.repo.NwcRpcError
 import cooking.zap.app.repo.PowPreferences
+import cooking.zap.app.repo.PrivatePostAccounts
 import cooking.zap.app.repo.PrivateReactionPublisher
 import cooking.zap.app.repo.PrivateReplyPublisher
 import cooking.zap.app.repo.ProfileRepository
@@ -125,7 +127,7 @@ class PrivateReplyActionsTest {
         val events = EventRepository(profiles).also { it.currentUserPubkey = signer.pubkeyHex }
         private val relayLists = relayListsFor()
         val outbox = OutboxRouter(pool, relayLists)
-        val dms = DmRepository()
+        val dms = DmRepository(pubkeyHex = signer.pubkeyHex)
         @Volatile var paymentFails = false
         @Volatile var paymentError: Exception = Exception("INSUFFICIENT_BALANCE")
         /** Invoices the wallet was asked to pay. */
@@ -197,6 +199,8 @@ class PrivateReplyActionsTest {
 
         init {
             events.keyRepo = keys
+            // The app shows both as the same message.
+            scope.launch(start = CoroutineStart.UNDISPATCHED) { dms.reactionNotSent.collect { notReacted.tryEmit(Unit) } }
             if (knowsAuthor) profiles.updateFromEvent(authorProfile)
             pool.updateRelays(listOf(RelayConfig("wss://$publicHost", read = true, write = true)))
             if (dmRelays) {
@@ -321,6 +325,7 @@ class PrivateReplyActionsTest {
     )
 
     @Test fun `only the other person and the member get a reaction to a private reply`() = runBlocking {
+        relays.takes = { _, _ -> true }
         for (own in listOf(false, true)) {
             relays.published.clear()
             val phone = Phone()
@@ -350,6 +355,103 @@ class PrivateReplyActionsTest {
         delay(300)
         assertEquals(emptyList<NostrEvent>(), relays.published.map { it.second }.filter { it.kind == 1059 })
         assertNull(phone.events.getUserReactionEmoji(reply.id, me))
+    }
+
+    // ---- when it counts as sent -------------------------------------------------
+
+    private val secondInbox = "inbox-2.example.com"
+
+    /** A private reply of the author on the phone, and how the author's inbox answers a reaction. */
+    private inner class Reacting(vararg inboxes: String = arrayOf(inboxHost)) {
+        val answers = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+        val phone = Phone()
+        val me = phone.signer.pubkeyHex
+        val reply = replyNamingThird(phone, authorHex, me)
+        val shown get() = phone.events.getUserReactionEmoji(reply.id, me)
+        val told get() = phone.notReacted.replayCache.size
+        /** What the phone keeps about whose private posts it has. */
+        val kept = FakeSharedPreferences()
+        /** Every copy for the author that a relay got. */
+        val sent get() = relays.published.filter { (_, e) -> e.kind == 1059 && listOf("p", authorHex) in e.tags }
+
+        init {
+            // Without an entry here it says nothing.
+            relays.takes = { host, e -> if (listOf("p", authorHex) in e.tags) answers[host] else true }
+            phone.dms.cacheDmRelays(authorHex, inboxes.map { "wss://$it" })
+            phone.events.privatePosts = PrivatePostAccounts(me) { kept }
+            phone.hold("with the mark", reply)
+            runBlocking { phone.connected() }
+        }
+
+        fun react(emoji: String = "🔥") = phone.actions.toggleReaction(reply, emoji)
+    }
+
+    @Test fun `a reaction that a relay refuses doesn't show, and reacting again sends the same one`() = runBlocking {
+        with(Reacting()) {
+            answers[inboxHost] = false
+            react()
+            waitFor("the member is told") { told == 1 }
+            assertNull("it doesn't look sent", shown)
+            assertEquals("nobody has it, so no copy for the member", 0, wrapsFor(me).size)
+            answers[inboxHost] = true
+            react()
+            waitFor("it shows") { shown == "🔥" }
+            waitFor("the member's copy is sent") { wrapsFor(me).size == 1 }
+            react()
+            delay(500)
+            assertEquals("the same one, and not a third time", 2 to 1, sent.size to sent.distinct().size)
+            assertEquals(1, told)
+            val arrived = Nip17.unwrapGiftWrap(author.privkey, sent.first().second)!!
+            assertEquals("a reaction to a post, not to a message", listOf("k", "1"), arrived.tags.first { it[0] == "k" })
+            val shownId = phone.events.getUserReactionEventId(reply.id, me, "🔥")!!
+            assertEquals("its copy on the phone is the same reaction", NostrEvent.computeId(me, arrived.createdAt, 7, arrived.tags, arrived.content), shownId)
+            assertTrue("and is kept as this account's", shownId in kept.getStringSet("ids", null).orEmpty())
+        }
+    }
+
+    @Test fun `a reaction that no relay answers only shows once a late yes comes`() = runBlocking {
+        with(Reacting()) {
+            phone.pool.messageSends.giveUpMs = 1_500
+            react()
+            waitFor("it's sent") { sent.size == 1 }
+            // While it's on its way, also with another one.
+            react()
+            react("🍲")
+            delay(500)
+            assertEquals("once, and it doesn't look sent", Triple(1, null, 0), Triple(sent.size, shown, wrapsFor(me).size))
+            waitFor("the member is told") { told == 1 }
+            assertNull(shown)
+            phone.pool.messageSends.cameBack(sent.single().second.id, "wss://$inboxHost")
+            waitFor("it shows after all") { shown == "🔥" }
+            waitFor("the member's copy is sent") { wrapsFor(me).size == 1 }
+            react()
+            delay(500)
+            assertEquals(1 to 1, sent.size to told)
+        }
+    }
+
+    @Test fun `a reaction that one of two relays takes is sent`() = runBlocking {
+        with(Reacting(inboxHost, secondInbox)) {
+            answers += mapOf(inboxHost to false, secondInbox to true)
+            react()
+            waitFor("it shows") { shown == "🔥" }
+            waitFor("the member's copy is sent") { wrapsFor(me).size == 1 }
+            delay(500)
+            assertEquals(0 to setOf(inboxHost, secondInbox), told to sent.map { it.first }.toSet())
+        }
+    }
+
+    @Test fun `a reaction that gets a late yes after another account came in doesn't show there`() = runBlocking {
+        with(Reacting()) {
+            react()
+            waitFor("it's sent") { sent.size == 1 }
+            // What is still followed belongs to the account before.
+            phone.dms.clear()
+            phone.pool.messageSends.cameBack(sent.single().second.id, "wss://$inboxHost")
+            delay(500)
+            assertNull(shown)
+            assertEquals(0, told)
+        }
     }
 
     @Test fun `the other person of a private reply is read from the answered post, never from the people named`() {

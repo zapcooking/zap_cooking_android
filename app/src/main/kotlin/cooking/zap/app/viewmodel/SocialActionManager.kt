@@ -191,7 +191,7 @@ class SocialActionManager(
     private val _deletedOnPhone = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
     val deletedOnPhone: SharedFlow<Unit> = _deletedOnPhone
 
-    /** A reaction to a private reply that didn't go out. It isn't shown on the reply. */
+    /** A reaction to a private reply that has nobody certain to go to. The others: [DmRepository.reactionNotSent]. */
     private val _privateReactionNotSent = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
     val privateReactionNotSent: SharedFlow<Unit> = _privateReactionNotSent
 
@@ -383,36 +383,28 @@ class SocialActionManager(
         // gift-wrapped NIP-09 deletion (gift-wrapped deletion is a future enhancement).
         if (eventRepo.isPrivate(event)) {
             val existingEmoji = eventRepo.getUserReactionEmoji(event.id, myPubkey)
-            if (existingEmoji != null) return
+            // Nor while one is on its way: it only shows once it arrived.
+            if (existingEmoji != null || dmRepo.isReacting(event.id)) return
             val shortcodeMatch = Nip30.shortcodeRegex.matchEntire(emoji)
             val emojiUrl = if (shortcodeMatch != null) {
                 val shortcode = shortcodeMatch.groupValues[1]
                 customEmojiRepo.resolvedEmojis.value[shortcode]
             } else null
-            scope.launch {
-                val sent = try {
-                    PrivateReactionPublisher.send(
-                        signer = s,
-                        relayPool = relayPool,
-                        dmRepo = dmRepo,
-                        relayListRepo = relayListRepo,
-                        eventRepo = eventRepo,
-                        targetEvent = event,
-                        emoji = emoji,
-                        emojiUrl = emojiUrl
-                    ).sentCount > 0
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    false
-                }
-                if (sent) {
+            val goes = PrivateReactionPublisher.send(
+                signer = s,
+                relayPool = relayPool,
+                dmRepo = dmRepo,
+                relayListRepo = relayListRepo,
+                eventRepo = eventRepo,
+                targetEvent = event,
+                emoji = emoji,
+                emojiUrl = emojiUrl,
+                onSent = {
                     _reactionSent.tryEmit(Unit)
                     customEmojiRepo.recordEmojiUsage(emoji)
-                } else {
-                    _privateReactionNotSent.tryEmit(Unit)
-                }
-            }
+                },
+            )
+            if (!goes) _privateReactionNotSent.tryEmit(Unit)
             return
         }
 

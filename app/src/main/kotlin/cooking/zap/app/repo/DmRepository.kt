@@ -363,6 +363,9 @@ class DmRepository(
         OwnReaction(rumorId, emoji).also { ownReactions[key] = it }
     }
 
+    /** Whether a reaction of the member's own to [rumorId] is on its way. */
+    internal fun isReacting(rumorId: String) = ownReactions.values.any { it.rumorId == rumorId && it.sending }
+
     /** [person] has it, so it's kept. One that was taken out of the chat is shown again. */
     internal fun reactionReached(me: String, reaction: OwnReaction, person: String) {
         val chat = synchronized(lock) {

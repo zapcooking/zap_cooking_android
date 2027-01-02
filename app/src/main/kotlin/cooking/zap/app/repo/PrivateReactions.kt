@@ -13,9 +13,10 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 
 /**
- * Sends a reaction to a private message, from the chat and from Notifications. The same one again
- * only goes to who it failed for, and to nobody when they all have it: it can't be taken back for
- * certain, and another app may show it twice.
+ * Sends a reaction to a private message, from the chat and from Notifications, or to a private reply
+ * under a post, see [PrivateReactionPublisher]. The same one again only goes to who it failed for,
+ * and to nobody when they all have it: it can't be taken back for certain, and another app may show
+ * it twice.
  *
  * Someone has it once one of their relays says so. When nobody does, the reaction is taken out of
  * the chat and the member is told, see [DmRepository.reactionNotSent].
@@ -26,20 +27,24 @@ internal class PrivateReactions(private val pool: RelayPool, private val message
      *
      * @param author who wrote the message with [rumorId].
      * @param people everyone else in the chat.
+     * @param kind of the message: 1 for a reply under a post.
+     * @param onSent once the first of them has it, also late, with when the member reacted. Only
+     * while the account is in use.
      */
     fun send(
         signer: NostrSigner, rumorId: String, author: String, people: List<String>, emoji: String,
-        emojiUrl: String? = null, relaysOf: suspend (String) -> List<String>,
+        emojiUrl: String? = null, kind: Int = 14, onSent: (createdAt: Long) -> Unit = {},
+        relaysOf: suspend (String) -> List<String>,
     ) {
         if (rumorId.isBlank()) return
         val session = messages.session
         val reaction = messages.startReaction(signer.pubkeyHex, rumorId, emoji) ?: return
-        pool.messageSends.inBackground { send(signer, session, reaction, author, people, emojiUrl, relaysOf) }
+        pool.messageSends.inBackground { send(signer, session, reaction, author, people, emojiUrl, kind, onSent, relaysOf) }
     }
 
     private suspend fun send(
         signer: NostrSigner, session: Int, reaction: DmRepository.OwnReaction, author: String, people: List<String>,
-        emojiUrl: String?, relaysOf: suspend (String) -> List<String>,
+        emojiUrl: String?, kind: Int, onSent: (Long) -> Unit, relaysOf: suspend (String) -> List<String>,
     ) {
         val me = signer.pubkeyHex
         val sends = pool.messageSends
@@ -60,7 +65,7 @@ internal class PrivateReactions(private val pool: RelayPool, private val message
             }.filter { it.second.isNotEmpty() }
             if (relays.isEmpty()) return
             suspend fun copyFor(person: String) = reaction.signed[person]
-                ?: Nip17.createDmReactionRemote(signer, person, reaction.rumorId, author, reaction.emoji, emojiUrl, reaction.createdAt)
+                ?: Nip17.createGiftWrappedReactionRemote(signer, person, reaction.rumorId, author, kind, reaction.emoji, emojiUrl, reaction.createdAt)
                     .also { reaction.signed[person] = it }
             val copies = relays.map { (person, urls) -> MessageCopy(person, copyFor(person), urls) }
             val own = if (reaction.copied) null else ClientMessage.event(copyFor(me))
@@ -75,6 +80,8 @@ internal class PrivateReactions(private val pool: RelayPool, private val message
                     if (own != null && !reaction.copied) {
                         reaction.copied = true
                         pool.sendOwnCopy(own)
+                        val at = reaction.createdAt
+                        sends.inBackground { messages.ifStill(me, session) { onSent(at) } }
                     }
                 }, onOver = { messages.endReaction(me, reaction) })
             }
