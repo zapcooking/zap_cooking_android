@@ -33,7 +33,6 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -41,7 +40,6 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -604,13 +602,7 @@ class PrivateReplyKeptTest {
         return composer
     }
 
-    /** How many parts of the app listen to what relays send. */
-    private val listeners get() = (relays.pool.relayEvents as MutableSharedFlow<*>).subscriptionCount
-    /** [listeners] just before an answer is sent. */
-    @Volatile private var listenersBefore = 0
-
     private suspend fun OwnListsPhone.send(composer: ComposeViewModel) {
-        listenersBefore = listeners.value
         withContext(Dispatchers.Main) { composer.publish(pool, composer.answered.replyTo, signer = me, outboxRouter = outbox) }
         withTimeout(40_000) { composer.publishing.first { !it } }
     }
@@ -620,14 +612,6 @@ class PrivateReplyKeptTest {
     )
 
     private fun authorHasAnInbox() {
-        // DmRelayLookup asks before it listens, and only the first copy of an event is passed on.
-        // So the relays wait until it listens, for 10 seconds at most.
-        relays.sendsFirst = { name ->
-            if (name.startsWith("dm_relay_")) runBlocking {
-                withTimeoutOrNull(10_000) { listeners.first { it > listenersBefore } }
-            }
-            emptyList()
-        }
         relays.events += "*" to NostrEvent.create(author.privkey, author.pubkey, 10050, "", listOf(listOf("relay", inbox)), now)
     }
 
@@ -675,6 +659,18 @@ class PrivateReplyKeptTest {
         delay(1_000)
         assertEquals(setOf(inboxHost), arrivals().map { it.first }.toSet())
         assertEquals("nothing public", emptyList<NostrEvent>(), sent(1) + sent(1111))
+    }
+
+    @Test fun `a private answer stays in the composer when no relay is found for the other person`() = runBlocking {
+        val post = post()
+        relays.events += "*" to post
+        val composer = phone().answerFrom(oldDraft(post, post.pubkey))
+        assertEquals("the member is told", "${R.string.error_no_relays_connected}", composer.error.value)
+        assertEquals("made-up answer", composer.content.value.text)
+        assertEquals("the post it answers", post.id, composer.answered.replyTo?.id)
+        assertTrue("it's still private", composer.privateReply.value)
+        delay(500)
+        assertEquals(emptyList<NostrEvent>(), sent(1059) + sent(1) + sent(1111))
     }
 
     @Test fun `an older draft whose post is nowhere isn't sent privately`() = runBlocking {

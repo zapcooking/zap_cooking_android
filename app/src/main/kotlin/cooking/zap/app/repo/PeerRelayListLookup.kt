@@ -1,12 +1,7 @@
 package cooking.zap.app.repo
 
-import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
-import cooking.zap.app.relay.RelayConfig
-import cooking.zap.app.relay.RelayEvent
 import cooking.zap.app.relay.RelayPool
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Fetch a peer's kind 10002 relay list (NIP-65) from indexer relays + the connected pool,
@@ -25,28 +20,9 @@ object PeerRelayListLookup {
             authors = listOf(pubkey),
             limit = 1
         )
-        val reqMsg = ClientMessage.req(subId, filter)
-        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-            relayPool.sendToRelayOrEphemeral(url, reqMsg, skipBadCheck = true)
-        }
-        relayPool.sendToAll(reqMsg)
-
-        val results = mutableListOf<RelayEvent>()
-        withTimeoutOrNull(4000L) {
-            relayPool.relayEvents
-                .filter { it.subscriptionId == subId }
-                .collect { results.add(it) }
-        }
-
-        val closeMsg = ClientMessage.close(subId)
-        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-            relayPool.sendToRelay(url, closeMsg)
-        }
-        relayPool.sendToAll(closeMsg)
-
-        val best = results.maxByOrNull { it.event.created_at }
+        val best = relayPool.newestAnswer(subId, filter)
         if (best != null) {
-            relayListRepo.updateFromEvent(best.event)
+            relayListRepo.updateFromEvent(best)
         }
     }
 }
