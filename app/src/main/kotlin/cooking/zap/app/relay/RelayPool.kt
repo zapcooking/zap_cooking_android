@@ -801,7 +801,9 @@ class RelayPool {
     }
 
     private fun collectAuthChallenges(relay: Relay, parentJob: Job) {
-        scope.launch(parentJob) {
+        // Listening before the caller connects, as above. A relay repeats one question on a connection,
+        // and a repeated one is ignored, so a missed one isn't made up for.
+        scope.launch(parentJob, start = CoroutineStart.UNDISPATCHED) {
             relay.authChallenges.collect { challenge ->
                 answerChallenge(relay, challenge)
                 relay.loginDone(challenge)

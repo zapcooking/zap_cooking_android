@@ -4,6 +4,8 @@ import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.NostrEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -46,6 +48,38 @@ class RelayPoolListeningTest {
             free.countDown()
 
             assertEquals(event, withTimeoutOrNull(5_000) { answers.receive() }?.event)
+        } finally {
+            free.countDown()
+            relays.close()
+        }
+    }
+
+    /** The same for a login, which a room's relay asks for as soon as it gets a request. */
+    @Test
+    fun relayThatAsksForALoginRightAway_isHeard() = runBlocking {
+        val relays = FakeRelays()
+        val threads = maxOf(64, Runtime.getRuntime().availableProcessors())
+        val busy = CountDownLatch(threads)
+        val free = CountDownLatch(1)
+        try {
+            val url = "wss://rooms.example.com"
+            relays.keepsRooms += "rooms.example.com"
+            relays.pool.setAuthSigner { _, _ -> error("nobody allowed a login") }
+            repeat(threads) {
+                CoroutineScope(Dispatchers.IO).launch {
+                    busy.countDown()
+                    free.await()
+                }
+            }
+            busy.await()
+
+            relays.pool.ensureGroupRelay(url)
+            relays.pool.sendToRelay(url, """["REQ","room",{"kinds":[9],"#h":["soup"]}]""")
+            val asked = withTimeoutOrNull(5_000) { while (!relays.pool.hasAskedForLogin(url)) delay(10); true }
+            assertEquals("the relay asked", true, asked)
+            free.countDown()
+
+            assertEquals(url, withTimeoutOrNull(5_000) { relays.pool.pendingAuthRequest.first { it != null } }?.relayUrl)
         } finally {
             free.countDown()
             relays.close()
