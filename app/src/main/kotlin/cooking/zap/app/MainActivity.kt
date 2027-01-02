@@ -43,10 +43,18 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun attachBaseContext(newBase: Context) {
-        val prefs = newBase.getSharedPreferences("wisp_settings", Context.MODE_PRIVATE)
-        val language = prefs.getString("language", "system") ?: "system"
-        super.attachBaseContext(LocaleRepository.wrapContext(newBase, language))
+        super.attachBaseContext(LocaleRepository.wrapContext(newBase, savedLanguage(newBase)))
     }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        // First, so the screens redraw with it.
+        LocaleRepository.useLocale(applicationContext, savedLanguage(applicationContext))
+        super.onConfigurationChanged(newConfig)
+    }
+
+    private fun savedLanguage(context: Context): String =
+        context.getSharedPreferences("wisp_settings", Context.MODE_PRIVATE)
+            .getString("language", "system") ?: "system"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
