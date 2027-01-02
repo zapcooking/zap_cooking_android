@@ -589,6 +589,69 @@ class WaitingListsTest {
         until("told") { phone.toldStillWaits.get() == 1 }
     }
 
+    @Test fun `a change made during the retry, or just before it, gets its own time`() = runBlocking {
+        for (duringRetry in listOf(true, false)) {
+            val (phone, _) = offlineSinceMonday(follows)
+            have(phone.me.signEvent(30000, "", friends.tags(1, 2), monday))
+            relays.all = Mode.ANSWERS
+            connect()
+            phone.ask(30000)
+            goOffline()
+            // These two wait, but there is nothing to say about what the app did by itself.
+            phone.change(follows, 1, 2, 3, automatic = true)
+            phone.change(friends, 1, 2, 3, automatic = true)
+            oneRelayBack()
+            delay(3_000)
+            val asked = relays.asks(3)
+            if (duringRetry) until("the retry has started") { relays.asks(3) > asked }
+            phone.change(friends, 1, 2, 3, 4)
+            delay(2_500)
+            assertEquals("during: $duringRetry, too early", 0, phone.toldStillWaits.get())
+            until("told") { phone.toldStillWaits.get() == 1 }
+            phone.close()
+            relays.modes.clear()
+            relays.all = Mode.ANSWERS
+            relays.events.clear()
+            relays.appRestarted()
+            connect()
+        }
+    }
+
+    @Test fun `in another app it isn't said until the member is back, and that counts as the one time`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 2, 3)
+        oneRelayBack()
+        relays.pool.inBackground = true
+        // By now both tries of the app are over, and the next one is half a minute away.
+        delay(12_000)
+        assertEquals("away", 0, phone.toldStillWaits.get())
+        relays.pool.inBackground = false
+        delay(5_000)
+        assertEquals("back", 1, phone.toldStillWaits.get())
+        relays.pool.inBackground = true
+        relays.pool.inBackground = false
+        delay(3_000)
+        assertEquals(1, phone.toldStillWaits.get())
+    }
+
+    @Test fun `it isn't said to a member who is back when it can be sent by then`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 2, 3)
+        val opened = phone.restarted(online = false)
+        relays.all = Mode.SILENT
+        connect()
+        opened.own.sendWaiting()
+        relays.pool.inBackground = true
+        // By now both tries of the app are over, and the next one is half a minute away.
+        delay(12_000)
+        assertNothingSent(follows)
+        relays.all = Mode.ANSWERS
+        relays.pool.inBackground = false
+        until("sent") { opened.waitingEvents().single().id in sentIds(follows) }
+        delay(2_000)
+        assertEquals(0, opened.toldStillWaits.get())
+    }
+
     @Test fun `it isn't said to another account`() = runBlocking {
         val (phone, _) = offlineSinceMonday(follows)
         phone.change(follows, 1, 2, 3)
@@ -779,6 +842,31 @@ class WaitingListsTest {
             relays.appRestarted()
             connect()
         }
+    }
+
+    @Test fun `a list deleted while its own private part is read doesn't go out`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(friends)
+        val me = phone.me
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        var declines = true
+        phone.signer = object : NostrSigner by me {
+            override suspend fun nip44Decrypt(ciphertext: String, peerPubkeyHex: String): String {
+                if (declines) error("declined")
+                reads.incrementAndGet()
+                delay(1_500)
+                return me.nip44Decrypt(ciphertext, peerPubkeyHex)
+            }
+        }
+        val private = me.nip44Encrypt(Nip51.buildPrivateContent(listOf(listOf("p", friends.value(9)))), me.pubkeyHex)
+        assertEquals(Result.DONE, phone.own.edit(me, 30000, "friends") { Draft(friends.tags(1, 2, 3), private) })
+        // The signer app opens it only once the relays were asked, so it's shown from there.
+        whileComparing(friends) { declines = false }
+        until("read") { reads.get() > 0 }
+        phone.crud.deleteList("friends")
+        until("deleted") { phone.waitingEvents().isEmpty() }
+        delay(2_500)
+        assertNothingSent(friends)
+        assertEquals(emptySet<String>(), friends.shown(phone))
     }
 
     @Test fun `a list deleted while another device's version is read isn't shown again`() = runBlocking {

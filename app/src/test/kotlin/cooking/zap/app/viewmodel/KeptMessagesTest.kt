@@ -227,6 +227,20 @@ class KeptMessagesTest {
         assertEquals(listOf(true, true), keptFirst.toList())
     }
 
+    @Test fun `a file that can't be read is left alone, and messages still go out`() {
+        storage.waiting[me.pubkey] = "not ours"
+        says[ann.inbox] = false
+        val app = Opened(me).also { it.restore() }
+        val message = app.send(ann)
+        untilNotSent(message.id)
+        assertEquals("not ours", file())
+        says[ann.inbox] = true
+        sends.retry(message.id)
+        until("the member's own copy") { own().isNotEmpty() }
+        delayed(300)
+        assertEquals("nor is it erased once nothing waits", "not ours", file())
+    }
+
     @Test fun `a late yes takes it from the phone too`() {
         relays.takes = { host, _ -> if (host == ann.inbox) { Thread.sleep(2_500); true } else null }
         val app = Opened(me)

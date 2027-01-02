@@ -255,6 +255,8 @@ class RelayPool {
     var inBackground: Boolean
         get() = _inBackground.value
         set(value) { _inBackground.value = value }
+    /** Follows [inBackground]. */
+    val inBackgroundChanges: StateFlow<Boolean> = _inBackground
 
     /** The same [messages] for the member, but each one waits until they are back in the app. */
     fun <T> whenInFront(messages: Flow<T>): Flow<T> = messages.onEach { _inBackground.first { !it } }

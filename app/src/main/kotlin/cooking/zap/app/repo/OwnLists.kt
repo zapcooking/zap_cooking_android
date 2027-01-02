@@ -188,6 +188,8 @@ class OwnLists(
     private val _stillWaits = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     /** There is a connection, and a change by the member still waits after another try. Once, until none of them waits. */
     val stillWaits: SharedFlow<Unit> = _stillWaits
+    /** What was late while the member was in another app, where they couldn't read that. */
+    @Volatile private var lateWhileAway = emptySet<String>()
     /** Accounts that were told so. */
     private val toldWaits = ConcurrentHashMap.newKeySet<String>()
 
@@ -471,6 +473,7 @@ class OwnLists(
         work.launch(start = CoroutineStart.UNDISPATCHED) { relayPool.relayEvents.collect { confirmed(it.event.id) } }
         work.launch { relayPool.connectedCount.map { it > 0 }.distinctUntilChanged().collect { if (it) sendWaiting() else sentNow.clear() } }
         work.launch { for (unused in held) sendWaiting() }
+        work.launch { relayPool.inBackgroundChanges.collect { if (!it) backInFront() } }
         work.launch {
             for (unused in again) {
                 var round = 0
@@ -519,8 +522,20 @@ class OwnLists(
     /** @param since what waited before the last try: a change that was made during it isn't late yet. */
     private fun tellStillWaiting(since: Set<String>) {
         val author = getUserPubkey() ?: return
-        if (waitingOnline().none { it in since } || _stillWaits.subscriptionCount.value == 0) return
+        if (waitingOnline().none { it in since }) return
+        lateWhileAway = since
+        if (relayPool.inBackground) return
+        lateWhileAway = emptySet()
+        if (_stillWaits.subscriptionCount.value == 0) return
         if (toldWaits.add(author)) _stillWaits.tryEmit(Unit)
+    }
+
+    /** What was late while they were away is tried once more, and they are told if it still waits. */
+    private suspend fun backInFront() {
+        val late = lateWhileAway.ifEmpty { return }
+        lateWhileAway = emptySet()
+        compareWaiting()
+        tellStillWaiting(late)
     }
 
     private fun hasWaiting(): Boolean = getUserPubkey()?.let(waiting::of).orEmpty().any { it.event.id !in sentNow }
