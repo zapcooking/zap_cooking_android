@@ -84,6 +84,9 @@ class ProfileRepository(context: Context) {
         try { json.decodeFromString<NostrEvent>(it) } catch (_: Exception) { null }
     }
 
+    /** The member's saved profile isn't the newest after all, see [OwnRecord.forgetCheck]. It's still shown. */
+    fun forgetCheck(pubkey: String) = prefs.edit().remove("signed_$pubkey").apply()
+
     /** The saved profile is checked, and has all a new version needs. */
     fun canEdit(pubkey: String): Boolean = has(pubkey) && (savedAt(pubkey) == 0L || signed(pubkey) != null)
 

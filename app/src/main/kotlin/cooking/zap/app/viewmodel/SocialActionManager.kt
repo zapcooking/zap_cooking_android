@@ -311,7 +311,8 @@ class SocialActionManager(
     }
 
     private suspend fun publishMuteList(s: NostrSigner, automatic: Boolean) {
-        ownLists.edit(s, Nip51.KIND_MUTE_LIST, automatic = automatic) {
+        // Also when it waited here, the blocks in it are the member's.
+        ownLists.edit(s, Nip51.KIND_MUTE_LIST, automatic = automatic, byMember = true) {
             val list = muteRepo.toPublish() ?: return@edit null
             Draft(list.tags, list.privateText()?.let { s.nip44Encrypt(it, s.pubkeyHex) }.orEmpty()) { muteRepo.published(it, list) }
         }

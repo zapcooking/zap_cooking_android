@@ -25,7 +25,7 @@ class ExistingProfile(
      */
     suspend fun load(relayTags: List<List<String>>): String? {
         ownLists.askAgain(me)
-        val list = ownLists.edit(signer, 10002, alsoTo = RelayConfig.DEFAULT_INDEXER_RELAYS, quiet = true) {
+        val list = ownLists.edit(signer, 10002, alsoTo = RelayConfig.DEFAULT_INDEXER_RELAYS, quiet = true, byMember = false) {
             // Saved isn't enough: sign-up saves its relays well before it publishes them.
             if (keyRepo.relayListDate(10002).isFromEvent) null else OwnLists.Draft(relayTags)
         }

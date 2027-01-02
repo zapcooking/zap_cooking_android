@@ -553,6 +553,7 @@ class EventRouter(
     private fun processGiftWrap(event: NostrEvent, relayUrl: String) {
         dmRepo.updateLatestGiftWrapTimestamp(event.created_at)
         val keypair = keyRepo.getKeypair() ?: return processForSigner(event, relayUrl)
+        if (dmRepo.openedBefore(event.id) == DmRepository.UNUSABLE) return // Deleted here by the member.
 
         val rumor = try {
             Nip17.unwrapGiftWrap(keypair.privkey, event)
