@@ -373,7 +373,7 @@ class OwnLists(
         val result = locks.getValue(kind).withLock {
             if (!isCurrent(author)) return@withLock Result.STOPPED
             // One from before the app was closed: this change is made from whichever version stays.
-            settle(author, kind, name)
+            settle(author, kind, name, rightAway = false)
             if (!isReady(author, kind, name) && !load(author, kind, name)) {
                 return@withLock if (isCurrent(author)) Result.NOT_LOADED else Result.STOPPED
             }
@@ -445,6 +445,64 @@ class OwnLists(
         for (url in list.alsoTo) relayPool.sendToRelayOrEphemeral(url, message)
     }
 
+    /**
+     * Like [send], after relays were asked, and only to those that are still connected as they were then.
+     * One that lost its connection may know of a newer version by now, so it's asked again first.
+     */
+    private fun sendToAsked(list: WaitingList, asked: Set<Any>) {
+        val event = list.event
+        val message = ClientMessage.event(event)
+        fun stillWaits() = waiting.find(event.pubkey, event.kind, list.name)?.event?.id == event.id
+        handingOut[event.id] = false
+        if (!stillWaits()) {
+            handingOut -= event.id
+            return
+        }
+        // One that a relay accepted meanwhile doesn't wait any more, but the others still get it.
+        fun isWanted() = stillWaits() || handingOut[event.id] == true && !isDeleted(event, list.name)
+        // Before it's sent: a relay that connects now takes it out again.
+        sentNow += event.id
+        val given = relayPool.sendToAsked(message, list.alsoTo, asked, ::isWanted)
+        if (given != RelayPool.Given.SENT) sentNow -= event.id
+        if (given == RelayPool.Given.ASK_AGAIN) held.trySend(Unit)
+        // In this order: [confirmed] notes the answer before the list stops waiting.
+        val waits = stillWaits()
+        val isAccepted = handingOut.remove(event.id) == true
+        if (waits && !isAccepted) return
+        // The relays that were passed over queued it after that answer, or after it was deleted, so
+        // nothing else gives it to them or takes it back.
+        if (isAccepted && isNewest(event, list.name)) relayPool.sendHeld(message) else relayPool.takeBack(message)
+    }
+
+    /** Whether [event] is still the list of the account in use: not deleted, and no newer one took its place. */
+    private fun isNewest(event: NostrEvent, name: String): Boolean =
+        isCurrent(event.pubkey) &&
+            !isDeleted(event, name) &&
+            (records.getValue(event.kind).savedAt(name) ?: 0L) <= event.created_at
+
+    private fun isDeleted(event: NostrEvent, name: String): Boolean =
+        (deletedAt[key(event.pubkey, event.kind, name)] ?: 0L) >= event.created_at
+
+    /** What is being given to one relay after the other right now, by event id, and whether one accepted it already. */
+    private val handingOut = ConcurrentHashMap<String, Boolean>()
+
+    /** When relays were asked about a change that waits, by event id. */
+    private val askedAt = ConcurrentHashMap<String, List<Long>>()
+
+    /**
+     * Whether relays may be asked about this change right away. On a connection that keeps dropping they
+     * would be asked over and over, so after a few times it waits for [againMs].
+     */
+    private fun mayAskNow(eventId: String): Boolean {
+        val since = System.nanoTime() / 1_000_000 - QUICK_MS
+        askedAt.values.removeAll { it.last() < since }
+        return askedAt[eventId].orEmpty().count { it >= since } < MAX_QUICK
+    }
+
+    private fun asks(eventId: String) {
+        askedAt.merge(eventId, listOf(System.nanoTime() / 1_000_000)) { old, new -> (old + new).takeLast(MAX_QUICK) }
+    }
+
     /** A relay connected, and something waits that it can't be given yet. */
     private val held = Channel<Unit>(Channel.CONFLATED)
 
@@ -459,6 +517,7 @@ class OwnLists(
 
     /** A relay has it, so there's nothing left that the others could undo with it. */
     private fun confirmed(eventId: String) {
+        handingOut.computeIfPresent(eventId) { _, _ -> true }
         waiting.confirmed(eventId)?.let { relayPool.sendHeld(ClientMessage.event(it.event)) }
     }
 
@@ -496,11 +555,11 @@ class OwnLists(
 
     /** Send what no relay has since the connection was lost or the app was closed, as far as that undoes nothing from another device. */
     suspend fun sendWaiting() {
-        compareWaiting()
+        compareWaiting(rightAway = true)
         if (hasWaiting()) again.trySend(Unit)
     }
 
-    private suspend fun compareWaiting() {
+    private suspend fun compareWaiting(rightAway: Boolean = false) {
         val author = getUserPubkey() ?: return
         waiting.ready(author)
         showReplaced(author)
@@ -508,7 +567,7 @@ class OwnLists(
         val lists = waiting.of(author).sortedBy { it.event.kind != Nip51.KIND_BLOCKED_RELAYS && it.event.kind != RELAY_LIST }
         for (list in lists) {
             val kind = list.event.kind
-            locks[kind]?.withLock { settle(author, kind, list.name) }
+            locks[kind]?.withLock { settle(author, kind, list.name, rightAway) }
         }
         showReplaced(author)
     }
@@ -546,7 +605,7 @@ class OwnLists(
      * left behind. Any other version stays, also when this one is newer. While that can't be told,
      * it keeps waiting.
      */
-    private suspend fun settle(author: String, kind: Int, name: String) {
+    private suspend fun settle(author: String, kind: Int, name: String, rightAway: Boolean) {
         val list = waiting.find(author, kind, name) ?: return
         val event = list.event
         if (event.id in sentNow) return
@@ -556,7 +615,8 @@ class OwnLists(
         // Recipe lists aren't saved on the phone. Without this, the next change would be made from
         // an older version while this one waits.
         if ((record.savedAt(name) ?: 0L) < event.created_at) use(event, certain = false)
-        if (relayPool.connectedCount.value == 0) return
+        if (relayPool.connectedCount.value == 0 || rightAway && !mayAskNow(event.id)) return
+        asks(event.id)
         val read = read(author, kind, name)?.takeIf { it.complete } ?: return
         // The member can delete the list while it's read, here and below.
         fun stillWaits() = isCurrent(author) && waiting.find(author, kind, name)?.event?.id == event.id
@@ -574,7 +634,7 @@ class OwnLists(
             // Lists that aren't saved on the phone are shown again from here.
             if ((record.savedAt(name) ?: 0L) < event.created_at) use(event, certain = true)
             if (!stillWaits()) return
-            if (newest?.id == event.id) confirmed(event.id) else send(list)
+            if (newest?.id == event.id) confirmed(event.id) else sendToAsked(list, read.connections)
             return
         }
         relayPool.takeBack(ClientMessage.event(event))
@@ -681,7 +741,7 @@ class OwnLists(
             newest = (genuine + listOfNotNull(newest)).minWithOrNull(compareByDescending<NostrEvent> { it.created_at }.thenBy { it.id })
         }
         val complete = OwnRecordReader.isComplete(reads.values) && !(bad && newest == null)
-        return OwnRecords(listOfNotNull(newest), complete, reads = reads.values.toList())
+        return OwnRecords(listOfNotNull(newest), complete, reads = reads.values.toList(), connections = first.connections)
     }
 
     /** A few, so a bad copy doesn't take the place of the genuine one. */
@@ -774,6 +834,9 @@ class OwnLists(
         private val WITH_PRIVATE_PART = setOf(Nip51.KIND_MUTE_LIST, Nip51.KIND_FOLLOW_SET, Nip51.KIND_BOOKMARK_SET)
         /** How far a phone's clock may be ahead for its dates to be believed. */
         private const val CLOCK_SECONDS = 600L
+        /** How often relays are asked about one change in [QUICK_MS] before it waits longer. */
+        private const val MAX_QUICK = 5
+        private const val QUICK_MS = 60_000L
 
         private val PLURAL = linkedMapOf(
             3 to "follows", Nip51.KIND_MUTE_LIST to "blocks", Nip51.KIND_BOOKMARK_LIST to "bookmarks",

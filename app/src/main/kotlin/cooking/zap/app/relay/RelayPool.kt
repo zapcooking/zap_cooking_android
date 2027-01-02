@@ -608,6 +608,7 @@ class RelayPool {
         relay.onQueuedSent = { queuedEvents[it]?.out = true }
         relay.unanswered = UnansweredEvents()
         relay.onEvent = ::dropReplacedBy
+        relay.onLost = { lostAt[relay.config.url] = losses.incrementAndGet() }
         relay.holdBack = { message -> holdBack?.let { hold -> SentEvent.of(message)?.id?.let(hold) } == true }
         relay.onBytesReceived = { url, size ->
             if (appIsActive) healthTracker?.onBytesReceived(url, size)
@@ -616,6 +617,20 @@ class RelayPool {
             if (appIsActive) healthTracker?.onBytesSent(url, size)
         }
     }
+
+    private val losses = java.util.concurrent.atomic.AtomicLong()
+    /** When each relay last lost a connection, as the number of that loss. */
+    private val lostAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** How many connections were lost so far, for [connectionsSince]. */
+    val lossesSoFar: Long get() = losses.get()
+
+    /** The open connections of relays that lost none since [losses], from [lossesSoFar]. */
+    fun connectionsSince(losses: Long): Set<Any> =
+        (relays + dmRelays + groupRelays.values.toList() + ephemeralRelays.values.toList()).mapNotNullTo(HashSet()) { relay ->
+            // In this order: a connection after a lost one comes after that loss was counted.
+            relay.connection?.takeIf { (lostAt[relay.config.url] ?: 0L) <= losses }
+        }
 
     @Volatile private var lastEvent: String? = null
 
@@ -818,7 +833,9 @@ class RelayPool {
     }
 
     private fun collectAuthChallenges(relay: Relay, parentJob: Job) {
-        scope.launch(parentJob) {
+        // Listening before the caller connects, as above. A relay repeats one question on a connection,
+        // and a repeated one is ignored, so a missed one isn't made up for.
+        scope.launch(parentJob, start = CoroutineStart.UNDISPATCHED) {
             relay.authChallenges.collect { challenge ->
                 answerChallenge(relay, challenge)
                 relay.loginDone(challenge)
@@ -923,6 +940,39 @@ class RelayPool {
             }
         }
         return sentCount
+    }
+
+    enum class Given {
+        /** At least one relay was given it. */
+        SENT,
+        /** A relay is connected again, or only now, after the relays were asked. Others may have been given it. */
+        ASK_AGAIN,
+        /** No relay is connected. */
+        WAITS,
+    }
+
+    /**
+     * Send an event to the write relays and [also], but only on the connections in [asked]. A relay with
+     * another connection, or none, keeps it like one that was held back, see [holdBack].
+     *
+     * @param isWanted asked again for each relay: the member can delete the list meanwhile, and then
+     * it mustn't come after that deletion.
+     */
+    fun sendToAsked(message: String, also: List<String>, asked: Set<Any>, isWanted: () -> Boolean = { true }): Given {
+        var isSent = false
+        var isMissing = false
+        val mayUse = { connection: Any -> (connection in asked).also { if (it) isSent = true else isMissing = true } }
+        for (relay in relays) {
+            if (!relay.config.write) continue
+            if (!isWanted()) break
+            relay.send(message, isWanted, mayUse)
+            if (appIsActive) healthTracker?.onEventSent(relay.config.url, message.length)
+        }
+        for (url in also) {
+            if (!isWanted()) break
+            sendToRelayOrEphemeral(url, message, isWanted = isWanted, mayUse = mayUse)
+        }
+        return if (isMissing) Given.ASK_AGAIN else if (isSent) Given.SENT else Given.WAITS
     }
 
     /** Send an EVENT message to all relays (read + write) so every relay gets it. */
@@ -1246,7 +1296,9 @@ class RelayPool {
         message: String,
         skipBadCheck: Boolean = false,
         write: Boolean = false,
-        autoReconnect: Boolean = false
+        autoReconnect: Boolean = false,
+        isWanted: () -> Boolean = { true },
+        mayUse: (connection: Any) -> Boolean = { true },
     ): Boolean {
         // Nothing to close on a relay the app has no connection to, so it doesn't make one.
         if (freePlace(url, message)) return relayIndex[url]?.send(message) == true
@@ -1274,7 +1326,7 @@ class RelayPool {
                     // Nourish REQs were invisible next to public-fallback frames.
                     logSubStart(subId, message)
                 }
-                val sent = existing.send(message)
+                val sent = existing.send(message, isWanted, mayUse)
                 if (subId != null) {
                     Log.d("SUBLOG", "SEND sub=$subId relay=$url connected=${existing.isConnected} sent=$sent frame=${message.take(400)}")
                 }
@@ -1335,7 +1387,7 @@ class RelayPool {
             logSubStart(subId, message)
         }
         ephemeralLastUsed[url] = System.currentTimeMillis()
-        val sent = ephemeral.send(message)
+        val sent = ephemeral.send(message, isWanted, mayUse)
         // Only now that it holds the message. Offline it can fail at once, and one that holds no event is let go.
         if (isNew) ephemeral.connect()
         if (subId != null) {
@@ -1728,6 +1780,10 @@ class RelayPool {
 
     /** The open connection to [url], to tell whether it's still the same one later. */
     fun connectionTo(url: String): Any? = relayIndex[url]?.connection
+
+    /** Like [sendOnce], but only on [connection], from [connectionTo], and never on the one after it. */
+    fun sendOn(connection: Any, url: String, message: String): Boolean =
+        url !in blockedUrls && relayIndex[url]?.sendOnce(message, on = connection) == true
 
     /**
      * Ensure the ephemeral read relay at [url] exists and its socket is open,

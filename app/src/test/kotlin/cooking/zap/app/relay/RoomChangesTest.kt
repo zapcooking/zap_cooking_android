@@ -6,10 +6,13 @@ import cooking.zap.app.nostr.Nip29
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.relay.FakeRelays.Mode
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -115,11 +118,13 @@ class RoomChangesTest {
     }
 
     /** The app comes back from the signing app after a long pause, just before each of the first [times] logins is signed. */
-    private fun reconnectsWhileSigning(times: Int): java.util.concurrent.atomic.AtomicInteger {
+    private fun reconnectsWhileSigning(
+        times: Int, reconnect: () -> Unit = { pool.forceReconnectAll() },
+    ): java.util.concurrent.atomic.AtomicInteger {
         val signing = java.util.concurrent.atomic.AtomicInteger()
         pool.setAuthSigner { relay, challenge ->
             if (signing.incrementAndGet() <= times) {
-                pool.forceReconnectAll()
+                reconnect()
                 until("connection") { pool.isRelayConnected(url) }
             }
             signer.signEvent(22242, "", listOf(listOf("relay", relay), listOf("challenge", challenge)))
@@ -190,6 +195,47 @@ class RoomChangesTest {
         assertEquals(emptyList<Any>(), relays.refused)
     }
 
+    /** Signs, and the connection is replaced just before the change goes out, each of the first [times]. */
+    private fun replacedBeforeSending(times: Int) = object : NostrSigner by signer {
+        override suspend fun signEvent(kind: Int, content: String, tags: List<List<String>>, createdAt: Long): NostrEvent =
+            signer.signEvent(kind, content, tags, createdAt).also { replaceBefore(it, times) }
+    }
+
+    private fun replaceBefore(event: NostrEvent, times: Int) {
+        if (times == 0) return
+        relays.beforeGiven(host, event.id) {
+            val first = pool.connectionTo(url)
+            pool.forceReconnectAll()
+            until("new connection") { pool.connectionTo(url).let { it != null && it !== first } }
+            replaceBefore(event, times - 1)
+        }
+    }
+
+    @Test fun `the same when it's replaced just before the change is sent`() = runBlocking {
+        assertEquals(RoomAnswer.Accepted, changes.send(url, room, replacedBeforeSending(1), 9001))
+        assertEquals(2, relays.logins.size)
+        assertEquals("not sent without a login", emptyList<Any>(), relays.refused)
+        assertEquals(1, relays.published.size)
+    }
+
+    @Test fun `and when that happens every time, it isn't sent`() = runBlocking {
+        assertEquals(RoomAnswer.NotSent, changes.send(url, room, replacedBeforeSending(9), 9001))
+        assertEquals(emptyList<Any>(), relays.published + relays.refused)
+    }
+
+    @Test fun `nor on another connection than the one with the login it was refused for`() = runBlocking {
+        relays.keepsRooms -= host
+        relays.asksOnWrite += host
+        val refusedFirst = object : NostrSigner by signer {
+            override suspend fun signEvent(kind: Int, content: String, tags: List<List<String>>, createdAt: Long): NostrEvent =
+                signer.signEvent(kind, content, tags, createdAt).also { relays.beforeGiven(host, it.id) { replaceBefore(it, 1) } }
+        }
+        assertEquals(RoomAnswer.NotSent, changes.send(url, room, refusedFirst, 9001))
+        assertEquals(2, relays.connections.size)
+        assertEquals("only the first time", 1, relays.refused.size)
+        assertEquals(emptyList<Any>(), relays.published)
+    }
+
     @Test fun `but not a third time`() = runBlocking {
         asksForEverything()
         val signing = reconnectsWhileSigning(times = 1)
@@ -227,6 +273,197 @@ class RoomChangesTest {
         assertNull(changes.record(url, room, Nip29.KIND_GROUP_METADATA, signer.pubkeyHex))
         delay(500)
         assertEquals(1, signing.get())
+    }
+
+    /** Then the pool asks everything again that is still open, unlike after a long pause. */
+    @Test fun `nor does the next connection when the network comes back`() = runBlocking {
+        relays.keepsRooms -= host
+        relays.wantsLogin += host
+        losesTheRefusal(times = 1)
+        val signing = reconnectsWhileSigning(times = 1) { pool.reconnectAll() }
+        assertNull(changes.record(url, room, Nip29.KIND_GROUP_METADATA, signer.pubkeyHex))
+        delay(500)
+        assertEquals(2, relays.connections.size)
+        assertEquals(1, signing.get())
+        assertEquals("asked once", 1, relays.requests.size)
+    }
+
+    /** The first [times] connections are replaced while the relay is asked for its record. */
+    private fun losesTheRecord(times: Int, reconnect: () -> Unit) {
+        val lost = java.util.concurrent.atomic.AtomicInteger()
+        relays.sendsFirst = {
+            val isRecord = "[${Nip29.KIND_GROUP_METADATA}]" in relays.asked.last().second
+            if (isRecord && lost.incrementAndGet() <= times) {
+                val before = relays.connections.size
+                reconnect()
+                until("new connection") { relays.connections.size > before }
+            }
+            emptyList()
+        }
+    }
+
+    @Test fun `the relay's record is asked for again when the connection is replaced meanwhile`() = runBlocking {
+        val held = record(Nip29.KIND_GROUP_METADATA)
+        relays.events += host to held
+        for ((n, reconnect) in listOf({ pool.reconnectAll(); Unit }, { pool.forceReconnectAll() }).withIndex()) {
+            pool.disconnectAll()
+            relays.logins.clear()
+            losesTheRecord(times = 1, reconnect)
+            val logins = RoomChanges.Logins(2)
+            assertEquals("$n", held.id, changes.record(url, room, Nip29.KIND_GROUP_METADATA, signer.pubkeyHex, logins)?.event?.id)
+            assertEquals("$n: one login for each connection", 2, relays.logins.size)
+        }
+    }
+
+    @Test fun `but not with no login left`() = runBlocking {
+        relays.events += host to record(Nip29.KIND_GROUP_METADATA)
+        losesTheRecord(times = 1) { pool.reconnectAll() }
+        assertNull(changes.record(url, room, Nip29.KIND_GROUP_METADATA, signer.pubkeyHex))
+        delay(500)
+        assertEquals(1, relays.logins.size)
+        assertEquals(1, relays.asks(Nip29.KIND_GROUP_METADATA, host))
+    }
+
+    @Test fun `then it doesn't wait for the next connection either`() = runBlocking {
+        relays.events += host to record(Nip29.KIND_GROUP_METADATA)
+        relays.sendsFirst = {
+            relays.modes[host] = Mode.DOWN
+            pool.forceReconnectAll()
+            Thread.sleep(300) // The app sees that the connection is gone before this answers.
+            emptyList()
+        }
+        val start = System.currentTimeMillis()
+        assertNull(changes.record(url, room, Nip29.KIND_GROUP_METADATA, signer.pubkeyHex))
+        val took = System.currentTimeMillis() - start
+        assertEquals(1, relays.asks(Nip29.KIND_GROUP_METADATA, host))
+        assertTrue("took $took ms", took < 5_000)
+    }
+
+    @Test fun `nor over and over when the connection is lost every time`() = runBlocking {
+        relays.keepsRooms -= host
+        relays.events += host to record(Nip29.KIND_GROUP_METADATA)
+        losesTheRecord(times = 20) { pool.reconnectAll() }
+        assertNull(changes.record(url, room, Nip29.KIND_GROUP_METADATA, signer.pubkeyHex, RoomChanges.Logins(9)))
+        assertEquals(3, relays.asks(Nip29.KIND_GROUP_METADATA, host))
+    }
+
+    @Test fun `the record is also asked for when the connection is replaced just before that`() = runBlocking {
+        changes = RoomChanges(pool, askMs = 8_000, loginMs = 1_000, answerMs = 1_000)
+        relays.keepsRooms -= host
+        val held = record(Nip29.KIND_GROUP_METADATA)
+        relays.events += host to held
+        // The app's thread is held while the answer to its first question comes in and the connection is replaced.
+        val isHeld = java.util.concurrent.atomic.AtomicBoolean()
+        val isAnswered = java.util.concurrent.atomic.AtomicBoolean()
+        relays.sendsFirst = { until("held thread") { isHeld.get() }; emptyList() }
+        val listening = launch(Dispatchers.Default, CoroutineStart.UNDISPATCHED) {
+            pool.eoseSignals.first { it.startsWith("grp-ask") }
+            isAnswered.set(true)
+        }
+        launch {
+            while (relays.requests.isEmpty()) delay(5)
+            isHeld.set(true)
+            until("answer") { isAnswered.get() }
+            val first = pool.connectionTo(url)
+            pool.forceReconnectAll()
+            until("new connection") { pool.connectionTo(url).let { it != null && it !== first } }
+        }
+        val logins = RoomChanges.Logins(1)
+        assertEquals(held.id, changes.record(url, room, Nip29.KIND_GROUP_METADATA, signer.pubkeyHex, logins)?.event?.id)
+        listening.join()
+        assertEquals(2, relays.connections.size)
+        assertEquals("only asked on the new one", 1, relays.asks(Nip29.KIND_GROUP_METADATA, host))
+        assertEquals("nothing was asked that could start a login", 1, logins.left)
+    }
+
+    @Test fun `a login that the lost question started counts`() = runBlocking {
+        relays.keepsRooms -= host
+        relays.silentKind = Nip29.KIND_CHAT_MESSAGE
+        // The relay says nothing to the first question, and wants a login for the next one.
+        launch {
+            while (relays.requests.isEmpty()) delay(5)
+            delay(300)
+            relays.wantsLogin += host
+        }
+        losesTheRefusal(times = 1)
+        val signing = reconnectsWhileSigning(times = 1) { pool.reconnectAll() }
+        assertNull(changes.record(url, room, Nip29.KIND_GROUP_METADATA, signer.pubkeyHex))
+        delay(500)
+        assertEquals(2, relays.connections.size)
+        assertEquals(1, signing.get())
+        assertEquals(1, relays.asks(Nip29.KIND_GROUP_METADATA, host))
+    }
+
+    @Test fun `also on the second connection of the same round`() = runBlocking {
+        relays.keepsRooms -= host
+        relays.wantsLogin += host
+        val refusals = java.util.concurrent.atomic.AtomicInteger()
+        // The first question and then the one about the record want a login, and lose their answer with the connection.
+        relays.beforeRefusal = {
+            val refusal = refusals.incrementAndGet()
+            if (refusal == 1) relays.wantsLogin -= host
+            if (refusal <= 2) until("new connection") { relays.connections.size > refusal }
+        }
+        relays.sendsFirst = { relays.wantsLogin.addIfAbsent(host); emptyList() }
+        val signing = reconnectsWhileSigning(times = 2) { pool.reconnectAll() }
+        val logins = RoomChanges.Logins(2)
+        assertNull(changes.record(url, room, Nip29.KIND_GROUP_METADATA, signer.pubkeyHex, logins))
+        delay(500)
+        assertEquals(3, relays.connections.size)
+        assertEquals(2, signing.get())
+        assertEquals(1, relays.asks(Nip29.KIND_GROUP_METADATA, host))
+        assertEquals(0, logins.left)
+    }
+
+    @Test fun `nobody is logged in and no login is left, so the record isn't asked for`() = runBlocking {
+        relays.events += host to record(Nip29.KIND_GROUP_METADATA)
+        relays.loginAnswer = false
+        val logins = RoomChanges.Logins(1)
+        assertNull(changes.record(url, room, Nip29.KIND_GROUP_METADATA, signer.pubkeyHex, logins))
+        assertEquals(1, relays.logins.size)
+        assertEquals(0, relays.asks(Nip29.KIND_GROUP_METADATA, host))
+        assertEquals(0, logins.left)
+    }
+
+    @Test fun `there are never fewer than no logins left`() {
+        val logins = RoomChanges.Logins(1)
+        repeat(3) { logins.use() }
+        assertEquals(0, logins.left)
+        assertTrue(logins.areUsed)
+    }
+
+    @Test fun `a relay that says nothing on an open connection is asked for the record once`() = runBlocking {
+        relays.keepsRooms -= host
+        relays.silentKind = Nip29.KIND_GROUP_METADATA
+        assertNull(changes.record(url, room, Nip29.KIND_GROUP_METADATA, signer.pubkeyHex, RoomChanges.Logins(9)))
+        assertEquals(1, relays.asks(Nip29.KIND_GROUP_METADATA, host))
+        assertEquals(1, relays.connections.size)
+    }
+
+    @Test fun `what is meant for one connection isn't sent on the next`() = runBlocking {
+        pool.ensureGroupRelay(url)
+        until("connection") { pool.connectionTo(url) != null }
+        val first = pool.connectionTo(url)!!
+        val question = """["REQ","mine",{"kinds":[39000]}]"""
+        assertTrue(pool.sendOn(first, url, question))
+        pool.forceReconnectAll()
+        until("new connection") { pool.connectionTo(url).let { it != null && it !== first } }
+        assertFalse(pool.sendOn(first, url, question))
+        assertTrue(pool.sendOnce(url, question))
+    }
+
+    @Test fun `a question whose connection is gone isn't waited for`() = runBlocking {
+        changes = RoomChanges(pool, askMs = 8_000, loginMs = 1_000, answerMs = 1_000)
+        reconnectsWhileSigning(times = 1)
+        losesTheRefusal(times = 1)
+        val start = System.currentTimeMillis()
+        assertEquals("asked again on the new one", RoomAnswer.Accepted, remove())
+        reconnectsWhileSigning(times = 1)
+        pool.forceReconnectAll()
+        relays.beforeRefusal = { val now = relays.connections.size; until("new connection") { relays.connections.size > now } }
+        assertNull("no login left", changes.record(url, room, Nip29.KIND_GROUP_METADATA, signer.pubkeyHex))
+        val took = System.currentTimeMillis() - start
+        assertTrue("took $took ms", took < 5_000)
     }
 
     @Test fun `a login that waited its turn isn't signed once its connection is gone`() = runBlocking {

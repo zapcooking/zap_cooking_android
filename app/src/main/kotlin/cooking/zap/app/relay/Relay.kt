@@ -146,6 +146,14 @@ class Relay(
     var holdBack: ((message: String) -> Boolean)? = null
     /** An event is about to be sent or queued. */
     var onEvent: ((message: String) -> Unit)? = null
+    /** An open connection is about to end. Called with a lock held, so it has to be quick. */
+    var onLost: (() -> Unit)? = null
+
+    /** Call with [sendLock] held. */
+    private fun endConnection() {
+        if (isConnected) onLost?.invoke()
+        isConnected = false
+    }
 
     fun connect() {
         // No lock here: connectLock is held while a socket is made, and callers can be on the main thread.
@@ -253,7 +261,7 @@ class Relay(
             if (webSocket !== ws) return
             synchronized(sendLock) {
                 givenUp = true
-                isConnected = false
+                endConnection()
                 webSocket = null
             }
             forgetChallenge()
@@ -270,14 +278,19 @@ class Relay(
     /**
      * Sends [message] now, or queues it for when this relay connects and returns false.
      * A queued event also ends the wait before the next try: someone may have just posted it.
+     *
+     * @param mayUse whether it may go out on the open [connection]. Otherwise it's queued, and an
+     * event stays there like one that was held back. Called with a lock held, so it has to be quick.
+     * @param isWanted false when it's neither sent nor queued any more. Also called with the lock held.
      */
-    fun send(message: String): Boolean {
+    fun send(message: String, isWanted: () -> Boolean = { true }, mayUse: (connection: Any) -> Boolean = { true }): Boolean {
         if (isEvent(message)) onEvent?.invoke(message)
         // All writes go through one lock: OkHttp's WebSocket writer is not thread-safe, and
         // cancel() must not run in the middle of one.
         val sent = synchronized(sendLock) {
+            if (!isWanted()) return false
             val ws = webSocket
-            if (ws == null || !isConnected) {
+            if (ws == null || !isConnected || !mayUse(ws)) {
                 queue(message)
                 null
             } else {
@@ -287,7 +300,7 @@ class Relay(
             }
         }
         if (sent == null) {
-            if (isEvent(message)) connectSooner()
+            if (isEvent(message) && !isConnected) connectSooner()
             return false
         }
         onBytesSent?.invoke(config.url, message.length)
@@ -297,10 +310,12 @@ class Relay(
     /**
      * Sends [message] if this relay is connected. It never waits for a connection and isn't sent again
      * after a lost one: whoever sends it finds out in another way what came of it.
+     *
+     * @param on send it on this [connection] or not at all. Null is whichever is open.
      */
-    fun sendOnce(message: String): Boolean {
+    fun sendOnce(message: String, on: Any? = null): Boolean {
         if (isEvent(message)) onEvent?.invoke(message)
-        val sent = synchronized(sendLock) { webSocket?.takeIf { isConnected }?.send(message) == true }
+        val sent = synchronized(sendLock) { webSocket?.takeIf { isConnected && (on == null || it === on) }?.send(message) == true }
         if (sent) onBytesSent?.invoke(config.url, message.length)
         return sent
     }
@@ -526,7 +541,7 @@ class Relay(
             Log.d("RLC", "[Relay] disconnect() ${config.url} | wasConnected=$wasConnected hasSocket=${ws != null}")
             wanted = false
             synchronized(sendLock) {
-                isConnected = false
+                endConnection()
                 webSocket = null
             }
             forgetChallenge()
@@ -561,7 +576,7 @@ class Relay(
             val ws = webSocket
             wanted = false
             synchronized(sendLock) {
-                isConnected = false
+                endConnection()
                 webSocket = null
             }
             forgetChallenge()

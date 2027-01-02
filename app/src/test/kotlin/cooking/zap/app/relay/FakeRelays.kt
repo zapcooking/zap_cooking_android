@@ -15,6 +15,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import okhttp3.OkHttpClient
+import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.Dispatcher
@@ -24,6 +25,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The app's real [RelayPool], with every connection sent to a server in this test.
@@ -65,6 +67,9 @@ internal class FakeRelays : AutoCloseable {
 
     /** Host to subscription, for every request that arrived. */
     val requests = CopyOnWriteArrayList<Pair<String, String>>()
+
+    /** Subscription to the number of the connection it came in on, counted over all hosts, for every request. */
+    val cameInOn = CopyOnWriteArrayList<Pair<String, Int>>()
 
     /** What answers a request again, for each one that arrived. */
     private val again = CopyOnWriteArrayList<Triple<String, String, () -> Unit>>()
@@ -119,8 +124,41 @@ internal class FakeRelays : AutoCloseable {
     /** Whether the connection drops once the event is in, before the app hears about it. */
     @Volatile var dropsAfter: (NostrEvent) -> Boolean = { false }
 
+    private val sockets = CopyOnWriteArrayList<Pair<String, WebSocket>>()
+
+    /** [host] ends its connections. */
+    fun drop(host: String) = sockets.filter { it.first == host }.forEach { it.second.close(1001, null) }
+
+    /** Runs [then] once, when the app is about to give [host] this event or to queue it for that relay. */
+    fun beforeGiven(host: String, eventId: String, then: () -> Unit) {
+        val relay = relayAt(host)
+        val before = relay.onEvent
+        relay.onEvent = { message ->
+            before?.invoke(message)
+            if (SentEvent.of(message)?.id == eventId) {
+                relay.onEvent = before
+                then()
+            }
+        }
+    }
+
+    /** Runs [then] every time the app is about to give [host] an event, before the connection is looked at. */
+    fun onGiven(host: String, then: (NostrEvent) -> Unit) {
+        val relay = relayAt(host)
+        val before = relay.onEvent
+        relay.onEvent = { message ->
+            before?.invoke(message)
+            then(NostrEvent.fromJson(Json.parseToJsonElement(message).jsonArray[1].toString()))
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun relayAt(host: String) =
+        (RelayPool::class.java.getDeclaredField("relayIndex").apply { isAccessible = true }.get(pool) as Map<String, Relay>).getValue("wss://$host")
+
     /** How many connections a host was asked for. */
     val connections = CopyOnWriteArrayList<String>()
+    private val opened = AtomicInteger()
 
     private val server = MockWebServer()
     var pool: RelayPool
@@ -135,8 +173,13 @@ internal class FakeRelays : AutoCloseable {
                 connections += host
                 return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                     private val challenge = "challenge-${System.nanoTime()}"
+                    private val number = opened.incrementAndGet()
                     private var loggedIn = false
                     private var lateRefusal: String? = null
+
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        sockets += host to webSocket
+                    }
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         val m = Json.parseToJsonElement(text).jsonArray
@@ -155,7 +198,7 @@ internal class FakeRelays : AutoCloseable {
                             val taken = takes(host, event)
                             if (taken == true) {
                                 events += host to event
-                                if (appliesDeletions && event.kind == 5) events.removeAll { (on, old) -> (on == host || on == "*") && event.deletes(old) }
+                                if (appliesDeletions && event.kind == 5) events.removeIf { (on, old) -> (on == host || on == "*") && event.deletes(old) }
                             }
                             if (dropsAfter(event)) webSocket.cancel()
                             else if (taken != null) webSocket.send("""["OK","${event.id}",$taken,"${if (taken) "" else reason}"]""")
@@ -175,6 +218,7 @@ internal class FakeRelays : AutoCloseable {
                         if (m[0].jsonPrimitive.content != "REQ") return
                         asked += host to text
                         lateMs[host]?.let(Thread::sleep)
+                        cameInOn += m[1].jsonPrimitive.content to number
                         requests += host to m[1].jsonPrimitive.content
                         again += Triple(host, m[1].jsonPrimitive.content) { answer(webSocket, m) }
                         if (!loggedIn && (host in wantsLogin || host in keepsRooms && m.drop(2).any { isPrivate(it.jsonObject) })) {
