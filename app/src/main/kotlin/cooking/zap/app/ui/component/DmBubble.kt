@@ -122,8 +122,10 @@ fun DmBubble(
     resolvedEmojis: Map<String, String> = emptyMap(),
     unicodeEmojis: List<String> = emptyList(),
     onOpenEmojiLibrary: (() -> Unit)? = null,
+    onDeleteUnsent: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    var showUnsentMenu by remember(message.id) { mutableStateOf(false) }
     var swipeOffsetPx by remember(message.id) { mutableFloatStateOf(0f) }
     var swipeTriggered by remember(message.id) { mutableStateOf(false) }
     var showActionsSheet by remember(message.id) { mutableStateOf(false) }
@@ -215,6 +217,7 @@ fun DmBubble(
                         .background(bubbleColor)
                         .combinedClickable(
                             onClick = { showActionsSheet = true },
+                            onLongClick = if (onDeleteUnsent != null) {{ showUnsentMenu = true }} else null,
                             onDoubleClick = { onDebugTap?.invoke(message) }
                         )
                 ) {
@@ -299,6 +302,12 @@ fun DmBubble(
                             )
                         }
                     }
+                    if (onDeleteUnsent != null) UnsentMessageMenu(
+                        expanded = showUnsentMenu,
+                        onDismiss = { showUnsentMenu = false },
+                        text = message.content.takeIf { message.encryptedFileMetadata == null },
+                        onDelete = onDeleteUnsent,
+                    )
                 }
             }
         }

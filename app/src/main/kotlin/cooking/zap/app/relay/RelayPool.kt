@@ -287,6 +287,9 @@ class RelayPool {
     private val unsupportedCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** Chat messages, until a relay has them. */
+    val messageSends by lazy { MessageSends(this, scope) }
     val subscriptionTracker = SubscriptionTracker()
     private val copies = EventCopies()
     @Volatile private var feedEventCounter = 0
@@ -936,6 +939,9 @@ class RelayPool {
             queuedEvents.remove(message, this)
         }
     }
+
+    /** Don't send [message] any more, from any relay's queue or after a lost connection. */
+    fun takeBack(message: String) = relayIndex.values.forEach { it.forget(message) }
 
     /** Send [message] to [url] now or not at all, and never again. False when it wasn't sent. */
     fun sendOnce(url: String, message: String): Boolean =

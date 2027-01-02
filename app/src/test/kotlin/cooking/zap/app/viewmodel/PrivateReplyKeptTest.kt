@@ -729,6 +729,7 @@ class PrivateReplyKeptTest {
 
     @Test fun `on another phone it stays private, asks no relay for the post, and goes only to the person saved`() = runBlocking {
         authorHasAnInbox()
+        relays.takes = { _, event -> if (event.kind == 1059) true else null }
         val first = phone()
         val post = post()
         val targets = listOf("someone else's reply" to received(post), "the member's own" to ownAnswer(post))
