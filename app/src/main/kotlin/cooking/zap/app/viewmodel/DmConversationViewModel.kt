@@ -59,9 +59,12 @@ internal suspend fun RelayPool.askForDmZapReceipts(messages: List<DmMessage>, op
     if (rumorIds.isEmpty() || !hasDmRelays()) return
     val subId = privateSubId()
     sendToDmRelays(ClientMessage.req(subId, Filter(kinds = listOf(9735), eTags = rumorIds)))
-    // Close after a short window: results arrive via EventRouter's zap-rcpt-* handler
-    delay(openMs)
-    closeOnAllRelays(subId)
+    // Close after a short window, or when the chat is left: results arrive via EventRouter's zap-rcpt-* handler
+    try {
+        delay(openMs)
+    } finally {
+        closeOnAllRelays(subId)
+    }
 }
 
 class DmConversationViewModel(app: Application) : AndroidViewModel(app) {

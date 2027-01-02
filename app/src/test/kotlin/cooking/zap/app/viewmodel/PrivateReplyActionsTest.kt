@@ -706,6 +706,45 @@ class PrivateReplyActionsTest {
         assertTrue("nor who it is with", relays.closed.none { it.second.contains(authorHex.take(8)) || it.second.contains(phone.signer.pubkeyHex.take(8)) })
     }
 
+    /** The requests about messages that arrived at our inbox relay. */
+    private fun receiptRequests() = relays.requests.filter { it.first == inboxHost && it.second.startsWith("zap-rcpt-dm-") }
+
+    @Test fun `leaving a chat early ends its request, and a reconnect doesn't ask again`() = runBlocking {
+        val phone = Phone()
+        val message = phone.chat()
+        phone.connected()
+        // Once for each: the app sends an event again when nobody answered it.
+        val drops = java.util.concurrent.atomic.AtomicBoolean()
+        relays.dropsAfter = { drops.getAndSet(false) }
+        suspend fun connectionDrops() {
+            val before = relays.connections.count { it == inboxHost }
+            drops.set(true)
+            phone.pool.sendToDmRelays(ClientMessage.event(publicPost()))
+            waitFor("the inbox is back") { relays.connections.count { it == inboxHost } > before }
+        }
+        val open = scope.launch { phone.pool.askForDmZapReceipts(listOf(message), openMs = 30_000) }
+        waitFor("the inbox is asked") { receiptRequests().size == 1 }
+        connectionDrops()
+        waitFor("a chat that is still open asks again") { receiptRequests().size == 2 }
+
+        open.cancel()
+        waitFor("the request ends") { receiptRequests().first() in relays.closed }
+        connectionDrops()
+        delay(500)
+        assertEquals("nobody looks at it anymore", 2, receiptRequests().size)
+    }
+
+    @Test fun `leaving a chat before the inbox is connected ends its request too`() = runBlocking {
+        relays.connectMs = 600
+        val phone = Phone()
+        val message = phone.chat()
+        val open = scope.launch(start = CoroutineStart.UNDISPATCHED) { phone.pool.askForDmZapReceipts(listOf(message), openMs = 30_000) }
+        open.cancel()
+        waitFor("the inbox connects") { inboxHost in relays.connections }
+        delay(500)
+        assertEquals("nothing stays open", emptyList<Any>(), receiptRequests() - relays.closed.toSet())
+    }
+
     @Test fun `without an inbox, opening a chat asks nobody`() = runBlocking {
         val phone = Phone(dmRelays = false)
         val message = phone.chat()
