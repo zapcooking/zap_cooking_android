@@ -31,6 +31,7 @@ import cooking.zap.app.repo.OwnLists
 import cooking.zap.app.repo.OwnRecord
 import cooking.zap.app.repo.ProfileRepository
 import cooking.zap.app.repo.RelayListRepository
+import cooking.zap.app.repo.WaitingLists
 import cooking.zap.app.viewmodel.thread.ThreadItem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -549,7 +550,8 @@ class AppBlockedAccountsTest {
             unchecked = { emptyList() }, use = { _, _ -> }, confirmNone = { mutes.confirmNone() },
         )
         set("ownLists", OwnLists(pool, relays.outboxRouter(me.pubkeyHex), { emptyList() }, { me.pubkeyHex }, mapOf(Nip51.KIND_MUTE_LIST to record),
-            mayBeAnothers = { false }, asideFile = { app.getSharedPreferences("aside", 0) }, oldRooms = null))
+            mayBeAnothers = { false }, asideFile = { app.getSharedPreferences("aside", 0) }, oldRooms = null,
+            waiting = WaitingLists(PhoneStorage().waitingStore)))
 
         mutes.blockUser(cook)
         actions.updateMutedWords() // publishes the whole list

@@ -96,7 +96,9 @@ import cooking.zap.app.ui.component.EmojiShortcodePopup
 import cooking.zap.app.ui.component.EmojiVisualTransformation
 import cooking.zap.app.ui.component.detectEmojiAutocomplete
 import cooking.zap.app.ui.component.insertEmojiShortcode
+import cooking.zap.app.ui.component.MessageStatus
 import cooking.zap.app.ui.component.ProfilePicture
+import cooking.zap.app.relay.MessageState
 import cooking.zap.app.ui.component.ZapDialog
 import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.R
@@ -131,6 +133,7 @@ fun DmConversationScreen(
     onEmojiUsed: ((String) -> Unit)? = null
 ) {
     val messages by viewModel.messages.collectAsState()
+    val sendStates by relayPool.messageSends.states.collectAsState()
     val messageText by viewModel.messageText.collectAsState()
     val sending by viewModel.sending.collectAsState()
     val sendError by viewModel.sendError.collectAsState()
@@ -400,27 +403,39 @@ fun DmConversationScreen(
                         val icons = msg.relayUrls.map { url ->
                             url to relayInfoRepo?.getIconUrl(url)
                         }
-                        DmBubble(
-                            message = msg,
-                            isSent = msg.senderPubkey == userPubkey,
-                            isSelected = selectedMessageId == msg.id,
-                            conversationMessages = messages,
-                            eventRepo = eventRepo,
-                            relayIcons = icons,
-                            onSelect = { viewModel.selectMessage(msg.id) },
-                            onReply = { viewModel.setReplyingTo(it) },
-                            onReact = { m, emoji -> viewModel.sendReaction(m.rumorId, emoji, relayPool, signer, resolvedEmojis); onEmojiUsed?.invoke(emoji) },
-                            onZap = { m -> zapTargetMessage = m },
-                            isZapInProgress = msg.senderPubkey in zapInProgress,
-                            zapSats = msg.zaps.sumOf { it.sats }.coerceAtLeast(zapSatsMap[msg.id] ?: 0L),
-                            onProfileClick = onProfileClick,
-                            onNoteClick = onNoteClick,
-                            onDebugTap = { debugMessage = it },
-                            noteActions = noteActions,
-                            resolvedEmojis = resolvedEmojis,
-                            unicodeEmojis = unicodeEmojis,
-                            onOpenEmojiLibrary = onOpenEmojiLibrary
-                        )
+                        val sendState = sendStates[msg.id]
+                        Column {
+                            DmBubble(
+                                message = msg,
+                                isSent = msg.senderPubkey == userPubkey,
+                                isSelected = selectedMessageId == msg.id,
+                                conversationMessages = messages,
+                                eventRepo = eventRepo,
+                                relayIcons = icons,
+                                onSelect = { viewModel.selectMessage(msg.id) },
+                                onReply = { viewModel.setReplyingTo(it) },
+                                onReact = { m, emoji -> viewModel.sendReaction(m.rumorId, emoji, relayPool, signer, resolvedEmojis); onEmojiUsed?.invoke(emoji) },
+                                onZap = { m -> zapTargetMessage = m },
+                                isZapInProgress = msg.senderPubkey in zapInProgress,
+                                zapSats = msg.zaps.sumOf { it.sats }.coerceAtLeast(zapSatsMap[msg.id] ?: 0L),
+                                onProfileClick = onProfileClick,
+                                onNoteClick = onNoteClick,
+                                onDebugTap = { debugMessage = it },
+                                noteActions = noteActions,
+                                resolvedEmojis = resolvedEmojis,
+                                unicodeEmojis = unicodeEmojis,
+                                onOpenEmojiLibrary = onOpenEmojiLibrary,
+                                onDeleteUnsent = if (sendState is MessageState.NotSent) {{ viewModel.deleteUnsent(msg, relayPool) }} else null
+                            )
+                            MessageStatus(
+                                state = sendState,
+                                nameOf = { pk ->
+                                    eventRepo?.getProfileData(pk)?.displayString
+                                        ?: pk.toNpub().let { "${it.take(12)}...${it.takeLast(4)}" }
+                                },
+                                onRetry = { relayPool.messageSends.retry(msg.id) }
+                            )
+                        }
                     }
                     val dateKey = dayKey(msg.createdAt)
                     if (dateKey != lastDateKey) {

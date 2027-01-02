@@ -7,7 +7,6 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import cooking.zap.app.nostr.ClientMessage
-import cooking.zap.app.nostr.DmMessage
 import cooking.zap.app.nostr.FlatNotificationItem
 import cooking.zap.app.nostr.Nip17
 import cooking.zap.app.nostr.NostrSigner
@@ -16,11 +15,12 @@ import cooking.zap.app.nostr.NotificationSummary
 import cooking.zap.app.nostr.NotificationType
 import cooking.zap.app.nostr.ProfileData
 import cooking.zap.app.nostr.hexToByteArray
-import cooking.zap.app.nostr.toHex
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.ContactRepository
 import cooking.zap.app.repo.DmRelayLookup
 import cooking.zap.app.repo.DmRepository
+import cooking.zap.app.repo.PrivateMessages
+import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.repo.EventRepository
 import cooking.zap.app.repo.InterfacePreferences
 import cooking.zap.app.repo.KeyRepository
@@ -531,80 +531,13 @@ class NotificationsViewModel(app: Application) : AndroidViewModel(app) {
                 val dmPowEnabled = powPrefs?.isDmPowEnabled() == true
                 val dmDifficulty = if (dmPowEnabled) powPrefs?.getDmDifficulty() ?: 0 else 0
 
-                if (signer != null) {
-                    // Remote signer mode
-                    val recipientWrap = Nip17.createGiftWrapRemote(
-                        signer = signer,
-                        recipientPubkeyHex = peerPubkey,
-                        message = text,
-                        targetDifficulty = dmDifficulty
-                    )
-                    val recipientMsg = ClientMessage.event(recipientWrap)
-                    val sentRelayUrls = sendToDeliveryRelays(pool, deliveryRelays, recipientMsg)
-
-                    val selfWrap = Nip17.createGiftWrapRemote(
-                        signer = signer,
-                        recipientPubkeyHex = signer.pubkeyHex,
-                        message = text,
-                        rumorPTag = peerPubkey,
-                        targetDifficulty = dmDifficulty
-                    )
-                    val selfMsg = ClientMessage.event(selfWrap)
-                    if (pool.hasDmRelays()) pool.sendToDmRelays(selfMsg)
-                    else pool.sendToWriteRelays(selfMsg)
-
-                    val convKey = DmRepository.conversationKey(listOf(peerPubkey, signer.pubkeyHex))
-                    val dmMsg = DmMessage(
-                        id = "${recipientWrap.id}:${System.currentTimeMillis() / 1000}",
-                        senderPubkey = signer.pubkeyHex,
-                        content = text,
-                        createdAt = System.currentTimeMillis() / 1000,
-                        giftWrapId = recipientWrap.id,
-                        relayUrls = sentRelayUrls,
-                        participants = listOf(peerPubkey)
-                    )
-                    repo.addMessage(dmMsg, convKey)
-                    repo.markGiftWrapSeen(selfWrap.id, dmMsg.id)
-                } else {
-                    // Local signer mode
-                    val keypair = keyRepo.getKeypair() ?: return@launch
-                    val senderPubkeyHex = keypair.pubkey.toHex()
-
-                    val recipientWrap = Nip17.createGiftWrap(
-                        senderPrivkey = keypair.privkey,
-                        senderPubkey = keypair.pubkey,
-                        recipientPubkey = peerPubkey.hexToByteArray(),
-                        message = text,
-                        targetDifficulty = dmDifficulty
-                    )
-                    val recipientMsg = ClientMessage.event(recipientWrap)
-                    val sentRelayUrls = sendToDeliveryRelays(pool, deliveryRelays, recipientMsg)
-
-                    val selfWrap = Nip17.createGiftWrap(
-                        senderPrivkey = keypair.privkey,
-                        senderPubkey = keypair.pubkey,
-                        recipientPubkey = keypair.pubkey,
-                        message = text,
-                        rumorPTag = peerPubkey,
-                        targetDifficulty = dmDifficulty
-                    )
-                    val selfMsg = ClientMessage.event(selfWrap)
-                    if (pool.hasDmRelays()) pool.sendToDmRelays(selfMsg)
-                    else pool.sendToWriteRelays(selfMsg)
-
-                    val convKey = DmRepository.conversationKey(listOf(peerPubkey, senderPubkeyHex))
-                    val dmMsg = DmMessage(
-                        id = "${recipientWrap.id}:${System.currentTimeMillis() / 1000}",
-                        senderPubkey = senderPubkeyHex,
-                        content = text,
-                        createdAt = System.currentTimeMillis() / 1000,
-                        giftWrapId = recipientWrap.id,
-                        relayUrls = sentRelayUrls,
-                        participants = listOf(peerPubkey)
-                    )
-                    repo.addMessage(dmMsg, convKey)
-                    repo.markGiftWrapSeen(selfWrap.id, dmMsg.id)
-                }
+                // How it goes is shown in the conversation.
+                PrivateMessages(pool, repo, relayListRepo).send(
+                    signer = signer ?: keyRepo.getKeypair()?.let { LocalSigner(it.privkey, it.pubkey) } ?: return@launch,
+                    people = mapOf(peerPubkey to deliveryRelays),
+                    content = text,
+                    difficulty = dmDifficulty,
+                )
             } catch (e: Exception) {
                 Log.w("NotifVM", "DM send failed", e)
             } finally {
