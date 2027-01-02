@@ -457,7 +457,7 @@ class OlderCopiesTest {
                 "They may have come from another account, so they no longer apply here. Please check your blocks.",
             phone.own.setAsideNotice.value,
         )
-        phone.own.hideSetAsideNotice() // Another account is opened.
+        phone.own.accountChanges() // Another account is opened.
         val again = phone.restarted()
         assertNull(again.own.setAsideNotice.value)
         again.own.checkSaved()
@@ -647,7 +647,7 @@ class OlderCopiesTest {
         first.own.checkSaved()
         val message = OwnLists.setAsideMessage(listOf(3))
         assertEquals(message, first.own.setAsideNotice.value)
-        first.own.hideSetAsideNotice() // Another account is opened.
+        first.own.accountChanges() // Another account is opened.
         assertNull(first.own.setAsideNotice.value)
         val phone = first.restarted()
         assertNull(phone.own.setAsideNotice.value)

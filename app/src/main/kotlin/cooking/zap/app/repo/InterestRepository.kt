@@ -105,6 +105,10 @@ class InterestRepository(
         return if (set.hashtags.isNotEmpty()) SetAside.KEPT else SetAside.EMPTY
     }
 
+    /** The saved one isn't the newest after all, see [OwnRecord.forgetCheck]. */
+    @Synchronized
+    fun forgetCheck(dTag: String) = checked.unmark(dTag)
+
     private fun refreshSets() {
         val sorted = interestSets.values.sortedBy { it.name }
         _sets.value = sorted

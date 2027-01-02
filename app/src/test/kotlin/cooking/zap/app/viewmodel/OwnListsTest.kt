@@ -115,37 +115,12 @@ class OwnListsTest {
 
     // ---- every list, the same rules -------------------------------------------
 
-    /** One kind of list: its entries' tag, and what the app shows. */
-    private class Case(val kind: Int, val tag: String, val name: String = "", val value: (Int) -> String, val shown: OwnListsPhone.() -> Set<String>) {
-        fun tags(vararg n: Int) = (if (name.isEmpty()) emptyList() else listOf(listOf("d", name))) +
-            (if (kind == RecipeBookmarkRepository.LIST_KIND) listOf(listOf("title", "Saved")) else emptyList()) +
-            n.map { listOf(tag, value(it)) }
-        fun values(vararg n: Int) = n.map(value).toSet()
-        override fun toString() = "kind $kind"
-    }
-
     private fun id(n: Int) = n.toString().padStart(64, '0')
     private fun relayUrl(n: Int) = "wss://r$n.example.com"
 
-    private val cases = listOf(
-        Case(3, "p", value = ::id) { contacts.getFollowList().map { it.pubkey }.toSet() },
-        Case(10001, "e", value = ::id) { pins.getPinnedIds() },
-        Case(10003, "e", value = ::id) { bookmarks.getBookmarkedIds() },
-        Case(10002, "r", value = ::relayUrl) { relayLists.getWriteRelays(pubkey).orEmpty().toSet() },
-        Case(10006, "relay", value = ::relayUrl) { keys.getBlockedRelays().toSet() },
-        Case(10007, "relay", value = ::relayUrl) { keys.getSearchRelays().toSet() },
-        Case(10050, "relay", value = ::relayUrl) { keys.getDmRelays().toSet() },
-        Case(10012, "relay", value = ::relayUrl) { relaySets.favoriteRelays.value.toSet() },
-        Case(30000, "p", "friends", ::id) { lists.getList(pubkey, "friends")?.members.orEmpty() },
-        Case(30002, "relay", "mine", ::relayUrl) { relaySets.getSet(pubkey, "mine")?.relays.orEmpty() },
-        Case(30003, "e", "later", ::id) { bookmarkSets.getSet(pubkey, "later")?.eventIds.orEmpty() },
-        Case(30015, "t", "food", { "topic$it" }) { interests.getSet("food")?.hashtags.orEmpty() },
-        Case(30001, "a", RecipeBookmarkRepository.DEFAULT_LIST_DTAG, { "30023:${"c".repeat(64)}:dish$it" }) {
-            recipes.bookmarkedCoordinates.value
-        },
-    )
+    private val cases = LIST_CASES
 
-    private fun eachCase(cases: List<Case> = this.cases, test: suspend (Case) -> Unit) = runBlocking {
+    private fun eachCase(cases: List<ListCase> = this.cases, test: suspend (ListCase) -> Unit) = runBlocking {
         for (case in cases) {
             relays.all = Mode.ANSWERS
             relays.modes.clear()
@@ -184,7 +159,7 @@ class OwnListsTest {
     private val savedCases = cases.filter { it.kind != 30001 }
 
     /** The phone after the update, with a list [n] that an earlier version saved. */
-    private suspend fun updatedWith(case: Case, vararg n: Int, at: Long = now - 100, me: LocalSigner = signer()): OwnListsPhone {
+    private suspend fun updatedWith(case: ListCase, vararg n: Int, at: Long = now - 100, me: LocalSigner = signer()): OwnListsPhone {
         val old = phone(me)
         old.records.getValue(case.kind).use(forged(me.pubkeyHex, case.kind, case.tags(*n), at), true)
         return old.updated().also { assertEquals("$case: the setup works", case.values(*n), case.shown(it)) }

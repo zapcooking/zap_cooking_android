@@ -21,6 +21,8 @@ data class OwnRecords(
     val reads: List<OwnRecordReader.RelayRead> = emptyList(),
     /** What each relay had, own or not. Only after [OwnRecordReader.readBeforeWrite]. */
     val copies: Map<String, Copy> = emptyMap(),
+    /** Open connections of the relays that lost none while they were asked. */
+    val connections: Set<Any> = emptySet(),
 ) {
     /**
      * None of the cook's own relays is still missing, so none can hold something newer. A relay
@@ -226,6 +228,8 @@ class OwnRecordReader(
         var bad = false
         val copies = HashMap<String, OwnRecords.Copy>()
         val subId = "$subIdPrefix${subCounter.getAndIncrement()}"
+        val losses = relayPool.lossesSoFar
+        val connections: Set<Any>
         val answers = relayPool.watchSubscription(subId)
         try {
             val started = now()
@@ -313,12 +317,14 @@ class OwnRecordReader(
                 if (pending.isNotEmpty()) withTimeoutOrNull(50) { answers.receive() }?.let(::take)
             }
             while (true) take(answers.tryReceive().getOrNull() ?: break)
+            // While it's still asked: a relay that connects after this wasn't.
+            connections = relayPool.connectionsSince(losses)
         } finally {
             relayPool.unwatchSubscription(subId)
             relayPool.closeOnAllRelays(subId)
         }
         val complete = isComplete(reads.values) && !(bad && newest.isEmpty())
-        return OwnRecords(newest.values.toList(), complete, silent, deletedAt, reads.values.toList(), copies)
+        return OwnRecords(newest.values.toList(), complete, silent, deletedAt, reads.values.toList(), copies, connections)
     }
 
     private fun now() = System.nanoTime() / 1_000_000

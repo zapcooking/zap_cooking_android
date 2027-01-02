@@ -1,5 +1,6 @@
 package cooking.zap.app.repo
 
+import android.util.Log
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.NostrEvent
@@ -9,6 +10,7 @@ import cooking.zap.app.relay.OutboxRouter
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.relay.SubscriptionManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -521,7 +523,7 @@ class RecipeBookmarkRepository(
      * list event id (`e`) and its address (`a` = `30001:<pubkey>:<dTag>`), exactly
      * like the web. The **default Saved list is never deletable**. Optimistically
      * removes the list locally. Returns false for the default list, an unknown
-     * list, or read-only.
+     * list, read-only, or when the deletion wasn't signed: then the list stays.
      */
     suspend fun deleteList(dTag: String): Boolean {
         if (dTag == DEFAULT_LIST_DTAG) return false
@@ -533,7 +535,15 @@ class RecipeBookmarkRepository(
                 listOf("e", base.id),
                 listOf("a", "$LIST_KIND:$author:$dTag"),
             )
-            val signed = signer.signEvent(kind = DELETE_KIND, content = "", tags = deleteTags)
+            val signed = try {
+                signer.signEvent(kind = DELETE_KIND, content = "", tags = deleteTags)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Declined, or the signer app couldn't.
+                Log.w("RecipeBookmarks", "a collection's deletion wasn't signed: ${e.javaClass.simpleName}")
+                return false
+            }
             ownLists()?.deleted(signed, LIST_KIND, dTag)
             // Persist a NIP-09 tombstone locally so the collection can't be
             // resurrected from the in-memory cache or a relay that never honored
@@ -608,6 +618,9 @@ class RecipeBookmarkRepository(
             if (certain && !isRecipeList(event)) dTagOf(event)?.let { synchronized(listsLock) { otherLists[it] = event } }
         },
         confirmNone = {},
+        // [OwnLists] has removed that version from the cache too.
+        forgetCheck = ::removeListLocally,
+        remove = ::removeListLocally,
     )
 
     /** The newest version of a list this app has, whatever it's used for. */

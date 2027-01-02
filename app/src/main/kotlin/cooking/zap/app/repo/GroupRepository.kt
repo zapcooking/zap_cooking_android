@@ -256,9 +256,13 @@ class GroupRepository(private val context: Context, pubkeyHex: String? = null) {
         dropRoom(relayUrl, groupId)
     }
 
+    /** Messages of the member's own were removed with their room, so they aren't sent any more either. */
+    @Volatile var onOwnRemoved: (ids: List<String>) -> Unit = {}
+
     private fun dropRoom(relayUrl: String, groupId: String) {
         val key = roomKey(relayUrl, groupId)
-        synchronized(roomsLock) { rooms.remove(key) }
+        val room = synchronized(roomsLock) { rooms.remove(key) }
+        onOwnRemoved(room?.messages.orEmpty().filter { it.senderPubkey == ownerPubkey }.map { it.id })
         prefs.edit().remove("local_name_$key").apply()
         persistRooms()
         ownerPubkey?.let { persistence?.deleteRoom(it, relayUrl, groupId) }
@@ -323,7 +327,8 @@ class GroupRepository(private val context: Context, pubkeyHex: String? = null) {
         emit()
     }
 
-    fun addMessage(relayUrl: String, groupId: String, message: GroupMessage) {
+    /** @param unsent the room's relay doesn't have it yet. It's saved with [markSent]. */
+    fun addMessage(relayUrl: String, groupId: String, message: GroupMessage, unsent: Boolean = false) {
         val key = roomKey(relayUrl, groupId)
         synchronized(roomsLock) {
             if (!seenMessages.add(message.id)) return
@@ -345,13 +350,34 @@ class GroupRepository(private val context: Context, pubkeyHex: String? = null) {
                 rooms.values.forEach { r -> r.messages.forEach { seenMessages.add(it.id) } }
             }
         }
-        ownerPubkey?.let { persistence?.queueMessage(it, relayUrl, groupId, message) }
+        if (!unsent) ownerPubkey?.let { persistence?.queueMessage(it, relayUrl, groupId, message) }
         // Update unread state for notified groups
         if (key in _notifiedGroups.value) {
             val lastSeen = lastSeenMessageIds[key]
-            if (lastSeen == null || lastSeen != message.id) {
+            if (unsent) {
+                // One that is shown again after a restart can be the last one that was seen.
+                if (lastSeen == message.id && rooms[key]?.messages?.lastOrNull()?.id == lastSeen) {
+                    _unreadGroups.value = _unreadGroups.value - key
+                }
+            } else if (lastSeen == null || lastSeen != message.id) {
                 _unreadGroups.value = _unreadGroups.value + key
             }
+        }
+        emit()
+    }
+
+    /** The room's relay has a message that was added as unsent. */
+    fun markSent(relayUrl: String, groupId: String, messageId: String) {
+        val message = getRoom(relayUrl, groupId)?.messages?.firstOrNull { it.id == messageId } ?: return
+        ownerPubkey?.let { persistence?.queueMessage(it, relayUrl, groupId, message) }
+    }
+
+    /** The member deletes an unsent message from the phone. */
+    fun deleteUnsent(relayUrl: String, groupId: String, messageId: String) {
+        val key = roomKey(relayUrl, groupId)
+        synchronized(roomsLock) {
+            val room = rooms[key] ?: return
+            rooms[key] = room.copy(messages = room.messages.filter { it.id != messageId })
         }
         emit()
     }

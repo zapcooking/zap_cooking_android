@@ -276,6 +276,10 @@
     <string name="btn_receive">Receive</string>
     <string name="btn_next">Next</string>
     <string name="btn_logout">Logout</string>
+    <!-- Instead of the line above and Cancel, when something unsent would be deleted. -->
+    <string name="title_sign_out">Sign out?</string>
+    <string name="btn_stay_signed_in">Stay signed in</string>
+    <string name="btn_sign_out">Sign out</string>
     <!-- Log-out dialog warnings -->
     <string name="logout_backup_key">Back up your private key before logging out. Without it, your Nostr account cannot be recovered.</string>
     <string name="logout_watch_only">Sign back in with your npub anytime.</string>
@@ -1541,6 +1545,8 @@
     <string name="msg_delete_private_confirm">Delete it on this phone only? The other person can still see it.</string>
     <string name="msg_pantry_post_stays">This post is only in the Pantry, so it stays there.</string>
     <string name="msg_private_reaction_not_sent">We couldn\'t confirm that your reaction was delivered, so it was removed.</string>
+    <!-- A toast, so two lines at most, also with large text. -->
+    <string name="msg_changes_still_wait">Some changes are only on this phone so far. We\'ll try again later.</string>
     <string name="msg_deleted_on_phone">Deleted on this phone only. The other person can still see it.</string>
     <!--
       msg_delete_recipe_confirm reads almost exactly like msg_delete_note_confirm
@@ -2113,6 +2119,22 @@
     <string name="bites_delete_not_signed">Your Bite wasn\'t deleted.</string>
     <string name="bites_page_deleted">This Bite was deleted.</string>
     <string name="bites_page_deleted_by_creator">This Bite was deleted by its creator.</string>
+    <!-- Under a chat message of your own. -->
+    <string name="message_sending">Sending…</string>
+    <string name="message_not_sent">Not sent</string>
+    <string name="message_not_sent_again">Not sent. Try again</string>
+    <string name="message_not_sent_to">Not sent to %1$s</string>
+    <string name="message_not_sent_to_again">Not sent to %1$s. Try again</string>
+    <plurals name="message_not_sent_to_people">
+        <item quantity="one">Not sent to %d person</item>
+        <item quantity="other">Not sent to %d people</item>
+    </plurals>
+    <plurals name="message_not_sent_to_people_again">
+        <item quantity="one">Not sent to %d person. Try again</item>
+        <item quantity="other">Not sent to %d people. Try again</item>
+    </plurals>
+    <string name="message_copy_text">Copy text</string>
+    <string name="message_delete_unsent">Delete this message from your phone? It may already have reached someone.</string>
     <!-- For screen readers, when a clip has no title. -->
     <string name="bites_video_by">Video by %1$s</string>
 </resources>

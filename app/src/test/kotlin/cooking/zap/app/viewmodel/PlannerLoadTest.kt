@@ -89,6 +89,7 @@ class PlannerLoadTest {
     /** Per relay, the newest event for each author and d-tag. */
     private val stored = ConcurrentHashMap<String, HashMap<String, JsonObject>>()
     private val server = MockWebServer()
+    private lateinit var client: OkHttpClient
     private lateinit var pool: RelayPool
     private val viewModels = mutableListOf<PlannerViewModel>()
 
@@ -206,9 +207,14 @@ class PlannerLoadTest {
 
     /** Relays are down, then work again just after the app was turned away. It now waits six seconds to try again. */
     private suspend fun backJustAfterATry() {
-        withTimeout(10_000) { while (urls.any { (turnedAway[it] ?: 0) < 2 }) delay(20) }
+        // The relay turns it away a moment before the app knows. Until then it still waits for that try.
+        withTimeout(10_000) {
+            while (urls.any { (turnedAway[it] ?: 0) < 2 } || stillTrying()) delay(20)
+        }
         setAll(Mode.ANSWERS)
     }
+
+    private fun stillTrying() = client.dispatcher.runningCalls().any { "wss://" + it.request().url.host in urls }
 
     private suspend fun goOffline() {
         setAll(Mode.DOWN)
@@ -286,7 +292,7 @@ class PlannerLoadTest {
 
     private fun connect() = runBlocking {
         pool = RelayPool()
-        val client = OkHttpClient.Builder().addInterceptor { c ->
+        client = OkHttpClient.Builder().addInterceptor { c ->
             c.proceed(
                 c.request().newBuilder().url(server.url("/" + c.request().url.host))
                     .removeHeader("Sec-WebSocket-Extensions").build(),

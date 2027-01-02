@@ -145,11 +145,12 @@ class StartupCoordinator(
         notifSeedJob?.cancel()
         inboxJob?.cancel()
         inboxMover.reset()
-        ownLists.hideSetAsideNotice()
+        ownLists.accountChanges()
         feedSub.reset()
 
         // Stop lifecycle manager and disconnect relays
         lifecycleManager.stop()
+        relayPool.messageSends.clear()
         relayPool.disconnectAll()
         nwcRepo.disconnect()
 
@@ -697,12 +698,13 @@ class StartupCoordinator(
         migrateRecipeBookmarks()
     }
 
-    /** Check the lists an earlier version saved, and publish the blocks that waited for that. */
+    /** Check the lists an earlier version saved, send what was signed before the app was closed, and publish the blocks that waited for that. */
     private suspend fun checkSavedLists() {
         val blocked = relayPool.getBlockedUrls()
         ownLists.checkSaved()
         // A false list no longer keeps these out.
         if (!relayPool.getBlockedUrls().containsAll(blocked)) rebuildRelayPool()
+        ownLists.sendWaiting()
         publishWaitingMutes()
     }
 

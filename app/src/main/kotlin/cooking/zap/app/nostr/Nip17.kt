@@ -484,24 +484,6 @@ object Nip17 {
         emojiUrl = emojiUrl
     )
 
-    /** Remote-signer variant of [createDmReaction]. */
-    suspend fun createDmReactionRemote(
-        signer: NostrSigner,
-        recipientPubkeyHex: String,
-        targetRumorId: String,
-        originalSenderPubkey: String,
-        emoji: String,
-        emojiUrl: String? = null
-    ): NostrEvent = createGiftWrappedReactionRemote(
-        signer = signer,
-        recipientPubkeyHex = recipientPubkeyHex,
-        targetRumorId = targetRumorId,
-        targetAuthor = originalSenderPubkey,
-        targetKind = 14,
-        emoji = emoji,
-        emojiUrl = emojiUrl
-    )
-
     private fun randomizeTimestamp(base: Long): Long {
         // 0 to 1 day in the past — NIP-17 spec allows up to 2 days, but keeping it to 1 day
         // ensures interop with clients (e.g. Amethyst) whose kind-1059 subscription may use

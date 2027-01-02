@@ -125,6 +125,10 @@ class BookmarkSetRepository(private val context: Context, pubkeyHex: String? = n
         refreshOwnSets()
     }
 
+    /** The saved one isn't the newest after all, see [OwnRecord.forgetCheck]. */
+    @Synchronized
+    fun forgetCheck(dTag: String) = checked.unmark(dTag)
+
     private fun refreshOwnSets() {
         val owner = ownerPubkey ?: return
         val own = bookmarkSets.values.filter { it.pubkey == owner }.sortedBy { it.name }
