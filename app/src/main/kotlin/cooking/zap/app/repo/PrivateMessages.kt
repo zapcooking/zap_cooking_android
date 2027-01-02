@@ -10,11 +10,13 @@ import cooking.zap.app.relay.RelayPool
 
 /**
  * Where [pubkey] gets private messages: the relays they chose for that, or else the ones they
- * read, or else the ones they write to, or else the member's own. Always looked up.
+ * read, or else the ones they write to, or else the member's own. Always looked up. Without an
+ * answer, the ones this phone already knew they chose still count before any of the others.
  */
 internal suspend fun messageRelaysOf(
     pubkey: String, pool: RelayPool, messages: DmRepository, lists: RelayListRepository?,
 ): List<String> = DmRelayLookup.fetch(pubkey, pool, messages, forceRefresh = true).ifEmpty {
+    messages.getCachedDmRelays(pubkey)?.let { return it }
     lists?.let { PeerRelayListLookup.fetch(pubkey, pool, it) }
     lists?.getReadRelays(pubkey)?.takeIf { it.isNotEmpty() }
         ?: lists?.getWriteRelays(pubkey)?.takeIf { it.isNotEmpty() }
