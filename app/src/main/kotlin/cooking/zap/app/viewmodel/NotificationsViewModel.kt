@@ -16,8 +16,8 @@ import cooking.zap.app.nostr.NotificationType
 import cooking.zap.app.nostr.ProfileData
 import cooking.zap.app.nostr.hexToByteArray
 import cooking.zap.app.relay.RelayPool
+import cooking.zap.app.repo.messageRelaysOf
 import cooking.zap.app.repo.ContactRepository
-import cooking.zap.app.repo.DmRelayLookup
 import cooking.zap.app.repo.DmRepository
 import cooking.zap.app.repo.PrivateMessages
 import cooking.zap.app.nostr.LocalSigner
@@ -27,7 +27,6 @@ import cooking.zap.app.repo.KeyRepository
 import cooking.zap.app.repo.MentionCandidate
 import cooking.zap.app.repo.MentionSearchRepository
 import cooking.zap.app.repo.NotificationRepository
-import cooking.zap.app.repo.PeerRelayListLookup
 import cooking.zap.app.repo.PowPreferences
 import cooking.zap.app.repo.ProfileRepository
 import cooking.zap.app.repo.RelayListRepository
@@ -492,8 +491,7 @@ class NotificationsViewModel(app: Application) : AndroidViewModel(app) {
 
         viewModelScope.launch(Dispatchers.Default) {
             try {
-                val recipientDmRelays = DmRelayLookup.fetch(peerPubkey, pool, repo)
-                val deliveryRelays = resolveDeliveryRelays(peerPubkey, recipientDmRelays, pool)
+                val deliveryRelays = messageRelaysOf(peerPubkey, pool, repo, relayListRepo, savedIsEnough = true)
 
                 if (signer != null) {
                     val wrap = Nip17.createDmReactionRemote(signer, peerPubkey, rumorId, senderPubkey, emoji)
@@ -525,8 +523,7 @@ class NotificationsViewModel(app: Application) : AndroidViewModel(app) {
 
         viewModelScope.launch(Dispatchers.Default) {
             try {
-                val recipientDmRelays = DmRelayLookup.fetch(peerPubkey, pool, repo)
-                val deliveryRelays = resolveDeliveryRelays(peerPubkey, recipientDmRelays, pool)
+                val deliveryRelays = messageRelaysOf(peerPubkey, pool, repo, relayListRepo, savedIsEnough = true)
 
                 val dmPowEnabled = powPrefs?.isDmPowEnabled() == true
                 val dmDifficulty = if (dmPowEnabled) powPrefs?.getDmDifficulty() ?: 0 else 0
@@ -544,19 +541,6 @@ class NotificationsViewModel(app: Application) : AndroidViewModel(app) {
                 _dmSending.value = false
             }
         }
-    }
-
-    private suspend fun resolveDeliveryRelays(
-        peerPubkey: String,
-        recipientDmRelays: List<String>,
-        pool: RelayPool
-    ): List<String> {
-        if (recipientDmRelays.isNotEmpty()) return recipientDmRelays
-
-        relayListRepo?.let { if (!it.hasRelayList(peerPubkey)) PeerRelayListLookup.fetch(peerPubkey, pool, it) }
-        relayListRepo?.getReadRelays(peerPubkey)?.takeIf { it.isNotEmpty() }?.let { return it }
-        relayListRepo?.getWriteRelays(peerPubkey)?.takeIf { it.isNotEmpty() }?.let { return it }
-        return pool.getWriteRelayUrls()
     }
 
     private suspend fun sendToDeliveryRelays(

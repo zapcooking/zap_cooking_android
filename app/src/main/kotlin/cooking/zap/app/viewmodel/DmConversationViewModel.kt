@@ -174,10 +174,10 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
                 if (cached != null) {
                     _peerDeliveryRelays.value = PeerDeliveryRelays(cached, DeliveryRelaySource.DM_RELAYS)
                 }
-                val fetched = fetchRecipientDmRelays(relayPool, forceRefresh = true)
+                val fetched = fetchRelaysForParticipant(peerPubkeyHex, relayPool)
                 val primaryRelays = when {
-                    fetched.isNotEmpty() -> PeerDeliveryRelays(fetched, DeliveryRelaySource.DM_RELAYS)
-                    cached.isNullOrEmpty() -> resolveRecipientRelaysWithSource(emptyList(), relayPool)
+                    !fetched.isNullOrEmpty() -> PeerDeliveryRelays(fetched, DeliveryRelaySource.DM_RELAYS)
+                    cached.isNullOrEmpty() -> otherRelaysOf(peerPubkeyHex, asked = fetched != null, relayPool)
                     else -> _peerDeliveryRelays.value
                 }
                 _peerDeliveryRelays.value = primaryRelays
@@ -187,7 +187,7 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
                 // Fetch fresh for additional participants (group DMs)
                 for (p in participants.filter { it != peerPubkeyHex }) {
                     val relays = fetchRelaysForParticipant(p, relayPool)
-                    if (relays.isNotEmpty()) {
+                    if (!relays.isNullOrEmpty()) {
                         map[p] = PeerDeliveryRelays(relays, DeliveryRelaySource.DM_RELAYS)
                     }
                 }
@@ -338,61 +338,33 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
         // Side by side: one lookup takes some seconds, and the message only shows once all are done.
         listOf(peerPubkey).plus(participants).distinct().map { person ->
             async {
-                person to if (person == peerPubkey) {
-                    resolveRecipientRelaysWithSource(fetchRecipientDmRelays(relayPool), relayPool).urls
-                } else relaysOf(person, relayPool)
+                // The first one was looked up when the conversation opened.
+                val known = if (person == peerPubkey) dmRepo?.getCachedDmRelays(person) else null
+                person to (known ?: relaysOf(person, relayPool))
             }
         }.awaitAll().toMap()
     }
 
     /**
-     * Fetch recipient's kind 10050 DM relays from indexer relays.
-     * When [forceRefresh] is false, returns cached relays if available.
-     * When true, always queries indexer relays for the freshest relay set.
+     * For the relay panel: where messages go to someone who chose no relays for them, as [messageRelaysOf].
+     * None while nobody knows: when this lookup or the one before it, as [asked] says, got no answer.
      */
-    private suspend fun fetchRecipientDmRelays(relayPool: RelayPool, forceRefresh: Boolean = false): List<String> {
-        val repo = dmRepo ?: return emptyList()
-        return DmRelayLookup.fetch(peerPubkey, relayPool, repo, forceRefresh)
-    }
-
-    /**
-     * Resolve which relays to send to for the recipient, with fallback chain:
-     * 1. Recipient's kind 10050 DM relays
-     * 2. Recipient's kind 10002 read/inbox relays
-     * 3. Recipient's kind 10002 write relays
-     * 4. Sender's own write relays
-     *
-     * If the peer's relay list (kind 10002) isn't cached, fetches it from indexers first.
-     */
-    private suspend fun resolveRecipientRelaysWithSource(
-        recipientDmRelays: List<String>,
-        relayPool: RelayPool
-    ): PeerDeliveryRelays {
-        if (recipientDmRelays.isNotEmpty())
-            return PeerDeliveryRelays(recipientDmRelays, DeliveryRelaySource.DM_RELAYS)
-
+    private suspend fun otherRelaysOf(pubkeyHex: String, asked: Boolean, relayPool: RelayPool): PeerDeliveryRelays {
         // Always fetch the freshest kind 10002 relay list — cached version may be stale
-        fetchPeerRelayList(peerPubkey, relayPool)
+        val answered = relayListRepo?.let { PeerRelayListLookup.fetch(pubkeyHex, relayPool, it) } != false
 
-        val readRelays = relayListRepo?.getReadRelays(peerPubkey)
+        val readRelays = relayListRepo?.getReadRelays(pubkeyHex)
         if (!readRelays.isNullOrEmpty())
             return PeerDeliveryRelays(readRelays, DeliveryRelaySource.READ_RELAYS)
 
-        val writeRelays = relayListRepo?.getWriteRelays(peerPubkey)
+        val writeRelays = relayListRepo?.getWriteRelays(pubkeyHex)
         if (!writeRelays.isNullOrEmpty())
             return PeerDeliveryRelays(writeRelays, DeliveryRelaySource.WRITE_RELAYS)
 
+        if (!asked || !answered) return PeerDeliveryRelays()
         return PeerDeliveryRelays(relayPool.getWriteRelayUrls(), DeliveryRelaySource.OWN_RELAYS)
     }
 
-    /**
-     * Fetch a pubkey's kind 10002 relay list from indexer relays.
-     */
-    private suspend fun fetchPeerRelayList(pubkeyHex: String, relayPool: RelayPool) {
-        relayListRepo?.let { PeerRelayListLookup.fetch(pubkeyHex, relayPool, it) }
-    }
-
-    /** As [resolveRecipientRelaysWithSource], for any participant. */
     private suspend fun relaysOf(pubkeyHex: String, relayPool: RelayPool): List<String> =
         dmRepo?.let { messageRelaysOf(pubkeyHex, relayPool, it, relayListRepo) } ?: relayPool.getWriteRelayUrls()
 
@@ -498,10 +470,10 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Fetch kind 10050 DM relays for any participant.
      * Always goes to the network (no cache short-circuit) and broadcasts to all connected
-     * relays in addition to indexers, matching the aggressiveness of fetchRecipientDmRelays.
+     * relays in addition to indexers. Null when no relay answered.
      */
-    private suspend fun fetchRelaysForParticipant(pubkey: String, relayPool: RelayPool): List<String> =
-        dmRepo?.let { DmRelayLookup.fetch(pubkey, relayPool, it, forceRefresh = true) } ?: emptyList()
+    private suspend fun fetchRelaysForParticipant(pubkey: String, relayPool: RelayPool): List<String>? =
+        dmRepo?.let { DmRelayLookup.fetch(pubkey, relayPool, it, forceRefresh = true) }
 
     /**
      * Send a message to delivery relays, awaiting ephemeral connections.
