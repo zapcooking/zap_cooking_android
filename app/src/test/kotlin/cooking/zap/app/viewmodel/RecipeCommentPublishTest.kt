@@ -1,7 +1,6 @@
 package cooking.zap.app.viewmodel
 
 import androidx.lifecycle.SavedStateHandle
-import androidx.lifecycle.viewModelScope
 import cooking.zap.app.R
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Keys
@@ -23,7 +22,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -38,6 +36,7 @@ import java.io.File
 /** The reply screen's own sending code, with the switch on, against made-up relays. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RecipeCommentPublishTest {
+    private val ownWork = OwnWork(this)
     private val cook = "c".repeat(64)
     private val ann = Keys.generate()
     private val signer = LocalSigner(ann.privkey, ann.pubkey)
@@ -61,17 +60,16 @@ class RecipeCommentPublishTest {
     private val powPrefs = PowPreferences(app).apply { setNoteDifficulty(8) }
     private val router = relays.outboxRouter(cook)
     private val pow = PowManager(powPrefs, relays.pool, router, events, scope)
-    private val screens = mutableListOf<ComposeViewModel>()
 
     @Before fun up() = Dispatchers.setMain(Dispatchers.Default)
 
     @After fun down() {
-        screens.forEach { it.viewModelScope.cancel() }
-        scope.cancel()
-        phone.close()
+        ownWork.of("OwnListsPhone", phone.scope)
+        ownWork.of("scope", scope)
+        ownWork.cancel()
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private fun composer(text: String = "") = ComposeViewModel(
@@ -80,7 +78,7 @@ class RecipeCommentPublishTest {
         init(phone.profiles, phone.contacts, relays.pool, events)
         recipeComments = true
         recipeCommentTimeoutMs = 1_500
-        screens += this
+        ownWork.of(this)
     }
 
     private fun connect() {

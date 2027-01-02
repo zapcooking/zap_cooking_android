@@ -12,7 +12,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -25,6 +24,7 @@ import org.junit.Test
 /** A tag's recipes when most of them are by an account held out of recipe discovery. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RecipeTagHoldOutTest {
+    private val ownWork = OwnWork(this)
     private val dispatcher = StandardTestDispatcher()
     private val heldOut = RecipeDiscoveryHoldOut.PUBKEYS.single()
 
@@ -32,7 +32,11 @@ class RecipeTagHoldOutTest {
     fun setUp() = Dispatchers.setMain(dispatcher)
 
     @After
-    fun tearDown() = Dispatchers.resetMain()
+    fun tearDown() {
+        ownWork.cancel()
+        dispatcher.scheduler.runCurrent() // what was cancelled ends on this clock
+        ownWork.endThenResetMain()
+    }
 
     private fun recipe(index: Int, author: String) = RecipeParser.Recipe(
         id = "%064x".format(index + 1), author = author, dTag = "r$index", title = "Soup $index",
@@ -77,7 +81,7 @@ class RecipeTagHoldOutTest {
 
     private fun TestScope.open(count: Int, others: (Int) -> Boolean): Pair<RecipeTagFeedViewModel, Relays> {
         val relays = Relays(List(count) { recipe(it, if (others(it)) "%064x".format(it % 9 + 1) else heldOut) }, this)
-        val vm = RecipeTagFeedViewModel()
+        val vm = ownWork.of(RecipeTagFeedViewModel())
         vm.load("dinner", relays)
         return vm to relays
     }
