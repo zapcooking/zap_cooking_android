@@ -1,6 +1,5 @@
 package cooking.zap.app.viewmodel
 
-import androidx.lifecycle.viewModelScope
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.RecipeDiscoveryHoldOut
 import cooking.zap.app.nostr.RecipeParser
@@ -14,12 +13,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -39,11 +36,11 @@ import java.util.concurrent.ConcurrentHashMap
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RecipeHoldOutPagesTest {
+    private val ownWork = OwnWork(this)
     @get:Rule val limit: Timeout = Timeout.seconds(90)
 
     private val heldOut = RecipeDiscoveryHoldOut.PUBKEYS.single()
     private val relays = FakeRelays()
-    private val scopes = ArrayList<CoroutineScope>()
 
     /** What stays on the phone between launches. */
     private val phone = object : RecipeFeedStore {
@@ -58,9 +55,9 @@ class RecipeHoldOutPagesTest {
 
     @After
     fun down() {
-        scopes.forEach { it.cancel() }
+        ownWork.cancel()
         relays.close()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
         assertEquals("shown for a moment", emptySet<String>(), shownOfTheirs)
     }
 
@@ -83,7 +80,7 @@ class RecipeHoldOutPagesTest {
 
     /** Nobody but that account can sign its recipes, so everything passes the check here. */
     private fun launchApp(): RecipeRepository {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default).also { scopes += it }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default).also { ownWork.of("repository", it) }
         return RecipeRepository(
             relays.pool, EventRepository(), SubscriptionManager(relays.pool), scope, store = phone,
             now = { 2_000_000L }, isGenuine = { true },
@@ -99,12 +96,12 @@ class RecipeHoldOutPagesTest {
     private val shownOfTheirs: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     private fun watch(shown: StateFlow<List<RecipeParser.Recipe>>) {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined).also { scopes += it }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined).also { ownWork.of("watch", it) }
         scope.launch { shown.collect { list -> list.filter { it.author == heldOut }.forEach { shownOfTheirs += it.dTag } } }
     }
 
     private suspend fun RecipeFeedViewModel.open(repo: RecipeRepository) {
-        scopes += viewModelScope
+        ownWork.of(this)
         watch(recipes)
         withContext(Dispatchers.Main) { load(repo) }
         until("opened") { !isLoading.value && !repo.isFilling.value && !repo.isLoadingMore.value && recipes.value.isNotEmpty() }
@@ -139,7 +136,7 @@ class RecipeHoldOutPagesTest {
             open(launchApp())
             scrollToTheEnd()
         }
-        scopes.forEach { it.cancel() }
+        ownWork.cancel()
         relays.appRestarted()
 
         // 400 newer ones since: the newest page, and a gap of three pages down to the stored ones.
@@ -159,8 +156,7 @@ class RecipeHoldOutPagesTest {
         relays.pages = true
         val repo = launchApp()
         repo.preloadCatalog(maxPages = 0)
-        val vm = RecipeTagFeedViewModel()
-        scopes += vm.viewModelScope
+        val vm = ownWork.of(RecipeTagFeedViewModel())
         watch(vm.recipes)
         withContext(Dispatchers.Main) { vm.load("dinner", repo) }
         until("a full screen, not ${vm.recipes.value.size}") { vm.recipes.value.size >= RecipeTagFeedViewModel.FIRST_CARDS }
