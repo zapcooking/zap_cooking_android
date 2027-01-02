@@ -24,10 +24,14 @@ import cooking.zap.app.repo.MentionSearchRepository
 import cooking.zap.app.repo.MuteRepository
 import cooking.zap.app.repo.ProfileRepository
 import cooking.zap.app.repo.RelayListRepository
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
@@ -159,14 +163,20 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
     private var outboxRouter: OutboxRouter? = null
     private var subManager: SubscriptionManager? = null
     private var contactRepo: ContactRepository? = null
+
+    /** Everything that runs while the stream is on screen, from [init] to [cleanup]. */
+    private var visit: Job? = null
+    /** Whether the long scan for zaps was finished on an earlier visit. */
+    @Volatile private var zapsScanned = false
+
     var hostPubkey: String = ""
         private set
     var dTag: String = ""
         private set
     private var aTagValue: String = ""
-    var chatRelays: List<String> = emptyList()
+    @Volatile var chatRelays: List<String> = emptyList()
         private set
-    private var zapScanRelays: List<String> = emptyList()
+    @Volatile private var zapScanRelays: List<String> = emptyList()
 
     // Chat history paging (sidecar-style): newest page only on open; each
     // scroll-back pulls one more page until the in-memory cap or the stream's
@@ -211,6 +221,7 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         mentionSearchRepo?.clear()
     }
 
+    /** The stream comes on screen, for the first time or again after [cleanup]. */
     fun init(
         hostPubkey: String,
         dTag: String,
@@ -223,7 +234,13 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         profileRepo: ProfileRepository,
         naddrRelayHints: List<String> = emptyList()
     ) {
-        if (this.hostPubkey == hostPubkey && this.dTag == dTag) return
+        val sameStream = this.hostPubkey == hostPubkey && this.dTag == dTag
+        if (sameStream && visit?.isActive == true) return
+        if (!sameStream) {
+            chatRelays = emptyList()
+            zapScanRelays = emptyList()
+            zapsScanned = false
+        }
         this.hostPubkey = hostPubkey
         this.dTag = dTag
         this.liveStreamRepo = liveStreamRepo
@@ -232,6 +249,10 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         this.subManager = subManager
         this.contactRepo = contactRepo
         chatHistoryReached = null
+        // More can have arrived since an earlier visit than the first page has, so scrolling asks again.
+        _hasMoreChatHistory.value = true
+        // Known from an earlier visit, so the scroll could ask for a page before the first one is in.
+        _isLoadingOlder.value = chatRelays.isNotEmpty()
         if (mentionSearchRepo == null) {
             mentionSearchRepo = MentionSearchRepository(
                 profileRepo, contactRepo, relayPool, KeyRepository(getApplication())
@@ -247,29 +268,35 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         // Load initial activity
         _activity.value = liveStreamRepo.getActivity(aTagValue)
 
+        val before = visit
+        before?.cancel()
+        val visit = SupervisorJob(viewModelScope.coroutineContext[Job])
+        this.visit = visit
+        val scope = viewModelScope + visit
+
         // Collect messages
-        viewModelScope.launch {
+        scope.launch {
             liveStreamRepo.currentChatMessages.collect { msgs ->
                 _messages.value = msgs
             }
         }
 
         // Collect stream zap total
-        viewModelScope.launch {
+        scope.launch {
             liveStreamRepo.streamZapTotal.collect { total ->
                 _streamZapTotal.value = total
             }
         }
 
         // Collect zap-total uncertainty (bounded relay scan may miss receipts)
-        viewModelScope.launch {
+        scope.launch {
             liveStreamRepo.streamZapTotalUncertain.collect { uncertain ->
                 _streamZapTotalUncertain.value = uncertain
             }
         }
 
         // Also collect live activity updates
-        viewModelScope.launch {
+        scope.launch {
             liveStreamRepo.liveStreams.collect { streams ->
                 val stream = streams[aTagValue]
                 if (stream != null) _activity.value = stream.activity
@@ -277,17 +304,22 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         // Fetch host's relay list if not cached, then subscribe to chat
-        viewModelScope.launch(Dispatchers.Default) {
-            if (!relayListRepo.hasRelayList(hostPubkey)) {
+        scope.launch(Dispatchers.Default) {
+            // It may still be closing a request with the same name.
+            before?.join()
+            if (chatRelays.isEmpty() && !relayListRepo.hasRelayList(hostPubkey)) {
                 val rlSubId = "live-rl-${hostPubkey.take(8)}"
                 val rlFilter = Filter(kinds = listOf(10002), authors = listOf(hostPubkey), limit = 1)
                 val rlMsg = ClientMessage.req(rlSubId, rlFilter)
-                relayPool.sendToAll(rlMsg)
-                for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-                    relayPool.sendToRelayOrEphemeral(url, rlMsg, skipBadCheck = true)
+                try {
+                    relayPool.sendToAll(rlMsg)
+                    for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
+                        relayPool.sendToRelayOrEphemeral(url, rlMsg, skipBadCheck = true)
+                    }
+                    subManager.awaitEoseWithTimeout(rlSubId, timeoutMs = 4_000)
+                } finally {
+                    subManager.closeSubscription(rlSubId)
                 }
-                subManager.awaitEoseWithTimeout(rlSubId, timeoutMs = 4_000)
-                subManager.closeSubscription(rlSubId)
             }
 
             val inboxRelays = relayListRepo.getReadRelays(hostPubkey) ?: emptyList()
@@ -320,7 +352,7 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 loadChatHistory(from = null, than = null)
             } finally {
-                _isLoadingOlder.value = false
+                if (visit.isActive) _isLoadingOlder.value = false
             }
 
             // Subscribe to chat, reactions, zaps — use writable, auto-reconnecting
@@ -340,16 +372,21 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
             val reactSubId = "live-react-$dTag"
             val zapSubId = "live-zap-$dTag"
 
-            for (url in chatRelays) {
-                relayPool.sendToRelayOrEphemeral(url, ClientMessage.req(chatSubId, chatFilter), write = true, autoReconnect = true)
-                relayPool.sendToRelayOrEphemeral(url, ClientMessage.req(reactSubId, reactFilter), write = true, autoReconnect = true)
-                relayPool.sendToRelayOrEphemeral(url, ClientMessage.req(zapSubId, zapFilter), write = true, autoReconnect = true)
+            // Not after [cleanup] closed them: nothing would close them again.
+            synchronized(visit) {
+                if (!visit.isActive) return@launch
+                for (url in chatRelays) {
+                    relayPool.sendToRelayOrEphemeral(url, ClientMessage.req(chatSubId, chatFilter), write = true, autoReconnect = true)
+                    relayPool.sendToRelayOrEphemeral(url, ClientMessage.req(reactSubId, reactFilter), write = true, autoReconnect = true)
+                    relayPool.sendToRelayOrEphemeral(url, ClientMessage.req(zapSubId, zapFilter), write = true, autoReconnect = true)
+                }
             }
 
             // The live zap sub only sees receipts delivered while watching (plus
             // its small backfill) — a fraction of a popular stream's lifetime
             // total. Scan chat + archive relays once for a much closer number.
-            refreshZapTotal()
+            // One scan is enough: the live request also brings the latest ones after coming back.
+            if (!zapsScanned) scope.refreshZapTotal()
         }
     }
 
@@ -450,15 +487,16 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         val from = chatHistoryReached ?: oldest ?: return
         // The last page may still be on its way to the repo, and it reached down to [from].
         val than = minOf(oldest ?: from, from)
+        val visit = visit?.takeIf { it.isActive } ?: return
         _isLoadingOlder.value = true
-        viewModelScope.launch(Dispatchers.Default) {
+        (viewModelScope + visit).launch(Dispatchers.Default) {
             try {
                 loadChatHistory(from, than)
                 if (repo.chatMessageCount(aTagValue) >= LiveStreamRepository.MAX_CHAT_MESSAGES) {
                     _hasMoreChatHistory.value = false
                 }
             } finally {
-                _isLoadingOlder.value = false
+                if (visit.isActive) _isLoadingOlder.value = false
             }
         }
     }
@@ -468,11 +506,11 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
      * deduped by event id in the repository. Bounded sample: mark the total
      * uncertain (rendered "+") when relays went quiet or hit the page limit.
      */
-    private fun refreshZapTotal() {
+    private fun CoroutineScope.refreshZapTotal() {
         val repo = liveStreamRepo ?: return
         val pool = relayPool ?: return
         val manager = subManager ?: return
-        viewModelScope.launch(Dispatchers.Default) {
+        launch(Dispatchers.Default) {
             val relays = (chatRelays + ZAP_ARCHIVE_RELAYS).distinct().take(12)
             if (relays.isEmpty()) return@launch
             zapScanRelays = relays
@@ -496,6 +534,7 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
                 if (received.get() > 0 && (received.get() >= ZAP_SCAN_PAGE_SIZE || responded < relays.size)) {
                     repo.markZapTotalUncertain(aTagValue)
                 }
+                zapsScanned = responded > 0
             } finally {
                 counter.cancel()
                 manager.closeSubscription(subId)
@@ -583,8 +622,10 @@ class LiveStreamViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** The stream leaves the screen, for good or until [init]. */
     fun cleanup(relayPool: RelayPool) {
-        liveStreamRepo?.setCurrentStream(null)
+        visit?.let { synchronized(it) { it.cancel() } }
+        liveStreamRepo?.leaveStream(aTagValue)
         val chatSubId = "live-chat-$dTag"
         val reactSubId = "live-react-$dTag"
         val zapSubId = "live-zap-$dTag"
