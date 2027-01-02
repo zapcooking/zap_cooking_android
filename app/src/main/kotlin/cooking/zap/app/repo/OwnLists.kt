@@ -455,16 +455,21 @@ class OwnLists(
 
     /**
      * Compare a list that waits since before the app was closed with what relays have. It's sent when
-     * they have the version it was made from. Any other version stays, whatever its date.
-     * While that can't be told, it keeps waiting.
+     * they have the version it was made from, or only older ones, as after a move to a relay that was
+     * left behind. Any other version stays, also when this one is newer. While that can't be told,
+     * it keeps waiting.
      */
     private suspend fun settle(author: String, kind: Int, name: String) {
         val list = waiting.find(author, kind, name) ?: return
         val event = list.event
-        if (event.id in sentNow || relayPool.connectedCount.value == 0) return
+        if (event.id in sentNow) return
+        val record = records.getValue(kind)
+        // Recipe lists aren't saved on the phone. Without this, the next change would be made from
+        // an older version while this one waits.
+        if ((record.savedAt(name) ?: 0L) < event.created_at) use(event, certain = false)
+        if (relayPool.connectedCount.value == 0) return
         val read = read(author, kind, name)?.takeIf { it.complete } ?: return
         if (!isCurrent(author)) return
-        val record = records.getValue(kind)
         val deleted = read.deletedAt[name] ?: 0L
         val newest = read.events.firstOrNull { it.created_at > deleted }
         val baseAt = list.base?.at ?: 0L
@@ -473,7 +478,7 @@ class OwnLists(
         // The relay that had the version it was made from may be the missing one.
         if (!isDeleted && !read.allAnswered && (newest?.created_at ?: 0L) < baseAt) return
         if (newest?.id == event.id || (newest == null && !isDeleted) ||
-            (newest != null && (newest.id in list.earlier || list.base?.isOf(newest) == true))
+            (newest != null && (newest.created_at < baseAt || newest.id in list.earlier || list.base?.isOf(newest) == true))
         ) {
             // Lists that aren't saved on the phone are shown again from here.
             if ((record.savedAt(name) ?: 0L) < event.created_at) use(event, certain = true)

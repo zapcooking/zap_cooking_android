@@ -413,25 +413,53 @@ class WaitingListsTest {
         assertNull(opened.own.replacedNotice.value)
     }
 
-    @Test fun `an older version than it was made from doesn't count while a relay is missing`() = runBlocking {
-        val (phone, _) = offlineSinceMonday(follows)
-        phone.change(follows, 1, 2, 3)
+    @Test fun `it goes out over an older version than it was made from, once no relay is missing`() = eachCase { case ->
+        val (phone, _) = offlineSinceMonday(case)
+        phone.change(case, 1, 2, 3)
+        val event = phone.waitingEvents().single()
         // Only the relay that doesn't answer has Monday's.
         relays.events.clear()
-        have(phone.me.signEvent(3, "", follows.tags(8), monday - 50))
+        have(phone.me.signEvent(case.kind, "", case.tags(8), monday - 50))
         var opened = phone.restarted(online = false)
         relays.all = Mode.ANSWERS
         relays.modes["relay.nostr.net"] = Mode.SILENT
         connect()
         opened.own.sendWaiting()
-        assertNothingSent(follows)
-        assertEquals(1, opened.waitingEvents().size)
-        assertEquals(follows.values(1, 2, 3), follows.shown(opened))
+        assertNothingSent(case)
+        assertEquals("$case", 1, opened.waitingEvents().size)
+        assertEquals("$case", case.values(1, 2, 3), case.shown(opened))
 
         relays.modes.clear()
         opened = opened.restarted()
         opened.own.sendWaiting()
-        assertEquals("any other version stays", follows.values(8), follows.shown(opened))
+        until("$case sent") { event.id in sentIds(case) }
+        assertEquals("$case", setOf(event.id), sentIds(case))
+        assertEquals("$case", case.values(1, 2, 3), case.shown(opened))
+        assertNull("$case", opened.own.replacedNotice.value)
+    }
+
+    @Test fun `a list from years ago on a relay the member moved to doesn't take the place of this one`() = runBlocking {
+        val phone = phone()
+        val me = phone.me
+        have(me.signEvent(10002, "", listOf(listOf("r", "wss://new.example.com")), monday))
+        phone.ask(10002)
+        relays.events += "new.example.com" to me.signEvent(3, "", follows.tags(1), monday - 90_000_000)
+        relays.events += "old.example.com" to me.signEvent(3, "", follows.tags(1, 2, 3, 4, 5, 6, 7), monday)
+        phone.ask(3, from = "wss://old.example.com")
+        goOffline()
+        phone.change(follows, 1, 2, 3, 4, 5, 6, 7, 8)
+        val event = phone.waitingEvents().single()
+
+        val opened = phone.restarted()
+        opened.own.sendWaiting()
+        until("sent") { event.id in sentIds(follows) }
+        assertEquals(follows.values(1, 2, 3, 4, 5, 6, 7, 8), follows.shown(opened))
+        assertNull(opened.own.replacedNotice.value)
+
+        // And the next change is made from all of them.
+        opened.actions.toggleFollow(follows.value(9))
+        until("next") { sentIds(follows).size == 2 }
+        assertEquals(follows.values(1, 2, 3, 4, 5, 6, 7, 8, 9), follows.shown(opened))
     }
 
     @Test fun `a version whose private part can't be read doesn't take the place of this one yet`() = runBlocking {
@@ -488,6 +516,32 @@ class WaitingListsTest {
         val again = opened.restarted()
         again.own.sendWaiting()
         assertNothingSent(follows)
+    }
+
+    @Test fun `what was sent without an answer is sent again when its account comes back`() = runBlocking {
+        val phone = phone()
+        have(phone.me.signEvent(3, "", follows.tags(1), monday))
+        phone.ask(3)
+        phone.change(follows, 1, 2)
+        val event = phone.waitingEvents().single()
+        until("sent") { event.id in sentIds(follows) }
+        delay(300)
+        relays.published.clear()
+
+        // Still the same account: the relay pool takes care of it.
+        phone.own.sendWaiting()
+        assertNothingSent(follows)
+
+        phone.signedIn = signer().pubkeyHex
+        phone.own.accountChanges()
+        phone.own.sendWaiting()
+        assertNothingSent(follows)
+
+        phone.signedIn = phone.pubkey
+        phone.own.accountChanges()
+        phone.own.sendWaiting()
+        until("sent again") { event.id in sentIds(follows) }
+        assertEquals(setOf(event.id), sentIds(follows))
     }
 
     @Test fun `a phone that can't keep it still sends it`() = runBlocking {
