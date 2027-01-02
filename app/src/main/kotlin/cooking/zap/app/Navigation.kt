@@ -1283,6 +1283,12 @@ fun WispNavHost(
     LaunchedEffect(feedViewModel) {
         feedViewModel.ownListMessages.collect { ownListMessage = it }
     }
+    // There's nothing to do about this one, so it goes away by itself.
+    LaunchedEffect(feedViewModel) {
+        feedViewModel.ownLists.stillWaits.collect {
+            Toast.makeText(context, context.getString(R.string.msg_changes_still_wait), Toast.LENGTH_LONG).show()
+        }
+    }
     // Lists that were set aside after an update, told once. After any other message, not over it.
     val setAsideNotice by feedViewModel.ownLists.setAsideNotice.collectAsState()
     setAsideNotice?.takeIf { ownListMessage == null }?.let { message ->

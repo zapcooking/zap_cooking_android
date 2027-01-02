@@ -37,6 +37,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -184,6 +185,12 @@ class OwnLists(
     /** Why a change wasn't saved, for the member. */
     val messages: SharedFlow<String> = _messages
 
+    private val _stillWaits = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    /** There is a connection, and a change by the member still waits after another try. Once, until none of them waits. */
+    val stillWaits: SharedFlow<Unit> = _stillWaits
+    /** Accounts that were told so. */
+    private val toldWaits = ConcurrentHashMap.newKeySet<String>()
+
     private val _setAsideNotice = MutableStateFlow<String?>(null)
     /** What was set aside, for the member. Stays until [setAsideNoticeSeen]. */
     val setAsideNotice: StateFlow<String?> = _setAsideNotice
@@ -252,7 +259,10 @@ class OwnLists(
     }
 
     /** Erase what waits for an account that is removed from the phone. */
-    fun forget(author: String) = waiting.forget(author)
+    fun forget(author: String) {
+        toldWaits -= author
+        waiting.forget(author)
+    }
 
     private fun key(author: String, kind: Int, name: String) = "$author:$kind:$name"
 
@@ -400,6 +410,7 @@ class OwnLists(
             )
             // Nobody checks that one once this one waits.
             if (before != null) relayPool.takeBack(ClientMessage.event(before.event))
+            if (waiting.of(author).none { it.byMember }) toldWaits -= author
             // Before it's sent, as the app may be closed right after that.
             waiting.keep(list)
             draft.saved?.invoke(event) ?: record.use(event, true)
@@ -455,10 +466,21 @@ class OwnLists(
         work.launch { relayPool.connectedCount.map { it > 0 }.distinctUntilChanged().collect { if (it) sendWaiting() else sentNow.clear() } }
         work.launch { for (unused in held) sendWaiting() }
         work.launch {
-            for (unused in again) for (wait in againMs) {
-                delay(wait)
-                if (!hasWaiting()) break
-                compareWaiting()
+            for (unused in again) {
+                var round = 0
+                while (round < againMs.size) {
+                    val since = waitingOnline()
+                    if (round == 0) delay(againMs[0])
+                    else if (withTimeoutOrNull(againMs[round]) { again.receive() } != null) {
+                        // A new change, or a new connection, doesn't wait as long as the earlier ones by now.
+                        round = 0
+                        continue
+                    }
+                    if (!hasWaiting()) break
+                    compareWaiting()
+                    tellStillWaiting(since)
+                    round++
+                }
             }
         }
     }
@@ -480,6 +502,19 @@ class OwnLists(
             locks[kind]?.withLock { settle(author, kind, list.name) }
         }
         showReplaced(author)
+    }
+
+    /** What the member changed and no relay has, while there is a connection. */
+    private fun waitingOnline(): Set<String> {
+        val author = getUserPubkey()?.takeIf { relayPool.connectedCount.value > 0 } ?: return emptySet()
+        return waiting.of(author).filter { it.byMember && it.event.id !in sentNow }.map { key(author, it.event.kind, it.name) }.toSet()
+    }
+
+    /** @param since what waited before the last try: a change that was made during it isn't late yet. */
+    private fun tellStillWaiting(since: Set<String>) {
+        val author = getUserPubkey() ?: return
+        if (waitingOnline().none { it in since } || _stillWaits.subscriptionCount.value == 0) return
+        if (toldWaits.add(author)) _stillWaits.tryEmit(Unit)
     }
 
     private fun hasWaiting(): Boolean = getUserPubkey()?.let(waiting::of).orEmpty().any { it.event.id !in sentNow }

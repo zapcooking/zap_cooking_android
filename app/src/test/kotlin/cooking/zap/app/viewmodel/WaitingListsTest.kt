@@ -502,6 +502,119 @@ class WaitingListsTest {
         until("sent") { event.id in sentIds(follows) }
     }
 
+    // ---- saying that it waits (issue #593). Here the first retry comes after 4 seconds -----------
+
+    /** The connection is back, but only with the first relay, which isn't enough to compare. */
+    private suspend fun oneRelayBack() {
+        defaults.drop(1).forEach { relays.modes[it] = Mode.DOWN }
+        relays.all = Mode.ANSWERS
+        relays.published.clear()
+        relays.pool.connectNow()
+        withTimeout(10_000) { relays.pool.connectedCount.first { it > 0 } }
+    }
+
+    @Test fun `it's said once that a change still waits, until everything was sent`() = runBlocking {
+        relays.takes = { _, _ -> true }
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 2, 3)
+        delay(6_000)
+        assertEquals("no connection", 0, phone.toldStillWaits.get())
+        oneRelayBack()
+        delay(3_000)
+        assertEquals("not at once", 0, phone.toldStillWaits.get())
+        until("told") { phone.toldStillWaits.get() == 1 }
+        assertNothingSent(follows)
+
+        // Not for more changes either.
+        phone.change(follows, 1, 2, 3, 4)
+        phone.change(follows, 1, 2, 3, 4, 5)
+        delay(10_000)
+        assertEquals(1, phone.toldStillWaits.get())
+        assertTrue(phone.waitingEvents().isNotEmpty())
+
+        goOffline()
+        backOnline()
+        until("sent") { phone.waitingEvents().isEmpty() }
+        assertEquals(1, phone.toldStillWaits.get())
+
+        // The next one that has to wait is news again.
+        goOffline()
+        phone.change(follows, 1, 2)
+        oneRelayBack()
+        until("told again") { phone.toldStillWaits.get() == 2 }
+        assertNull(phone.own.replacedNotice.value)
+    }
+
+    @Test fun `nothing is said when enough relays are back in time`() = runBlocking {
+        relays.takes = { _, _ -> true }
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 2, 3)
+        oneRelayBack()
+        delay(1_000)
+        backOnline()
+        until("sent") { phone.waitingEvents().isEmpty() }
+        delay(6_000)
+        assertEquals(0, phone.toldStillWaits.get())
+    }
+
+    @Test fun `it isn't said without a connection, or when the first retry sends it`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 2, 3)
+        val opened = phone.restarted(online = false)
+        opened.change(follows, 1, 2, 3, 4)
+        delay(6_000)
+        assertEquals("no connection", 0, opened.toldStillWaits.get())
+
+        // They only say what they have from the first retry on. Nobody says yes to what is sent then.
+        relays.all = Mode.SILENT
+        connect()
+        opened.own.sendWaiting()
+        assertNothingSent(follows)
+        relays.all = Mode.ANSWERS
+        until("sent") { opened.waitingEvents().single().id in sentIds(follows) }
+        delay(2_000)
+        assertEquals("sent after all", 0, opened.toldStillWaits.get())
+    }
+
+    @Test fun `it isn't said about what the app did by itself, and a later change gets its own time`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 2, 3, automatic = true)
+        oneRelayBack()
+        delay(9_000)
+        assertEquals("by itself", 0, phone.toldStillWaits.get())
+        // By now the first one waits half a minute for its next try.
+        phone.change(follows, 1, 2, 3, 4)
+        delay(2_000)
+        assertEquals("at once", 0, phone.toldStillWaits.get())
+        until("told") { phone.toldStillWaits.get() == 1 }
+    }
+
+    @Test fun `it isn't said to another account`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 2, 3)
+        oneRelayBack()
+        phone.signedIn = signer().pubkeyHex
+        phone.own.accountChanges()
+        delay(8_000)
+        assertEquals(0, phone.toldStillWaits.get())
+        phone.signedIn = phone.pubkey
+        phone.own.accountChanges()
+        phone.own.sendWaiting()
+        until("told") { phone.toldStillWaits.get() == 1 }
+    }
+
+    @Test fun `it isn't said about a change that another device's version took the place of`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 3)
+        have(phone.me.signEvent(3, "", follows.tags(1, 2, 9), tuesday))
+        oneRelayBack()
+        delay(1_000)
+        backOnline()
+        until("dialog") { phone.own.replacedNotice.value != null }
+        delay(6_000)
+        assertEquals(0, phone.toldStillWaits.get())
+    }
+
     // ---- changed somewhere else ---------------------------------------------------
 
     @Test fun `a version from another device stays, also when this phone's is newer`() = eachCase { case ->

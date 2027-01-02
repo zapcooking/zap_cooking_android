@@ -1541,6 +1541,8 @@
     <string name="msg_delete_private_confirm">Delete it on this phone only? The other person can still see it.</string>
     <string name="msg_pantry_post_stays">This post is only in the Pantry, so it stays there.</string>
     <string name="msg_private_reaction_not_sent">We couldn\'t confirm that your reaction was delivered, so it was removed.</string>
+    <!-- A toast, so two lines at most, also with large text. -->
+    <string name="msg_changes_still_wait">Some changes are only on this phone so far. We\'ll try again later.</string>
     <string name="msg_deleted_on_phone">Deleted on this phone only. The other person can still see it.</string>
     <!--
       msg_delete_recipe_confirm reads almost exactly like msg_delete_note_confirm

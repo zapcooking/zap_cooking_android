@@ -254,9 +254,12 @@ internal class OwnListsPhone(
             pool, outbox, { emptyList() }, { signedIn }, records,
             mayBeAnothers = keys::mayBeAnothers, asideFile = keys::setAsideFile, oldRooms = oldRooms(groups, keys),
             onSigned = { events.cacheEvent(it) }, readTimeouts = timeouts, askOnceMs = 1_500,
-            waiting = waiting, onDropped = { events.removeEvent(it) }, againMs = listOf(4_000, 4_000),
+            waiting = waiting, onDropped = { events.removeEvent(it) }, againMs = listOf(4_000, 30_000),
         )
     }
+
+    /** How often the member was told that a change still waits. */
+    val toldStillWaits = java.util.concurrent.atomic.AtomicInteger()
 
     /** What the member was told. */
     val messages = CopyOnWriteArrayList<String>()
@@ -323,6 +326,7 @@ internal class OwnListsPhone(
         scope.launch(start = CoroutineStart.UNDISPATCHED) { pool.invalidEvents.collect { events.removeBadCopy(it) } }
         own.watch(scope)
         scope.launch(start = CoroutineStart.UNDISPATCHED) { own.messages.collect { messages += it } }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { own.stillWaits.collect { toldStillWaits.incrementAndGet() } }
         scope.launch(start = CoroutineStart.UNDISPATCHED) { zapsSent.collect { sentZaps += it } }
     }
 
