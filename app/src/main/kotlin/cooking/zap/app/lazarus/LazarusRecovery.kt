@@ -13,9 +13,9 @@ import kotlinx.serialization.json.JsonPrimitive
  * whose output the caller signs and publishes exactly once, on an explicit
  * user click.
  *
- * Kotlin port of the spec's reference core, spec 0.6.1-draft, kept in step
- * with zap.cooking web. Profile deltas compare every metadata key and every
- * tag, not a fixed set, since a restore replaces all of them.
+ * Kotlin port of the spec's reference core ([LAZARUS_SPEC_VERSION]). Profile
+ * deltas compare every metadata key and every tag, not a fixed set, since a
+ * restore replaces all of them.
  *
  * Invariants (https://github.com/dmnyc/lazarus/blob/main/SPEC.md):
  *  1. This module never publishes. Recovery happens only when the UI asks
@@ -218,10 +218,14 @@ private fun countItems(
     val itemCount = profile.itemCount(tags, content)
     val types = profile.privateItemTypes ?: return itemCount
     privateTags ?: return itemCount
+    // An item listed both publicly and privately is one item: only the private
+    // items the public tags don't already hold add on
+    val publicKeys = getLazarusItems(profile, tags, types).keys
+    val privateKeys = getLazarusItems(profile, privateTags, types).keys
     return LazarusItemCount(
         count = itemCount.count,
         partial = false,
-        privateCount = countItemTags(privateTags, types)
+        privateCount = (privateKeys - publicKeys).size
     )
 }
 
@@ -259,6 +263,17 @@ fun lazarusScanReachedNoRelay(scan: LazarusScanResult): Boolean {
     return LazarusRelayOutcome.ANSWERED !in outcomes.values
 }
 
+/**
+ * Relays that get a restore as a best effort: every relay that answered the
+ * scan, with versions or without, and any that returned versions before
+ * failing. Those holding older copies keep serving the clobbered one
+ * otherwise.
+ */
+fun lazarusRepublishRelays(scan: LazarusScanResult): List<String> {
+    val answered = scan.queriedRelays.filter { scan.relayOutcomes?.get(it) == LazarusRelayOutcome.ANSWERED }
+    return (answered + scan.respondingRelays).distinct()
+}
+
 /** Relays whose request failed or timed out, in query order: the ones a retry asks again. */
 fun lazarusUnansweredRelays(scan: LazarusScanResult): List<String> {
     val outcomes = scan.relayOutcomes ?: return emptyList()
@@ -282,7 +297,11 @@ suspend fun loadOlderLazarusVersions(
     return mergeLazarusOlderPage(profile, scan, older, privateTags)
 }
 
-/** Merge a page of older versions into the scan it was paged from, with the page's cursors. */
+/**
+ * Merge a page of older versions into the scan it was paged from, with the
+ * page's cursors. A relay whose page failed or timed out keeps the cursor it
+ * was asked with: that isn't the end of its history.
+ */
 fun mergeLazarusOlderPage(
     profile: LazarusKindProfile,
     scan: LazarusScanResult,
@@ -296,7 +315,10 @@ fun mergeLazarusOlderPage(
     privateTags,
     scan.currentConfirmed
 ).copy(
-    olderCursors = older.olderCursors,
+    olderCursors = older.olderCursors + scan.olderCursors.filterKeys { url ->
+        val outcome = older.outcomes?.get(url)
+        url !in older.olderCursors && outcome != null && outcome != LazarusRelayOutcome.ANSWERED
+    },
     relayOutcomes = scan.relayOutcomes,
     relayList = scan.relayList,
     writeRelays = scan.writeRelays
@@ -486,7 +508,7 @@ fun rankLazarusCandidates(
         val sized = candidates.sortedWith(
             compareByDescending<LazarusCandidate> {
                 val range = getLazarusItemRange(it.itemCount); range.min + range.max
-            }.thenByDescending { it.event.created_at }
+            }.thenByDescending { it.event.created_at }.thenBy { it.event.id }
         )
         // Nothing is recommended while the current size is unknown, or while no
         // write relay answered: current may be a version the user already replaced
@@ -654,47 +676,40 @@ data class LazarusDelta(
 }
 
 /**
- * What makes two tags the same item: their type and value. A relay hint or
- * petname a client rewrote doesn't change who is followed or muted. On relay
- * lists the read/write marker counts too, since it changes what the relay is
- * for.
+ * What a restore would change: the items it adds and removes, compared as
+ * the kind's registry row says (see [getLazarusItemKey]). Tags that aren't
+ * items of the kind aren't counted. Decrypted private items are compared
+ * together with the public tags, so an item that only moved between public
+ * and private isn't a change. Two versions with identical content hold the
+ * same private items, counted or not. A profile's changes are
+ * [computeLazarusProfileChanges].
  */
-internal fun tagIdentity(tag: List<String>, kind: Int): String {
-    val width = if (kind == 10002) 3 else 2
-    return tag.take(width).joinToString(
-        separator = ",",
-        prefix = "[",
-        postfix = "]"
-    ) { "\"" + it.replace("\\", "\\\\").replace("\"", "\\\"") + "\"" }
-}
-
 fun computeLazarusDelta(
     chosen: NostrEvent,
     current: NostrEvent?,
     privateTags: LazarusPrivateTags = emptyMap()
 ): LazarusDelta {
-    // Decrypted private items are compared together with the public tags, so
-    // an item that only moved between public and private isn't a change
-    fun itemsOf(event: NostrEvent?): Pair<List<List<String>>, Boolean> {
-        event ?: return emptyList<List<String>>() to false
-        val decrypted = privateTags[event.id]
+    val profile = getLazarusKindProfile(chosen.kind)
+    val samePrivate = current != null && current.content == chosen.content
+    val shared = if (samePrivate) privateTags[chosen.id] ?: privateTags[current?.id] else null
+    fun itemsOf(event: NostrEvent?): Pair<Map<List<String>, List<String>>, Boolean> {
+        event ?: return emptyMap<List<String>, List<String>>() to false
+        val decrypted = privateTags[event.id] ?: shared
         return Pair(
-            event.tags + (decrypted ?: emptyList()),
-            decrypted == null && getContentEncryption(event.content) != null
+            keyedItems(
+                event.tags + decrypted.orEmpty(),
+                chosen.kind,
+                profile?.itemTypes,
+                profile?.relayItems == true
+            ),
+            decrypted == null && !samePrivate && getContentEncryption(event.content) != null
         )
     }
-    val identity = { tag: List<String> -> tagIdentity(tag, chosen.kind) }
-    fun unique(tags: List<List<String>>): List<List<String>> =
-        LinkedHashMap<String, List<String>>().apply { tags.forEach { putIfAbsent(identity(it), it) } }.values.toList()
 
-    val (chosenTags, chosenUnknown) = itemsOf(chosen)
-    val (currentTags, currentUnknown) = itemsOf(current)
-    val chosenUnique = unique(chosenTags)
-    val currentUnique = unique(currentTags)
-    val chosenIds = chosenUnique.map(identity).toSet()
-    val currentIds = currentUnique.map(identity).toSet()
-    val added = chosenUnique.filter { identity(it) !in currentIds }
-    val removed = currentUnique.filter { identity(it) !in chosenIds }
+    val (chosenItems, chosenUnknown) = itemsOf(chosen)
+    val (currentItems, currentUnknown) = itemsOf(current)
+    val added = chosenItems.filterKeys { it !in currentItems }.values.toList()
+    val removed = currentItems.filterKeys { it !in chosenItems }.values.toList()
     // Current's undecrypted private items are all up for replacement, so the
     // restore may shrink the list however the visible counts compare: it gets
     // the shrink confirmation, and it never reads as a pure grow.
