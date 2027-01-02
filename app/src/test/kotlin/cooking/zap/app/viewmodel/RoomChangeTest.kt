@@ -254,6 +254,27 @@ class RoomChangeTest {
         }
     }
 
+    @Test fun `and also when the network comes back while the app finds out`() {
+        for (made in listOf(true, false)) eachCase(cases.filter { it.action != Action.INVITE }) { case ->
+            relays.takes = { on, event -> if (on == host && made) make(event); if (on == host) null else true }
+            val lost = java.util.concurrent.atomic.AtomicBoolean()
+            relays.sendsFirst = { name ->
+                if (name.startsWith("grp-ask") && sent(case.kind).isNotEmpty() && lost.compareAndSet(false, true)) {
+                    val before = relays.connections.size
+                    relays.pool.reconnectAll()
+                    until("new connection") { relays.connections.size > before }
+                }
+                emptyList()
+            }
+            case.ask(signer)
+            assertEquals("made: $made", if (made) null else State.NotMade, settled()?.state)
+            assertEquals("made: $made", made, case.shown())
+            assertTrue(lost.get())
+            assertEquals(1, sent(case.kind).size)
+            assertEquals("logins", 2, relays.logins.count { it.first == host })
+        }
+    }
+
     /** As in the app, the answer can still come when the connection is back. */
     private fun waitsLongerThanAReconnect() {
         vm.roomChangesOn = { RoomChanges(it, askMs = 1_000, loginMs = 1_500, answerMs = 6_000) }
