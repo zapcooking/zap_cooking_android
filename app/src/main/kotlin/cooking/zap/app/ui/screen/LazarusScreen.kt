@@ -56,12 +56,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import cooking.zap.app.R
+import cooking.zap.app.lazarus.LAZARUS_SPEC_URL
+import cooking.zap.app.lazarus.LAZARUS_SPEC_VERSION
 import cooking.zap.app.lazarus.LazarusCandidate
 import cooking.zap.app.lazarus.LazarusDelta
 import cooking.zap.app.lazarus.LazarusKindProfile
@@ -75,9 +81,11 @@ import cooking.zap.app.lazarus.LazarusRestoreStage
 import cooking.zap.app.lazarus.LazarusScanResult
 import cooking.zap.app.lazarus.LazarusSortOrder
 import cooking.zap.app.lazarus.LazarusWarning
-import cooking.zap.app.lazarus.countItemTags
 import cooking.zap.app.lazarus.getContentEncryption
 import cooking.zap.app.lazarus.getLazarusItemRange
+import cooking.zap.app.lazarus.lazarusRepublishRelays
+import cooking.zap.app.lazarus.getLazarusKindProfile
+import cooking.zap.app.lazarus.getLazarusItems
 import cooking.zap.app.lazarus.groupLazarusCandidates
 import cooking.zap.app.lazarus.isLazarusSizeKnown
 import cooking.zap.app.lazarus.isPastEmptyVersion
@@ -305,6 +313,7 @@ private fun KindList(viewModel: LazarusViewModel) {
                 }
             }
         }
+        item(key = "spec") { SpecNote() }
     }
 }
 
@@ -331,6 +340,35 @@ private fun KindChips(viewModel: LazarusViewModel, selected: LazarusKindProfile,
 }
 
 private enum class NoticeTone { INFO, WARNING, ERROR }
+
+/** Ends every page: which version of the Lazarus spec this follows, with a link to it. */
+@Composable
+private fun SpecNote() {
+    val uriHandler = LocalUriHandler.current
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 20.dp, bottom = 8.dp)
+    ) {
+        Text(
+            stringResource(R.string.lazarus_spec_note, LAZARUS_SPEC_VERSION),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textDecoration = TextDecoration.Underline,
+            modifier = Modifier
+                .clickable(role = Role.Button) { runCatching { uriHandler.openUri(LAZARUS_SPEC_URL) } }
+                .padding(8.dp)
+        )
+        Spacer(Modifier.height(8.dp))
+        Icon(
+            painterResource(R.drawable.ic_lazarus_wordmark),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+            modifier = Modifier.width(88.dp)
+        )
+    }
+}
 
 @Composable
 private fun NoticeCard(
@@ -403,6 +441,7 @@ private fun KindPage(
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(R.string.lazarus_scan_hint))
             }
+            SpecNote()
         }
         is LazarusUiState.Scanning -> Column(Modifier.fillMaxSize().padding(16.dp)) {
             KindChips(viewModel, profile, enabled = false)
@@ -441,6 +480,7 @@ private fun KindPage(
                     writeAreDefaults = false
                 )
             }
+            SpecNote()
         }
         is LazarusUiState.Done -> ScanResults(viewModel, profile, uiState.scan, restoreState, busy)
     }
@@ -469,7 +509,6 @@ private fun ScanResults(
     val loadingOlder by viewModel.loadingOlder.collectAsState()
     val olderPageFailures by viewModel.olderPageFailures.collectAsState()
     val decrypting by viewModel.decrypting.collectAsState()
-    val privateTags by viewModel.privateTags.collectAsState()
     val undecryptable by viewModel.undecryptable.collectAsState()
     val canSign by viewModel.canSign.collectAsState()
     val fmt = remember { SimpleDateFormat("MMM d, yyyy HH:mm", Locale.getDefault()) }
@@ -607,6 +646,7 @@ private fun ScanResults(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+            item(key = "spec") { SpecNote() }
             return@LazyColumn
         }
 
@@ -636,7 +676,7 @@ private fun ScanResults(
                         candidate = recommended,
                         summary = summaryFor(profile, recommended),
                         detail = detailFor(profile, recommended),
-                        privateNote = privateNoteFor(profile, recommended, privateTags, undecryptable, canSign),
+                        privateNote = privateNoteFor(profile, recommended, undecryptable, canSign),
                         fmt = fmt,
                         decrypting = recommended.event.id in decrypting,
                         foundOnExpanded = expandedFoundOn == recommended.event.id,
@@ -688,7 +728,6 @@ private fun ScanResults(
             profile = profile,
             fmt = fmt,
             decrypting = decrypting,
-            privateTags = privateTags,
             undecryptable = undecryptable,
             canSign = canSign,
             expandedFoundOn = expandedFoundOn,
@@ -735,6 +774,8 @@ private fun ScanResults(
                 }
             }
         }
+
+        item(key = "spec") { SpecNote() }
     }
 }
 
@@ -744,7 +785,6 @@ private fun LazyListScope.versionRows(
     profile: LazarusKindProfile,
     fmt: SimpleDateFormat,
     decrypting: Set<String>,
-    privateTags: Map<String, List<List<String>>>,
     undecryptable: Set<String>,
     canSign: Boolean,
     expandedFoundOn: String?,
@@ -764,7 +804,7 @@ private fun LazyListScope.versionRows(
                         candidate = row.candidate,
                         summary = summaryFor(profile, row.candidate),
                         detail = detailFor(profile, row.candidate),
-                        privateNote = privateNoteFor(profile, row.candidate, privateTags, undecryptable, canSign),
+                        privateNote = privateNoteFor(profile, row.candidate, undecryptable, canSign),
                         fmt = fmt,
                         decrypting = row.candidate.event.id in decrypting,
                         foundOnExpanded = expandedFoundOn == row.candidate.event.id,
@@ -1021,7 +1061,7 @@ private fun itemCountSummary(profile: LazarusKindProfile, candidate: LazarusCand
 @Composable
 private fun summaryFor(profile: LazarusKindProfile, candidate: LazarusCandidate): String {
     if (profile.kind != 0) return itemCountSummary(profile, candidate)
-    val fields = profileFieldCount(candidate.event.content)
+    val fields = candidate.itemCount.count
     if (fields == 0) return stringResource(R.string.lazarus_profile_empty)
     val name = profileName(candidate.event.content)
     val noun = pluralStringResource(R.plurals.lazarus_profile_field_noun, fields)
@@ -1038,11 +1078,11 @@ private fun nounResource(profile: LazarusKindProfile) = when (profile.kind) {
 
 /** The version's own detail lines: keys for NIP-4e lists, relays for relay lists. */
 private fun detailFor(profile: LazarusKindProfile, candidate: LazarusCandidate): List<String>? {
+    val items = getLazarusItems(profile, candidate.event.tags).values
     val values: List<String> = when (profile.kind) {
-        10044 -> candidate.event.tags.filter { it.firstOrNull() == "n" && it.size >= 2 }.map { shortHex(it[1]) }
-        10002 -> candidate.event.tags.filter { it.firstOrNull() == "r" && it.size >= 2 }
-            .map { if (it.size >= 3) "${host(it[1])} (${it[2]})" else host(it[1]) }
-        10050, 10006 -> candidate.event.tags.filter { it.firstOrNull() == "relay" && it.size >= 2 }.map { host(it[1]) }
+        10044 -> items.map { shortHex(it[1]) }
+        10002 -> items.map { if (it.size >= 3) "${host(it[1])} (${it[2]})" else host(it[1]) }
+        10050, 10006 -> items.map { host(it[1]) }
         else -> return null
     }
     if (values.isEmpty()) return null
@@ -1057,14 +1097,12 @@ private fun detailFor(profile: LazarusKindProfile, candidate: LazarusCandidate):
 private fun privateNoteFor(
     profile: LazarusKindProfile,
     candidate: LazarusCandidate,
-    privateTags: Map<String, List<List<String>>>,
     undecryptable: Set<String>,
     canSign: Boolean
 ): String? {
-    val types = profile.privateItemTypes ?: return null
+    if (profile.privateItemTypes == null) return null
     if (getContentEncryption(candidate.event.content) == null) return null
-    privateTags[candidate.event.id]?.let { tags ->
-        val n = countItemTags(tags, types)
+    candidate.itemCount.privateCount?.let { n ->
         return if (n == 0) null else stringResource(R.string.lazarus_row_private_incl, n)
     }
     if (candidate.event.id in undecryptable) return stringResource(R.string.lazarus_row_private_undecryptable)
@@ -1095,12 +1133,6 @@ private fun profileName(content: String): String? = try {
     }
 } catch (_: Exception) {
     null
-}
-
-private fun profileFieldCount(content: String): Int = try {
-    (rowJson.parseToJsonElement(content) as? JsonObject)?.size ?: 0
-} catch (_: Exception) {
-    0
 }
 
 /** `wss://relay.example.com` → `relay.example.com`. */
@@ -1411,7 +1443,7 @@ private fun PublishTargets(
         },
         judged.joinToString(", ") { host(it) }
     )
-    val extra = scan.respondingRelays.filter { it !in judged }.distinct()
+    val extra = (scan.writeRelays + lazarusRepublishRelays(scan)).filter { it !in judged }.distinct()
     Text(
         targets + if (extra.isNotEmpty()) "  " +
             pluralStringResource(R.plurals.lazarus_targets_extra, extra.size, extra.size) else "",
@@ -1580,7 +1612,8 @@ private fun IntentQuestion(
         else pluralStringResource(R.plurals.lazarus_intent_current_keys, currentKeys, currentKeys),
         style = MaterialTheme.typography.bodySmall
     )
-    val keys = candidate.event.tags.filter { it.firstOrNull() == "n" && it.size >= 2 }
+    val keys = getLazarusKindProfile(candidate.event.kind)
+        ?.let { getLazarusItems(it, candidate.event.tags).values.toList() }.orEmpty()
     if (keys.isNotEmpty()) TagList(stringResource(R.string.lazarus_intent_keys_title), keys)
     Row(verticalAlignment = Alignment.CenterVertically) {
         Checkbox(checked = confirmed, onCheckedChange = onConfirm)

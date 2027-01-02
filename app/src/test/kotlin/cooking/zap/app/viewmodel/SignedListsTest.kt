@@ -641,4 +641,46 @@ class SignedListsTest {
         assertEquals(setOf("name", "about", "website"), after("clink_offer" to null))
         assertNull(ProfileContent.edited(null, null, mapOf("name" to "")).content.takeIf { it != "{}" })
     }
+
+    private fun assertEdited(expected: String, before: String?, vararg changes: Pair<String, String?>) = runBlocking {
+        val signed = before?.let { signer().signEvent(0, it, emptyList(), now) }
+        assertEquals(Json.parseToJsonElement(expected), Json.parseToJsonElement(ProfileContent.edited(signed, null, mapOf(*changes)).content))
+    }
+
+    @Test fun `a username of its own survives a new display name`() {
+        assertEdited("""{"name":"me","display_name":"New"}""", """{"name":"me","display_name":"Old"}""", "display_name" to "New")
+        assertEdited("""{"name":"me"}""", """{"name":"me","display_name":"Old"}""", "display_name" to "")
+    }
+
+    @Test fun `a username that was the shown name follows it`() {
+        val both = """{"name":"New","display_name":"New"}"""
+        assertEdited(both, """{"name":"Old","display_name":"Old"}""", "display_name" to "New")
+        assertEdited(both, """{"name":"Old"}""", "display_name" to "New")
+        assertEdited(both, """{"display_name":"Old"}""", "display_name" to "New")
+        assertEdited(both, null, "display_name" to "New")
+        assertEdited("{}", """{"name":"Old","display_name":"Old"}""", "display_name" to "")
+    }
+
+    @Test fun `the deprecated name follows the shown one at any change, and is never added`() {
+        val before = """{"name":"me","display_name":"Reminder","displayName":"Renewal"}"""
+        assertEdited("""{"name":"me","display_name":"New","displayName":"New"}""", before, "display_name" to "New")
+        assertEdited("""{"name":"me","display_name":"Reminder","displayName":"Reminder","about":"x"}""", before, "about" to "x")
+        assertEdited("""{"name":"me"}""", before, "display_name" to "")
+        assertEdited("""{"displayName":"Only","about":"x"}""", """{"displayName":"Only"}""", "about" to "x")
+        assertEdited("""{"display_name":"A","about":"x"}""", """{"display_name":"A"}""", "about" to "x")
+    }
+
+    @Test fun `a rename on the edit screen keeps the username`() = runBlocking {
+        val phone = phone()
+        have(phone.me.signEvent(0, """{"name":"me","display_name":"Old","displayName":"Older","website":"w"}""", profileTags, now - 100))
+        phone.ask(0)
+        val form = editor(phone)
+        form.loadCurrentProfile(phone.events)
+        form.updateName("New")
+        val saved = CompletableDeferred<Unit>()
+        form.publishProfile(phone.events, phone.me) { saved.complete(Unit) }
+        withTimeout(20_000) { saved.await() }
+        val expected = """{"name":"me","display_name":"New","displayName":"New","website":"w"}"""
+        assertEquals(Json.parseToJsonElement(expected).jsonObject, fields(awaitSent(0)))
+    }
 }
