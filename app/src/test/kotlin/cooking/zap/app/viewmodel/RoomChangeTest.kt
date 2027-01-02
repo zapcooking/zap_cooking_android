@@ -330,13 +330,13 @@ class RoomChangeTest {
         relays.takes = { on, event -> if (on == host) { Thread.sleep(500); make(event) } else true }
         case.ask(signer)
         until("change at the relay") { sent(case.kind).isNotEmpty() }
-        val before = now()
         vm.reset()
         assertEquals(emptyList<RoomChange>(), vm.roomChanges.value)
         Thread.sleep(1_000)
         assertEquals(emptyList<RoomChange>(), vm.roomChanges.value)
         assertEquals(emptyMap<String, String>(), vm.inviteCodes.value)
-        assertEquals(before, now())
+        // Not the whole room: what the relay has on it can still be on its way from before.
+        assertFalse(case.shown())
         assertEquals(emptyList<Any>(), relays.published.filter { it.second.kind == 10009 })
     }
 

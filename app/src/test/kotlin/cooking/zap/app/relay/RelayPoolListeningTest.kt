@@ -1,5 +1,6 @@
 package cooking.zap.app.relay
 
+import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.NostrEvent
 import kotlinx.coroutines.CoroutineScope
@@ -82,6 +83,28 @@ class RelayPoolListeningTest {
             assertEquals(url, withTimeoutOrNull(5_000) { relays.pool.pendingAuthRequest.first { it != null } }?.relayUrl)
         } finally {
             free.countDown()
+            relays.close()
+        }
+    }
+
+    /** Recipes, the planner, profiles and others count on this. Only a question about a room is asked once, see [RoomChanges]. */
+    @Test
+    fun openQuestion_isAskedAgainAfterALostConnection() = runBlocking {
+        val relays = FakeRelays()
+        try {
+            val own = "wss://own.example.com"
+            relays.dropsAfter = { true }
+            relays.pool.updateRelays(listOf(RelayConfig(own, read = true, write = true)))
+            assertTrue(relays.pool.awaitRelayConnected(own, 5_000))
+            suspend fun asked(times: Int) =
+                withTimeoutOrNull(10_000) { while (relays.requests.count { it.second == "recipes" } < times) delay(10); true }
+            assertTrue(relays.pool.askRelay(own, "recipes", listOf(Filter(kinds = listOf(30023)))))
+            assertEquals("asked", true, asked(times = 1))
+            val event = NostrEvent("a".repeat(64), "b".repeat(64), 1_000_000, 1, emptyList(), "hello", "0".repeat(128))
+            assertTrue(relays.pool.sendOnce(own, ClientMessage.event(event)))
+            assertEquals("asked again", true, asked(times = 2))
+            assertEquals(2, relays.connections.size)
+        } finally {
             relays.close()
         }
     }

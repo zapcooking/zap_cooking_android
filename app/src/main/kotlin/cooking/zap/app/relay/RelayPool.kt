@@ -937,9 +937,13 @@ class RelayPool {
         }
     }
 
-    /** Send [message] to [url] now or not at all, and never again. False when it wasn't sent. */
-    fun sendOnce(url: String, message: String): Boolean =
-        url !in blockedUrls && relayIndex[url]?.sendOnce(message) == true
+    /**
+     * Send [message] to [url] now or not at all, and never again. False when it wasn't sent.
+     *
+     * @param on only on this connection, see [connectionTo].
+     */
+    fun sendOnce(url: String, message: String, on: Any? = null): Boolean =
+        url !in blockedUrls && relayIndex[url]?.sendOnce(message, on) == true
 
     /** Follow [message], which is about to be sent: a relay without a connection keeps it for later. */
     fun followQueued(message: String): QueuedEvent = Queued(message).also { queuedEvents[message] = it }
