@@ -78,6 +78,7 @@ import cooking.zap.app.nostr.Nip53
 import cooking.zap.app.nostr.RelaySet
 import android.content.Context
 import cooking.zap.app.nostr.Filter
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.SharedFlow
@@ -768,7 +769,8 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     /** Relay count per re-broadcast; 0 means nothing was reachable. */
     val broadcastResult: SharedFlow<Int> = socialActions.broadcastResult
     val deletedOnPhone: SharedFlow<Unit> = socialActions.deletedOnPhone
-    val privateReactionNotSent: SharedFlow<Unit> = socialActions.privateReactionNotSent
+    /** To a private reply, or to a message in a chat. */
+    val privateReactionNotSent: Flow<Unit> = merge(socialActions.privateReactionNotSent, dmRepo.reactionNotSent)
     val stayedInPantry: SharedFlow<Unit> = socialActions.stayedInPantry
     val zapSuccess: SharedFlow<String> = socialActions.zapSuccess
     val zapFailures: StateFlow<List<ZapFailure>> = socialActions.zapFailures

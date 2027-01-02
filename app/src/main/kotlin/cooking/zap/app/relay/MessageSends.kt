@@ -6,6 +6,7 @@ import cooking.zap.app.repo.WaitingMessage
 import cooking.zap.app.repo.WaitingMessages
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -70,6 +71,9 @@ class MessageSends internal constructor(
     /** Until when a message that is sent now can be sent again. */
     fun retryUntil() = now() + retryForMs
 
+    /** For sending something also when the member leaves the screen. */
+    internal fun inBackground(block: suspend () -> Unit) = scope.launch(Dispatchers.Default) { block() }
+
     fun isFollowed(id: String) = synchronized(lock) { id in messages }
 
     private class Message(
@@ -79,6 +83,8 @@ class MessageSends internal constructor(
         val retryUntil: Long,
         val relaysNow: (suspend (String) -> List<String>)?,
         val onAccepted: (url: String, first: Boolean) -> Unit,
+        val onReached: (person: String) -> Unit = {},
+        val onOver: () -> Unit = {},
     ) {
         val accepted = HashSet<String>()
         val missing get() = copies.filter { it.person !in accepted }
@@ -137,12 +143,25 @@ class MessageSends internal constructor(
         message.job = scope.launch { endAfterWait(message) }
     }
 
+    /**
+     * Sends [copies] like [send], for a caller that says something about it by itself. To try again,
+     * call this again with the copies that are missing.
+     *
+     * @param onReached for each person who has it, also late. It mustn't wait for anything.
+     * @param onOver once everyone has it, or it isn't tried any more. The same goes for this.
+     */
+    fun deliver(id: String, copies: List<MessageCopy>, onReached: (person: String) -> Unit, onOver: () -> Unit) = synchronized(lock) {
+        attempt(follow(Message(id, copies, shown = false, retryUntil(), null, { _, _ -> }, onReached, onOver)), again = false)
+    }
+
     private fun follow(
         id: String, copies: List<MessageCopy>, shown: Boolean, retryUntil: Long,
         relaysNow: (suspend (String) -> List<String>)?, onAccepted: (String, Boolean) -> Unit,
-    ) = Message(id, copies, shown, retryUntil, relaysNow, onAccepted).also { message ->
-        messages[id] = message
-        copies.forEach { byEvent[it.event.id] = message }
+    ) = follow(Message(id, copies, shown, retryUntil, relaysNow, onAccepted))
+
+    private fun follow(message: Message) = message.also {
+        messages[message.id] = message
+        message.copies.forEach { byEvent[it.event.id] = message }
     }
 
     /** The member wants it to be sent again, to who doesn't have it. */
@@ -255,10 +274,13 @@ class MessageSends internal constructor(
         val copy = message.copies.first { it.event.id == eventId }
         val first = message.accepted.isEmpty()
         message.accepted += copy.person
+        // Before it can be over.
+        message.onReached(copy.person)
         if (message.missing.isEmpty()) drop(message)
         else if (!message.ended) endIfHopeless(message)
         show(message)
         message.onAccepted(url, first)
+        if (message.missing.isEmpty()) message.onOver()
         if (message.missing.isEmpty()) kept?.remove(message.id) else kept?.reached(message.id, copy.person)
     }
 
@@ -274,6 +296,7 @@ class MessageSends internal constructor(
         takeBack(message)
         message.ended = true
         show(message)
+        message.onOver()
     }
 
     private fun takeBack(message: Message) {

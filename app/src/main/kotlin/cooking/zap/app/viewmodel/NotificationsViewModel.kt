@@ -488,10 +488,8 @@ class NotificationsViewModel(app: Application) : AndroidViewModel(app) {
         val repo = dmRepo ?: return
 
         val sender = signer ?: localSigner() ?: return
-        viewModelScope.launch(Dispatchers.Default) {
-            PrivateReactions(pool, repo).send(sender, rumorId, senderPubkey, listOf(peerPubkey), emoji) {
-                messageRelaysOf(it, pool, repo, relayListRepo, savedIsEnough = true)
-            }
+        PrivateReactions(pool, repo).send(sender, rumorId, senderPubkey, listOf(peerPubkey), emoji) {
+            messageRelaysOf(it, pool, repo, relayListRepo, savedIsEnough = true)
         }
     }
 

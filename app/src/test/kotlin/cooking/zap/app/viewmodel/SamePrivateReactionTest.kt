@@ -18,11 +18,17 @@ import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.relayListsFor
 import cooking.zap.app.repo.DmRepository
 import cooking.zap.app.repo.KeyRepository
+import cooking.zap.app.repo.PrivateReactions
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
@@ -31,10 +37,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Before
 import org.junit.Test
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The same reaction to a private message goes to each person once, from the chat and Notifications
- * together, and again only to who it failed for (issue #570). The app's own screen models and relay
+ * together, and again only to who it failed for (issue #570). Someone has it once one of their relays
+ * says so; when nobody does, it's taken out of the chat and the member is told (issue #499). The app's own screen models and relay
  * pool, with relays in this test. All accounts are made up.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -63,6 +71,8 @@ class SamePrivateReactionTest {
     private val messages = repository()
     private val lists = relayListsFor()
     private val ownWork = OwnWork(this)
+    private val told = AtomicInteger()
+    private val listener = CoroutineScope(Dispatchers.Default)
 
     private fun repository() = DmRepository(pubkeyHex = myKey, persistence = withoutConstructor(DmPersistence::class.java, "writeChannel" to written))
 
@@ -72,12 +82,16 @@ class SamePrivateReactionTest {
         for (person in listOf(ann, bob)) relays.events += "*" to NostrEvent.create(
             person.keys.privkey, person.keys.pubkey, Nip51.KIND_DM_RELAYS, "", listOf(listOf("relay", "wss://${person.inbox}")), 1_700_000_000,
         )
+        relays.takes = { _, _ -> true }
+        listener.launch(start = CoroutineStart.UNDISPATCHED) { messages.reactionNotSent.collect { told.incrementAndGet() } }
         pool.updateRelays(RelayConfig.DEFAULTS)
         runBlocking { withTimeout(10_000) { pool.connectedCount.first { it >= RelayConfig.DEFAULTS.size } } }
     }
 
     @After fun down() {
         ownWork.cancel()
+        listener.cancel()
+        pool.messageSends.clear()
         relays.close()
         dir.deleteRecursively()
         ownWork.endThenResetMain()
@@ -174,7 +188,8 @@ class SamePrivateReactionTest {
         pool.updateBlockedUrls(listOf("wss://${ann.inbox}"))
         val chat = chat(ann)
         chat.react()
-        until("it's shown") { shown(ann).isNotEmpty() }
+        until("the member is told") { told.get() == 1 }
+        assertEquals("it doesn't look sent", emptyList<Any>(), shown(ann))
         nothingMoreComes()
         assertEquals("nobody has it, so no copy for the member", 0, own().size)
         assertEquals("nor on the phone", emptyList<String>(), saved())
@@ -197,7 +212,9 @@ class SamePrivateReactionTest {
             react()
             until("$place: it started") { shown(ann).isNotEmpty() }
             runBlocking { delay(300) }
-            until("$place: it gave up") { messages.startReaction(myKey, rumorId, "🍲")?.also(messages::endReaction) != null }
+            until("$place: it gave up") { told.get() == 1 }
+            told.set(0)
+            assertEquals("$place: it doesn't look sent", emptyList<Any>(), shown(ann))
             assertEquals("$place: nobody has it", 0, relays.published.count { it.second.kind == 1059 })
             assertEquals("$place: nor does the phone keep it", null, saved()?.takeIf { it.isNotEmpty() })
         }
@@ -235,8 +252,8 @@ class SamePrivateReactionTest {
             }
         }
         chat.react(with = refuses)
-        until("asked") { asked == 1 }
-        runBlocking { delay(300) }
+        until("the member is told") { told.get() == 1 }
+        assertEquals(1 to emptyList<Any>(), asked to shown(ann))
         chat.react(with = signer)
         until("it arrived") { ann.got().isNotEmpty() && own().isNotEmpty() }
         assertEquals(listOf("🍲"), ann.got())
@@ -250,5 +267,161 @@ class SamePrivateReactionTest {
         other.clear()
         assertEquals(true, other.startReaction(bob.pubkey, rumorId, "🍲") != null)
     }
+    /** What ann's relay says to a reaction, and every one it got. */
+    private fun says(person: Person, answer: Boolean?) { relays.takes = { host, event -> if (host == person.inbox && event.kind == 1059) answer else true } }
+    private fun Person.sent() = relays.published.filter { it.first == inbox && it.second.kind == 1059 }.map { it.second }
+
+    @Test fun `one that a relay refuses is taken out, and choosing it again sends it`() {
+        arrived(ann)
+        saved()
+        says(ann, false)
+        val chat = chat(ann)
+        chat.react()
+        until("the member is told") { told.get() == 1 }
+        assertEquals("it doesn't look sent", emptyList<Any>(), shown(ann))
+        assertEquals("nor is it kept", null, saved()?.takeIf { it.isNotEmpty() })
+        assertEquals("nobody has it, so no copy for the member", 0, own().size)
+        says(ann, true)
+        chat.react()
+        until("it arrived") { own().isNotEmpty() && shown(ann) == listOf(myKey to "🍲") }
+        until("and is kept") { saved() == listOf("🍲") }
+        assertEquals("the same one, so she can't get it twice", 2 to 1, ann.sent().size to ann.sent().distinct().size)
+        chat.react()
+        nothingMoreComes()
+        assertEquals(listOf(2, 1), listOf(ann.sent().size, told.get()))
+    }
+
+    @Test fun `one that no relay answers is taken out after a while, and a late yes shows it again`() {
+        arrived(ann)
+        saved()
+        pool.messageSends.giveUpMs = 2_000
+        says(ann, null)
+        chat(ann).react()
+        until("she was sent it") { ann.sent().size == 1 }
+        assertEquals(listOf(myKey to "🍲"), shown(ann))
+        until("the member is told") { told.get() == 1 }
+        assertEquals("it doesn't look sent", emptyList<Any>() to 0, shown(ann) to own().size)
+        pool.messageSends.cameBack(ann.sent().single().id, "wss://${ann.inbox}")
+        assertEquals(listOf(myKey to "🍲"), shown(ann))
+        until("it's kept") { saved() == listOf("🍲") }
+        until("the member's copy is sent") { own().size == 1 }
+        notifications().react()
+        nothingMoreComes()
+        assertEquals(1 to 1, ann.sent().size to told.get())
+    }
+
+    @Test fun `one that was taken out doesn't go out by itself later`() {
+        arrived(ann)
+        pool.messageSends.giveUpMs = 2_000
+        relays.modes[ann.inbox] = FakeRelays.Mode.DOWN
+        val chat = chat(ann)
+        chat.react()
+        until("the member is told") { told.get() == 1 }
+        relays.modes.remove(ann.inbox)
+        pool.messageSends.giveUpMs = 30_000
+        chat.react("🔥")
+        until("the next one arrived") { "🔥" in ann.got() }
+        nothingMoreComes()
+        assertEquals(listOf("🔥"), ann.got())
+    }
+
+    @Test fun `in a group one that somebody has stays, and goes again to who refused it`() {
+        arrived(ann, bob)
+        says(bob, false)
+        val chat = chat(ann, bob)
+        chat.react()
+        until("Ann has it, Bob's relay doesn't") { own().size == 1 && bob.sent().size == 1 }
+        nothingMoreComes()
+        assertEquals(listOf(myKey to "🍲") to 0, shown(ann, bob) to told.get())
+        says(bob, true)
+        chat.react()
+        until("Bob has it") { bob.sent().size == 2 }
+        nothingMoreComes()
+        assertEquals(listOf(1, 1, 0), listOf(ann.sent().size, own().size, told.get()))
+    }
+
+    @Test fun `the member's own copy goes to each relay once, however many people there are`() {
+        arrived(ann, bob)
+        chat(ann, bob).react()
+        until("both have it") { ann.got().isNotEmpty() && bob.got().isNotEmpty() && own().isNotEmpty() }
+        nothingMoreComes()
+        val copies = relays.published.filter { listOf("p", myKey) in it.second.tags }.map { it.first }
+        assertEquals(copies.distinct(), copies)
+    }
+
+    @Test fun `in a group one goes to who couldn't be looked up before`() {
+        arrived(ann, bob)
+        var known = listOf(ann)
+        fun react() = PrivateReactions(pool, messages).send(signer, rumorId, ann.pubkey, listOf(ann.pubkey, bob.pubkey), "🍲") { person ->
+            known.filter { it.pubkey == person }.map { "wss://${it.inbox}" }
+        }
+        react()
+        until("Ann has it") { own().size == 1 }
+        nothingMoreComes()
+        known = listOf(ann, bob)
+        react()
+        until("Bob has it") { bob.got().isNotEmpty() }
+        assertEquals(1 to 0, ann.sent().size to told.get())
+    }
+
+    @Test fun `it isn't sent when another account came in while it was looked up`() {
+        val messages = withoutPersistence()
+        messages.addMessage(message(ann), chatKey(ann))
+        val (asked, answer) = CompletableDeferred<Unit>() to CompletableDeferred<Unit>()
+        PrivateReactions(pool, messages).send(signer, rumorId, ann.pubkey, listOf(ann.pubkey), "🍲") {
+            asked.complete(Unit)
+            answer.await()
+            listOf("wss://${ann.inbox}")
+        }
+        runBlocking { withTimeout(10_000) { asked.await() } }
+        messages.clear()
+        answer.complete(Unit)
+        nothingMoreComes()
+        assertEquals(0, ann.sent().size)
+    }
+
+    @Test fun `leaving the chat right after doesn't stop it`() {
+        arrived(ann)
+        val chat = chat(ann)
+        for (relay in RelayConfig.DEFAULTS) relays.lateMs[relay.url.removePrefix("wss://")] = 1_000
+        chat.react()
+        ownWork.cancel()
+        until("it arrived") { ann.got().isNotEmpty() && own().isNotEmpty() }
+        assertEquals(listOf(myKey to "🍲") to 0, shown(ann) to told.get())
+    }
+
+    @Test fun `one to the member's own message leaves Notifications too`() {
+        messages.addMessage(message(ann).copy(senderPubkey = myKey), chatKey(ann))
+        says(ann, false)
+        chat(ann).react()
+        until("the member is told") { told.get() == 1 }
+        assertEquals(emptyList<Any>(), messages.dmNotifications.value)
+        says(ann, true)
+        chat(ann).react()
+        until("it arrived") { shown(ann).isNotEmpty() && own().isNotEmpty() }
+        assertEquals(1, messages.dmNotifications.value.size)
+    }
+
+    @Test fun `it says nothing to an account that came in meanwhile`() {
+        val messages = withoutPersistence()
+        fun arrived() = messages.addMessage(message(ann), chatKey(ann))
+        fun shown() = messages.getConversation(chatKey(ann)).single().reactions
+        fun react() = PrivateReactions(pool, messages).send(signer, rumorId, ann.pubkey, listOf(ann.pubkey), "🍲") { listOf("wss://${ann.inbox}") }
+        listener.launch(start = CoroutineStart.UNDISPATCHED) { messages.reactionNotSent.collect { told.incrementAndGet() } }
+        arrived()
+        says(ann, null)
+        pool.messageSends.giveUpMs = 1_000
+        react()
+        until("she was sent it") { ann.sent().size == 1 }
+        messages.clear()
+        arrived()
+        runBlocking { delay(2_000) }
+        pool.messageSends.cameBack(ann.sent().single().id, "wss://${ann.inbox}")
+        assertEquals(emptyList<Any>() to 0, shown() to told.get())
+        react()
+        until("the one of now is its own") { ann.sent().size == 2 && told.get() == 1 }
+        assertEquals(2, ann.sent().distinct().size)
+    }
+
     private fun withoutPersistence() = DmRepository(pubkeyHex = myKey)
 }

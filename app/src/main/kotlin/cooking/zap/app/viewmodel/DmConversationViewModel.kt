@@ -430,11 +430,9 @@ class DmConversationViewModel(app: Application) : AndroidViewModel(app) {
         val sender = signer ?: localSigner() ?: return
         // Resolve custom emoji URL if this is a shortcode reaction
         val emojiUrl = if (emoji.startsWith(":") && emoji.endsWith(":")) resolvedEmojis[emoji.removeSurrounding(":")] else null
-        viewModelScope.launch(Dispatchers.Default) {
-            PrivateReactions(relayPool, messages).send(
-                sender, targetRumorId, originalSenderPubkey, participants, emoji, emojiUrl,
-            ) { relaysOf(it, relayPool) }
-        }
+        PrivateReactions(relayPool, messages).send(
+            sender, targetRumorId, originalSenderPubkey, participants, emoji, emojiUrl,
+        ) { relaysOf(it, relayPool) }
     }
 
     /**

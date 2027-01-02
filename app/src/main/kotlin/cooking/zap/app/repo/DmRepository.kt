@@ -66,12 +66,19 @@ class DmRepository(
     private val unsent: MutableSet<String> = ConcurrentHashMap.newKeySet()
     /** The member's reaction [emoji] to the message with [rumorId], sent or tried since the app started. */
     internal class OwnReaction(val rumorId: String, val emoji: String) {
-        /** Who it was sent to. */
+        /** Who has it: one of their relays said so. */
         val reached: MutableSet<String> = ConcurrentHashMap.newKeySet()
         @Volatile var sending = true
         /** Whether the member's own copy was sent. */
         @Volatile var copied = false
+        /** When the member reacted, in seconds. The same for everyone, so it's one reaction. */
+        @Volatile var createdAt = System.currentTimeMillis() / 1000
+        /** By person. Trying again sends the same one, so nobody gets it twice. */
+        val signed = ConcurrentHashMap<String, NostrEvent>()
     }
+    private val _reactionNotSent = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
+    /** A reaction of the member's own reached nobody, and was taken out of the chat. */
+    val reactionNotSent: SharedFlow<Unit> = _reactionNotSent
     private val ownReactions = ConcurrentHashMap<Pair<String, String>, OwnReaction>()
     // Maps rumorId → (convKey, msgId) for associating 9735 receipts with DM messages
     private val rumorIdIndex = ConcurrentHashMap<String, Pair<String, String>>()
@@ -356,9 +363,46 @@ class DmRepository(
         OwnReaction(rumorId, emoji).also { ownReactions[key] = it }
     }
 
-    internal fun endReaction(reaction: OwnReaction) {
-        reaction.sending = false
-        if (reaction.reached.isNotEmpty()) synchronized(lock) { message(reaction.rumorId) }?.let { save(forSaving(it)) }
+    /** [person] has it, so it's kept. One that was taken out of the chat is shown again. */
+    internal fun reactionReached(me: String, reaction: OwnReaction, person: String) {
+        val chat = synchronized(lock) {
+            if (!reaction.isCurrent()) return
+            reaction.reached += person
+            findByRumorId(reaction.rumorId)?.first ?: return
+        }
+        addReaction(chat, reaction.rumorId, DmReaction(me, reaction.emoji, reaction.createdAt))
+        synchronized(lock) { message(reaction.rumorId) }?.let { save(forSaving(it)) }
+    }
+
+    /** It isn't tried any more. When nobody has it, it's taken out of the chat and [reactionNotSent] says so. */
+    internal fun endReaction(me: String, reaction: OwnReaction) {
+        synchronized(lock) {
+            if (!reaction.isCurrent()) return
+            reaction.sending = false
+            if (reaction.reached.isNotEmpty()) return
+            takeOut(me, reaction)
+        }
+        _reactionNotSent.tryEmit(Unit)
+        updateConversationList()
+    }
+
+    /** Not of an account that was in use before. */
+    private fun OwnReaction.isCurrent() = ownReactions[rumorId to emoji] === this
+
+    /** Must be called while holding [lock]. */
+    private fun takeOut(me: String, reaction: OwnReaction) {
+        val (chat, _) = findByRumorId(reaction.rumorId) ?: return
+        val messages = conversations.get(chat) ?: return
+        val at = messages.indexOfFirst { it.rumorId == reaction.rumorId }
+        if (at < 0) return
+        messages[at] = messages[at].let { m -> m.copy(reactions = m.reactions.filterNot { it.authorPubkey == me && it.emoji == reaction.emoji }) }
+        // A reaction to the member's own message is in Notifications too.
+        if (dmNotifItems.removeAll {
+                it.type == NotificationType.DM_REACTION && it.actorPubkey == me && it.emoji == reaction.emoji && it.referencedEventId == reaction.rumorId
+            }) {
+            dmNotifIds.remove("dmreact:$me:${reaction.rumorId}")
+            _dmNotifications.value = dmNotifItems.sortedByDescending { it.timestamp }.take(200)
+        }
     }
 
     private fun message(rumorId: String): DmMessage? =
