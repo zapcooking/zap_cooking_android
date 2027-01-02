@@ -139,6 +139,11 @@ class Relay(
     /** A message waits for a connection, and one that waited went out. */
     var onQueued: ((message: String) -> Unit)? = null
     var onQueuedSent: ((message: String) -> Unit)? = null
+    /**
+     * Whether an event that waited for this connection mustn't go out yet. It stays queued, until
+     * someone sends the same one again or calls [sendHeld]. Called with a lock held, so it has to be quick.
+     */
+    var holdBack: ((message: String) -> Boolean)? = null
     /** An event is about to be sent or queued. */
     var onEvent: ((message: String) -> Unit)? = null
 
@@ -181,7 +186,9 @@ class Relay(
                                 reconnectWait.opened()
                                 synchronized(sendLock) {
                                     isConnected = true
-                                    unanswered?.again()?.forEach { webSocket.send(it) }
+                                    val held = unanswered?.given().orEmpty().filter { holdBack?.invoke(it) == true }
+                                    pendingMessages.addAll(held - pendingMessages.toSet())
+                                    unanswered?.again(except = held)?.forEach { webSocket.send(it) }
                                     drainPendingMessages(webSocket)
                                 }
                             }
@@ -274,6 +281,8 @@ class Relay(
                 queue(message)
                 null
             } else {
+                // One that was held back goes out now.
+                if (isEvent(message)) pendingMessages.remove(message)
                 ws.send(message).also { if (it) unanswered?.sent(message) }
             }
         }
@@ -298,15 +307,27 @@ class Relay(
 
     /** Call with [sendLock] held. When the queue is full, an event takes the place of the oldest request or close. */
     private fun queue(message: String) {
-        if (pendingMessages.size >= maxPendingMessages) {
+        val isThere = isEvent(message) && message in pendingMessages
+        if (!isThere && pendingMessages.size >= maxPendingMessages) {
             val oldest = if (isEvent(message)) pendingMessages.firstOrNull { !isEvent(it) } else null
             if (oldest == null) return
             pendingMessages.remove(oldest)
         }
-        pendingMessages.add(message)
+        if (!isThere) pendingMessages.add(message)
         givenUp = false
         unanswered?.waits(message)
         onQueued?.invoke(message)
+    }
+
+    /** [message] may go out now, if it was held back here. Without a connection it keeps waiting for one. */
+    fun sendHeld(message: String) {
+        synchronized(sendLock) {
+            val ws = webSocket.takeIf { isConnected } ?: return
+            if (pendingMessages.remove(message) && ws.send(message)) {
+                unanswered?.sent(message)
+                onQueuedSent?.invoke(message)
+            }
+        }
     }
 
     private fun isEvent(message: String) = SentEvent.isEvent(message)
@@ -480,15 +501,19 @@ class Relay(
     /** Call with [sendLock] held. */
     private fun drainPendingMessages(ws: WebSocket) {
         var count = 0
+        val held = ArrayList<String>()
         var msg = pendingMessages.poll()
         while (msg != null) {
-            if (ws.send(msg)) {
+            if (isEvent(msg) && holdBack?.invoke(msg) == true) {
+                held += msg
+            } else if (ws.send(msg)) {
                 unanswered?.sent(msg)
                 onQueuedSent?.invoke(msg)
             }
             count++
             msg = pendingMessages.poll()
         }
+        pendingMessages.addAll(held)
         if (count > 0) {
             Log.d("RLC", "[Relay] drainPendingMessages(${config.url}): $count msgs drained")
         }

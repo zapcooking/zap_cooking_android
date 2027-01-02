@@ -82,7 +82,7 @@ class WaitingListsTest {
     /** The connection is gone, and the app stays open. */
     private suspend fun goOffline() {
         relays.all = Mode.DOWN
-        relays.pool.disconnectAll()
+        relays.pool.forceReconnectAll()
         withTimeout(5_000) { relays.pool.connectedCount.first { it == 0 } }
     }
 
@@ -108,8 +108,10 @@ class WaitingListsTest {
         return waiting.of(pubkey).map { it.event }
     }
 
-    private suspend fun until(what: String, condition: suspend () -> Boolean) = withTimeout(15_000) {
-        while (!condition()) delay(20)
+    private suspend fun until(what: String, condition: suspend () -> Boolean) = try {
+        withTimeout(15_000) { while (!condition()) delay(20) }
+    } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+        throw AssertionError("never: $what. Sent: ${relays.published.map { it.first to it.second.id.take(6) }}, refused: ${relays.refused.map { it.first }}", e)
     }.also { println("ok: $what") }
 
     private fun sentIds(case: ListCase) = relays.published.map { it.second }.filter { it.kind == case.kind }.map { it.id }.toSet()
@@ -228,6 +230,227 @@ class WaitingListsTest {
         val event = phone.waitingEvents().single()
         val opened = phone.restarted()
         opened.own.sendWaiting()
+        until("sent") { event.id in sentIds(follows) }
+    }
+
+    // ---- while the app stays open (issue #573) --------------------------------------
+
+    private suspend fun backOnline() {
+        relays.all = Mode.ANSWERS
+        relays.modes.clear()
+        relays.published.clear()
+        relays.pool.connectNow()
+        withTimeout(10_000) { relays.pool.connectedCount.first { it >= RelayConfig.DEFAULTS.size } }
+    }
+    /** A relay that connects while the others haven't answered yet can make them get the same event twice. */
+    private fun hostsWith(event: NostrEvent) = relays.published.filter { it.second.id == event.id }.map { it.first }.distinct().sorted()
+    private fun times(event: NostrEvent, host: String) = relays.published.count { it.first == host && it.second.id == event.id }
+    private val defaults = RelayConfig.DEFAULTS.map { it.url.removePrefix("wss://") }.sorted()
+
+    @Test fun `a change without a connection goes out when it's back, to each relay`() = eachCase { case ->
+        relays.takes = { _, _ -> true }
+        val (phone, _) = offlineSinceMonday(case)
+        phone.change(case, 1, 2, 3)
+        val event = phone.waitingEvents().single()
+        backOnline()
+        until("$case accepted") { phone.waitingEvents().isEmpty() && hostsWith(event).containsAll(defaults) }
+        assertEquals("$case", setOf(event.id), sentIds(case))
+        assertEquals("$case", case.values(1, 2, 3), case.shown(phone))
+        assertNull("$case", phone.own.replacedNotice.value)
+    }
+
+    @Test fun `it doesn't undo what another device changed in the meantime`() = eachCase { case ->
+        val (phone, _) = offlineSinceMonday(case)
+        phone.change(case, 1, 3)
+        phone.change(case, 1, 3, 4)
+        have(phone.me.signEvent(case.kind, "", case.tags(1, 2, 9), tuesday))
+        backOnline()
+        until("$case told") { phone.own.replacedNotice.value != null }
+        assertNothingSent(case)
+        assertEquals("$case", case.values(1, 2, 9), case.shown(phone))
+        assertEquals("$case", emptyList<NostrEvent>(), phone.waitingEvents())
+
+        // Not later either, and the next change is made from that version.
+        goOffline()
+        backOnline()
+        assertNothingSent(case)
+        phone.ask(case.kind)
+        phone.change(case, 1, 2, 9, 7)
+        until("$case next") { sentIds(case).size == 1 }
+    }
+
+    @Test fun `one the relays were given just before the connection was lost is compared too`() = eachCase(listOf(follows, friends)) { case ->
+        val phone = phone()
+        have(phone.me.signEvent(case.kind, "", case.tags(1, 2), monday))
+        phone.ask(case.kind)
+        phone.change(case, 1, 3)
+        val event = phone.waitingEvents().single()
+        until("$case given") { hostsWith(event).size == defaults.size }
+        goOffline()
+        have(phone.me.signEvent(case.kind, "", case.tags(1, 2, 9), tuesday))
+        backOnline()
+        until("$case told") { phone.own.replacedNotice.value != null }
+        assertNothingSent(case)
+        assertEquals("$case", case.values(1, 2, 9), case.shown(phone))
+    }
+
+    @Test fun `once one relay has it, the ones that weren't connected get it as well`() = runBlocking {
+        val phone = phone()
+        have(phone.me.signEvent(3, "", follows.tags(1), monday))
+        phone.ask(3)
+        goOffline()
+        for (host in defaults.drop(1)) relays.modes[host] = Mode.DOWN
+        relays.all = Mode.ANSWERS
+        relays.pool.connectNow()
+        withTimeout(10_000) { relays.pool.connectedCount.first { it > 0 } }
+        relays.takes = { _, _ -> true }
+        phone.change(follows, 1, 2)
+        until("one has it") { phone.waitingEvents().isEmpty() }
+        val event = relays.published.single { it.second.kind == 3 }.second
+        backOnline()
+        until("the others too") { hostsWith(event) == defaults.drop(1) }
+    }
+
+    @Test fun `a relay that connects before another one said yes gets it after that`() = runBlocking {
+        val phone = phone()
+        have(phone.me.signEvent(3, "", follows.tags(1), monday))
+        phone.ask(3)
+        goOffline()
+        val late = defaults.last()
+        relays.modes[late] = Mode.DOWN
+        relays.all = Mode.ANSWERS
+        relays.pool.connectNow()
+        withTimeout(10_000) { relays.pool.connectedCount.first { it >= defaults.size - 1 } }
+        // They don't say what they have, so only their yes tells that they have it.
+        relays.all = Mode.SILENT
+        relays.takes = { host, _ -> if (host != late) Thread.sleep(3_000); true }
+        phone.change(follows, 1, 2)
+        val event = phone.waitingEvents().single()
+        relays.modes[late] = Mode.SILENT
+        relays.pool.connectNow()
+        withTimeout(10_000) { relays.pool.connectedCount.first { it >= defaults.size } }
+        delay(500)
+        assertTrue("not yet", late !in hostsWith(event))
+        until("the last one") { times(event, late) == 1 }
+        assertEquals(emptyList<NostrEvent>(), phone.waitingEvents())
+    }
+
+    @Test fun `a relay that missed it isn't given it over another device's change when no other relay took it`() = runBlocking {
+        val phone = phone()
+        have(phone.me.signEvent(3, "", follows.tags(1, 2), monday))
+        phone.ask(3)
+        goOffline()
+        for (host in defaults.drop(1)) relays.modes[host] = Mode.DOWN
+        relays.all = Mode.ANSWERS
+        relays.takes = { _, _ -> false }
+        relays.pool.connectNow()
+        withTimeout(10_000) { relays.pool.connectedCount.first { it > 0 } }
+        phone.change(follows, 1, 3)
+        until("refused") { sentIds(follows).size == 1 }
+        for (host in defaults.drop(1)) relays.events += host to phone.me.signEvent(3, "", follows.tags(1, 2, 9), tuesday)
+        backOnline()
+        until("told") { phone.own.replacedNotice.value != null }
+        assertNothingSent(follows)
+        assertEquals(follows.values(1, 2, 9), follows.shown(phone))
+    }
+
+    @Test fun `a relay that stays away doesn't hold it up for long`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 2, 3)
+        val event = phone.waitingEvents().single()
+        relays.modes[defaults.last()] = Mode.DOWN
+        relays.all = Mode.ANSWERS
+        val start = System.nanoTime()
+        relays.pool.connectNow()
+        until("sent") { hostsWith(event).size == defaults.size - 1 }
+        val ms = (System.nanoTime() - start) / 1_000_000
+        println("sent after $ms ms")
+        assertTrue("$ms ms", ms < 4_000)
+
+        // Once there, it gets it too, once.
+        relays.takes = { _, _ -> true }
+        backOnline()
+        until("the last one") { defaults.last() in hostsWith(event) }
+        delay(500)
+        assertEquals(1, times(event, defaults.last()))
+    }
+
+    @Test fun `a relay that wants a login after the connection was lost gets it once that's done`() = runBlocking {
+        val phone = phone()
+        have(phone.me.signEvent(3, "", follows.tags(1), monday))
+        phone.ask(3)
+        phone.change(follows, 1, 2)
+        val event = phone.waitingEvents().single()
+        until("given") { hostsWith(event).size == defaults.size }
+        goOffline()
+        val host = defaults.first()
+        relays.asksOnWrite += host
+        relays.pool.autoApproveRelayAuth("wss://$host")
+        relays.pool.setAuthSigner { url, challenge -> phone.me.signEvent(22242, "", listOf(listOf("relay", url), listOf("challenge", challenge))) }
+        backOnline()
+        until("logged in, and given again") { hostsWith(event) == defaults }
+        assertEquals(setOf(event.id), relays.refused.map { it.second.id }.toSet())
+    }
+
+    @Test fun `a second change takes the place of one that is held back`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 2, 3)
+        // Connected, but nobody says what they have.
+        relays.all = Mode.SILENT
+        relays.pool.connectNow()
+        withTimeout(10_000) { relays.pool.connectedCount.first { it >= defaults.size } }
+        delay(300)
+        phone.change(follows, 1, 2, 3, 4)
+        val second = phone.waitingEvents().single()
+        relays.all = Mode.DOWN
+        goOffline()
+        relays.all = Mode.SILENT
+        relays.pool.connectNow()
+        withTimeout(10_000) { relays.pool.connectedCount.first { it >= defaults.size } }
+        assertNothingSent(follows)
+        relays.all = Mode.ANSWERS
+        until("sent") { hostsWith(second) == defaults }
+        assertEquals(setOf(second.id), sentIds(follows))
+    }
+
+    @Test fun `one that was refused is tried again after the connection was lost`() = runBlocking {
+        relays.takes = { _, _ -> false }
+        val phone = phone()
+        have(phone.me.signEvent(3, "", follows.tags(1), monday))
+        phone.ask(3)
+        phone.change(follows, 1, 2)
+        val event = phone.waitingEvents().single()
+        until("refused") { hostsWith(event) == defaults }
+        delay(300)
+        goOffline()
+        relays.takes = { _, _ -> true }
+        backOnline()
+        until("taken") { phone.waitingEvents().isEmpty() }
+        assertEquals(defaults, hostsWith(event))
+    }
+
+    @Test fun `a new account doesn't wait for an answer`() = runBlocking {
+        val phone = phone()
+        phone.own.startedNew(phone.pubkey)
+        goOffline()
+        phone.change(follows, 5)
+        val event = phone.waitingEvents().single()
+        relays.all = Mode.SILENT
+        relays.pool.connectNow()
+        until("sent") { hostsWith(event) == defaults }
+    }
+
+    @Test fun `it waits while another account is in use`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 2, 3)
+        val event = phone.waitingEvents().single()
+        phone.signedIn = signer().pubkeyHex
+        phone.own.accountChanges()
+        backOnline()
+        assertNothingSent(follows)
+        phone.signedIn = phone.pubkey
+        phone.own.accountChanges()
+        phone.own.sendWaiting()
         until("sent") { event.id in sentIds(follows) }
     }
 

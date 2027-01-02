@@ -53,8 +53,14 @@ internal class UnansweredEvents(private val now: () -> Long = System::currentTim
 
     @Synchronized fun waitsForLogin(eventId: String) = entries[eventId]?.waitsForLogin == true
 
+    /** What the relay was given on an earlier connection. */
+    @Synchronized fun given(): List<String> {
+        dropOld()
+        return entries.values.filter { it.sends > 0 }.map { it.message }
+    }
+
     /** What to send first on a new connection, in the old order. */
-    @Synchronized fun again(): List<String> = takeAgain { it.sends > 0 }
+    @Synchronized fun again(except: List<String> = emptyList()): List<String> = takeAgain { it.sends > 0 && it.message !in except }
 
     /** What to send once the relay accepted a login. */
     @Synchronized fun afterLogin(): List<String> = takeAgain { it.waitsForLogin }

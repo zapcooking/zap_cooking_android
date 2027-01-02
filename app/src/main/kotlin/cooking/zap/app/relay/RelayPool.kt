@@ -592,6 +592,7 @@ class RelayPool {
         relay.onQueuedSent = { queuedEvents[it]?.out = true }
         relay.unanswered = UnansweredEvents()
         relay.onEvent = ::dropReplacedBy
+        relay.holdBack = { message -> holdBack?.let { hold -> SentEvent.of(message)?.id?.let(hold) } == true }
         relay.onBytesReceived = { url, size ->
             if (appIsActive) healthTracker?.onBytesReceived(url, size)
         }
@@ -926,7 +927,7 @@ class RelayPool {
         override fun withdraw(): Boolean {
             relays.forEach { it.withdraw(message) }
             if (out) return false
-            relayIndex.values.forEach { it.forget(message) }
+            forget(message)
             return true
         }
 
@@ -934,6 +935,18 @@ class RelayPool {
             queuedEvents.remove(message, this)
         }
     }
+
+    /**
+     * Asked for an event that waited for a relay to connect, or has to go to it again after a lost
+     * connection. True when it mustn't go out yet: it's kept until it's sent again, or [sendHeld].
+     */
+    @Volatile var holdBack: ((eventId: String) -> Boolean)? = null
+
+    /** Relays that held [message] back can have it now. */
+    fun sendHeld(message: String) = relayIndex.values.forEach { it.sendHeld(message) }
+
+    /** No relay is given [message] any more. */
+    fun forget(message: String) = relayIndex.values.forEach { it.forget(message) }
 
     /** Send [message] to [url] now or not at all, and never again. False when it wasn't sent. */
     fun sendOnce(url: String, message: String): Boolean =

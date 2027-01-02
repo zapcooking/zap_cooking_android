@@ -116,10 +116,15 @@ class WaitingLists(
         written(author)
     }
 
-    /** A relay has this event, by its own answer or by sending it to us. */
-    fun confirmed(eventId: String) {
-        val author = owners[eventId] ?: return
-        synchronized(this) { change(author) { s -> s.copy(waiting = s.waiting.filterNot { it.event.id == eventId }) } }
+    /** Whose waiting list this event is. Null when it isn't one. */
+    fun ownerOf(eventId: String): String? = owners[eventId]
+
+    /** A relay has this event, by its own answer or by sending it to us. Returns the list if it waited. */
+    fun confirmed(eventId: String): WaitingList? {
+        val author = owners[eventId] ?: return null
+        return synchronized(this) {
+            of(author).firstOrNull { it.event.id == eventId }?.also { list -> change(author) { s -> s.copy(waiting = s.waiting - list) } }
+        }
     }
 
     /** [list] won't be sent. The member is told [replaced]. */

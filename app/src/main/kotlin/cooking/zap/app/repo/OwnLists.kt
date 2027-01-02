@@ -113,8 +113,9 @@ interface OldRooms {
  * ([checkSaved]), and otherwise just before the first change. When relays can't say for
  * certain what the newest version is, nothing is signed, and the member is told.
  *
- * A new version waits in [waiting] until a relay has it. When the app was closed before that, it's
- * only sent if the relays still have the version it was made from ([sendWaiting]). Its date says
+ * A new version waits in [waiting] until a relay has it. When the connection was lost or the app was
+ * closed before that, or there was no connection, it's only sent if the relays still have the version
+ * it was made from ([sendWaiting]). Once one relay has it, the others can have it too. Its date says
  * nothing about that: a list changed on a phone without a connection is newer than what another
  * device published in the meantime, and would undo it.
  */
@@ -388,6 +389,8 @@ class OwnLists(
                 alsoTo = (before?.alsoTo.orEmpty() + alsoTo).distinct(),
                 byMember = byMember || before?.byMember == true,
             )
+            // Nobody checks that one once this one waits.
+            if (before != null) relayPool.forget(ClientMessage.event(before.event))
             // Before it's sent, as the app may be closed right after that.
             waiting.keep(list)
             draft.saved?.invoke(event) ?: record.use(event, true)
@@ -404,7 +407,7 @@ class OwnLists(
 
     // ---- what no relay has yet ------------------------------------------------
 
-    /** Sent since the app was opened, or this account was: the relay pool sends these again when it has to. */
+    /** Given to the relay pool since there is a connection, in the account in use. */
     private val sentNow = ConcurrentHashMap.newKeySet<String>()
 
     private fun send(list: WaitingList) {
@@ -414,15 +417,34 @@ class OwnLists(
         for (url in list.alsoTo) relayPool.sendToRelayOrEphemeral(url, message)
     }
 
+    /** A relay connected, and something waits that it can't be given yet. */
+    private val held = Channel<Unit>(Channel.CONFLATED)
+
+    /** A change that no relay has is compared again before a relay that just connected gets it. */
+    private fun holdBack(eventId: String): Boolean {
+        val author = waiting.ownerOf(eventId) ?: return false
+        if (author in newAccounts) return false
+        sentNow -= eventId
+        held.trySend(Unit)
+        return true
+    }
+
+    /** A relay has it, so there's nothing left that the others could undo with it. */
+    private fun confirmed(eventId: String) {
+        waiting.confirmed(eventId)?.let { relayPool.sendHeld(ClientMessage.event(it.event)) }
+    }
+
     /** Something still waits after it was compared. */
     private val again = Channel<Unit>(Channel.CONFLATED)
 
     /** Learn which versions relays have, and send what waits whenever the connection is back. */
     fun watch(scope: CoroutineScope) {
         val work = scope + Dispatchers.Default
-        work.launch(start = CoroutineStart.UNDISPATCHED) { relayPool.publishResults.collect { if (it.accepted) waiting.confirmed(it.eventId) } }
-        work.launch(start = CoroutineStart.UNDISPATCHED) { relayPool.relayEvents.collect { waiting.confirmed(it.event.id) } }
-        work.launch { relayPool.connectedCount.map { it > 0 }.distinctUntilChanged().collect { if (it) sendWaiting() } }
+        relayPool.holdBack = ::holdBack
+        work.launch(start = CoroutineStart.UNDISPATCHED) { relayPool.publishResults.collect { if (it.accepted) confirmed(it.eventId) } }
+        work.launch(start = CoroutineStart.UNDISPATCHED) { relayPool.relayEvents.collect { confirmed(it.event.id) } }
+        work.launch { relayPool.connectedCount.map { it > 0 }.distinctUntilChanged().collect { if (it) sendWaiting() else sentNow.clear() } }
+        work.launch { for (unused in held) sendWaiting() }
         work.launch {
             for (unused in again) for (wait in againMs) {
                 delay(wait)
@@ -432,7 +454,7 @@ class OwnLists(
         }
     }
 
-    /** Send what was signed before the app was closed, as far as that undoes nothing from another device. */
+    /** Send what no relay has since the connection was lost or the app was closed, as far as that undoes nothing from another device. */
     suspend fun sendWaiting() {
         compareWaiting()
         if (hasWaiting()) again.trySend(Unit)
@@ -454,7 +476,7 @@ class OwnLists(
     private fun hasWaiting(): Boolean = getUserPubkey()?.let(waiting::of).orEmpty().any { it.event.id !in sentNow }
 
     /**
-     * Compare a list that waits since before the app was closed with what relays have. It's sent when
+     * Compare a list that waits with what relays have, unless it was sent on this connection. It's sent when
      * they have the version it was made from, or only older ones, as after a move to a relay that was
      * left behind. Any other version stays, also when this one is newer. While that can't be told,
      * it keeps waiting.
@@ -463,6 +485,8 @@ class OwnLists(
         val list = waiting.find(author, kind, name) ?: return
         val event = list.event
         if (event.id in sentNow) return
+        // Nobody else can have changed anything yet.
+        if (author in newAccounts) return send(list)
         val record = records.getValue(kind)
         // Recipe lists aren't saved on the phone. Without this, the next change would be made from
         // an older version while this one waits.
@@ -483,9 +507,10 @@ class OwnLists(
             // Lists that aren't saved on the phone are shown again from here.
             if ((record.savedAt(name) ?: 0L) < event.created_at) use(event, certain = true)
             if (!isCurrent(author)) return
-            if (newest?.id == event.id) waiting.confirmed(event.id) else send(list)
+            if (newest?.id == event.id) confirmed(event.id) else send(list)
             return
         }
+        relayPool.forget(ClientMessage.event(event))
         for (id in list.earlier + event.id) onDropped(id)
         if (newest == null) {
             deletedAt.merge(key(author, kind, name), deleted, ::maxOf)
