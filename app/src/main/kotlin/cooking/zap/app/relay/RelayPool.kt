@@ -431,7 +431,8 @@ class RelayPool {
     /** Emits the relay URL after successful NIP-42 AUTH. */
     val authCompleted: SharedFlow<String> = _authCompleted
 
-    private val _publishResults = MutableSharedFlow<PublishResult>(extraBufferCapacity = 64)
+    // A message to a large group gets this many at once, and one that's lost makes it look unsent.
+    private val _publishResults = MutableSharedFlow<PublishResult>(extraBufferCapacity = 4096)
     val publishResults: SharedFlow<PublishResult> = _publishResults
 
     private val _broadcastState = MutableStateFlow<BroadcastState?>(null)

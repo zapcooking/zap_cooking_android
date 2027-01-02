@@ -228,6 +228,41 @@ class UnsentMessagesTest {
         assertEquals(1, ann.got().size)
     }
 
+    @Test fun `when nobody says where someone gets messages, trying again still uses the relay that was known`() {
+        RelayConfig.DEFAULTS.forEach { says[it.url.removePrefix("wss://")] = true }
+        says[ann.inbox] = true
+        relays.modes[ann.inbox] = FakeRelays.Mode.DOWN
+        val message = chat(ann).says()
+        untilNotSent(message.id)
+        // As just after airplane mode.
+        relays.all = FakeRelays.Mode.SILENT
+        sends.giveUpMs = 6_000
+        sends.retry(message.id)
+        untilNotSent(message.id)
+        assertEquals("not to the member's own relays", emptyList<String>(), relays.published.map { it.first })
+        assertEquals(emptyList<DmMessage>(), saved())
+
+        relays.modes[ann.inbox] = FakeRelays.Mode.SILENT
+        sends.retry(message.id)
+        until("the member's own copy") { own().isNotEmpty() }
+        assertEquals(listOf(ann.inbox), relays.published.filter { listOf("p", ann.pubkey) in it.second.tags }.map { it.first })
+        assertNull(state(message.id))
+    }
+
+    @Test fun `no answer is lost when a large group's relays all answer at once`() {
+        val hosts = List(3) { "busy$it.example.com" }.onEach { says[it] = true }
+        for (host in hosts) pool.sendToRelayOrEphemeral("wss://$host", """["REQ","else",{"kinds":[1]}]""", skipBadCheck = true)
+        until("connected") { relays.requests.map { it.first }.containsAll(hosts) }
+        val copies = List(60) { n ->
+            val person = Keys.generate().pubkey.toHex()
+            MessageCopy(person, NostrEvent.create(me.privkey, me.pubkey, 1059, "$n", emptyList()), hosts.map { "wss://$it" })
+        }
+        sends.send("group", copies)
+        until("all sent") { relays.published.size == copies.size * hosts.size }
+        delayed(2_500)
+        assertEquals(emptyMap<String, MessageState>(), sends.states.value)
+    }
+
     @Test fun `one that reached a relay without an answer isn't sent again after a lost connection`() {
         val message = chat(ann).says()
         untilNotSent(message.id)
