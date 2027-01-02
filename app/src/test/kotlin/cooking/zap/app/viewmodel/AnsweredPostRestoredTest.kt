@@ -2,7 +2,6 @@ package cooking.zap.app.viewmodel
 
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.SavedStateHandle
-import androidx.lifecycle.viewModelScope
 import cooking.zap.app.R
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.LocalSigner
@@ -14,11 +13,9 @@ import cooking.zap.app.repo.InterfacePreferences
 import cooking.zap.app.repo.UnsentGroceryStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -38,6 +35,7 @@ import org.junit.rules.Timeout
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class AnsweredPostRestoredTest {
+    private val ownWork = OwnWork(this)
     @get:Rule val limit: Timeout = Timeout.seconds(120)
 
     private val ann = Keys.generate().let { LocalSigner(it.privkey, it.pubkey) }
@@ -46,7 +44,6 @@ class AnsweredPostRestoredTest {
     private val dir = kotlin.io.path.createTempDirectory("answered-post").toFile()
     private val storage = PhoneStorage()
     private val phones = ArrayList<OwnListsPhone>()
-    private val composers = ArrayList<ComposeViewModel>()
     private val note = NostrEvent.create(bob.privkey, bob.pubkey, 1, "Who has a good focaccia?", listOf(listOf("t", "bread")))
 
     private val noStore = object : UnsentGroceryStore {
@@ -62,21 +59,19 @@ class AnsweredPostRestoredTest {
     }
 
     @After fun tearDown() {
-        composers.forEach { it.viewModelScope.cancel() }
-        phones.forEach { it.close() }
+        ownWork.cancel()
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     /** The composer after a start of the app, which then knows no posts. Its texts are their numbers here. */
     private fun composer(saved: SavedStateHandle): ComposeViewModel {
-        val phone = OwnListsPhone(relays, ann, storage, dir).also { phones += it }
+        val phone = OwnListsPhone(relays, ann, storage, dir).also { phones += it; ownWork.of("OwnListsPhone", it.scope) }
         // A post that isn't stopped goes out at once.
         InterfacePreferences(phone.app).setPostUndoTimerEnabled(false)
-        return ComposeViewModel(phone.app, saved, phone.keys, phone.blossom, noStore) { id, _ -> "$id" }.also {
+        return ownWork.of(ComposeViewModel(phone.app, saved, phone.keys, phone.blossom, noStore) { id, _ -> "$id" }).also {
             it.init(phone.profiles, phone.contacts, phone.pool, phone.events, relayListRepo = phone.relayLists)
-            composers += it
         }
     }
 

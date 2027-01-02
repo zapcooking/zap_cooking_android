@@ -1,6 +1,5 @@
 package cooking.zap.app.viewmodel
 
-import androidx.lifecycle.viewModelScope
 import cooking.zap.app.bites.BiteDeletion
 import cooking.zap.app.bites.BiteRelays
 import cooking.zap.app.nostr.Keys
@@ -12,11 +11,8 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -31,6 +27,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 /** The delete dialog, with made-up relays and accounts. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class BiteDeleteViewModelTest {
+    private val ownWork = OwnWork(this)
     private val ana = Keys.generate()
     private val me = LocalSigner(ana.privkey, ana.pubkey)
     private val clip = NostrEvent.create(
@@ -57,8 +54,8 @@ class BiteDeleteViewModelTest {
 
     @Before fun up() = Dispatchers.setMain(Dispatchers.Default.limitedParallelism(1))
     @After fun down() {
-        runBlocking { vm.viewModelScope.coroutineContext.job.cancelAndJoin() }
-        Dispatchers.resetMain()
+        ownWork.of(vm)
+        ownWork.endThenResetMain()
     }
 
     private suspend fun onMain(what: () -> Unit) = withContext(Dispatchers.Main) { what() }

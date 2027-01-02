@@ -24,7 +24,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -41,6 +40,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class FeedAfterScreensTest {
+    private val ownWork = OwnWork(this)
     private val relays = FakeRelays()
     private val dir = kotlin.io.path.createTempDirectory("feed-after-screens").toFile()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -49,16 +49,16 @@ class FeedAfterScreensTest {
     private val meKeys = Keys.generate()
     private val me = LocalSigner(meKeys.privkey, meKeys.pubkey)
     private val now = System.currentTimeMillis() / 1000 - 1_000
-    private val phone by lazy { OwnListsPhone(relays, me, dir = dir).also { it.addFeedParts() } }
+    private val phone by lazy { OwnListsPhone(relays, me, dir = dir).also { ownWork.of("OwnListsPhone", it.scope); it.addFeedParts() } }
 
     @Before fun up() = Dispatchers.setMain(Dispatchers.Default)
 
     @After fun down() {
-        phone.close()
-        scope.cancel()
+        ownWork.of("scope", scope)
+        ownWork.cancel()
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     /** The parts of the router that posts pass on their way to the feed. */

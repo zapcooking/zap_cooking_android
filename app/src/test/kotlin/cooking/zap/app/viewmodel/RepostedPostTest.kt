@@ -26,7 +26,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -39,6 +38,7 @@ import org.junit.Test
 /** A repost shows the post its author signed, or nothing. All events are made up. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RepostedPostTest {
+    private val ownWork = OwnWork(this)
     private val author = Keys.generate()
     private val friend = Keys.generate()
     private val now = System.currentTimeMillis() / 1000 - 1_000
@@ -51,7 +51,7 @@ class RepostedPostTest {
     private val mutes = MuteRepository(app)
 
     @Before fun up() = Dispatchers.setMain(Dispatchers.Unconfined)
-    @After fun down() = Dispatchers.resetMain()
+    @After fun down() = ownWork.endThenResetMain()
 
     private fun by(who: Keys.Keypair, kind: Int = 1, content: String = "food post ${++made}", tags: List<List<String>> = emptyList(), at: Long = now + ++made) =
         NostrEvent.create(who.privkey, who.pubkey, kind, content, tags, at)
@@ -269,7 +269,7 @@ class RepostedPostTest {
     @Test fun `a profile shows the signed post, or the one that is already here`() {
         FakeRelays().use { relays ->
             val phone = EventRepository(ProfileRepository(app), mutes).also { it.deletedEventsRepo = deletedEventsForTest(storage) }
-            val vm = UserProfileViewModel(app)
+            val vm = ownWork.of(UserProfileViewModel(app))
             try {
                 vm.loadProfile(friend.pubkey.toHex(), phone, ContactRepository(app), relays.pool)
                 val flow = relays.pool.javaClass.getDeclaredField("_relayEvents").apply { isAccessible = true }
@@ -301,7 +301,7 @@ class RepostedPostTest {
     }
 
     @Test fun `a repost its reposter didn't sign doesn't get past the relay connection`() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default).also { ownWork.of("scope", it) }
         FakeRelays().use { relays ->
             val good = repost(by(author))
             relays.events += "*" to repost(by(author)).copy(sig = "0".repeat(128))

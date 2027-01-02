@@ -19,11 +19,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -43,6 +41,7 @@ import org.junit.Test
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class StartingFeedTest {
+    private val ownWork = OwnWork(this)
     private val home = "home.example.com"
     private val relays = FakeRelays()
     private val dir = kotlin.io.path.createTempDirectory("starting-feed").toFile()
@@ -74,11 +73,12 @@ class StartingFeedTest {
     }
 
     @After fun down() {
-        phone.close()
-        scope.cancel()
+        ownWork.of("OwnListsPhone", phone.scope)
+        ownWork.of("scope", scope)
+        ownWork.cancel()
         relays.close()
         dir.deleteRecursively()
-        Dispatchers.resetMain()
+        ownWork.endThenResetMain()
     }
 
     private fun until(what: String, check: () -> Boolean) = runBlocking {
