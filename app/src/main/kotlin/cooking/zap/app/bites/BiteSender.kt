@@ -33,9 +33,17 @@ class PoolBiteSender(
         }.awaitAll().filterNotNull()
     }
 
-    /** What one relay says to it. */
+    /**
+     * What one relay says to it. After a lost connection the pool sends it again, but only for as long as
+     * this waits. Later the cook may have been told that it failed, and nothing is posted without a tap.
+     */
     suspend fun answer(event: NostrEvent, url: String): BitePost.Answer {
-        val said = withTimeoutOrNull(answerMs) { ask(url, event.id, ClientMessage.event(event)) }
+        val message = ClientMessage.event(event)
+        val said = try {
+            withTimeoutOrNull(answerMs) { ask(url, event.id, message) }
+        } finally {
+            pool.forget(url, message)
+        }
         return when {
             said == null -> BitePost.Answer.Silent
             said.accepted -> BitePost.Answer.Took

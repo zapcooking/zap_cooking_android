@@ -939,6 +939,11 @@ class RelayPool {
     fun sendOnce(url: String, message: String): Boolean =
         url !in blockedUrls && relayIndex[url]?.sendOnce(message) == true
 
+    /** Don't send [message] to [url] any more, neither for the first time nor again after a lost connection. */
+    fun forget(url: String, message: String) {
+        relayIndex[url]?.forget(message)
+    }
+
     /** Follow [message], which is about to be sent: a relay without a connection keeps it for later. */
     fun followQueued(message: String): QueuedEvent = Queued(message).also { queuedEvents[message] = it }
 
