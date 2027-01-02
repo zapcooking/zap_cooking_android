@@ -128,6 +128,25 @@ class SignerPrivateItemsTest {
         assertFalse(phone.dms.needsApproval.value)
     }
 
+    @Test fun `a message the member deleted doesn't come back from a relay`() {
+        val mine = wrap("mine", from = me)
+        for ((how, signIn) in listOf<Pair<String, KeyRepository.() -> Unit>>(
+            "signer app" to { savePubkeyOnly(me.hex, "signer.app") }, "key on the phone" to { saveKeypair(me) },
+        )) {
+            val phone = Phone(signIn = signIn)
+            val signer = SignerApp().apply { allows = { true } }
+            fun Phone.gets() = receive(mine, wrap("theirs")).also { open(signer) }
+            phone.gets()
+            assertEquals(how, listOf("mine", "theirs"), phone.texts)
+            // Of both, only the member's own one goes.
+            for (chat in phone.dms.conversationList.value) chat.messages.toList().forEach { phone.dms.deleteOwn(chat.conversationKey, it.id) }
+            assertEquals("$how, deleted", listOf("theirs"), phone.texts)
+            val restarted = Phone(phone.storage, signIn)
+            restarted.gets()
+            assertEquals("$how, after a start", listOf("theirs"), restarted.texts)
+        }
+    }
+
     @Test fun `without that permission the signer is never asked before a tap`() {
         val phone = Phone()
         val signer = SignerApp()

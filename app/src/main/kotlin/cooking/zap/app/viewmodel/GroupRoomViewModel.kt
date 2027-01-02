@@ -12,14 +12,12 @@ import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.GroupMessage
 import cooking.zap.app.repo.GroupRepository
 import cooking.zap.app.repo.GroupRoom
+import cooking.zap.app.repo.RoomMessages
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 
 class GroupRoomViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -199,9 +197,6 @@ class GroupRoomViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.Default) {
             _sending.value = true
             _sendError.value = null
-            // Hoisted so a failure after it starts (connect failure or an exception below) can
-            // cancel it — otherwise a lingering watcher could set _sendError after the send failed.
-            var watcher: Job? = null
             try {
                 val tags = mutableListOf(listOf("h", groupId, relayUrl))
                 if (replyId != null && replyAuthorPubkey != null) {
@@ -228,36 +223,11 @@ class GroupRoomViewModel(app: Application) : AndroidViewModel(app) {
                     content = text,
                     tags = tags
                 )
-                // Watch for the relay's OK before sending, so a rejection (e.g. a kind-9 from a
-                // user the relay no longer considers a member) surfaces to the sender instead of
-                // being silently dropped. Runs independently so it doesn't hold up _sending; the
-                // relay's OK is a network round-trip, so the watcher is collecting well before it.
-                val eventId = event.id
-                watcher = viewModelScope.launch(Dispatchers.Default) {
-                    val result = withTimeoutOrNull(REJECTION_TIMEOUT_MS) {
-                        relayPool.publishResults.first { it.eventId == eventId && it.relayUrl == relayUrl && !it.sentAgain }
-                    }
-                    if (result != null && !result.accepted) {
-                        _sendError.value = "Couldn't send — you're not a member of this group"
-                    }
-                }
-                val sent = relayPool.sendToRelayOrEphemeral(relayUrl, ClientMessage.event(event), skipBadCheck = true)
-                if (sent) {
-                    groupRepo?.addMessage(relayUrl, groupId, GroupMessage(
-                        id = event.id,
-                        senderPubkey = event.pubkey,
-                        content = event.content,
-                        createdAt = event.created_at,
-                        replyToId = replyId
-                    ))
-                    _messageText.value = ""
-                    _replyTarget.value = null
-                } else {
-                    watcher.cancel()
-                    _sendError.value = "Could not connect to relay"
-                }
+                val repo = groupRepo ?: return@launch
+                RoomMessages(relayPool, repo).send(relayUrl, groupId, event, replyId)
+                _messageText.value = ""
+                _replyTarget.value = null
             } catch (e: Exception) {
-                watcher?.cancel()
                 _sendError.value = e.message ?: "Send failed"
             } finally {
                 _sending.value = false
@@ -265,8 +235,9 @@ class GroupRoomViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    companion object {
-        // How long to wait for a relay OK before giving up on surfacing a send rejection.
-        private const val REJECTION_TIMEOUT_MS = 8_000L
+    /** The member deletes an unsent message of their own. */
+    fun deleteUnsent(messageId: String, pool: RelayPool) {
+        pool.messageSends.forget(messageId)
+        groupRepo?.deleteUnsent(relayUrl, groupId, messageId)
     }
 }

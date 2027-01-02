@@ -1204,7 +1204,11 @@ fun WispNavHost(
                             waitingDrafts.clearAll()
                         }
                     }
-                    removedPubkey?.let { composeViewModel.keptPosts.forget(it) }
+                    removedPubkey?.let {
+                        composeViewModel.keptPosts.forget(it)
+                        feedViewModel.ownLists.forget(it)
+                        feedViewModel.relayPool.messageSends.kept?.forget(it)
+                    }
                     if (hasRemaining) {
                         // logOut() already switched to the first remaining account
                         reloadForNewAccount()
@@ -1225,6 +1229,7 @@ fun WispNavHost(
                         }
                     }
                 },
+                unsentWarning = { feedViewModel.signOutWarning() },
                 hasEmbeddedWallet = drawerHasEmbeddedWallet,
                 userStatus = drawerStatusVersion.let {
                     drawerPubkey?.let { pk -> feedViewModel.eventRepo.getUserStatus(pk) }
@@ -1280,6 +1285,12 @@ fun WispNavHost(
     LaunchedEffect(feedViewModel) {
         feedViewModel.ownListMessages.collect { ownListMessage = it }
     }
+    // There's nothing to do about this one, so it goes away by itself.
+    LaunchedEffect(feedViewModel) {
+        feedViewModel.ownLists.stillWaits.collect {
+            Toast.makeText(context, context.getString(R.string.msg_changes_still_wait), Toast.LENGTH_LONG).show()
+        }
+    }
     // Lists that were set aside after an update, told once. After any other message, not over it.
     val setAsideNotice by feedViewModel.ownLists.setAsideNotice.collectAsState()
     setAsideNotice?.takeIf { ownListMessage == null }?.let { message ->
@@ -1291,12 +1302,23 @@ fun WispNavHost(
             },
         )
     }
+    // Changes that weren't sent because another device was first. It stays until OK is tapped, also after a restart.
+    val replacedNotice by feedViewModel.ownLists.replacedNotice.collectAsState()
+    replacedNotice?.takeIf { ownListMessage == null && setAsideNotice == null }?.let { message ->
+        AlertDialog(
+            onDismissRequest = {},
+            text = { Text(message) },
+            confirmButton = {
+                TextButton(onClick = { feedViewModel.ownLists.replacedNoticeSeen() }) { Text(stringResource(R.string.btn_ok)) }
+            },
+        )
+    }
     // A post that wasn't published, or that no relay confirmed. It stays until OK is tapped, also after a restart.
     LaunchedEffect(activeSigner) {
         composeViewModel.showKeptPosts(activeSigner, feedViewModel.relayPool, feedViewModel.deletedEventsRepo)
     }
     val keptPost by composeViewModel.keptPosts.notice.collectAsState()
-    keptPost?.takeIf { ownListMessage == null && setAsideNotice == null }?.let { post ->
+    keptPost?.takeIf { ownListMessage == null && setAsideNotice == null && replacedNotice == null }?.let { post ->
         AlertDialog(
             onDismissRequest = {},
             text = {

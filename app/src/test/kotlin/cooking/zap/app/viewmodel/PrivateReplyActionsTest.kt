@@ -384,6 +384,7 @@ class PrivateReplyActionsTest {
         val phone = Phone()
         phone.dms.cacheDmRelays(third, listOf("wss://$inboxHost"))
         phone.connected()
+        relays.takes = { _, event -> if (event.kind == 1059) true else null }
         val first = ownReply(phone, "a".repeat(64), authorHex)
         val second = ownReply(phone, first.id, phone.signer.pubkeyHex, now + 1)
         for (reply in listOf(first, second)) {

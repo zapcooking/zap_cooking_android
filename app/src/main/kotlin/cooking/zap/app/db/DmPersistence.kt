@@ -27,6 +27,9 @@ class DmPersistence {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val writeChannel = Channel<Pair<String, DmMessage>>(Channel.BUFFERED)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    /** [DmMessageEntity.ownerPlusGiftWrap] of messages deleted since the start: a write may still wait for them. */
+    private val deleted: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    private val writeLock = Any()
 
     @Serializable
     private data class ReactionDto(val authorPubkey: String, val emoji: String, val timestamp: Long, val emojiUrl: String? = null)
@@ -68,12 +71,14 @@ class DmPersistence {
                 }
                 try {
                     // Resolve existing dbIds so puts are upserts (preserve identity per ownerPlusGiftWrap)
-                    val resolved = batch.map { entity ->
-                        val existingId = box.query(DmMessageEntity_.ownerPlusGiftWrap.equal(entity.ownerPlusGiftWrap))
-                            .build().use { it.findFirst()?.dbId ?: 0L }
-                        entity.copy(dbId = existingId)
+                    synchronized(writeLock) {
+                        val resolved = batch.filter { it.ownerPlusGiftWrap !in deleted }.map { entity ->
+                            val existingId = box.query(DmMessageEntity_.ownerPlusGiftWrap.equal(entity.ownerPlusGiftWrap))
+                                .build().use { it.findFirst()?.dbId ?: 0L }
+                            entity.copy(dbId = existingId)
+                        }
+                        box.put(resolved)
                     }
-                    box.put(resolved)
                 } catch (e: Exception) {
                     Log.w("DmPersistence", "Batch write failed: ${e.message}")
                 }
@@ -110,6 +115,19 @@ class DmPersistence {
                     .build().use { it.remove() }
             } catch (e: Exception) {
                 Log.w("DmPersistence", "deleteAllForOwner failed: ${e.message}")
+            }
+        }
+    }
+
+    /** Remove one message. */
+    fun delete(ownerPubkey: String, giftWrapId: String) {
+        val key = "$ownerPubkey|$giftWrapId"
+        deleted += key
+        scope.launch {
+            try {
+                synchronized(writeLock) { box.query(DmMessageEntity_.ownerPlusGiftWrap.equal(key)).build().use { it.remove() } }
+            } catch (e: Exception) {
+                Log.w("DmPersistence", "delete failed: ${e.message}")
             }
         }
     }

@@ -608,6 +608,9 @@ class RecipeBookmarkRepository(
             if (certain && !isRecipeList(event)) dTagOf(event)?.let { synchronized(listsLock) { otherLists[it] = event } }
         },
         confirmNone = {},
+        // [OwnLists] has removed that version from the cache too.
+        forgetCheck = ::removeListLocally,
+        remove = ::removeListLocally,
     )
 
     /** The newest version of a list this app has, whatever it's used for. */

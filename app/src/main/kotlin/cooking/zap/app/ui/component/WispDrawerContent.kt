@@ -153,6 +153,8 @@ fun WispDrawerContent(
     onRelaySettings: () -> Unit,
     onInterfaceSettings: () -> Unit = {},
     onLogout: () -> Unit,
+    /** What signing out would delete from this phone. Null when that's nothing. */
+    unsentWarning: suspend () -> String? = { null },
     hasEmbeddedWallet: Boolean = false,
     userStatus: String? = null,
     onUpdateStatus: ((String) -> Unit)? = null,
@@ -679,6 +681,7 @@ fun WispDrawerContent(
         Spacer(modifier = Modifier.height(16.dp))
 
         var showLogoutDialog by remember { mutableStateOf(false) }
+        var unsent by remember { mutableStateOf<String?>(null) }
 
         NavigationDrawerItem(
             icon = {
@@ -692,16 +695,25 @@ fun WispDrawerContent(
                 Text(stringResource(R.string.btn_logout), color = MaterialTheme.colorScheme.error)
             },
             selected = false,
-            onClick = { showLogoutDialog = true },
+            onClick = {
+                scope.launch {
+                    unsent = unsentWarning()
+                    showLogoutDialog = true
+                }
+            },
             modifier = Modifier.height(48.dp).padding(horizontal = 12.dp)
         )
 
         if (showLogoutDialog) {
             AlertDialog(
                 onDismissRequest = { showLogoutDialog = false },
-                title = { Text(stringResource(R.string.btn_logout)) },
+                title = { Text(stringResource(if (unsent != null) R.string.title_sign_out else R.string.btn_logout)) },
                 text = {
                     Column {
+                        unsent?.let {
+                            Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+                            Spacer(Modifier.height(14.dp))
+                        }
                         Row(verticalAlignment = Alignment.Top) {
                             Icon(
                                 if (canSign) Icons.Outlined.Key else Icons.Outlined.Visibility,
@@ -744,12 +756,15 @@ fun WispDrawerContent(
                         showLogoutDialog = false
                         onLogout()
                     }) {
-                        Text(stringResource(R.string.btn_logout), color = MaterialTheme.colorScheme.error)
+                        Text(
+                            stringResource(if (unsent != null) R.string.btn_sign_out else R.string.btn_logout),
+                            color = MaterialTheme.colorScheme.error,
+                        )
                     }
                 },
                 dismissButton = {
                     TextButton(onClick = { showLogoutDialog = false }) {
-                        Text(stringResource(R.string.btn_cancel))
+                        Text(stringResource(if (unsent != null) R.string.btn_stay_signed_in else R.string.btn_cancel))
                     }
                 }
             )

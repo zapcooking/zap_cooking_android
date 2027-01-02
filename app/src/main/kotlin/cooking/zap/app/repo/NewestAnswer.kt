@@ -5,19 +5,27 @@ import cooking.zap.app.nostr.Filter
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.relay.RelayConfig
 import cooking.zap.app.relay.RelayPool
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.onSubscription
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+
+/** What a lookup gave. Without an [event], [answered] tells "there is none" from "no relay answered". */
+internal class LookupResult(val event: NostrEvent?, val answered: Boolean)
 
 /**
  * Asks the indexer relays and the connected pool for [filter], collects for 4 seconds, and
- * returns the newest answer, or null when none came.
+ * returns the newest event.
  */
-internal suspend fun RelayPool.newestAnswer(subId: String, filter: Filter): NostrEvent? {
+internal suspend fun RelayPool.newestAnswer(subId: String, filter: Filter): LookupResult {
     val request = ClientMessage.req(subId, filter)
     val answers = mutableListOf<NostrEvent>()
+    var answered = false
     try {
         withTimeoutOrNull(4000L) {
+            // Listening before any relay is asked, as below.
+            launch(start = CoroutineStart.UNDISPATCHED) { eoseSignals.collect { if (it == subId) answered = true } }
             relayEvents
                 // Listening before any relay is asked: relayEvents keeps nothing for a late listener.
                 .onSubscription {
@@ -35,5 +43,5 @@ internal suspend fun RelayPool.newestAnswer(subId: String, filter: Filter): Nost
         closeExceptOn(subId, keep = emptySet())
     }
 
-    return answers.maxByOrNull { it.created_at }
+    return LookupResult(answers.maxByOrNull { it.created_at }, answered)
 }
