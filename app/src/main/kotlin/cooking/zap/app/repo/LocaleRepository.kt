@@ -5,6 +5,8 @@ import android.os.Build
 import android.app.LocaleManager
 import android.os.LocaleList
 import android.content.Context
+import android.content.res.Configuration
+import android.content.res.Resources
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.os.LocaleListCompat
 import java.util.Locale
@@ -51,45 +53,65 @@ object LocaleRepository {
     }
 
     fun wrapContext(context: Context, languageCode: String): Context {
-        val targetLanguage = if (languageCode == "system") {
-            getSystemLanguage(context)
-        } else {
-            languageCode
-        }
-        
-        if (targetLanguage == null) return context
-        
+        val targetLanguage = useLocale(context, languageCode) ?: return context
+
+        // The texts are picked by language alone: with a region and script, Android
+        // wouldn't find our Chinese for someone in Taiwan.
         val locale = Locale.forLanguageTag(targetLanguage)
-        Locale.setDefault(locale)
-        
-        val config = context.resources.configuration
-        config.setLocale(locale)
+        // A copy: changing the context's own configuration would lose the phone's region there.
+        val config = Configuration(context.resources.configuration)
         config.setLocales(LocaleList(locale))
-        
+
         return context.createConfigurationContext(config)
     }
 
-    fun getSystemLanguage(context: Context): String? {
-        val locale = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val localeManager = context.getSystemService(LocaleManager::class.java)
-            val appLocales = localeManager?.applicationLocales
-            if (appLocales != null && !appLocales.isEmpty) {
-                appLocales[0]?.language
-            } else {
-                context.resources.configuration.locales[0]?.language
-            }
+    /**
+     * Sets the default for numbers and dates: the app's language with the phone's region.
+     * Returns the language code, or null when the phone's language isn't one of ours.
+     *
+     * Android sets the default itself when the phone's settings change, so this runs then too.
+     */
+    fun useLocale(context: Context, languageCode: String): String? {
+        val current = getSystemLocale(context)
+        val language = if (languageCode == "system") {
+            supportedLanguages.find { it.code == current?.language }?.code
         } else {
-            val appLocales = AppCompatDelegate.getApplicationLocales()
-            if (!appLocales.isEmpty) {
-                appLocales[0]?.language
-            } else {
-                context.resources.configuration.locales[0]?.language
-            }
+            languageCode
+        } ?: return null
+        Locale.setDefault(localeForNumbers(language, current, getPhoneLocale(context)))
+        return language
+    }
+
+    /**
+     * [language] with the region of [current], the locale the app runs in, when that is the same
+     * language. Otherwise with the region of [phone]. The region decides how numbers are written:
+     * 1.5 in Mexico is 1,5 in Spain.
+     */
+    internal fun localeForNumbers(language: String, current: Locale?, phone: Locale?): Locale {
+        val region = current?.takeIf { it.language == language }?.country?.ifEmpty { null }
+            ?: phone?.country.orEmpty()
+        return Locale.Builder().setLanguage(language).setRegion(region).build()
+    }
+
+    /** The first locale in the phone's own settings, whatever language the app is set to. */
+    private fun getPhoneLocale(context: Context): Locale? {
+        val locales = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.getSystemService(LocaleManager::class.java)?.systemLocales
+        } else {
+            Resources.getSystem().configuration.locales
         }
-        
-        return locale?.let {
-            supportedLanguages.find { lang -> lang.code == it }?.code
+        return locales?.takeIf { !it.isEmpty }?.get(0)
+    }
+
+    /** The locale the app runs in: the one set for this app, or else the phone's. */
+    private fun getSystemLocale(context: Context): Locale? {
+        val appLocale = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.getSystemService(LocaleManager::class.java)
+                ?.applicationLocales?.takeIf { !it.isEmpty }?.get(0)
+        } else {
+            AppCompatDelegate.getApplicationLocales().takeIf { !it.isEmpty }?.get(0)
         }
+        return appLocale ?: context.resources.configuration.locales[0]
     }
 
     fun getCurrentLocale(): String {
