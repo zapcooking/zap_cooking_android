@@ -35,7 +35,7 @@ class KeptPostsTest {
     private val bob = "b".repeat(64)
     private var events = 0
 
-    private fun TestScope.app(show: String? = ann) = KeptPosts(phone, backgroundScope, 10_000, disk = StandardTestDispatcher(testScheduler)).also { it.show(show); runCurrent() }
+    private fun TestScope.app(show: String? = ann) = KeptPosts(phone, backgroundScope, 10_000, now = { 1_800_000_060_000 }, disk = StandardTestDispatcher(testScheduler)).also { it.show(show); runCurrent() }
     private fun event(text: String = "") = NostrEvent.createUnsigned(ann, 1, text, emptyList(), 1_800_000_000L + events++)
 
     @Test fun `a post is told about when no relay answers, until it is dismissed`() = runTest {
@@ -227,6 +227,20 @@ class KeptPostsTest {
         assertNotNull(posts.keep(ann, KeptPost(id = "2", text = "Soup"), replaces = "1").again)
         hours = 25
         assertNull(posts.keep(ann, KeptPost(id = "3", text = "Soup"), replaces = "2").again)
+    }
+
+    @Test fun `one dated in the future, because the phone's clock was ahead, is a new post`() = runTest {
+        // By how many minutes the clock was ahead when the post was signed.
+        for ((ahead, same) in listOf(0 to true, 4 to true, 6 to false, 3 * 60 to false)) {
+            phone.files.clear()
+            val sent = event("Soup")
+            val posts = KeptPosts(
+                phone, backgroundScope, 10_000, now = { (sent.created_at - ahead * 60) * 1000 }, disk = StandardTestDispatcher(testScheduler),
+            ).also { it.show(ann); runCurrent() }
+            unanswered(posts, KeptPost(id = "1", text = "Soup"), sent)
+            val again = posts.keep(ann, KeptPost(id = "2", text = "Soup"), replaces = "1").again
+            assertEquals("$ahead minutes", sent.id.takeIf { same }, again?.id)
+        }
     }
 
     @Test fun `a private reply isn't sent again as it was wrapped before`() = runTest {

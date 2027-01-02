@@ -7,6 +7,7 @@ import cooking.zap.app.R
 import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.LocalSigner
+import cooking.zap.app.nostr.Nip13
 import cooking.zap.app.nostr.Nip37
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
@@ -110,7 +111,8 @@ class KeepPostTextTest {
     private inner class App(confirmMs: Long) : AutoCloseable {
         val phone = OwnListsPhone(relays, keys, storage, dir).also { ownWork.of("OwnListsPhone", it.scope) }
         val powPrefs = PowPreferences(phone.app).also { it.setNoteDifficulty(8) }
-        val deleted = DeletedEventsRepository(phone.app, keys.pubkeyHex)
+        /** One for the whole app. */
+        val deleted = phone.events.deletedEventsRepo!!
         val vm = ownWork.of(ComposeViewModel(phone.app, SavedStateHandle(), phone.keys, phone.blossom, store, confirmMs) { id, detail -> "$id $detail" })
         val pow = PowManager(powPrefs, relays.pool, phone.outbox, phone.events, vm.viewModelScope)
 
@@ -434,6 +436,88 @@ class KeepPostTextTest {
         until("the mined one") { posts().size == 3 }
         assertEquals(listOf("Leek soup", "Leek soup with dill", "Leek soup with dill"), posts().map { it.content })
         assertEquals(listOf(false, false, true), posts().map { post -> post.tags.any { it[0] == "nonce" } })
+    }
+
+    @Test fun `a post deleted after a lost answer isn't sent again, the same words are a new post`() = runBlocking {
+        for (pow in listOf(true, false)) {
+            relays.published.clear()
+            relays.takes = { _, _ -> null }
+            val app = app(confirmMs = 500)
+            app.open()
+            app.type("Leek soup, $pow")
+            app.publish(pow = pow)
+            app.awaitNotice()
+            val first = posts().single()
+            app.deleted.markDeleted(listOf(first.id), keys.pubkeyHex)
+            relays.takes = { _, _ -> true }
+            delay(1_100)
+            app.open()
+            app.publish(pow = pow)
+            until("$pow: nothing kept") { store.files.isEmpty() }
+            val (old, new) = posts()
+            assertEquals("$pow", listOf(first.id, first.content), listOf(old.id, new.content))
+            assertFalse("$pow: the new one shows", app.deleted.isDeleted(new))
+            assertEquals("$pow: the deleted one went out once", RelayConfig.DEFAULTS.size, relays.published.count { it.second.id == first.id })
+            app.close()
+        }
+    }
+
+    @Test fun `with more proof of work than before it's another post, with less it's the same`() = runBlocking {
+        relays.takes = { _, _ -> null }
+        val app = app(confirmMs = 500)
+        app.type("Leek soup")
+        for ((before, tried) in listOf(8 to 1, 12 to 2, 9 to 2).withIndex()) {
+            val (bits, posts) = tried
+            app.powPrefs.setNoteDifficulty(bits)
+            app.publish()
+            until("$bits: it's sent") { relays.published.count { it.second.kind == 1 } == (before + 1) * RelayConfig.DEFAULTS.size }
+            app.awaitNotice()
+            assertEquals("$bits", posts, posts().size)
+            app.open()
+        }
+        assertEquals(listOf(8, 12), posts().map { Nip13.getCommittedDifficulty(it) })
+    }
+
+    private val recipe = Keys.generate().let { LocalSigner(it.privkey, it.pubkey) }.let { cook ->
+        runBlocking {
+            cook.signEvent(
+                30023, "## Ingredients\n- pasta\n\n## Directions\n1. Boil.",
+                listOf(listOf("d", "pasta"), listOf("title", "Pasta"), listOf("t", "zapcooking")),
+            )
+        }
+    }
+
+    @Test fun `a recipe comment deleted after a lost answer isn't sent again either`() = runBlocking {
+        fun comments() = relays.published.map { it.second }.filter { it.kind == 1111 }.distinctBy { it.id }
+        relays.takes = { _, _ -> null }
+        val app = app(confirmMs = 500)
+        app.vm.recipeComments = true
+        app.vm.recipeCommentTimeoutMs = 500
+        app.open(replyTo = recipe)
+        app.type("Nice")
+        for ((before, deleted) in listOf(false, false, true).withIndex()) {
+            if (deleted) app.deleted.markDeleted(comments().map { it.id }, keys.pubkeyHex)
+            delay(1_100)
+            app.publish(replyTo = recipe, pow = false)
+            until("$before: it's sent") { relays.published.count { it.second.kind == 1111 } == (before + 1) * RelayConfig.DEFAULTS.size }
+            until("$before: no answer") { !app.vm.publishing.value }
+            assertEquals("$before", if (deleted) 2 else 1, comments().size)
+        }
+    }
+
+    @Test fun `an answer that became another kind is another post`() = runBlocking {
+        relays.takes = { _, _ -> null }
+        val app = app(confirmMs = 500)
+        app.open(replyTo = recipe)
+        app.type("Nice")
+        app.publish(replyTo = recipe, pow = false)
+        app.awaitNotice()
+        app.vm.recipeComments = true
+        app.vm.recipeCommentTimeoutMs = 500
+        app.open(replyTo = recipe)
+        app.publish(replyTo = recipe, pow = false)
+        until("the comment") { relays.published.any { it.second.kind == 1111 } }
+        assertEquals(1, posts().size)
     }
 
     @Test fun `a relay that says no doesn't count`() = runBlocking {

@@ -164,9 +164,15 @@ class KeptPosts(
         val before = list(owner).firstOrNull { it.id == replaces }?.sentAs
         save(owner, list(owner).filter { it.id != replaces } + post.copy(sentAs = before))
         return Progress(owner, post.id, before, before?.event?.takeIf {
-            before.said == post.said() && now() - it.created_at * 1000 < sameForMs
+            before.said == post.said() && canGoAgain(it)
         })
     }
+
+    /**
+     * Not one from too long ago, nor one dated in the future because the phone's clock was ahead:
+     * relays may refuse that, and it would stay on top of everyone's feed.
+     */
+    fun canGoAgain(event: NostrEvent) = now() - event.created_at * 1000 in -AHEAD_MS until sameForMs
 
     private inner class Progress(
         private val owner: String, private val id: String, private val before: SentPost?, override val again: NostrEvent?,
@@ -356,6 +362,8 @@ class KeptPosts(
 
     private companion object {
         const val TAG = "KeptPosts"
+        /** How far a clock can be off without it mattering. */
+        const val AHEAD_MS = 5 * 60_000L
         /** One for the whole app: what an earlier screen still writes comes before the next one reads. */
         val DISK = Dispatchers.IO.limitedParallelism(1)
     }
