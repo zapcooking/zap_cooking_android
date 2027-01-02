@@ -803,7 +803,9 @@ class RelayPool {
     }
 
     private fun collectAuthChallenges(relay: Relay, parentJob: Job) {
-        scope.launch(parentJob) {
+        // Listening before the caller connects, as above. A relay repeats one question on a connection,
+        // and a repeated one is ignored, so a missed one isn't made up for.
+        scope.launch(parentJob, start = CoroutineStart.UNDISPATCHED) {
             relay.authChallenges.collect { challenge ->
                 answerChallenge(relay, challenge)
                 relay.loginDone(challenge)
@@ -1701,6 +1703,10 @@ class RelayPool {
 
     /** The open connection to [url], to tell whether it's still the same one later. */
     fun connectionTo(url: String): Any? = relayIndex[url]?.connection
+
+    /** Like [sendOnce], but only on [connection], from [connectionTo], and never on the one after it. */
+    fun sendOn(connection: Any, url: String, message: String): Boolean =
+        url !in blockedUrls && relayIndex[url]?.sendOnce(message, on = connection) == true
 
     /**
      * Ensure the ephemeral read relay at [url] exists and its socket is open,

@@ -217,9 +217,14 @@ class GroceryLoadTest {
 
     /** Relays are down, then work again just after the app was turned away. It now waits six seconds to try again. */
     private suspend fun backJustAfterATry() {
-        withTimeout(10_000) { while (urls.any { (turnedAway[it] ?: 0) < 2 }) delay(20) }
+        // The relay turns it away a moment before the app knows. Until then it still waits for that try.
+        withTimeout(10_000) {
+            while (urls.any { (turnedAway[it] ?: 0) < 2 } || stillTrying()) delay(20)
+        }
         setAll(Mode.ANSWERS)
     }
+
+    private fun stillTrying() = client.dispatcher.runningCalls().any { "wss://" + it.request().url.host in urls }
 
     @Before
     fun up() = runBlocking {
