@@ -3905,6 +3905,15 @@ private suspend fun fetchYoutubeOembed(url: String): OgData? = withContext(Dispa
     }
 }
 
+/**
+ * Says it's a bot, with the same name as web's link preview. Sites with a preview of their own
+ * for each link look for "bot" in the name, and send anything else only the general one.
+ */
+internal fun linkPreviewRequest(url: String): Request = Request.Builder()
+    .url(url)
+    .header("User-Agent", "Mozilla/5.0 (compatible; ZapCookingBot/1.0; +https://zap.cooking)")
+    .build()
+
 private suspend fun fetchOgData(url: String): OgData? = withContext(Dispatchers.IO) {
     ogCache.get(url)?.let { return@withContext it }
     // YouTube blocks bot User-Agents; use their oEmbed API instead
@@ -3913,11 +3922,7 @@ private suspend fun fetchOgData(url: String): OgData? = withContext(Dispatchers.
         if (yt != null) { ogCache.put(url, yt); return@withContext yt }
     }
     try {
-        val request = Request.Builder()
-            .url(url)
-            .header("User-Agent", "Mozilla/5.0 (compatible; ZapCooking/1.0)")
-            .build()
-        httpClient.newCall(request).execute().use { response ->
+        httpClient.newCall(linkPreviewRequest(url)).execute().use { response ->
             if (!response.isSuccessful) return@withContext null
             val contentType = response.header("Content-Type") ?: ""
             if (!contentType.contains("text/html", ignoreCase = true)) return@withContext null
