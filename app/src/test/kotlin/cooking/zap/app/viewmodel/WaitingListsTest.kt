@@ -1,5 +1,6 @@
 package cooking.zap.app.viewmodel
 
+import cooking.zap.app.nostr.ClientMessage
 import cooking.zap.app.nostr.Keys
 import cooking.zap.app.nostr.LocalSigner
 import cooking.zap.app.nostr.Nip09
@@ -9,6 +10,7 @@ import cooking.zap.app.nostr.NostrSigner
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.FakeRelays.Mode
 import cooking.zap.app.relay.RelayConfig
+import cooking.zap.app.relay.RelayPool
 import cooking.zap.app.repo.OwnLists
 import cooking.zap.app.repo.OwnLists.Draft
 import cooking.zap.app.repo.OwnLists.Result
@@ -425,6 +427,146 @@ class WaitingListsTest {
         until("told") { phone.own.replacedNotice.value != null }
         assertNothingSent(follows)
         assertEquals(follows.values(1, 2, 9), follows.shown(phone))
+    }
+
+    // ---- the connection is lost after relays were asked ---------------------------
+
+    private fun comparisons() = relays.requests.map { it.second }.filter { it.startsWith("own-3-") }.distinct().size
+
+    /** Every relay is asked, and [then] runs after they answered, just before the change is sent. */
+    private suspend fun OwnListsPhone.comparedAndThen(then: suspend () -> Unit) {
+        relays.requests.clear()
+        whileComparing(follows) {
+            // They were asked, so the next look at the date is the one before it's sent.
+            onFollowsDate = {
+                onFollowsDate = {}
+                runBlocking { then() }
+            }
+        }
+    }
+
+    private suspend fun connectedTo(host: String) =
+        until("$host is back") { relays.pool.connectionTo("wss://$host") != null }
+
+    /** [host] loses its connection, and is back. */
+    private suspend fun reconnect(host: String) {
+        val before = relays.pool.connectionTo("wss://$host")
+        relays.drop(host)
+        until("$host is lost") { relays.pool.connectionTo("wss://$host") !== before }
+        relays.pool.connectNow()
+        connectedTo(host)
+    }
+
+    @Test fun `when the connection is lost after relays were asked, they are asked again before it's sent`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 3)
+        phone.comparedAndThen {
+            goOffline()
+            have(phone.me.signEvent(3, "", follows.tags(1, 2, 9), tuesday))
+            backOnline()
+            defaults.forEach { connectedTo(it) }
+        }
+        until("told") { phone.own.replacedNotice.value != null }
+        assertNothingSent(follows)
+        assertEquals(follows.values(1, 2, 9), follows.shown(phone))
+        assertTrue("${comparisons()}", comparisons() >= 2)
+    }
+
+    @Test fun `it goes out after they were asked again, when nothing changed`() = runBlocking {
+        relays.takes = { _, _ -> true }
+        val (before, _) = offlineSinceMonday(follows)
+        before.change(follows, 1, 3)
+        // No relay has it in its queue any more, so none starts another comparison when it connects.
+        val phone = before.restarted(online = false)
+        val event = phone.waitingEvents().single()
+        var backAt = 0L
+        phone.comparedAndThen {
+            goOffline()
+            backOnline()
+            defaults.forEach { connectedTo(it) }
+            backAt = System.nanoTime()
+        }
+        until("taken") { phone.waitingEvents().isEmpty() && hostsWith(event) == defaults }
+        assertTrue("${comparisons()}", comparisons() >= 2)
+        // Not only at the next try, which is after 4 seconds here.
+        val ms = (System.nanoTime() - backAt) / 1_000_000
+        assertTrue("$ms ms", ms < 3_000)
+    }
+
+    @Test fun `a relay with another connection than it was asked on isn't given it, now or by itself later`() = runBlocking {
+        val me = signer()
+        val message = ClientMessage.event(me.signEvent(3, "", follows.tags(1), monday))
+        val losses = relays.pool.lossesSoFar
+        val asked = relays.pool.connectionsSince(losses)
+        assertEquals(defaults.size, asked.size)
+        val (one, others) = defaults.first() to defaults.drop(1)
+        reconnect(one)
+        assertEquals(others.size, relays.pool.connectionsSince(losses).size)
+
+        relays.pool.holdBack = { true }
+        assertEquals(RelayPool.Given.ASK_AGAIN, relays.pool.sendToAsked(message, emptyList(), asked))
+        until("the others") { relays.published.map { it.first }.sorted() == others }
+        reconnect(one)
+        delay(300)
+        assertEquals(others, relays.published.map { it.first }.sorted())
+
+        relays.pool.sendHeld(message)
+        until("held until then") { relays.published.any { it.first == one } }
+
+        relays.published.clear()
+        assertEquals(RelayPool.Given.ASK_AGAIN, relays.pool.sendToAsked(message, emptyList(), emptySet()))
+        goOffline()
+        assertEquals(RelayPool.Given.WAITS, relays.pool.sendToAsked(message, emptyList(), asked))
+        assertEquals(emptyList<String>(), relays.published.map { it.first })
+    }
+
+    @Test fun `when one relay lost its connection only that one is asked again first, and keeps another device's change`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 3)
+        val event = phone.waitingEvents().single()
+        val one = defaults.last()
+        phone.comparedAndThen {
+            reconnect(one)
+            relays.events += one to phone.me.signEvent(3, "", follows.tags(1, 2, 9), tuesday)
+        }
+        until("the others were given it") { hostsWith(event) == defaults - one }
+        until("told") { phone.own.replacedNotice.value != null }
+        delay(300)
+        assertEquals(defaults - one, hostsWith(event))
+        assertEquals(follows.values(1, 2, 9), follows.shown(phone))
+    }
+
+    @Test fun `on a connection that keeps dropping relays aren't asked over and over, and it stays unsent`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(follows)
+        phone.change(follows, 1, 3)
+        val event = phone.waitingEvents().single()
+        // Lost and back again after every time relays were asked.
+        relays.requests.clear()
+        var seen = 0
+        phone.onFollowsDate = {
+            if (comparisons() > seen) {
+                seen = comparisons()
+                runBlocking {
+                    goOffline()
+                    relays.all = Mode.ANSWERS
+                    relays.pool.connectNow()
+                    defaults.forEach { connectedTo(it) }
+                }
+            }
+        }
+        relays.all = Mode.ANSWERS
+        relays.pool.connectNow()
+        delay(12_000)
+        val asked = comparisons()
+        println("asked $asked times")
+        // Five times right away, and then every 4 seconds here.
+        assertTrue("$asked", asked in 5..8)
+        assertNothingSent(follows)
+        assertEquals(listOf(event), phone.waitingEvents())
+
+        // The connection holds now, so the next try sends it.
+        phone.onFollowsDate = {}
+        until("sent") { hostsWith(event) == defaults }
     }
 
     @Test fun `a second change takes the place of one that is held back`() = runBlocking {

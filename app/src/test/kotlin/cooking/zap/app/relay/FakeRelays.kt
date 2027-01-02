@@ -15,6 +15,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import okhttp3.OkHttpClient
+import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.Dispatcher
@@ -119,6 +120,11 @@ internal class FakeRelays : AutoCloseable {
     /** Whether the connection drops once the event is in, before the app hears about it. */
     @Volatile var dropsAfter: (NostrEvent) -> Boolean = { false }
 
+    private val sockets = CopyOnWriteArrayList<Pair<String, WebSocket>>()
+
+    /** [host] ends its connections. */
+    fun drop(host: String) = sockets.filter { it.first == host }.forEach { it.second.close(1001, null) }
+
     /** How many connections a host was asked for. */
     val connections = CopyOnWriteArrayList<String>()
 
@@ -138,6 +144,10 @@ internal class FakeRelays : AutoCloseable {
                     private var loggedIn = false
                     private var lateRefusal: String? = null
 
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        sockets += host to webSocket
+                    }
+
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         val m = Json.parseToJsonElement(text).jsonArray
                         if (m[0].jsonPrimitive.content == "EVENT") {
@@ -155,7 +165,7 @@ internal class FakeRelays : AutoCloseable {
                             val taken = takes(host, event)
                             if (taken == true) {
                                 events += host to event
-                                if (appliesDeletions && event.kind == 5) events.removeAll { (on, old) -> (on == host || on == "*") && event.deletes(old) }
+                                if (appliesDeletions && event.kind == 5) events.removeIf { (on, old) -> (on == host || on == "*") && event.deletes(old) }
                             }
                             if (dropsAfter(event)) webSocket.cancel()
                             else if (taken != null) webSocket.send("""["OK","${event.id}",$taken,"${if (taken) "" else reason}"]""")
