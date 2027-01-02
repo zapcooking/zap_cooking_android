@@ -954,17 +954,24 @@ class RelayPool {
     /**
      * Send an event to the write relays and [also], but only on the connections in [asked]. A relay with
      * another connection, or none, keeps it like one that was held back, see [holdBack].
+     *
+     * @param isWanted asked again for each relay: the member can delete the list meanwhile, and then
+     * it mustn't come after that deletion.
      */
-    fun sendToAsked(message: String, also: List<String>, asked: Set<Any>): Given {
+    fun sendToAsked(message: String, also: List<String>, asked: Set<Any>, isWanted: () -> Boolean = { true }): Given {
         var isSent = false
         var isMissing = false
         val mayUse = { connection: Any -> (connection in asked).also { if (it) isSent = true else isMissing = true } }
         for (relay in relays) {
             if (!relay.config.write) continue
-            relay.send(message, mayUse)
+            if (!isWanted()) break
+            relay.send(message, isWanted, mayUse)
             if (appIsActive) healthTracker?.onEventSent(relay.config.url, message.length)
         }
-        for (url in also) sendToRelayOrEphemeral(url, message, mayUse = mayUse)
+        for (url in also) {
+            if (!isWanted()) break
+            sendToRelayOrEphemeral(url, message, isWanted = isWanted, mayUse = mayUse)
+        }
         return if (isMissing) Given.ASK_AGAIN else if (isSent) Given.SENT else Given.WAITS
     }
 
@@ -1290,6 +1297,7 @@ class RelayPool {
         skipBadCheck: Boolean = false,
         write: Boolean = false,
         autoReconnect: Boolean = false,
+        isWanted: () -> Boolean = { true },
         mayUse: (connection: Any) -> Boolean = { true },
     ): Boolean {
         // Nothing to close on a relay the app has no connection to, so it doesn't make one.
@@ -1318,7 +1326,7 @@ class RelayPool {
                     // Nourish REQs were invisible next to public-fallback frames.
                     logSubStart(subId, message)
                 }
-                val sent = existing.send(message, mayUse)
+                val sent = existing.send(message, isWanted, mayUse)
                 if (subId != null) {
                     Log.d("SUBLOG", "SEND sub=$subId relay=$url connected=${existing.isConnected} sent=$sent frame=${message.take(400)}")
                 }
@@ -1379,7 +1387,7 @@ class RelayPool {
             logSubStart(subId, message)
         }
         ephemeralLastUsed[url] = System.currentTimeMillis()
-        val sent = ephemeral.send(message, mayUse)
+        val sent = ephemeral.send(message, isWanted, mayUse)
         // Only now that it holds the message. Offline it can fail at once, and one that holds no event is let go.
         if (isNew) ephemeral.connect()
         if (subId != null) {

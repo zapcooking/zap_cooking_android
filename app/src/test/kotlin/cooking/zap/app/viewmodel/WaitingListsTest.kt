@@ -7,6 +7,8 @@ import cooking.zap.app.nostr.Nip09
 import cooking.zap.app.nostr.Nip51
 import cooking.zap.app.nostr.NostrEvent
 import cooking.zap.app.nostr.NostrSigner
+import cooking.zap.app.nostr.SignerCancelledException
+import cooking.zap.app.nostr.SignerRejectedException
 import cooking.zap.app.relay.FakeRelays
 import cooking.zap.app.relay.FakeRelays.Mode
 import cooking.zap.app.relay.RelayConfig
@@ -443,18 +445,22 @@ class WaitingListsTest {
         handlesEvents = false
         val askedAt = AtomicLong()
         val sendsAfterMs = AtomicLong(-1)
-        whileComparing(follows) {
+        var rounds = 0
+        val answeredInTime = whileComparing(follows) {
             askedAt.set(System.nanoTime())
             // They were asked, so the next look at the date is the one before it's sent.
             onFollowsDate = {
                 onFollowsDate = {}
                 val ms = (System.nanoTime() - askedAt.get()) / 1_000_000
+                rounds = comparisons()
                 runBlocking { then() }
                 sendsAfterMs.set(ms)
             }
         }
         until("compared, and then that") { sendsAfterMs.get() >= 0 }
-        // Without enough answers the first round ends before that look, and the next one starts 4 seconds later.
+        // Without enough answers the first round ends before that look, and then it's the next one's.
+        assertTrue("the app gave up on the first round before every relay answered", answeredInTime)
+        assertEquals("it took more than one round", 1, rounds)
         assertTrue("the first round wasn't complete: ${sendsAfterMs.get()} ms", sendsAfterMs.get() < 3_000)
     }
 
@@ -603,6 +609,111 @@ class WaitingListsTest {
 
     @Test fun `nor when another one accepted it before it was deleted`() =
         runBlocking { deletedWhileGiven(isAccepted = true) }
+
+    /** How often relays got [event] after a deletion, whether by themselves or when they connect again. */
+    private suspend fun timesAfterDeletion(event: NostrEvent): Int {
+        delay(300)
+        defaults.forEach { reconnect(it) }
+        delay(400)
+        return defaults.sumOf { host ->
+            relays.published.filter { it.first == host }.dropWhile { it.second.kind != 5 }.count { it.second.id == event.id }
+        }
+    }
+
+    @Test fun `once it's deleted, no relay that is still to come gets it`() = runBlocking {
+        for (one in listOf(firstGiven, lastGiven)) {
+            relays.takes = { _, e -> if (e.kind == 5) true else null }
+            val (before, _) = offlineSinceMonday(friends)
+            before.change(friends, 1, 2, 3)
+            val phone = before.restarted(online = false)
+            val event = phone.waitingEvents().single()
+            val done = AtomicBoolean()
+            relays.beforeGiven(one, event.id) {
+                phone.crud.deleteList(friends.name)
+                runBlocking { until("deleted") { friends.shown(phone).isEmpty() && relays.published.count { it.second.kind == 5 } == defaults.size } }
+                done.set(true)
+            }
+            whileComparing(friends) {}
+            until("$one's turn") { done.get() }
+            assertEquals(one, if (one == firstGiven) 0 else defaults.size - 1, hostsWith(event).size)
+            assertEquals(one, 0, timesAfterDeletion(event))
+            assertEquals(one, emptyList<NostrEvent>(), phone.waitingEvents())
+            phone.close()
+            relays.events.clear()
+            relays.published.clear()
+            relays.takes = { _, _ -> null }
+            relays.appRestarted()
+            connect()
+        }
+    }
+
+    /** The app is done giving the change to relays while the deletion goes to the last one, which was passed over. */
+    @Test fun `a deletion that is being sent counts for a relay that was passed over`() = runBlocking {
+        relays.takes = { _, e -> if (e.kind == 5) true else null }
+        val (before, _) = offlineSinceMonday(friends)
+        before.change(friends, 1, 2, 3)
+        val phone = before.restarted(online = false)
+        val event = phone.waitingEvents().single()
+        val isDeleting = AtomicBoolean()
+        val isOver = AtomicBoolean()
+        relays.beforeGiven(firstGiven, event.id) {
+            runBlocking { reconnect(lastGiven) }
+            relays.onGiven(lastGiven) { given ->
+                if (given.kind == 5) {
+                    isDeleting.set(true)
+                    // The change is out of the app's hands once it stopped waiting for the other relays.
+                    val end = System.nanoTime() + 2_000_000_000
+                    while (phone.own.isHandingOut() && System.nanoTime() < end) Thread.sleep(1)
+                    isOver.set(!phone.own.isHandingOut())
+                }
+            }
+            phone.crud.deleteList(friends.name)
+            runBlocking { until("deletion on its way") { isDeleting.get() } }
+        }
+        whileComparing(friends) {}
+        until("over") { isOver.get() && friends.shown(phone).isEmpty() }
+        assertEquals(0, timesAfterDeletion(event))
+        assertEquals(emptyList<NostrEvent>(), phone.waitingEvents())
+    }
+
+    private fun OwnLists.isHandingOut() =
+        (OwnLists::class.java.getDeclaredField("handingOut").apply { isAccessible = true }.get(this) as Map<*, *>).isNotEmpty()
+
+    @Test fun `a list whose deletion isn't signed stays, with the change that waits`() = runBlocking {
+        val (phone, _) = offlineSinceMonday(friends)
+        phone.change(friends, 1, 2, 3)
+        val event = phone.waitingEvents().single()
+        val whyNot = listOf(
+            SignerRejectedException("declined"), SignerCancelledException("closed the signer app"), IllegalStateException("the signer app failed"),
+        )
+        for (reason in whyNot) {
+            val asked = AtomicLong()
+            phone.signer = object : NostrSigner by phone.me {
+                override suspend fun signEvent(kind: Int, content: String, tags: List<List<String>>, createdAt: Long): NostrEvent {
+                    asked.incrementAndGet()
+                    throw reason
+                }
+            }
+            val crashes = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+            val handler = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { _, e -> crashes += e }
+            try {
+                phone.crud.deleteList(friends.name)
+                until("asked to sign") { asked.get() == 1L }
+                delay(300)
+            } finally {
+                Thread.setDefaultUncaughtExceptionHandler(handler)
+            }
+            assertEquals("the app would crash: ${reason.message}", emptyList<Throwable>(), crashes)
+            assertEquals(reason.message, friends.values(1, 2, 3), friends.shown(phone))
+            assertEquals(reason.message, listOf(event), phone.waitingEvents())
+        }
+        phone.signer = phone.me
+        relays.takes = { _, _ -> true }
+        backOnline()
+        until("sent") { hostsWith(event) == defaults }
+        assertTrue(relays.published.none { it.second.kind == 5 })
+    }
 
     @Test fun `on a connection that keeps dropping relays aren't asked over and over, and it stays unsent`() = runBlocking {
         val (phone, _) = offlineSinceMonday(follows)
@@ -1012,14 +1123,18 @@ class WaitingListsTest {
     }
 
     /** Does [meanwhile] once the relays were asked what they have of [case], before they answer. */
-    private suspend fun whileComparing(case: ListCase, meanwhile: suspend () -> Unit) {
+    /** Relays don't answer until [meanwhile] is over. Returns whether the app was still waiting for all of them then. */
+    private suspend fun whileComparing(case: ListCase, meanwhile: suspend () -> Unit): Boolean {
         relays.silentKind = case.kind
         relays.asked.clear()
+        relays.closed.clear()
         backOnline()
         until("$case asked") { defaults.all { relays.asks(case.kind, it) > 0 } }
         meanwhile()
         relays.silentKind = null
+        val isWaiting = relays.closed.none { it.second.startsWith("own-${case.kind}-") }
         defaults.forEach { relays.answerOpen(it, "own-${case.kind}-") }
+        return isWaiting
     }
 
     @Test fun `a list the member deletes while it's compared doesn't come back`() = eachCase(listOf(friends, cookbook)) { case ->

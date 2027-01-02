@@ -14,7 +14,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.atomic.AtomicInteger
 
 class RelayPoolListeningTest {
     /**
@@ -95,9 +94,7 @@ class RelayPoolListeningTest {
         try {
             val own = "wss://own.example.com"
             fun asks() = relays.requests.count { it.second == "recipes" }
-            // The pool can ask twice on a connection that just opened, so only what comes after the drop counts.
-            val beforeDrop = AtomicInteger(-1)
-            relays.dropsAfter = { beforeDrop.set(asks()); true }
+            relays.dropsAfter = { true }
             relays.pool.updateRelays(listOf(RelayConfig(own, read = true, write = true)))
             assertTrue(relays.pool.awaitRelayConnected(own, 5_000))
             suspend fun waitFor(done: () -> Boolean) = withTimeoutOrNull(10_000) { while (!done()) delay(10); true }
@@ -105,7 +102,9 @@ class RelayPoolListeningTest {
             assertEquals("asked", true, waitFor { asks() > 0 })
             val event = NostrEvent("a".repeat(64), "b".repeat(64), 1_000_000, 1, emptyList(), "hello", "0".repeat(128))
             assertTrue(relays.pool.sendOnce(own, ClientMessage.event(event)))
-            assertEquals("asked again", true, waitFor { relays.connections.size > 1 && beforeDrop.get() in 0 until asks() })
+            // The pool can ask twice on a connection that just opened, and the relay can read that after it
+            // dropped the connection. So only what comes in on the next one counts.
+            assertEquals("asked again", true, waitFor { ("recipes" to 2) in relays.cameInOn })
             assertEquals(2, relays.connections.size)
         } finally {
             relays.close()

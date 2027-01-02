@@ -281,12 +281,14 @@ class Relay(
      *
      * @param mayUse whether it may go out on the open [connection]. Otherwise it's queued, and an
      * event stays there like one that was held back. Called with a lock held, so it has to be quick.
+     * @param isWanted false when it's neither sent nor queued any more. Also called with the lock held.
      */
-    fun send(message: String, mayUse: (connection: Any) -> Boolean = { true }): Boolean {
+    fun send(message: String, isWanted: () -> Boolean = { true }, mayUse: (connection: Any) -> Boolean = { true }): Boolean {
         if (isEvent(message)) onEvent?.invoke(message)
         // All writes go through one lock: OkHttp's WebSocket writer is not thread-safe, and
         // cancel() must not run in the middle of one.
         val sent = synchronized(sendLock) {
+            if (!isWanted()) return false
             val ws = webSocket
             if (ws == null || !isConnected || !mayUse(ws)) {
                 queue(message)

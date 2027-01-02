@@ -64,7 +64,7 @@ class RoomChanges(
         logins: Logins = Logins(2),
     ): RoomAnswer {
         pool.ensureGroupRelay(relayUrl)
-        val connection = logIn(relayUrl, groupId, signer.pubkeyHex, logins) ?: return RoomAnswer.NotSent
+        var connection = logIn(relayUrl, groupId, signer.pubkeyHex, logins) ?: return RoomAnswer.NotSent
         if (waitForLogin) pool.awaitLoginAnswer(relayUrl, startedLoginMs)
         val event = try {
             signer.signEvent(kind = kind, content = "", tags = listOf(listOf("h", groupId)) + tags)
@@ -73,16 +73,17 @@ class RoomChanges(
         } catch (_: Exception) {
             return RoomAnswer.NotSigned
         }
-        // Signing can take as long as the member does. The login may have been for a connection that is gone.
-        if (pool.connectionTo(relayUrl) !== connection) {
-            logIn(relayUrl, groupId, signer.pubkeyHex, logins) ?: return RoomAnswer.NotSent
+        var answer = publish(relayUrl, connection, event)
+        // Signing can take as long as the member does, and the connection with the login can be gone by then.
+        if (answer is RoomAnswer.NotSent) {
+            connection = logIn(relayUrl, groupId, signer.pubkeyHex, logins) ?: return RoomAnswer.NotSent
+            answer = publish(relayUrl, connection, event)
         }
-        val answer = publish(relayUrl, event)
         if (answer !is RoomAnswer.Refused || !wantsLogin(answer.reason)) return answer
         // It doesn't know the login this connection had, or never asked for one. Once more, no more than that.
         if (pool.isLoginAccepted(relayUrl)) pool.forgetLogin(relayUrl)
-        logIn(relayUrl, groupId, signer.pubkeyHex, logins, required = true) ?: return answer
-        return publish(relayUrl, event)
+        connection = logIn(relayUrl, groupId, signer.pubkeyHex, logins, required = true) ?: return answer
+        return publish(relayUrl, connection, event)
     }
 
     /**
@@ -98,21 +99,22 @@ class RoomChanges(
         pool.ensureGroupRelay(relayUrl)
         repeat(RECORD_TRIES) {
             val before = connection(relayUrl) ?: return null
-            val loginsLeft = logins.left
-            if (loginsLeft == 0 && !pool.isLoginAccepted(relayUrl)) return null
+            if (logins.areUsed && !pool.isLoginAccepted(relayUrl)) return null
             val connection = logIn(relayUrl, groupId, me, logins) ?: before
             val loggedIn = pool.isLoginAccepted(relayUrl)
             // Otherwise it was replaced just now, and nothing was asked on it.
             if (pool.connectionTo(relayUrl) === connection) {
+                // That may have been the last login, and nobody is logged in.
+                if (logins.areUsed && !loggedIn) return null
                 val said = ask(relayUrl, connection, listOf(Filter(kinds = listOf(kind), dTags = listOf(groupId))))
                 if (said != null) return recordIn(said, relayUrl, groupId, kind, loggedIn)
                 // No answer in time.
                 if (pool.connectionTo(relayUrl) === connection) return null
-                // Lost with the connection. This question may have started a login that isn't counted yet.
-                if (!loggedIn && logins.left == loginsLeft) logins.left--
+                // Lost with the connection. This question may have started a login, and only logIn counts its own.
+                if (!loggedIn) logins.use()
             }
             // Nobody is logged in on the next connection, and nobody may be asked to.
-            if (logins.left == 0) return null
+            if (logins.areUsed) return null
         }
         return null
     }
@@ -144,7 +146,7 @@ class RoomChanges(
         while (true) {
             val connection = connection(relayUrl) ?: return null
             if (logInOnce(relayUrl, groupId, me, logins, connection, required)) return connection
-            if (logins.left == 0 || pool.connectionTo(relayUrl) === connection) return null
+            if (logins.areUsed || pool.connectionTo(relayUrl) === connection) return null
         }
     }
 
@@ -164,30 +166,39 @@ class RoomChanges(
      * How many more times a login may be asked for. A change and finding out how it went get two
      * together, so the member is asked for at most one extra approval.
      */
-    class Logins(internal var left: Int = 2)
+    class Logins(left: Int = 2) {
+        internal var left = left
+            private set
+        internal val areUsed get() = left <= 0
+
+        /** One was asked for, or may have been. */
+        internal fun use() {
+            if (left > 0) left--
+        }
+    }
 
     private suspend fun logInOnce(
         relayUrl: String, groupId: String, me: String, logins: Logins, connection: Any, required: Boolean,
     ): Boolean {
         if (pool.isLoginAccepted(relayUrl)) return true
         // Asking can make the relay start a login, and the app answers that by itself.
-        if (logins.left == 0) return false
+        if (logins.areUsed) return false
         val old = Filter(kinds = listOf(Nip29.KIND_CHAT_MESSAGE), until = 1, limit = 1)
         val said = ask(relayUrl, connection, listOf(old.copy(hTags = listOf(groupId)), old.copy(authors = listOf(me))))
         if (pool.isLoginAccepted(relayUrl)) {
             // The relay asked for it as well, and that login was quicker than its answer to us.
-            logins.left--
+            logins.use()
             return true
         }
         if (said == null && pool.connectionTo(relayUrl) !== connection) {
             // The answer was lost with the connection. The member may have been asked for a login already.
-            logins.left--
+            logins.use()
             return false
         }
         // No answer in time, but a challenge: the relay can be waiting for the login before it answers.
         val waitsForLogin = said == null && pool.hasAskedForLogin(relayUrl)
         if (!required && !waitsForLogin && !wantsLogin(said?.refused.orEmpty())) return true
-        logins.left--
+        logins.use()
         pool.askForLogin(relayUrl)
         return awaitLogin(relayUrl, connection)
     }
@@ -204,7 +215,8 @@ class RoomChanges(
         return false
     }
 
-    private suspend fun publish(relayUrl: String, event: NostrEvent): RoomAnswer = coroutineScope {
+    /** Send [event] on [connection], which has the login, and wait for the answer. [RoomAnswer.NotSent] when it's gone. */
+    private suspend fun publish(relayUrl: String, connection: Any, event: NostrEvent): RoomAnswer = coroutineScope {
         val answer = CompletableDeferred<PublishResult>()
         // Listening before it's sent, or a quick answer is lost.
         val listening = launch(start = CoroutineStart.UNDISPATCHED) {
@@ -212,7 +224,7 @@ class RoomChanges(
         }
         // Once. Sent again after a lost connection, it would come before the login, and a no to that
         // says nothing about the first time. The relay's record does.
-        val sent = pool.sendOnce(relayUrl, ClientMessage.event(event))
+        val sent = pool.sendOn(connection, relayUrl, ClientMessage.event(event))
         val result = if (sent) withTimeoutOrNull(answerMs) { answer.await() } else null
         listening.cancel()
         when {

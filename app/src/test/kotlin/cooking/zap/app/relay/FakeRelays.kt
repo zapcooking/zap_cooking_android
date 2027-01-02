@@ -25,6 +25,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The app's real [RelayPool], with every connection sent to a server in this test.
@@ -66,6 +67,9 @@ internal class FakeRelays : AutoCloseable {
 
     /** Host to subscription, for every request that arrived. */
     val requests = CopyOnWriteArrayList<Pair<String, String>>()
+
+    /** Subscription to the number of the connection it came in on, counted over all hosts, for every request. */
+    val cameInOn = CopyOnWriteArrayList<Pair<String, Int>>()
 
     /** What answers a request again, for each one that arrived. */
     private val again = CopyOnWriteArrayList<Triple<String, String, () -> Unit>>()
@@ -126,10 +130,8 @@ internal class FakeRelays : AutoCloseable {
     fun drop(host: String) = sockets.filter { it.first == host }.forEach { it.second.close(1001, null) }
 
     /** Runs [then] once, when the app is about to give [host] this event or to queue it for that relay. */
-    @Suppress("UNCHECKED_CAST")
     fun beforeGiven(host: String, eventId: String, then: () -> Unit) {
-        val index = RelayPool::class.java.getDeclaredField("relayIndex").apply { isAccessible = true }.get(pool) as Map<String, Relay>
-        val relay = index.getValue("wss://$host")
+        val relay = relayAt(host)
         val before = relay.onEvent
         relay.onEvent = { message ->
             before?.invoke(message)
@@ -140,8 +142,23 @@ internal class FakeRelays : AutoCloseable {
         }
     }
 
+    /** Runs [then] every time the app is about to give [host] an event, before the connection is looked at. */
+    fun onGiven(host: String, then: (NostrEvent) -> Unit) {
+        val relay = relayAt(host)
+        val before = relay.onEvent
+        relay.onEvent = { message ->
+            before?.invoke(message)
+            then(NostrEvent.fromJson(Json.parseToJsonElement(message).jsonArray[1].toString()))
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun relayAt(host: String) =
+        (RelayPool::class.java.getDeclaredField("relayIndex").apply { isAccessible = true }.get(pool) as Map<String, Relay>).getValue("wss://$host")
+
     /** How many connections a host was asked for. */
     val connections = CopyOnWriteArrayList<String>()
+    private val opened = AtomicInteger()
 
     private val server = MockWebServer()
     var pool: RelayPool
@@ -156,6 +173,7 @@ internal class FakeRelays : AutoCloseable {
                 connections += host
                 return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                     private val challenge = "challenge-${System.nanoTime()}"
+                    private val number = opened.incrementAndGet()
                     private var loggedIn = false
                     private var lateRefusal: String? = null
 
@@ -200,6 +218,7 @@ internal class FakeRelays : AutoCloseable {
                         if (m[0].jsonPrimitive.content != "REQ") return
                         asked += host to text
                         lateMs[host]?.let(Thread::sleep)
+                        cameInOn += m[1].jsonPrimitive.content to number
                         requests += host to m[1].jsonPrimitive.content
                         again += Triple(host, m[1].jsonPrimitive.content) { answer(webSocket, m) }
                         if (!loggedIn && (host in wantsLogin || host in keepsRooms && m.drop(2).any { isPrivate(it.jsonObject) })) {

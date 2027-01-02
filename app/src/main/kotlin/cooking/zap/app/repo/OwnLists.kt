@@ -458,9 +458,11 @@ class OwnLists(
             handingOut -= event.id
             return
         }
+        // One that a relay accepted meanwhile doesn't wait any more, but the others still get it.
+        fun isWanted() = stillWaits() || handingOut[event.id] == true && !isDeleted(event, list.name)
         // Before it's sent: a relay that connects now takes it out again.
         sentNow += event.id
-        val given = relayPool.sendToAsked(message, list.alsoTo, asked)
+        val given = relayPool.sendToAsked(message, list.alsoTo, asked, ::isWanted)
         if (given != RelayPool.Given.SENT) sentNow -= event.id
         if (given == RelayPool.Given.ASK_AGAIN) held.trySend(Unit)
         // In this order: [confirmed] notes the answer before the list stops waiting.
@@ -475,8 +477,11 @@ class OwnLists(
     /** Whether [event] is still the list of the account in use: not deleted, and no newer one took its place. */
     private fun isNewest(event: NostrEvent, name: String): Boolean =
         isCurrent(event.pubkey) &&
-            (deletedAt[key(event.pubkey, event.kind, name)] ?: 0L) < event.created_at &&
+            !isDeleted(event, name) &&
             (records.getValue(event.kind).savedAt(name) ?: 0L) <= event.created_at
+
+    private fun isDeleted(event: NostrEvent, name: String): Boolean =
+        (deletedAt[key(event.pubkey, event.kind, name)] ?: 0L) >= event.created_at
 
     /** What is being given to one relay after the other right now, by event id, and whether one accepted it already. */
     private val handingOut = ConcurrentHashMap<String, Boolean>()
