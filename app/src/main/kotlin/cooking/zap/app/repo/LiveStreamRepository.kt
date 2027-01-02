@@ -38,7 +38,7 @@ class LiveStreamRepository {
 
     private val streams = ConcurrentHashMap<String, LiveStream>()
     private val seenChatIds = ConcurrentHashMap.newKeySet<String>()
-    private var currentStreamKey: String? = null
+    @Volatile private var currentStreamKey: String? = null
 
     private val _liveStreams = MutableStateFlow<Map<String, LiveStream>>(emptyMap())
     val liveStreams: StateFlow<Map<String, LiveStream>> = _liveStreams
@@ -238,6 +238,11 @@ class LiveStreamRepository {
             _streamZapTotalUncertain.value = false
             _currentChatMessages.value = emptyList()
         }
+    }
+
+    /** [aTagValue] leaves the screen. Another stream can already be there, and stays. */
+    fun leaveStream(aTagValue: String) {
+        if (currentStreamKey == aTagValue) setCurrentStream(null)
     }
 
     fun getActivity(aTagValue: String): Nip53.LiveActivity? = streams[aTagValue]?.activity
