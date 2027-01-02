@@ -770,7 +770,8 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     val broadcastResult: SharedFlow<Int> = socialActions.broadcastResult
     val deletedOnPhone: SharedFlow<Unit> = socialActions.deletedOnPhone
     /** To a private reply, or to a message in a chat. */
-    val privateReactionNotSent: Flow<Unit> = merge(socialActions.privateReactionNotSent, dmRepo.reactionNotSent)
+    val privateReactionNotSent: Flow<Unit> =
+        relayPool.whenInFront(merge(socialActions.privateReactionNotSent, dmRepo.reactionNotSent))
     val stayedInPantry: SharedFlow<Unit> = socialActions.stayedInPantry
     val zapSuccess: SharedFlow<String> = socialActions.zapSuccess
     val zapFailures: StateFlow<List<ZapFailure>> = socialActions.zapFailures

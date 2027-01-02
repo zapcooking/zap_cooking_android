@@ -83,7 +83,7 @@ class SamePrivateReactionTest {
             person.keys.privkey, person.keys.pubkey, Nip51.KIND_DM_RELAYS, "", listOf(listOf("relay", "wss://${person.inbox}")), 1_700_000_000,
         )
         relays.takes = { _, _ -> true }
-        listener.launch(start = CoroutineStart.UNDISPATCHED) { messages.reactionNotSent.collect { told.incrementAndGet() } }
+        listener.launch(start = CoroutineStart.UNDISPATCHED) { pool.whenInFront(messages.reactionNotSent).collect { told.incrementAndGet() } }
         pool.updateRelays(RelayConfig.DEFAULTS)
         runBlocking { withTimeout(10_000) { pool.connectedCount.first { it >= RelayConfig.DEFAULTS.size } } }
     }
@@ -388,6 +388,19 @@ class SamePrivateReactionTest {
         ownWork.cancel()
         until("it arrived") { ann.got().isNotEmpty() && own().isNotEmpty() }
         assertEquals(listOf(myKey to "🍲") to 0, shown(ann) to told.get())
+    }
+
+    @Test fun `in another app the member isn't told until they are back`() {
+        arrived(ann)
+        says(ann, false)
+        val chat = chat(ann)
+        pool.inBackground = true
+        chat.react()
+        until("it's taken out") { ann.sent().size == 1 && shown(ann).isEmpty() }
+        runBlocking { delay(1_000) }
+        assertEquals(0, told.get())
+        pool.inBackground = false
+        until("the member is told") { told.get() == 1 }
     }
 
     @Test fun `one to the member's own message leaves Notifications too`() {

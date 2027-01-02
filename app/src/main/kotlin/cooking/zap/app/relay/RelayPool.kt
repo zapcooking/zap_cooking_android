@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -24,6 +25,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -248,8 +250,14 @@ class RelayPool {
             // onAppResume handles reconnection.
             setReconnectEnabled(value)
         }
+    private val _inBackground = MutableStateFlow(false)
     /** The member is in another app, such as their signing app. */
-    @Volatile var inBackground = false
+    var inBackground: Boolean
+        get() = _inBackground.value
+        set(value) { _inBackground.value = value }
+
+    /** The same [messages] for the member, but each one waits until they are back in the app. */
+    fun <T> whenInFront(messages: Flow<T>): Flow<T> = messages.onEach { _inBackground.first { !it } }
     /** True while reconnectAll/forceReconnectAll is in progress — guards health tracker
      *  from recording disconnect churn as real failures. */
     @Volatile var isReconnecting = false
