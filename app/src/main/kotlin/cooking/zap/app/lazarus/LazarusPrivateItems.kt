@@ -12,8 +12,8 @@ import kotlin.math.max
  * size private items from the encrypted payload without decrypting, and
  * count them exactly once decrypted.
  *
- * Ported from the Lazarus spec's reference implementation (private-items),
- * spec 0.6.1-draft; the conformance vectors are real NIP-44/NIP-04
+ * Ported from the Lazarus spec's reference implementation (private-items,
+ * [LAZARUS_SPEC_VERSION]); the conformance vectors are real NIP-44/NIP-04
  * ciphertexts pinned in LazarusCoreTest.
  * Spec: https://github.com/dmnyc/lazarus/blob/main/SPEC.md
  */
@@ -124,6 +124,3 @@ fun parsePrivateTags(plainText: String): List<List<String>>? = try {
 } catch (_: Exception) {
     null
 }
-
-fun countItemTags(tags: List<List<String>>, types: Collection<String>): Int =
-    tags.count { it.firstOrNull() != null && it[0] in types }

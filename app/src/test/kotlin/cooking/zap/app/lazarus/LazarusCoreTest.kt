@@ -10,7 +10,7 @@ import org.junit.Test
 
 /**
  * The Lazarus spec's conformance vectors for the pure core (spec
- * 0.6.1-draft), ported from the reference implementation's suites and
+ * 0.6.2-draft), ported from the reference implementation's suites and
  * zap.cooking web's: ranking (clobber detection, episodes, settling, an
  * unconfirmed current), delta identity and complete profile deltas, the
  * pre-sign re-read (checkLazarusCurrent), relay outcomes through a fake
@@ -641,7 +641,7 @@ class LazarusCoreTest {
     }
 
     @Test
-    fun `counts only the item tag types asked for`() {
+    fun `counts only the kind's own item tag types`() {
         val tags = listOf(
             listOf("p", "a"),
             listOf("word", "spam"),
@@ -649,7 +649,7 @@ class LazarusCoreTest {
             listOf("e", "x"),
             listOf("alt", "ignored")
         )
-        assertEquals(4, countItemTags(tags, listOf("p", "word", "t", "e")))
+        assertEquals(4, getLazarusKindProfile(10000)!!.itemCount(tags, "").count)
     }
 
     @Test
@@ -677,7 +677,7 @@ class LazarusCoreTest {
         assertEquals(fixture.n, getLazarusItemRange(exact).max)
     }
 
-    // ---- spec 0.6.1: kind 10044 counts `n` tags ----
+    // ---- kind 10044 counts `n` tags ----
 
     @Test
     fun `counts the n tags NIP-4e lists encryption keys in`() {
@@ -799,7 +799,10 @@ class LazarusCoreTest {
         val a = listOf("p", "a".repeat(64))
         val b = listOf("p", "b".repeat(64))
         val c = listOf("p", "c".repeat(64))
-        val current = makeEvent(kind = 10000, createdAt = 2000, tags = listOf(c), content = encrypted)
+        val current = makeEvent(
+            kind = 10000, createdAt = 2000, tags = listOf(c),
+            content = LazarusCryptoFixtures.NIP44_CASES[3].nip44Content
+        )
         val chosen = makeEvent(kind = 10000, createdAt = 1000, content = encrypted)
         val delta = computeLazarusDelta(
             chosen,
@@ -814,9 +817,12 @@ class LazarusCoreTest {
 
     @Test
     fun `says which versions' private items are uncounted`() {
-        val encrypted = LazarusCryptoFixtures.NIP44_CASES[3].nip44Content
-        val current = makeEvent(kind = 10000, createdAt = 2000, content = encrypted)
-        val chosen = makeEvent(kind = 10000, createdAt = 1000, content = encrypted)
+        val current = makeEvent(
+            kind = 10000, createdAt = 2000, content = LazarusCryptoFixtures.NIP44_CASES[3].nip44Content
+        )
+        val chosen = makeEvent(
+            kind = 10000, createdAt = 1000, content = LazarusCryptoFixtures.NIP44_CASES[2].nip44Content
+        )
         val neither = computeLazarusDelta(chosen, current)
         assertTrue(neither.chosenPrivateUncounted)
         assertTrue(neither.currentPrivateUncounted)
@@ -1111,5 +1117,175 @@ class LazarusCoreTest {
 
     companion object {
         private val MUTE_TAG_TYPES = listOf("p", "word", "t", "e")
+    }
+
+    // ---- spec 0.6.2: what an item is ----
+
+    private fun countOf(kind: Int, tags: List<List<String>> = emptyList(), content: String = "") =
+        getLazarusKindProfile(kind)!!.itemCount(tags, content).count
+
+    @Test
+    fun `counts each item once and skips tags without a value`() {
+        val tags = listOf(
+            listOf("p", "a"), listOf("p"), listOf("p", ""), listOf(""), emptyList(),
+            listOf("p", "a", "hint"), listOf("p", "b")
+        )
+        assertEquals(2, countOf(3, tags))
+    }
+
+    @Test
+    fun `a tag of another type is not an item of the kind`() {
+        val word = listOf("word", "spam")
+        assertEquals(listOf("word", "spam"), getLazarusItemKey(word, 10000, MUTE_TAG_TYPES, false))
+        assertNull(getLazarusItemKey(word, 3, listOf("p"), false))
+        // An unregistered kind has no type filter
+        assertEquals(listOf("custom", "x"), getLazarusItemKey(listOf("custom", "x"), 9999, null, false))
+        assertNull(getLazarusItemKey(listOf("custom"), 9999, null, false))
+    }
+
+    @Test
+    fun `the delta ignores tags that aren't items`() {
+        val current = makeEvent(tags = listOf(listOf("p", "a"), listOf("client", "x"), listOf("p", "")))
+        val chosen = makeEvent(tags = listOf(listOf("p", "a"), listOf("alt", "Follow list")))
+        val delta = computeLazarusDelta(chosen, current)
+        assertEquals(0, delta.addedCount)
+        assertEquals(0, delta.removedCount)
+        assertFalse(delta.shrinks)
+    }
+
+    @Test
+    fun `relay URLs compare normalized`() {
+        val n = ::normalizeLazarusRelayItem
+        assertEquals("wss://relay.example", n("wss://Relay.Example/"))
+        assertEquals("wss://relay.example", n("WSS://relay.example:443"))
+        assertEquals("wss://relay.example:8080", n("wss://relay.example:8080"))
+        assertEquals("ws://relay.example", n("ws://relay.example:80"))
+        assertEquals("ws://relay.example:443", n("ws://relay.example:443"))
+        assertEquals("wss://relay.example/a/b", n("wss://relay.example/a//b///"))
+        assertEquals("wss://relay.example/Path", n("wss://relay.example/Path/"))
+        assertEquals("wss://relay.example/path?q=1", n(" wss://relay.example/path?q=1 "))
+        assertEquals("wss://[2001:db8::1]:7777", n("wss://[2001:DB8::1]:7777/"))
+        // An encoded `?` in the path is not a query separator
+        assertEquals("wss://relay.example/relay%3Ftenant%3Da", n("wss://relay.example/relay%3Ftenant%3Da"))
+        // Not a URL: compares as written
+        assertEquals("not a url", n("not a url"))
+        assertEquals("Relay.Example/", n("Relay.Example/"))
+    }
+
+    @Test
+    fun `a rewritten relay URL is no change on any relay kind, a marker change is`() {
+        for ((kind, type) in listOf(10002 to "r", 10050 to "relay", 10006 to "relay")) {
+            val current = makeEvent(kind = kind, tags = listOf(listOf(type, "wss://Relay.Example/")))
+            val chosen = makeEvent(kind = kind, tags = listOf(listOf(type, "wss://relay.example:443")))
+            val delta = computeLazarusDelta(chosen, current)
+            assertEquals(0, delta.addedCount)
+            assertEquals(0, delta.removedCount)
+        }
+        val current = makeEvent(kind = 10002, tags = listOf(listOf("r", "wss://Relay.Example/", "write")))
+        val chosen = makeEvent(kind = 10002, tags = listOf(listOf("r", "wss://relay.example", "read")))
+        val delta = computeLazarusDelta(chosen, current)
+        assertEquals(1, delta.addedCount)
+        assertEquals(1, delta.removedCount)
+    }
+
+    @Test
+    fun `counts two spellings of one relay once`() {
+        val tags = listOf(
+            listOf("r", "wss://A.Example/"), listOf("r", "wss://a.example"),
+            listOf("r", "wss://b.example:443", "read")
+        )
+        assertEquals(2, countOf(10002, tags))
+    }
+
+    @Test
+    fun `a profile counts the fields that have a value`() {
+        assertEquals(0, countOf(0, content = ""))
+        assertEquals(0, countOf(0, content = "{}"))
+        assertEquals(0, countOf(0, content = "{\"name\":null}"))
+        assertEquals(1, countOf(0, content = "{\"name\":\"zap\",\"about\":null}"))
+        assertEquals(0, countOf(0, content = "not json"))
+        assertEquals(0, countOf(0, content = "[1,2]"))
+    }
+
+    @Test
+    fun `a profile wiped to an empty object is a past empty version`() {
+        val profile = getLazarusKindProfile(0)!!
+        val wiped = makeEvent(kind = 0, createdAt = 1000, content = "{}")
+        val current = makeEvent(kind = 0, createdAt = 2000, content = "{\"name\":\"zap\"}")
+        val scan = rankLazarusCandidates(profile, listOf(wiped, current).map { LazarusTaggedEvent(it, "wss://a") })
+        assertTrue(isPastEmptyVersion(scan.candidates.first { it.event.id == wiped.id }, profile))
+        assertFalse(isPastEmptyVersion(scan.candidates.first { it.event.id == current.id }, profile))
+    }
+
+    @Test
+    fun `an item listed publicly and privately is one item`() {
+        val event = makeEvent(
+            tags = listOf(listOf("p", "a"), listOf("p", "b")),
+            content = LazarusCryptoFixtures.NIP44_CASES[2].nip44Content
+        )
+        val scan = rankLazarusCandidates(
+            getLazarusKindProfile(3)!!,
+            listOf(LazarusTaggedEvent(event, "wss://a")),
+            privateTags = mapOf(event.id to listOf(listOf("p", "b"), listOf("p", "c"), listOf("p", "c")))
+        )
+        val count = scan.candidates.single().itemCount
+        assertEquals(2, count.count)
+        assertEquals(1, count.privateCount)
+        assertEquals(LazarusCountRange(3, 3), getLazarusItemRange(count))
+    }
+
+    @Test
+    fun `identical content holds the same private items, counted or not`() {
+        val encrypted = LazarusCryptoFixtures.NIP44_CASES[3].nip44Content
+        val current = makeEvent(createdAt = 2000, tags = listOf(listOf("p", "a")), content = encrypted)
+        val chosen = makeEvent(createdAt = 1000, tags = listOf(listOf("p", "a"), listOf("p", "b")), content = encrypted)
+        val uncounted = computeLazarusDelta(chosen, current)
+        assertEquals(1, uncounted.addedCount)
+        assertFalse(uncounted.privateUnknown)
+        assertFalse(uncounted.shrinks)
+        // One decryption serves both: b was already private on current
+        val shared = computeLazarusDelta(chosen, current, mapOf(current.id to listOf(listOf("p", "b"))))
+        assertEquals(0, shared.addedCount)
+        assertEquals(0, shared.removedCount)
+    }
+
+    @Test
+    fun `a relay whose older page failed keeps its cursor`() {
+        val profile = getLazarusKindProfile(3)!!
+        val scan = rankLazarusCandidates(
+            profile, listOf(LazarusTaggedEvent(followListEvent(3, 1000), "wss://a"))
+        ).copy(olderCursors = mapOf("wss://failed" to 900L, "wss://done" to 800L, "wss://more" to 700L))
+        val merged = mergeLazarusOlderPage(
+            profile, scan,
+            LazarusFetchPage(
+                tagged = emptyList(),
+                queriedRelays = scan.olderCursors.keys.toList(),
+                respondingRelays = emptyList(),
+                olderCursors = mapOf("wss://more" to 600L),
+                outcomes = mapOf(
+                    "wss://failed" to LazarusRelayOutcome.FAILED,
+                    "wss://done" to LazarusRelayOutcome.ANSWERED,
+                    "wss://more" to LazarusRelayOutcome.ANSWERED
+                )
+            )
+        )
+        assertEquals(mapOf("wss://failed" to 900L, "wss://more" to 600L), merged.olderCursors)
+    }
+
+    @Test
+    fun `a restore is republished to every relay that answered the scan`() {
+        val scan = rankLazarusCandidates(
+            getLazarusKindProfile(3)!!,
+            listOf(LazarusTaggedEvent(followListEvent(3, 1000), "wss://partial")),
+            queriedRelays = listOf("wss://empty", "wss://partial", "wss://dead"),
+            respondingRelays = listOf("wss://partial")
+        ).copy(
+            relayOutcomes = mapOf(
+                "wss://empty" to LazarusRelayOutcome.ANSWERED,
+                "wss://partial" to LazarusRelayOutcome.TIMED_OUT,
+                "wss://dead" to LazarusRelayOutcome.FAILED
+            )
+        )
+        assertEquals(listOf("wss://empty", "wss://partial"), lazarusRepublishRelays(scan))
     }
 }

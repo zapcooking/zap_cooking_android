@@ -1840,6 +1840,7 @@
     <string name="lazarus_chip_10050">DM relays</string>
     <string name="lazarus_chip_10006">Blocked relays</string>
     <string name="lazarus_scan_hint">Scan relay history</string>
+    <string name="lazarus_spec_note">Uses the Lazarus spec %1$s</string>
     <string name="lazarus_scan_intro">Scanning asks your relays, and relays known to keep old versions, for every surviving version of this list. Nothing is published.</string>
     <string name="lazarus_scanning">Scanning relays for every version of your %1$s…</string>
     <string name="lazarus_scan_again">Scan again</string>
@@ -2017,8 +2018,8 @@
     <string name="lazarus_accepted_by">Accepted: %1$s</string>
     <string name="lazarus_not_accepted_by">Not accepted: %1$s</string>
     <plurals name="lazarus_best_effort">
-        <item quantity="one">Also sent to %d other relay that had this list, as a best effort.</item>
-        <item quantity="other">Also sent to %d other relays that had this list, as a best effort.</item>
+        <item quantity="one">Also sent to %d other relay that answered the scan, as a best effort.</item>
+        <item quantity="other">Also sent to %d other relays that answered the scan, as a best effort.</item>
     </plurals>
     <string name="lazarus_local_updated">This app\'s copy was updated, so your next edit builds on the recovered version.</string>
     <string name="lazarus_local_not_updated">The active account changed during the restore, so this app\'s copy updates when the recovered version arrives from your relays.</string>
