@@ -3,6 +3,7 @@ package cooking.zap.app.nostr
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -90,6 +91,24 @@ object Nip57 {
         val nostrPubkey: String?
     )
 
+    private fun parsePayInfo(obj: JsonObject): LnurlPayInfo? {
+        return LnurlPayInfo(
+            callback = obj["callback"]?.jsonPrimitive?.content ?: return null,
+            minSendable = obj["minSendable"]?.jsonPrimitive?.long ?: 1000,
+            maxSendable = obj["maxSendable"]?.jsonPrimitive?.long ?: 100_000_000_000,
+            allowsNostr = obj["allowsNostr"]?.jsonPrimitive?.boolean ?: false,
+            nostrPubkey = obj["nostrPubkey"]?.jsonPrimitive?.content
+        )
+    }
+
+    /** What an LNURL-pay endpoint answered, or null when [body] isn't a pay request. */
+    internal fun parsePayRequest(body: String): LnurlPayInfo? = try {
+        val obj = json.parseToJsonElement(body).jsonObject
+        if (obj["tag"]?.jsonPrimitive?.content == "payRequest") parsePayInfo(obj) else null
+    } catch (_: Exception) {
+        null
+    }
+
     suspend fun resolveLud16(lud16: String, httpClient: OkHttpClient): LnurlPayInfo? {
         return withContext(Dispatchers.IO) {
             try {
@@ -101,15 +120,7 @@ object Nip57 {
                 val response = httpClient.newCall(request).execute()
                 if (!response.isSuccessful) return@withContext null
                 val body = response.body?.string() ?: return@withContext null
-                val obj = json.parseToJsonElement(body).jsonObject
-                val allowsNostr = obj["allowsNostr"]?.jsonPrimitive?.boolean ?: false
-                LnurlPayInfo(
-                    callback = obj["callback"]?.jsonPrimitive?.content ?: return@withContext null,
-                    minSendable = obj["minSendable"]?.jsonPrimitive?.long ?: 1000,
-                    maxSendable = obj["maxSendable"]?.jsonPrimitive?.long ?: 100_000_000_000,
-                    allowsNostr = allowsNostr,
-                    nostrPubkey = obj["nostrPubkey"]?.jsonPrimitive?.content
-                )
+                parsePayInfo(json.parseToJsonElement(body).jsonObject)
             } catch (_: Exception) {
                 null
             }
@@ -130,15 +141,7 @@ object Nip57 {
                 val response = httpClient.newCall(request).execute()
                 if (!response.isSuccessful) return@withContext null
                 val body = response.body?.string() ?: return@withContext null
-                val obj = json.parseToJsonElement(body).jsonObject
-                val allowsNostr = obj["allowsNostr"]?.jsonPrimitive?.boolean ?: false
-                LnurlPayInfo(
-                    callback = obj["callback"]?.jsonPrimitive?.content ?: return@withContext null,
-                    minSendable = obj["minSendable"]?.jsonPrimitive?.long ?: 1000,
-                    maxSendable = obj["maxSendable"]?.jsonPrimitive?.long ?: 100_000_000_000,
-                    allowsNostr = allowsNostr,
-                    nostrPubkey = obj["nostrPubkey"]?.jsonPrimitive?.content
-                )
+                parsePayInfo(json.parseToJsonElement(body).jsonObject)
             } catch (_: Exception) {
                 null
             }

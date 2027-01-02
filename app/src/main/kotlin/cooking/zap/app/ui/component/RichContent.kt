@@ -142,6 +142,7 @@ import cooking.zap.app.nostr.NofferData
 import cooking.zap.app.nostr.toNpub
 import cooking.zap.app.nostr.Nip19
 import cooking.zap.app.nostr.Nip71
+import cooking.zap.app.nostr.LightningAddressDirectory
 import cooking.zap.app.nostr.Nip57
 import cooking.zap.app.nostr.Nip30
 import cooking.zap.app.nostr.toHex
@@ -318,7 +319,13 @@ private fun isStandaloneUrl(content: String, matchRange: IntRange): Boolean {
     return true
 }
 
-internal fun parseContent(content: String, emojiMap: Map<String, String> = emptyMap(), imetaMap: Map<String, MediaMeta> = emptyMap(), trimBlankLines: Boolean = true, tags: List<List<String>> = emptyList()): List<ContentSegment> {
+/**
+ * [isPayableAddress] is asked about each `name@domain.tld` in the text. An email
+ * or a NIP-05 handle looks exactly like a Lightning address, so the default is
+ * "no" and the handle stays text. Only a caller that has checked the address
+ * ([LightningAddressDirectory]) should answer yes.
+ */
+internal fun parseContent(content: String, emojiMap: Map<String, String> = emptyMap(), imetaMap: Map<String, MediaMeta> = emptyMap(), trimBlankLines: Boolean = true, tags: List<List<String>> = emptyList(), isPayableAddress: (String) -> Boolean = { false }): List<ContentSegment> {
     val segments = mutableListOf<ContentSegment>()
     var lastEnd = 0
 
@@ -462,11 +469,12 @@ internal fun parseContent(content: String, emojiMap: Map<String, String> = empty
         }
     }
 
-    // Fifth pass: detect Lightning addresses (user@domain.tld) in text segments
+    // Fifth pass: lift out the Lightning addresses (user@domain.tld) the caller
+    // knows to be payable; every other handle stays text
     val afterLnAddr = mutableListOf<ContentSegment>()
     for (segment in afterLnurl) {
         if (segment is ContentSegment.TextSegment) {
-            afterLnAddr.addAll(splitTextForLightningAddresses(segment.text))
+            afterLnAddr.addAll(splitTextForLightningAddresses(segment.text, isPayableAddress))
         } else {
             afterLnAddr.add(segment)
         }
@@ -547,7 +555,11 @@ private val trailingBlankLinesRegex = Regex("""\n[ \t\r\n]*\z""")
 
 private val bolt11Regex = Regex("""(?i)(lightning:)?(lnbc|lntb|lnbcrt)[0-9a-z]{50,}""")
 private val lnurlRegex = Regex("""(?i)(?<!\w)(lnurl1[a-z0-9]{30,})(?!\w)""")
-private val lnAddrRegex = Regex("""(?<![/@\w])([\w.+\-]+@[\w.\-]+\.[a-z]{2,})(?![\w.])""")
+// The shape only: emails and NIP-05 handles match too. A period may follow, so an
+// address that ends a sentence is found.
+private val lnAddrRegex = Regex("""(?<![\w@./])([a-z0-9][a-z0-9._+-]*@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+([a-z]{2,}))(?![\w@-])""", RegexOption.IGNORE_CASE)
+// Keeps `me@printer.local` and the like from ever being looked up.
+private val knownTlds by lazy { IANA_TLD_ALTERNATION.split('|').toHashSet() }
 
 private fun splitTextForInvoices(text: String): List<ContentSegment> {
     val matches = bolt11Regex.findAll(text).toList()
@@ -598,7 +610,7 @@ private fun splitTextForLnurls(text: String): List<ContentSegment> {
     return result
 }
 
-private fun splitTextForLightningAddresses(text: String): List<ContentSegment> {
+private fun splitTextForLightningAddresses(text: String, isPayable: (String) -> Boolean): List<ContentSegment> {
     val matches = lnAddrRegex.findAll(text).toList()
     if (matches.isEmpty()) return listOf(ContentSegment.TextSegment(text))
     val result = mutableListOf<ContentSegment>()
@@ -606,12 +618,15 @@ private fun splitTextForLightningAddresses(text: String): List<ContentSegment> {
     var anyFound = false
     for (match in matches) {
         val address = match.groupValues[1]
+        if (match.groupValues[2].lowercase() !in knownTlds || !isPayable(address)) continue
         anyFound = true
         if (match.range.first > lastEnd) {
             result.add(ContentSegment.TextSegment(text.substring(lastEnd, match.range.first)))
         }
         result.add(ContentSegment.LightningAddressSegment(address))
         lastEnd = match.range.last + 1
+        // The period of a sentence the address ends would sit alone under the card.
+        if (text.getOrNull(lastEnd) == '.' && text.getOrNull(lastEnd + 1)?.isWhitespace() != false) lastEnd++
     }
     if (!anyFound) return listOf(ContentSegment.TextSegment(text))
     if (lastEnd < text.length) result.add(ContentSegment.TextSegment(text.substring(lastEnd)))
@@ -1206,7 +1221,7 @@ private fun LnurlPayableCard(
                                     val info = if (isLnurl) {
                                         Nip57.resolveLnurl1(value, httpClient)
                                     } else {
-                                        Nip57.resolveLud16(value, httpClient)
+                                        Nip57.resolveLud16(value.lowercase(), httpClient)
                                     }
                                     payState = LnurlPayState.Idle
                                     if (info == null) {
@@ -1243,6 +1258,25 @@ private fun LnurlPayableCard(
     }
 }
 
+/** The [handles] whose domain says they can be paid. Grows as the answers come in. */
+@Composable
+private fun rememberPayableAddresses(handles: List<String>): Set<String> {
+    val directory = LightningAddressDirectory.shared
+    var confirmed by remember { mutableStateOf(emptySet<String>()) }
+    val firstHandles = remember { handles }
+    LaunchedEffect(handles) {
+        // Only text being typed changes its handles: wait for a pause, so each
+        // keystroke of a domain isn't its own lookup.
+        if (handles != firstHandles) delay(800)
+        for (handle in handles) launch {
+            if (directory.verdict(handle) == LightningAddressDirectory.Verdict.PAYABLE) confirmed = confirmed + handle
+        }
+    }
+    return handles.filterTo(mutableSetOf()) {
+        it in confirmed || directory.cached(it) == LightningAddressDirectory.Verdict.PAYABLE
+    }
+}
+
 @Composable
 fun RichContent(
     content: String,
@@ -1267,7 +1301,18 @@ fun RichContent(
     collapsible: Boolean = false,
     collapsedTextMaxHeight: Dp = 500.dp
 ) {
-    val segments = remember(content, emojiMap, imetaMap, plainLinks, eventTags) { parseContent(content.trimEnd('\n', '\r'), emojiMap, imetaMap, trimBlankLines = !plainLinks, tags = eventTags) }
+    fun parse(isPayableAddress: (String) -> Boolean) =
+        parseContent(content.trimEnd('\n', '\r'), emojiMap, imetaMap, trimBlankLines = !plainLinks, tags = eventTags, isPayableAddress = isPayableAddress)
+    // Handles stay text until their domain confirms they take payments.
+    val (plainSegments, handles) = remember(content, emojiMap, imetaMap, plainLinks, eventTags) {
+        val found = linkedSetOf<String>()
+        val parsed = parse { found.add(it.lowercase()); false }
+        parsed to found.take(LightningAddressDirectory.MAX_LOOKUPS_PER_NOTE)
+    }
+    val payable = rememberPayableAddresses(handles)
+    val segments = remember(plainSegments, payable) {
+        if (payable.isEmpty()) plainSegments else parse { it.lowercase() in payable }
+    }
     val profileVer = eventRepo?.profileVersion?.collectAsState()?.value ?: 0
     var fullScreenPager by remember { mutableStateOf<Pair<List<MediaPagerItem>, Int>?>(null) }
     val mediaLayoutStyle = LocalMediaSettings.current.mediaLayoutStyle
